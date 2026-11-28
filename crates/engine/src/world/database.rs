@@ -245,7 +245,8 @@ pub struct LodChunkResponse {
     pub query_micros: u64,
     pub queue_wait_micros: u64,
     pub total_request_micros: u64,
-    pub chunk_count: usize,
+    /// Number of chunks the query returned. `None` when the query failed.
+    pub chunk_count: Option<usize>,
 }
 
 /// Generation-tagged result of loading a worldspace's object LOD chunks. It has its own channel,
@@ -1163,7 +1164,7 @@ fn handle_lod_chunks_request(
         }),
     };
     let query_micros = elapsed_micros(started);
-    let chunk_count = result.as_ref().map_or(0, Vec::len);
+    let chunk_count = result.as_ref().ok().map(Vec::len);
     lod_responses
         .send(LodChunkResponse {
             generation,
@@ -4798,7 +4799,7 @@ pub(crate) mod tests {
 
         let response = lod_response_rx.try_recv().unwrap();
         assert_eq!(response.generation, 7);
-        assert_eq!(response.chunk_count, 1);
+        assert_eq!(response.chunk_count, Some(1));
         assert_eq!(response.result.unwrap().len(), 1);
         assert!(cell_response_rx.try_recv().is_err());
     }
@@ -5722,7 +5723,7 @@ pub(crate) mod tests {
             thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(cell_response.unwrap().row_count, 1);
-        assert_eq!(lod_response.unwrap().chunk_count, 1);
+        assert_eq!(lod_response.unwrap().chunk_count, Some(1));
         drop(database);
         assert!(worker_stopped.load(Ordering::Acquire));
         assert!(lod_worker_stopped.load(Ordering::Acquire));
