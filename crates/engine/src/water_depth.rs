@@ -365,13 +365,24 @@ fn run_water_depth_snapshot(
     if !marked {
         return;
     }
-    let Some(target) = snapshot
-        .handle
-        .as_ref()
-        .and_then(|handle| images.get(handle))
-    else {
+    let Some(target_handle) = snapshot.handle.as_ref() else {
         return;
     };
+    let Some(target) = images.get(target_handle) else {
+        return;
+    };
+    if let Err(mismatch) = crate::texture_binding::check_gpu_image(
+        target,
+        crate::texture_binding::TextureSlotExpectation::FLAT_2D_UNFILTERABLE_FLOAT,
+    ) {
+        crate::texture_binding::report_mismatch(
+            "water_depth",
+            "water.depth_snapshot_target",
+            &crate::texture_binding::texture_path_label(target_handle),
+            &mismatch,
+        );
+        return;
+    }
     let samples = snapshot.samples;
     let pipeline = pipeline_id.and_then(|id| pipeline_cache.get_render_pipeline(id.0));
     let resolvable = if target.texture.width() != depth.texture.width()

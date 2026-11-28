@@ -629,7 +629,7 @@ fn render_and_capture(
         let dependencies = loaded.iter().flat_map(|material| {
             [
                 material.base.base_color_texture.clone(),
-                Some(material.extension.palette().clone()),
+                material.extension.palette().cloned(),
             ]
         });
         if dependencies.flatten().any(|h| images.get(&h).is_none()) {
@@ -657,14 +657,12 @@ fn render_and_capture(
             "passed":passed
         }));
         for (case, material) in CASES.iter().zip(&loaded) {
-            let format = format!(
-                "{:?}",
-                images
-                    .get(material.extension.palette())
-                    .unwrap()
-                    .texture_descriptor
-                    .format
-            );
+            let format = material
+                .extension
+                .palette()
+                .and_then(|handle| images.get(handle))
+                .map(|image| format!("{:?}", image.texture_descriptor.format))
+                .unwrap_or_else(|| "missing".to_string());
             // The shader takes the palette colour as decoded on sampling.
             let passed = format == "Rgba8UnormSrgb";
             probe.loader_passed &= passed;

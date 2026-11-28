@@ -4854,8 +4854,12 @@ pub(crate) fn validate_effect_palette_material(
     colour_srgb: bool,
 ) -> Result<usize, String> {
     let validated = validate_standard_material(&material.base, images, colour_srgb)?;
-    validate_material_image("palette", material.extension.palette(), true, images)?;
-    Ok(validated + 1)
+    if let Some(palette) = material.extension.palette() {
+        validate_material_image("palette", palette, true, images)?;
+        Ok(validated + 1)
+    } else {
+        Ok(validated)
+    }
 }
 
 fn validate_material_image(

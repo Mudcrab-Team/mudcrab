@@ -93,6 +93,7 @@ mod terrain_normal;
 pub mod terrain_upload;
 #[cfg(test)]
 mod test_support;
+pub mod texture_binding;
 pub mod texture_fallback;
 pub mod tone_mapping;
 mod underwater;

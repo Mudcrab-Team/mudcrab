@@ -476,7 +476,8 @@ fn apply_swaps(
                                 let diffuse_sampler = sampler_of(&derived.base_color_texture);
                                 let normal_sampler = sampler_of(&derived.normal_map_texture)
                                     .or_else(|| diffuse_sampler.clone());
-                                let build = |path: Option<&str>,
+                                let build = |slot: &str,
+                                             path: Option<&str>,
                                              srgb: bool,
                                              sampler: Option<bevy::image::ImageSampler>,
                                              images: &mut Assets<Image>|
@@ -487,9 +488,19 @@ fn apply_swaps(
                                     let image = images
                                         .get(&handles[path])
                                         .expect("every requested image is loaded");
-                                    use bevy::render::render_resource::{
-                                        TextureDimension, TextureViewDimension,
-                                    };
+                                    let model_label = format!("base {:08X}", input.base);
+                                    if let Err(mismatch) = crate::texture_binding::check_image(
+                                        image,
+                                        crate::texture_binding::TextureSlotExpectation::FLAT_2D_FLOAT,
+                                    ) {
+                                        crate::texture_binding::report_mismatch(
+                                            &model_label,
+                                            slot,
+                                            path,
+                                            &mismatch,
+                                        );
+                                        return Err(format!("{path}: {mismatch}"));
+                                    }
                                     // The shared image keeps the colour space its first
                                     // requester chose; this copy takes the slot's own.
                                     let format = if srgb {
@@ -497,22 +508,6 @@ fn apply_swaps(
                                     } else {
                                         image.texture_descriptor.format.remove_srgb_suffix()
                                     };
-                                    if image.texture_descriptor.dimension != TextureDimension::D2
-                                        || image.texture_descriptor.size.depth_or_array_layers != 1
-                                        || image.texture_view_descriptor.as_ref().is_some_and(
-                                            |view| {
-                                                view.dimension.is_some_and(|dimension| {
-                                                    dimension != TextureViewDimension::D2
-                                                })
-                                            },
-                                        )
-                                        || (srgb && !format.is_srgb())
-                                    {
-                                        return Err(format!(
-                                            "{path}: requires a 2D image{}",
-                                            if srgb { " with an sRGB view" } else { "" }
-                                        ));
-                                    }
                                     let mut replacement = image.clone();
                                     if let Some(sampler) = sampler {
                                         replacement.sampler = sampler;
@@ -521,22 +516,44 @@ fn apply_swaps(
                                     if let Some(view) = &mut replacement.texture_view_descriptor {
                                         view.format = Some(format);
                                     }
+                                    if let Err(mismatch) = crate::texture_binding::check_image(
+                                        &replacement,
+                                        crate::texture_binding::TextureSlotExpectation::flat_2d_colour(srgb),
+                                    ) {
+                                        crate::texture_binding::report_mismatch(
+                                            &model_label,
+                                            slot,
+                                            path,
+                                            &mismatch,
+                                        );
+                                        return Err(format!("{path}: {mismatch}"));
+                                    }
                                     Ok(Some(images.add(replacement)))
                                 };
-                                let new_diffuse =
-                                    match build(diffuse, true, diffuse_sampler, &mut images) {
-                                        Ok(handle) => handle,
-                                        Err(reason) => {
-                                            return ObjectTextureSwapState::Unsupported(reason);
-                                        }
-                                    };
-                                let new_normal =
-                                    match build(normal, false, normal_sampler, &mut images) {
-                                        Ok(handle) => handle,
-                                        Err(reason) => {
-                                            return ObjectTextureSwapState::Unsupported(reason);
-                                        }
-                                    };
+                                let new_diffuse = match build(
+                                    "swap.base_color",
+                                    diffuse,
+                                    true,
+                                    diffuse_sampler,
+                                    &mut images,
+                                ) {
+                                    Ok(handle) => handle,
+                                    Err(reason) => {
+                                        return ObjectTextureSwapState::Unsupported(reason);
+                                    }
+                                };
+                                let new_normal = match build(
+                                    "swap.normal_map",
+                                    normal,
+                                    false,
+                                    normal_sampler,
+                                    &mut images,
+                                ) {
+                                    Ok(handle) => handle,
+                                    Err(reason) => {
+                                        return ObjectTextureSwapState::Unsupported(reason);
+                                    }
+                                };
                                 // RF-TEX-004: the new set comes from the TXST alone. Slots it
                                 // leaves empty are empty; the model's own textures are dropped.
                                 derived.base_color_texture = new_diffuse;

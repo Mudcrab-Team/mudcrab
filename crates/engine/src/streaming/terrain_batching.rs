@@ -1964,7 +1964,7 @@ mod tests {
             .add(NoisyTerrainLodMaterial {
                 base: StandardMaterial::default(),
                 extension: LandNoise {
-                    image: Handle::default(),
+                    image: Some(Handle::default()),
                 },
             });
         for &primitive in &fixture.primitives {

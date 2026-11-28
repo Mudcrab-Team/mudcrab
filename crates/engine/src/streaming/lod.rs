@@ -759,8 +759,27 @@ pub(super) fn track_lod_readiness(
     if noise.loading(&asset_server) {
         return;
     }
-    // A failed noise load leaves the chunks on their original materials.
-    let noise_image = noise.loaded(&asset_server);
+    // A failed or dimension-mismatched noise load leaves the chunks on their original materials.
+    let noise_image = noise.loaded(&asset_server).filter(|handle| {
+        let Some(image) = images.get(handle) else {
+            return true;
+        };
+        match crate::texture_binding::check_image(
+            image,
+            crate::texture_binding::TextureSlotExpectation::FLAT_2D_LINEAR,
+        ) {
+            Ok(()) => true,
+            Err(mismatch) => {
+                crate::texture_binding::report_mismatch(
+                    "terrain_lod",
+                    "terrain_lod.land_noise",
+                    &crate::texture_binding::texture_path_label(handle),
+                    &mismatch,
+                );
+                false
+            }
+        }
+    });
     for (entity, root, mut pending) in &mut pending_chunks {
         let Some(asset) = pending.asset.clone() else {
             continue;
@@ -884,7 +903,7 @@ pub(super) fn track_lod_readiness(
                             noisy_materials.add(NoisyTerrainLodMaterial {
                                 base: base.clone(),
                                 extension: LandNoise {
-                                    image: image.clone(),
+                                    image: Some(image.clone()),
                                 },
                             })
                         });

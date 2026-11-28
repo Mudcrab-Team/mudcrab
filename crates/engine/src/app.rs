@@ -594,6 +594,7 @@ pub fn run(mut config: EngineConfig) -> Result<()> {
             crate::nif_material::NifMaterialPlugin,
             crate::emittance::EmittancePlugin,
             crate::object_materials::ObjectMaterialPlugin,
+            crate::texture_binding::TextureBindingPlugin,
         ))
         .add_plugins((
             crate::actor_skin_tone::ActorSkinTonePlugin,

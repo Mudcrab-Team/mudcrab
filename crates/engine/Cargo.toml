@@ -59,6 +59,7 @@ naga_oil = { version = "0.22", default-features = false }
 # Parse the engine's own source in `tests/sqlite_null_guard.rs`. `span-locations` gives lines.
 syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit", "clone-impls"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
+proptest = { version = "1.11", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true
