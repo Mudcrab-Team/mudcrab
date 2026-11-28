@@ -267,10 +267,32 @@ mod tests {
                 assert(rt:array_length(primitive) == 3)
                 assert(rt:array_get(primitive, 2) == case[2])
             end
+
+            local before = #rt.messages
+            assert(rt:array_create(-1, "Int[]") == nil)
+            assert(rt:array_get(nil, 0, "Int") == 0)
+            rt:array_set(nil, 0, 1)
+            assert(#rt.messages == before + 3)
             "#,
         )
         .call::<()>(runtime)
         .unwrap();
+    }
+
+    #[test]
+    fn guard_runtime_array_helpers_never_use_hash_length() {
+        let start = SOURCE
+            .find("function Runtime:array_create")
+            .expect("array_create in papyrus_runtime.luau");
+        let end = SOURCE[start..]
+            .find("\n-- ")
+            .map(|offset| start + offset)
+            .unwrap_or(SOURCE.len());
+        let array_section = &SOURCE[start..end];
+        assert!(
+            !array_section.contains('#'),
+            "Papyrus array runtime helpers must not use `#`:\n{array_section}"
+        );
     }
 
     #[test]

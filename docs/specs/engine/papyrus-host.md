@@ -57,7 +57,8 @@ alias object (`table.freeze`) blocks the change in the same way.
 **Arrays.** Each Papyrus array is a Luau table with a fixed length in `__papyrus_length`.
 Numeric keys hold elements at the Papyrus index plus one. A `None` element leaves a nil slot.
 VMAD property seeding sets the length from the decoded element count, including unbound alias slots.
-`ArrayCreate` sets the length immediately and initializes each element to its type's default.
+`ArrayCreate` sets the length immediately and initializes each element to its type's default; a
+negative or non-integer length logs a script error and returns `None`.
 
 `Length`, `Find`, and `RFind` use the stored length. Assignments and array casts preserve the table
 reference. Valid indices run from zero through length minus one, and a `None` array has length

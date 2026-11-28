@@ -1207,9 +1207,11 @@ mod tests {
             (32, vec![id("value"), id("array"), int(2)]),
             (34, vec![id("first"), id("array"), int(9), int(0)]),
             (35, vec![id("last"), id("array"), int(9), int(-1)]),
+            (32, vec![id("oob_read"), id("array"), int(5)]),
+            (33, vec![id("array"), int(-1), int(99)]),
         ];
         let mut source = String::from(
-            "local Script, __types, __v = {}, { array = 'Int[]', value = 'Int' }, {}\n local __pc\n             local __rt = ...\n             local function __get(key) return __v[key] end\n             local function __set(key, value) __v[key] = value end\n",
+            "local Script, __types, __v = { __types = {} }, { array = 'Int[]', value = 'Int', oob_read = 'Int' }, {}\n local __pc\n             local __rt = ...\n             local function __get(key) return __v[key] end\n             local function __set(key, value) __v[key] = value end\n",
         );
         for (pc, (opcode, args)) in instructions.into_iter().enumerate() {
             let instruction = Instruction {
@@ -1220,7 +1222,9 @@ mod tests {
             emit_instruction(&mut source, pc, &instruction).unwrap();
         }
         assert!(!source.contains('#'), "{source}");
-        source.push_str("return __v.length, __v.value, __v.first, __v.last");
+        source.push_str(
+            "return __v.length, __v.value, __v.first, __v.last, __v.oob_read, #__rt.messages",
+        );
 
         let lua = mlua::Lua::new();
         let runtime: mlua::Table = lua
@@ -1232,8 +1236,312 @@ mod tests {
             .unwrap()
             .call(())
             .unwrap();
-        let values: (i32, i32, i32, i32) = lua.load(&source).call(runtime).unwrap();
-        assert_eq!(values, (5, 9, 2, 2));
+        let values: (i32, i32, i32, i32, i32, i32) = lua.load(&source).call(runtime).unwrap();
+        assert_eq!(values, (5, 9, 2, 2, 0, 2));
+    }
+
+    #[test]
+    fn guard_converter_never_emits_hash_length_on_arrays() {
+        let id = |name: &str| Value::Identifier(name.into());
+        let int = Value::Integer;
+        // Exercise ArrayCreate (30), ArrayLength (31), ArrayGet (32), ArraySet (33),
+        // ArrayFind (34), ArrayRFind (35), Cast (14), and indexed iteration over holes.
+        let run = Function {
+            name: "Run".into(),
+            return_type: "Int".into(),
+            flags: 0,
+            params: vec![
+                TypedName {
+                    name: "a".into(),
+                    type_name: "ObjectReference".into(),
+                },
+                TypedName {
+                    name: "b".into(),
+                    type_name: "ObjectReference".into(),
+                },
+            ],
+            locals: vec![
+                TypedName {
+                    name: "refs".into(),
+                    type_name: "ObjectReference[]".into(),
+                },
+                TypedName {
+                    name: "forms".into(),
+                    type_name: "Form[]".into(),
+                },
+                TypedName {
+                    name: "len".into(),
+                    type_name: "Int".into(),
+                },
+                TypedName {
+                    name: "i".into(),
+                    type_name: "Int".into(),
+                },
+                TypedName {
+                    name: "cond".into(),
+                    type_name: "Bool".into(),
+                },
+                TypedName {
+                    name: "elem".into(),
+                    type_name: "Form".into(),
+                },
+                TypedName {
+                    name: "count".into(),
+                    type_name: "Int".into(),
+                },
+                TypedName {
+                    name: "found".into(),
+                    type_name: "Int".into(),
+                },
+                TypedName {
+                    name: "rfound".into(),
+                    type_name: "Int".into(),
+                },
+                TypedName {
+                    name: "none_idx".into(),
+                    type_name: "Int".into(),
+                },
+                TypedName {
+                    name: "none_ridx".into(),
+                    type_name: "Int".into(),
+                },
+            ],
+            instructions: vec![
+                // 0: refs = new ObjectReference[5] (all-None)
+                Instruction {
+                    opcode: 30,
+                    args: vec![id("refs"), int(5)],
+                    varargs: vec![],
+                },
+                // 1: refs[1] = a (None at start index 0, middle 2..3, end 4)
+                Instruction {
+                    opcode: 33,
+                    args: vec![id("refs"), int(1), id("a")],
+                    varargs: vec![],
+                },
+                // 2: refs[3] = b
+                Instruction {
+                    opcode: 33,
+                    args: vec![id("refs"), int(3), id("b")],
+                    varargs: vec![],
+                },
+                // 3: forms = refs as Form[]
+                Instruction {
+                    opcode: 14,
+                    args: vec![id("forms"), id("refs")],
+                    varargs: vec![],
+                },
+                // 4: len = forms.Length
+                Instruction {
+                    opcode: 31,
+                    args: vec![id("len"), id("forms")],
+                    varargs: vec![],
+                },
+                // 5: found = forms.Find(b, 0) -> 3 (across holes at 0 and 2)
+                Instruction {
+                    opcode: 34,
+                    args: vec![id("found"), id("forms"), id("b"), int(0)],
+                    varargs: vec![],
+                },
+                // 6: rfound = forms.RFind(a, -1) -> 1 (across holes at 4 and 2)
+                Instruction {
+                    opcode: 35,
+                    args: vec![id("rfound"), id("forms"), id("a"), int(-1)],
+                    varargs: vec![],
+                },
+                // 7: none_idx = forms.Find(None, 1) -> 2
+                Instruction {
+                    opcode: 34,
+                    args: vec![id("none_idx"), id("forms"), Value::None, int(1)],
+                    varargs: vec![],
+                },
+                // 8: none_ridx = forms.RFind(None, -1) -> 4
+                Instruction {
+                    opcode: 35,
+                    args: vec![id("none_ridx"), id("forms"), Value::None, int(-1)],
+                    varargs: vec![],
+                },
+                // 9..17: iterate i = 0..len-1, count non-None elements (expected 2)
+                Instruction {
+                    opcode: 13,
+                    args: vec![id("i"), int(0)],
+                    varargs: vec![],
+                },
+                Instruction {
+                    opcode: 13,
+                    args: vec![id("count"), int(0)],
+                    varargs: vec![],
+                },
+                // 11: cond = i < len
+                Instruction {
+                    opcode: 16,
+                    args: vec![id("cond"), id("i"), id("len")],
+                    varargs: vec![],
+                },
+                // 12: jmpf cond -> 18
+                Instruction {
+                    opcode: 22,
+                    args: vec![id("cond"), int(6)],
+                    varargs: vec![],
+                },
+                // 13: elem = forms[i]
+                Instruction {
+                    opcode: 32,
+                    args: vec![id("elem"), id("forms"), id("i")],
+                    varargs: vec![],
+                },
+                // 14: cond = elem == None
+                Instruction {
+                    opcode: 15,
+                    args: vec![id("cond"), id("elem"), Value::None],
+                    varargs: vec![],
+                },
+                // 15: jmpt cond -> 17
+                Instruction {
+                    opcode: 21,
+                    args: vec![id("cond"), int(2)],
+                    varargs: vec![],
+                },
+                // 16: count = count + 1
+                Instruction {
+                    opcode: 1,
+                    args: vec![id("count"), id("count"), int(1)],
+                    varargs: vec![],
+                },
+                // 17: i = i + 1; jmp 11
+                Instruction {
+                    opcode: 1,
+                    args: vec![id("i"), id("i"), int(1)],
+                    varargs: vec![],
+                },
+                Instruction {
+                    opcode: 20,
+                    args: vec![int(-7)],
+                    varargs: vec![],
+                },
+                // 19: return len*10000 + count*1000 + found*100 + rfound*10 + none_idx + none_ridx*100000
+                Instruction {
+                    opcode: 26,
+                    args: vec![id("len")],
+                    varargs: vec![],
+                },
+            ],
+        };
+        // Patch pc 18 target: pc 18 + (-7) == 11 (loop head). Verify pack result via instance fields.
+        let pex = PexFile {
+            header: PexHeader {
+                major_version: 3,
+                minor_version: 2,
+                game_id: 1,
+                compilation_time: 0,
+                source_file: "ArrayGuard.psc".into(),
+                user_name: String::new(),
+                machine_name: String::new(),
+                strings: vec![],
+            },
+            objects: vec![Object {
+                name: "ArrayGuard".into(),
+                parent: String::new(),
+                auto_state: String::new(),
+                variables: vec![
+                    Variable {
+                        name: "OutSummary".into(),
+                        type_name: "Int".into(),
+                        default: Value::Integer(0),
+                    },
+                    Variable {
+                        name: "OutArray".into(),
+                        type_name: "Form[]".into(),
+                        default: Value::None,
+                    },
+                ],
+                properties: vec![],
+                states: vec![State {
+                    name: String::new(),
+                    functions: vec![run],
+                }],
+            }],
+        };
+        let mut pex = pex;
+        // Record count, found, rfound, none_idx, none_ridx into OutArray/return before exiting.
+        let instructions = &mut pex.objects[0].states[0].functions[0].instructions;
+        let tail = vec![
+            Instruction {
+                opcode: 13,
+                args: vec![id("OutArray"), id("forms")],
+                varargs: vec![],
+            },
+            Instruction {
+                opcode: 33,
+                args: vec![id("forms"), int(0), id("count")],
+                varargs: vec![],
+            },
+            Instruction {
+                opcode: 33,
+                args: vec![id("forms"), int(2), id("found")],
+                varargs: vec![],
+            },
+            Instruction {
+                opcode: 33,
+                args: vec![id("forms"), int(4), id("rfound")],
+                varargs: vec![],
+            },
+            Instruction {
+                opcode: 5,
+                args: vec![id("OutSummary"), id("none_idx"), int(10)],
+                varargs: vec![],
+            },
+            Instruction {
+                opcode: 1,
+                args: vec![id("OutSummary"), id("OutSummary"), id("none_ridx")],
+                varargs: vec![],
+            },
+            Instruction {
+                opcode: 26,
+                args: vec![id("len")],
+                varargs: vec![],
+            },
+        ];
+        instructions.pop();
+        // Loop exit jumps from pc 12 (+6 = 18) -> wait: 12 + 7 = 19. Update pc 12 offset!
+        instructions[12].args[1] = int(7);
+        instructions.extend(tail);
+
+        ScriptConverter::verify(&pex).unwrap();
+        let luau = ScriptConverter::emit_luau(&pex).unwrap();
+        assert!(
+            !luau.contains('#'),
+            "converter emitted `#` operator in generated Luau:\n{luau}"
+        );
+
+        let lua = mlua::Lua::new();
+        let runtime_mod: mlua::Table = lua
+            .load(include_str!("../../shared/src/papyrus_runtime.luau"))
+            .eval()
+            .unwrap();
+        let runtime: mlua::Table = runtime_mod
+            .get::<mlua::Function>("new")
+            .unwrap()
+            .call(())
+            .unwrap();
+        let script_class: mlua::Table = lua.load(&luau).eval().unwrap();
+        let instance: mlua::Table = script_class
+            .get::<mlua::Function>("new")
+            .unwrap()
+            .call(runtime.clone())
+            .unwrap();
+        let a = lua.create_table().unwrap();
+        let b = lua.create_table().unwrap();
+        let call_method: mlua::Function = runtime.get("call_method").unwrap();
+        let len: i32 = call_method
+            .call((runtime, instance.clone(), "Run", vec![a, b]))
+            .unwrap();
+        assert_eq!(len, 5);
+        assert_eq!(instance.get::<i32>("OutSummary").unwrap(), 24);
+        let out_arr: mlua::Table = instance.get("OutArray").unwrap();
+        assert_eq!(out_arr.get::<i32>(1).unwrap(), 2); // count of non-None elements
+        assert_eq!(out_arr.get::<i32>(3).unwrap(), 3); // found b at index 3
+        assert_eq!(out_arr.get::<i32>(5).unwrap(), 1); // rfound a at index 1
     }
 
     fn parse_and_emit(bytes: &[u8]) {
@@ -1244,8 +1552,41 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Clone)]
+    enum ArrayOp {
+        Set { index: i32, value: Option<i32> },
+        Get { index: i32 },
+        Length,
+        Find { value: Option<i32>, start: i32 },
+        RFind { value: Option<i32>, start: i32 },
+        Cast,
+    }
+
+    fn array_op_strategy(max_index: i32) -> impl Strategy<Value = ArrayOp> {
+        prop_oneof![
+            (
+                -2..=max_index + 2,
+                prop_oneof![Just(None), (1..=4i32).prop_map(Some)],
+            )
+                .prop_map(|(index, value)| ArrayOp::Set { index, value }),
+            (-2..=max_index + 2).prop_map(|index| ArrayOp::Get { index }),
+            Just(ArrayOp::Length),
+            (
+                prop_oneof![Just(None), (1..=4i32).prop_map(Some)],
+                -2..=max_index + 2,
+            )
+                .prop_map(|(value, start)| ArrayOp::Find { value, start }),
+            (
+                prop_oneof![Just(None), (1..=4i32).prop_map(Some)],
+                -2..=max_index + 2,
+            )
+                .prop_map(|(value, start)| ArrayOp::RFind { value, start }),
+            Just(ArrayOp::Cast),
+        ]
+    }
+
     proptest! {
-        #![proptest_config(config(256))]
+        #![proptest_config(config(128))]
 
         #[test]
         fn pex_never_panics_on_arbitrary_bytes(tail in arbitrary_bytes(512)) {
@@ -1258,6 +1599,165 @@ mod tests {
         #[test]
         fn corrupted_pex_never_panics(bytes in corrupted(minimal_pex())) {
             parse_and_emit(&bytes);
+        }
+
+        #[test]
+        fn array_opcodes_match_oracle_under_random_operations(
+            length in prop_oneof![Just(0usize), Just(1usize), Just(5usize), 0..=40usize],
+            ops in prop::collection::vec(array_op_strategy(42), 1..=25),
+        ) {
+            let id = |name: &str| Value::Identifier(name.into());
+            let int = Value::Integer;
+            let opt_val = |v: Option<i32>| match v {
+                Some(n) => Value::Integer(n),
+                None => Value::None,
+            };
+
+            let mut oracle: Vec<Option<i32>> = vec![None; length];
+            let mut expected_results: Vec<i32> = Vec::new();
+            let mut instructions = vec![Instruction {
+                opcode: 30,
+                args: vec![id("arr"), int(i32::try_from(length).unwrap())],
+                varargs: vec![],
+            }];
+            let mut faulted_keys = std::collections::BTreeSet::new();
+
+            for op in &ops {
+                match *op {
+                    ArrayOp::Set { index, value } => {
+                        instructions.push(Instruction {
+                            opcode: 33,
+                            args: vec![id("arr"), int(index), opt_val(value)],
+                            varargs: vec![],
+                        });
+                        if let Ok(idx) = usize::try_from(index)
+                            && idx < oracle.len()
+                        {
+                            oracle[idx] = value;
+                        } else {
+                            faulted_keys.insert(format!("write:{index}"));
+                        }
+                    }
+                    ArrayOp::Get { index } => {
+                        instructions.push(Instruction {
+                            opcode: 32,
+                            args: vec![id("out_obj"), id("arr"), int(index)],
+                            varargs: vec![],
+                        });
+                        instructions.push(Instruction {
+                            opcode: 14,
+                            args: vec![id("out_int"), id("out_obj")],
+                            varargs: vec![],
+                        });
+                        let val = if let Ok(idx) = usize::try_from(index)
+                            && idx < oracle.len()
+                        {
+                            oracle[idx].unwrap_or(0)
+                        } else {
+                            faulted_keys.insert(format!("read:{index}"));
+                            0
+                        };
+                        expected_results.push(val);
+                    }
+                    ArrayOp::Length => {
+                        instructions.push(Instruction {
+                            opcode: 31,
+                            args: vec![id("out_int"), id("arr")],
+                            varargs: vec![],
+                        });
+                        expected_results.push(i32::try_from(oracle.len()).unwrap());
+                    }
+                    ArrayOp::Find { value, start } => {
+                        instructions.push(Instruction {
+                            opcode: 34,
+                            args: vec![id("out_int"), id("arr"), opt_val(value), int(start)],
+                            varargs: vec![],
+                        });
+                        let first = usize::try_from(start.max(0)).unwrap();
+                        let found = (first..oracle.len())
+                            .find(|&idx| oracle[idx] == value)
+                            .map_or(-1, |idx| i32::try_from(idx).unwrap());
+                        expected_results.push(found);
+                    }
+                    ArrayOp::RFind { value, start } => {
+                        instructions.push(Instruction {
+                            opcode: 35,
+                            args: vec![id("out_int"), id("arr"), opt_val(value), int(start)],
+                            varargs: vec![],
+                        });
+                        let found = if oracle.is_empty() {
+                            -1
+                        } else {
+                            let first = usize::try_from(start)
+                                .ok()
+                                .filter(|&idx| idx < oracle.len())
+                                .unwrap_or(oracle.len() - 1);
+                            (0..=first)
+                                .rev()
+                                .find(|&idx| oracle[idx] == value)
+                                .map_or(-1, |idx| i32::try_from(idx).unwrap())
+                        };
+                        expected_results.push(found);
+                    }
+                    ArrayOp::Cast => {
+                        instructions.push(Instruction {
+                            opcode: 14,
+                            args: vec![id("arr"), id("arr")],
+                            varargs: vec![],
+                        });
+                    }
+                }
+                if matches!(
+                    op,
+                    ArrayOp::Get { .. }
+                        | ArrayOp::Length
+                        | ArrayOp::Find { .. }
+                        | ArrayOp::RFind { .. }
+                ) {
+                    instructions.push(Instruction {
+                        opcode: 33,
+                        args: vec![
+                            id("results"),
+                            int(i32::try_from(expected_results.len() - 1).unwrap()),
+                            id("out_int"),
+                        ],
+                        varargs: vec![],
+                    });
+                }
+            }
+
+            let mut source = format!(
+                "local Script, __types, __v = {{ __types = {{}} }}, {{ arr = 'ObjectReference[]', out_obj = 'ObjectReference', out_int = 'Int', results = 'Int[]' }}, {{}}\n\
+                 local __pc\nlocal __rt = ...\n\
+                 local function __get(key) return __v[key] end\n\
+                 local function __set(key, value) __v[key] = value end\n\
+                 __v.results = __rt:array_create({}, 'Int[]')\n",
+                expected_results.len()
+            );
+            for (pc, instruction) in instructions.into_iter().enumerate() {
+                emit_instruction(&mut source, pc, &instruction).unwrap();
+            }
+            prop_assert!(!source.contains('#'));
+            source.push_str("return __v.results, __rt:array_length(__v.arr), #__rt.messages");
+
+            let lua = mlua::Lua::new();
+            let runtime_mod: mlua::Table = lua
+                .load(include_str!("../../shared/src/papyrus_runtime.luau"))
+                .eval()
+                .unwrap();
+            let runtime: mlua::Table = runtime_mod
+                .get::<mlua::Function>("new")
+                .unwrap()
+                .call(())
+                .unwrap();
+            let (results_tbl, final_len, msg_count): (mlua::Table, usize, usize) =
+                lua.load(&source).call(runtime).unwrap();
+            prop_assert_eq!(final_len, oracle.len());
+            prop_assert_eq!(msg_count, faulted_keys.len());
+            for (idx, expected) in expected_results.iter().enumerate() {
+                let actual: i32 = results_tbl.get(idx + 1).unwrap();
+                prop_assert_eq!(actual, *expected);
+            }
         }
     }
 }

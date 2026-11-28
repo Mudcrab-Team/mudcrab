@@ -91,6 +91,7 @@ function Runtime:identifier_key(target, name)
 end
 
 function Runtime:get_field(target, name)
+    if target == nil then return nil end
     local key = self:identifier_key(target, name)
     if key ~= nil then return rawget(target, key) end
     local meta = getmetatable(target)
@@ -301,6 +302,9 @@ local function array_element_default(type_name)
 end
 
 function Runtime:array_create(length, array_type)
+    if type(length) ~= "number" or length < 0 or length % 1 ~= 0 then
+        return self:fault("Invalid array length: " .. tostring(length))
+    end
     local element_type = string.match(array_type or "", "^(.*)%[%]$")
     local array = table.create(length, array_element_default(element_type))
     array.__papyrus_length = length
@@ -317,6 +321,9 @@ local function array_index_in_bounds(index, length)
     return type(index) == "number" and index >= 0 and index < length and index % 1 == 0
 end
 
+-- Creation Kit Arrays (revision 24878): valid indices run 0..length-1, and out-of-range
+-- reads/writes log a script error. Returning the destination default on read is unverified
+-- in a retail runtime probe.
 function Runtime:array_get(array, index, destination_type)
     if array_index_in_bounds(index, self:array_length(array)) then
         return array[index + 1]
