@@ -272,6 +272,10 @@ impl LargeReferences {
         })
     }
 
+    pub(super) fn owner_keys(&self) -> impl Iterator<Item = &CellKey> {
+        self.owners.keys()
+    }
+
     pub(super) fn holds_ordinary(&self, key: CellKey) -> bool {
         self.held_ordinary.contains(&key)
     }

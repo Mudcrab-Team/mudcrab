@@ -790,43 +790,344 @@ pub(super) fn tag_object_cells(
     }
 }
 
-/// Use actual cell roots and their model readiness. Retiring roots still draw until despawn.
-#[allow(clippy::type_complexity)]
-pub(super) fn hide_loaded_object_cells(
-    streaming: Res<StreamingWorld>,
-    children: Query<&Children>,
-    pending: Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
-    large: Option<Res<LargeReferences>>,
-    mut pieces: Query<(&LodObjectCell, Has<LargeReferencePiece>, &mut Visibility)>,
-    mut ready: Local<HashMap<CellKey, bool>>,
-) {
-    ready.clear();
-    for (cell, marked, mut visibility) in &mut pieces {
-        let loaded = *ready.entry(cell.0).or_insert_with(|| {
-            let Some(CellStatus::Resident { root } | CellStatus::Retiring { root }) =
-                streaming.cells.get(&cell.0)
-            else {
-                return false;
-            };
-            !std::iter::once(*root)
-                .chain(children.iter_descendants(*root))
-                .any(|entity| pending.contains(entity))
-        });
-        // The tier-4 tag proves node overlap when its cell is inside the active square.
-        let managed = if marked {
-            large
-                .as_ref()
-                .and_then(|large| large.marked_visibility(cell.0))
-        } else {
-            None
+/// Tracks loaded-cell readiness and `LargeReferences` ownership so `hide_loaded_object_cells`
+/// only updates object-LOD pieces in cells whose state changed.
+#[derive(Default)]
+pub(super) struct ObjectCellReadinessState {
+    cell_roots: HashMap<CellKey, Entity>,
+    root_to_cell: HashMap<Entity, CellKey>,
+    pending_by_cell: HashMap<CellKey, HashSet<Entity>>,
+    pending_owner: HashMap<Entity, CellKey>,
+    loaded_cells: HashMap<CellKey, bool>,
+    managed_visibility: HashMap<CellKey, Visibility>,
+    dirty_cells: HashSet<CellKey>,
+    pieces_by_cell: HashMap<CellKey, Vec<Entity>>,
+    piece_cell: HashMap<Entity, CellKey>,
+    #[cfg(test)]
+    pub(super) subtree_scans: usize,
+}
+
+impl ObjectCellReadinessState {
+    fn clear_cell_pending(&mut self, key: CellKey) {
+        if let Some(entities) = self.pending_by_cell.remove(&key) {
+            for entity in entities {
+                self.pending_owner.remove(&entity);
+            }
+        }
+    }
+
+    fn detach_pending_entity(&mut self, entity: Entity) {
+        let Some(key) = self.pending_owner.remove(&entity) else {
+            return;
         };
-        let wanted = managed.unwrap_or(if loaded {
+        if let Some(set) = self.pending_by_cell.get_mut(&key) {
+            set.remove(&entity);
+            if set.is_empty() {
+                self.pending_by_cell.remove(&key);
+                if self.cell_roots.contains_key(&key)
+                    && self.loaded_cells.insert(key, true) != Some(true)
+                {
+                    self.dirty_cells.insert(key);
+                }
+            }
+        }
+    }
+
+    fn attach_pending_entity(&mut self, entity: Entity, key: CellKey) {
+        self.pending_owner.insert(entity, key);
+        self.pending_by_cell.entry(key).or_default().insert(entity);
+        if self.loaded_cells.insert(key, false) != Some(false) {
+            self.dirty_cells.insert(key);
+        }
+    }
+
+    fn desired_visibility(&self, key: CellKey, marked: bool) -> Visibility {
+        if marked && let Some(visibility) = self.managed_visibility.get(&key) {
+            return *visibility;
+        }
+        if matches!(self.loaded_cells.get(&key), Some(true)) {
             Visibility::Hidden
         } else {
             Visibility::Inherited
+        }
+    }
+}
+
+/// Use actual cell roots and their model readiness. Retiring roots still draw until despawn.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn hide_loaded_object_cells(
+    streaming: Res<StreamingWorld>,
+    children: Query<&Children>,
+    parents: Query<&ChildOf>,
+    pending: Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
+    added_or_reparented_pending: Query<
+        Entity,
+        (
+            Or<(With<PendingModel>, With<PendingAssetProfile>)>,
+            Or<(
+                Added<PendingModel>,
+                Added<PendingAssetProfile>,
+                Changed<ChildOf>,
+            )>,
+        ),
+    >,
+    removed_pending_model: RemovedComponents<PendingModel>,
+    removed_pending_profile: RemovedComponents<PendingAssetProfile>,
+    removed_parent: RemovedComponents<ChildOf>,
+    large: Option<Res<LargeReferences>>,
+    removed_pieces: RemovedComponents<LodObjectCell>,
+    removed_large_pieces: RemovedComponents<LargeReferencePiece>,
+    changed_pieces: Query<
+        (Entity, &LodObjectCell),
+        Or<(
+            Added<LodObjectCell>,
+            Changed<LodObjectCell>,
+            Added<LargeReferencePiece>,
+        )>,
+    >,
+    pieces: Query<(&LodObjectCell, Has<LargeReferencePiece>, &mut Visibility)>,
+    mut state: Local<ObjectCellReadinessState>,
+) {
+    reconcile_loaded_object_cells(
+        &streaming,
+        &children,
+        &parents,
+        &pending,
+        &added_or_reparented_pending,
+        removed_pending_model,
+        removed_pending_profile,
+        removed_parent,
+        large.as_deref(),
+        removed_pieces,
+        removed_large_pieces,
+        &changed_pieces,
+        pieces,
+        &mut state,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn reconcile_loaded_object_cells(
+    streaming: &StreamingWorld,
+    children: &Query<&Children>,
+    parents: &Query<&ChildOf>,
+    pending: &Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
+    added_or_reparented_pending: &Query<
+        Entity,
+        (
+            Or<(With<PendingModel>, With<PendingAssetProfile>)>,
+            Or<(
+                Added<PendingModel>,
+                Added<PendingAssetProfile>,
+                Changed<ChildOf>,
+            )>,
+        ),
+    >,
+    mut removed_pending_model: RemovedComponents<PendingModel>,
+    mut removed_pending_profile: RemovedComponents<PendingAssetProfile>,
+    mut removed_parent: RemovedComponents<ChildOf>,
+    large: Option<&LargeReferences>,
+    mut removed_pieces: RemovedComponents<LodObjectCell>,
+    mut removed_large_pieces: RemovedComponents<LargeReferencePiece>,
+    changed_pieces: &Query<
+        (Entity, &LodObjectCell),
+        Or<(
+            Added<LodObjectCell>,
+            Changed<LodObjectCell>,
+            Added<LargeReferencePiece>,
+        )>,
+    >,
+    mut pieces: Query<(&LodObjectCell, Has<LargeReferencePiece>, &mut Visibility)>,
+    state: &mut ObjectCellReadinessState,
+) {
+    // 1. Reconcile resident/retiring cell roots with `streaming.cells` (one subtree scan only when
+    //    a cell enters Resident/Retiring or replaces its root).
+    let stale_cells: Vec<CellKey> = state
+        .cell_roots
+        .keys()
+        .copied()
+        .filter(|key| {
+            !matches!(
+                streaming.cells.get(key),
+                Some(CellStatus::Resident { .. } | CellStatus::Retiring { .. })
+            )
+        })
+        .collect();
+    for key in stale_cells {
+        if let Some(old_root) = state.cell_roots.remove(&key) {
+            state.root_to_cell.remove(&old_root);
+        }
+        state.clear_cell_pending(key);
+        if state.loaded_cells.remove(&key) == Some(true) {
+            state.dirty_cells.insert(key);
+        }
+    }
+
+    for (&key, status) in &streaming.cells {
+        let (CellStatus::Resident { root } | CellStatus::Retiring { root }) = *status else {
+            continue;
+        };
+        if state.cell_roots.get(&key) == Some(&root) {
+            continue;
+        }
+        if let Some(old_root) = state.cell_roots.insert(key, root) {
+            state.root_to_cell.remove(&old_root);
+        }
+        state.root_to_cell.insert(root, key);
+        state.clear_cell_pending(key);
+        #[cfg(test)]
+        {
+            state.subtree_scans += 1;
+        }
+        let mut pending_entities = HashSet::new();
+        for entity in std::iter::once(root).chain(children.iter_descendants(root)) {
+            if pending.contains(entity) {
+                pending_entities.insert(entity);
+                state.pending_owner.insert(entity, key);
+            }
+        }
+        let loaded = pending_entities.is_empty();
+        if !pending_entities.is_empty() {
+            state.pending_by_cell.insert(key, pending_entities);
+        }
+        if state.loaded_cells.insert(key, loaded) != Some(loaded) {
+            state.dirty_cells.insert(key);
+        }
+    }
+
+    // 2. Process pending-entity removals and despawns in O(1) per event.
+    for entity in removed_pending_model
+        .read()
+        .chain(removed_pending_profile.read())
+    {
+        if !pending.contains(entity) {
+            state.detach_pending_entity(entity);
+        }
+    }
+    for entity in removed_parent.read() {
+        if state.pending_owner.contains_key(&entity) && parents.get(entity).is_err() {
+            state.detach_pending_entity(entity);
+        }
+    }
+
+    // 3. Process newly added or reparented pending entities by walking ancestors up to the root.
+    for entity in added_or_reparented_pending {
+        let new_key = std::iter::once(entity)
+            .chain(parents.iter_ancestors(entity))
+            .find_map(|ancestor| state.root_to_cell.get(&ancestor).copied());
+        let old_key = state.pending_owner.get(&entity).copied();
+        if old_key != new_key {
+            if old_key.is_some() {
+                state.detach_pending_entity(entity);
+            }
+            if let Some(key) = new_key {
+                state.attach_pending_entity(entity, key);
+            }
+        }
+    }
+
+    // 4. Diff `LargeReferences::marked_visibility` (only active cells in the large-ref window).
+    match large {
+        Some(large) => {
+            let stale_managed: Vec<CellKey> = state
+                .managed_visibility
+                .keys()
+                .copied()
+                .filter(|&key| {
+                    let current = large.marked_visibility(key);
+                    current != state.managed_visibility.get(&key).copied()
+                })
+                .collect();
+            for key in stale_managed {
+                match large.marked_visibility(key) {
+                    Some(visibility) => {
+                        state.managed_visibility.insert(key, visibility);
+                    }
+                    None => {
+                        state.managed_visibility.remove(&key);
+                    }
+                }
+                state.dirty_cells.insert(key);
+            }
+            for &key in large.owner_keys() {
+                if let Some(visibility) = large.marked_visibility(key)
+                    && state.managed_visibility.get(&key).copied() != Some(visibility)
+                {
+                    state.managed_visibility.insert(key, visibility);
+                    state.dirty_cells.insert(key);
+                }
+            }
+        }
+        None => {
+            if !state.managed_visibility.is_empty() {
+                let keys: Vec<_> = state.managed_visibility.keys().copied().collect();
+                state.managed_visibility.clear();
+                state.dirty_cells.extend(keys);
+            }
+        }
+    }
+
+    // 5. Maintain the cell -> piece index and update newly added/changed pieces.
+    for entity in removed_pieces.read() {
+        if let Some(key) = state.piece_cell.remove(&entity)
+            && let Some(list) = state.pieces_by_cell.get_mut(&key)
+        {
+            list.retain(|&candidate| candidate != entity);
+            if list.is_empty() {
+                state.pieces_by_cell.remove(&key);
+            }
+        }
+    }
+    for entity in removed_large_pieces.read() {
+        if let Some(&key) = state.piece_cell.get(&entity) {
+            state.dirty_cells.insert(key);
+        }
+    }
+    for (entity, cell) in changed_pieces {
+        let key = cell.0;
+        if let Some(old_key) = state.piece_cell.insert(entity, key)
+            && old_key != key
+            && let Some(list) = state.pieces_by_cell.get_mut(&old_key)
+        {
+            list.retain(|&candidate| candidate != entity);
+            if list.is_empty() {
+                state.pieces_by_cell.remove(&old_key);
+            }
+        }
+        let list = state.pieces_by_cell.entry(key).or_default();
+        if !list.contains(&entity) {
+            list.push(entity);
+        }
+        if let Ok((_, marked, mut visibility)) = pieces.get_mut(entity) {
+            let wanted = state.desired_visibility(key, marked);
+            if *visibility != wanted {
+                *visibility = wanted;
+            }
+        }
+    }
+
+    // 6. Update only pieces belonging to dirty cells.
+    if state.dirty_cells.is_empty() {
+        return;
+    }
+    let dirty_cells: Vec<CellKey> = state.dirty_cells.drain().collect();
+    for key in dirty_cells {
+        let Some(mut list) = state.pieces_by_cell.remove(&key) else {
+            continue;
+        };
+        list.retain(|&entity| {
+            let Ok((_, marked, mut visibility)) = pieces.get_mut(entity) else {
+                state.piece_cell.remove(&entity);
+                return false;
+            };
+            let wanted = state.desired_visibility(key, marked);
+            if *visibility != wanted {
+                *visibility = wanted;
+            }
+            true
         });
-        if *visibility != wanted {
-            *visibility = wanted;
+        if !list.is_empty() {
+            state.pieces_by_cell.insert(key, list);
         }
     }
 }
@@ -1147,6 +1448,158 @@ mod tests {
             .cells
             .remove(&key);
         check(&mut app, Visibility::Inherited);
+    }
+
+    #[test]
+    fn hide_loaded_object_cells_skips_steady_state_scans_and_reacts_to_late_additions() {
+        #[derive(Resource, Default)]
+        struct TestReadinessState(ObjectCellReadinessState);
+
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        fn run_with_state(
+            streaming: Res<StreamingWorld>,
+            children: Query<&Children>,
+            parents: Query<&ChildOf>,
+            pending: Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
+            added_or_reparented_pending: Query<
+                Entity,
+                (
+                    Or<(With<PendingModel>, With<PendingAssetProfile>)>,
+                    Or<(
+                        Added<PendingModel>,
+                        Added<PendingAssetProfile>,
+                        Changed<ChildOf>,
+                    )>,
+                ),
+            >,
+            removed_pending_model: RemovedComponents<PendingModel>,
+            removed_pending_profile: RemovedComponents<PendingAssetProfile>,
+            removed_parent: RemovedComponents<ChildOf>,
+            large: Option<Res<LargeReferences>>,
+            removed_pieces: RemovedComponents<LodObjectCell>,
+            removed_large_pieces: RemovedComponents<LargeReferencePiece>,
+            changed_pieces: Query<
+                (Entity, &LodObjectCell),
+                Or<(
+                    Added<LodObjectCell>,
+                    Changed<LodObjectCell>,
+                    Added<LargeReferencePiece>,
+                )>,
+            >,
+            pieces: Query<(&LodObjectCell, Has<LargeReferencePiece>, &mut Visibility)>,
+            mut state: ResMut<TestReadinessState>,
+        ) {
+            reconcile_loaded_object_cells(
+                &streaming,
+                &children,
+                &parents,
+                &pending,
+                &added_or_reparented_pending,
+                removed_pending_model,
+                removed_pending_profile,
+                removed_parent,
+                large.as_deref(),
+                removed_pieces,
+                removed_large_pieces,
+                &changed_pieces,
+                pieces,
+                &mut state.0,
+            );
+        }
+
+        let mut app = App::new();
+        app.init_resource::<StreamingWorld>()
+            .init_resource::<TestReadinessState>()
+            .add_systems(Update, run_with_state);
+
+        let key = CellKey::Exterior {
+            worldspace_id: 60,
+            grid_x: 5,
+            grid_y: -12,
+        };
+        let root = app.world_mut().spawn_empty().id();
+        let model = app
+            .world_mut()
+            .spawn((
+                ChildOf(root),
+                PendingModel {
+                    handle: Handle::default(),
+                    sequence: 0,
+                },
+            ))
+            .id();
+        let piece = app
+            .world_mut()
+            .spawn((LodObjectCell(key), Visibility::Inherited))
+            .id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(key, CellStatus::Resident { root });
+
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        // Transitioning Resident -> Retiring with the same root must not rescan or flip visibility.
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(key, CellStatus::Retiring { root });
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        // Removing PendingModel marks the cell loaded -> Hidden.
+        app.world_mut().entity_mut(model).remove::<PendingModel>();
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        // A new piece added after the cell is already loaded is hidden immediately.
+        let late_piece = app
+            .world_mut()
+            .spawn((LodObjectCell(key), Visibility::Inherited))
+            .id();
+        app.update();
+        assert_eq!(app.world().get(late_piece), Some(&Visibility::Hidden));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        // Adding a new pending child to an already-loaded cell flips pieces back to Inherited.
+        let late_model = app
+            .world_mut()
+            .spawn((ChildOf(root), PendingAssetProfile::test_actor()))
+            .id();
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+        assert_eq!(app.world().get(late_piece), Some(&Visibility::Inherited));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        app.world_mut()
+            .entity_mut(late_model)
+            .remove::<PendingAssetProfile>();
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+        assert_eq!(app.world().get(late_piece), Some(&Visibility::Hidden));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
     }
 
     // ---- The real `update_lod_objects` system -------------------------------------------------
