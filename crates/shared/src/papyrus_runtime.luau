@@ -292,17 +292,59 @@ function Runtime:cast(value, type_name)
     return value
 end
 
+local function array_element_default(type_name)
+    local normalized = string.lower(type_name or "")
+    if normalized == "int" or normalized == "float" then return 0 end
+    if normalized == "bool" then return false end
+    if normalized == "string" then return "" end
+    return nil
+end
+
+function Runtime:array_create(length, array_type)
+    local element_type = string.match(array_type or "", "^(.*)%[%]$")
+    local array = table.create(length, array_element_default(element_type))
+    array.__papyrus_length = length
+    return array
+end
+
+function Runtime:array_length(array)
+    if array == nil then return 0 end
+    -- ABI 5 and older can still pass plain Luau tables created by old bytecode.
+    return array.__papyrus_length or rawlen(array)
+end
+
+local function array_index_in_bounds(index, length)
+    return type(index) == "number" and index >= 0 and index < length and index % 1 == 0
+end
+
+function Runtime:array_get(array, index, destination_type)
+    if array_index_in_bounds(index, self:array_length(array)) then
+        return array[index + 1]
+    end
+    self:fault("Array read index out of range: " .. tostring(index))
+    return array_element_default(destination_type)
+end
+
+function Runtime:array_set(array, index, value)
+    if array_index_in_bounds(index, self:array_length(array)) then
+        array[index + 1] = value
+    else
+        self:fault("Array write index out of range: " .. tostring(index))
+    end
+end
+
 function Runtime:array_find(array, value, start_index)
     local first = math.max(0, start_index or 0)
-    for index = first + 1, #array do
+    for index = first + 1, self:array_length(array) do
         if array[index] == value then return index - 1 end
     end
     return -1
 end
 
 function Runtime:array_rfind(array, value, start_index)
+    local length = self:array_length(array)
     local first = start_index
-    if first == nil or first < 0 or first >= #array then first = #array - 1 end
+    if first == nil or first < 0 or first >= length then first = length - 1 end
     for index = first + 1, 1, -1 do
         if array[index] == value then return index - 1 end
     end

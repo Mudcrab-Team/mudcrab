@@ -857,7 +857,8 @@ impl PapyrusHost {
                 }
             }
             PropertyValue::Array(items) => {
-                let table = self.lua.create_table()?;
+                let create: Function = self.runtime.get("array_create")?;
+                let table: Table = create.call((self.runtime.clone(), items.len()))?;
                 for (index, item) in items.iter().enumerate() {
                     table.set(
                         index + 1,
@@ -4019,6 +4020,99 @@ return Script
         assert!(matches!(get_reference(&host, &first), Value::Nil));
         assert!(matches!(get_reference(&host, &second), Value::Table(_)));
         assert_eq!(warnings(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_unbound_alias_slot_keeps_its_index_and_reads_as_none() {
+        let dir = fixture_dir();
+        let mut forms = base_forms();
+        attach(
+            &mut forms,
+            REFERENCE,
+            "aliasUser",
+            vec![ScriptProperty::edited(
+                "Guards",
+                PropertyValue::Array(vec![
+                    PropertyValue::Object {
+                        form_id: QUEST,
+                        alias: Some(1),
+                    },
+                    PropertyValue::Object {
+                        form_id: MARKER,
+                        alias: Some(2),
+                    },
+                ]),
+            )],
+        );
+        let mut host = host_with(dir.path(), forms, true);
+        host.attach_reference(REFERENCE);
+        let guards: Table = host.object(REFERENCE).unwrap().get("::Guards_var").unwrap();
+        host.lua()
+            .load(
+                r#"
+                local rt, guards = ...
+                assert(rt:array_length(guards) == 2)
+                assert(rt:array_get(guards, 0).__alias_id == 1)
+                assert(rt:array_get(guards, 1) == nil)
+                assert(rt:array_find(guards, nil) == 1)
+                "#,
+            )
+            .call::<()>((host.runtime.clone(), guards))
+            .unwrap();
+    }
+
+    #[test]
+    fn object_arrays_preserve_the_vanilla_vmad_lengths() {
+        let dir = fixture_dir();
+        let host = host_with(dir.path(), base_forms(), true);
+        // The registered pack has five None slots in RefArray and thirteen in EnableList.
+        // A single fixture reference stands in for the non-None objects.
+        let ref_array = PropertyValue::Array(vec![PropertyValue::None; 5]);
+        let enable_list = PropertyValue::Array(
+            (0..224)
+                .map(|index| {
+                    if [21, 23, 25, 136, 138, 140, 142, 144, 146, 148, 150, 152, 154]
+                        .contains(&index)
+                    {
+                        PropertyValue::Object {
+                            form_id: 0,
+                            alias: Some(VMAD_NO_ALIAS),
+                        }
+                    } else {
+                        PropertyValue::Object {
+                            form_id: MARKER,
+                            alias: Some(VMAD_NO_ALIAS),
+                        }
+                    }
+                })
+                .collect(),
+        );
+        let ref_array = host
+            .property_value(
+                &ref_array,
+                "DLC1ReferenceAliasArrayScript",
+                "RefArray",
+                None,
+            )
+            .unwrap();
+        let enable_list = host
+            .property_value(&enable_list, "BYOHHouseScript", "EnableList", None)
+            .unwrap();
+        host.lua()
+            .load(
+                r#"
+                local rt, refs, enable = ...
+                assert(rt:array_length(refs) == 5)
+                assert(rt:array_find(refs, nil) == 0)
+                assert(rt:array_rfind(refs, nil) == 4)
+                assert(rt:array_length(enable) == 224)
+                assert(rt:array_find(enable, nil) == 21)
+                assert(rt:array_rfind(enable, nil) == 154)
+                assert(rt:array_get(enable, 223) ~= nil)
+                "#,
+            )
+            .call::<()>((host.runtime.clone(), ref_array, enable_list))
+            .unwrap();
     }
 
     #[test]

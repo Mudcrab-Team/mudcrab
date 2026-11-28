@@ -746,6 +746,15 @@ fn emit_instruction(out: &mut String, ip: usize, ins: &Instruction) -> Result<()
         writeln!(out, "            __set({}, {expression})", lua_string(name))?;
         Ok(())
     };
+    let destination_type = || -> Result<String> {
+        let Value::Identifier(name) = &a[0] else {
+            bail!("opcode {} destination is not an identifier", ins.opcode)
+        };
+        let name = lua_string(name);
+        Ok(format!(
+            "__rt:get_field(__types, {name}) or __rt:get_field(Script.__types, {name})"
+        ))
+    };
     let binary = |out: &mut String, op: &str| -> Result<()> {
         assign(
             out,
@@ -763,21 +772,11 @@ fn emit_instruction(out: &mut String, ip: usize, ins: &Instruction) -> Result<()
         10 => assign(out, &a[0], &format!("not {}", value_expr(&a[1])))?,
         11 | 12 => assign(out, &a[0], &format!("-{}", value_expr(&a[1])))?,
         13 => assign(out, &a[0], &value_expr(&a[1]))?,
-        14 => {
-            let Value::Identifier(destination) = &a[0] else {
-                bail!("cast destination is not an identifier")
-            };
-            assign(
-                out,
-                &a[0],
-                &format!(
-                    "__rt:cast({}, __rt:get_field(__types, {}) or __rt:get_field(Script.__types, {}))",
-                    value_expr(&a[1]),
-                    lua_string(destination),
-                    lua_string(destination)
-                ),
-            )?;
-        }
+        14 => assign(
+            out,
+            &a[0],
+            &format!("__rt:cast({}, {})", value_expr(&a[1]), destination_type()?),
+        )?,
         15 => binary(out, "==")?,
         16 => binary(out, "<")?,
         17 => binary(out, "<=")?,
@@ -861,16 +860,33 @@ fn emit_instruction(out: &mut String, ip: usize, ins: &Instruction) -> Result<()
             symbol_expr(&a[0]),
             value_expr(&a[2])
         )?,
-        30 => assign(out, &a[0], &format!("table.create({})", value_expr(&a[1])))?,
-        31 => assign(out, &a[0], &format!("#{}", value_expr(&a[1])))?,
+        30 => assign(
+            out,
+            &a[0],
+            &format!(
+                "__rt:array_create({}, {})",
+                value_expr(&a[1]),
+                destination_type()?
+            ),
+        )?,
+        31 => assign(
+            out,
+            &a[0],
+            &format!("__rt:array_length({})", value_expr(&a[1])),
+        )?,
         32 => assign(
             out,
             &a[0],
-            &format!("{}[{} + 1]", value_expr(&a[1]), value_expr(&a[2])),
+            &format!(
+                "__rt:array_get({}, {}, {})",
+                value_expr(&a[1]),
+                value_expr(&a[2]),
+                destination_type()?
+            ),
         )?,
         33 => writeln!(
             out,
-            "            {}[{} + 1] = {}",
+            "            __rt:array_set({}, {}, {})",
             value_expr(&a[0]),
             value_expr(&a[1]),
             value_expr(&a[2])
@@ -1178,6 +1194,46 @@ mod tests {
         .unwrap();
         source.push_str("return Script.large({})\n");
         assert_eq!(mlua::Lua::new().load(&source).eval::<i32>().unwrap(), 42);
+    }
+
+    #[test]
+    fn array_opcodes_execute_through_fixed_length_runtime_helpers() {
+        let id = |name: &str| Value::Identifier(name.into());
+        let int = Value::Integer;
+        let instructions = [
+            (30, vec![id("array"), int(5)]),
+            (33, vec![id("array"), int(2), int(9)]),
+            (31, vec![id("length"), id("array")]),
+            (32, vec![id("value"), id("array"), int(2)]),
+            (34, vec![id("first"), id("array"), int(9), int(0)]),
+            (35, vec![id("last"), id("array"), int(9), int(-1)]),
+        ];
+        let mut source = String::from(
+            "local Script, __types, __v = {}, { array = 'Int[]', value = 'Int' }, {}\n local __pc\n             local __rt = ...\n             local function __get(key) return __v[key] end\n             local function __set(key, value) __v[key] = value end\n",
+        );
+        for (pc, (opcode, args)) in instructions.into_iter().enumerate() {
+            let instruction = Instruction {
+                opcode,
+                args,
+                varargs: vec![],
+            };
+            emit_instruction(&mut source, pc, &instruction).unwrap();
+        }
+        assert!(!source.contains('#'), "{source}");
+        source.push_str("return __v.length, __v.value, __v.first, __v.last");
+
+        let lua = mlua::Lua::new();
+        let runtime: mlua::Table = lua
+            .load(include_str!("../../shared/src/papyrus_runtime.luau"))
+            .eval()
+            .unwrap();
+        let runtime: mlua::Table = runtime
+            .get::<mlua::Function>("new")
+            .unwrap()
+            .call(())
+            .unwrap();
+        let values: (i32, i32, i32, i32) = lua.load(&source).call(runtime).unwrap();
+        assert_eq!(values, (5, 9, 2, 2));
     }
 
     fn parse_and_emit(bytes: &[u8]) {
