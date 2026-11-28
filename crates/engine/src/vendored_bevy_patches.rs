@@ -10,8 +10,8 @@
 //! - bevyengine/bevy#26588: the GPU clustering staging-buffer leak;
 //! - Mudcrab's retail point-light falloff (`RetailPointFalloff`, #955), `1 - saturate(d / r)^2`;
 //! - Mudcrab's retail Lighting path (`RetailSurface`, `pbr_retail.wgsl`, #1010);
-//! - Mudcrab's `bevy_transform` fix: a despawned entity does not hide a new subtree that reuses
-//!   its index. This one also has behaviour tests.
+//! - bevyengine/bevy#25419: an orphaned entity ID does not hide a new subtree that reuses its
+//!   index. This one also has behaviour tests.
 //!
 //! Code checks run on source with whole-line `//` comments removed and whitespace collapsed, so
 //! code turned into a comment, or re-wrapped by `rustfmt`, is judged by what it really does. Marker
@@ -972,12 +972,14 @@ fn the_vendored_transform_fix_is_present() {
     );
     let systems = required_source(&vendor("bevy_transform"), "src/systems.rs");
     assert!(
-        systems.contains("// mudcrab: skip a despawned entity."),
+        systems.contains("// mudcrab: bevy#25419 sends orphaned IDs only to the consumer."),
         "src/systems.rs lost its `mudcrab:` marker comment"
     );
     assert!(
-        code(&systems).contains("if !live.contains_spawned(entity) { continue; }"),
-        "mark_dirty_trees no longer skips a despawned entity: re-port the vendored patch"
+        code(&systems).contains(
+            "for entity in orphaned.read() { let _ = consumer_tx.send_blocking(entity); }"
+        ),
+        "mark_dirty_trees must send orphaned IDs only to the consumer: re-port bevy#25419"
     );
 }
 
