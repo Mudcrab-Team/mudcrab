@@ -31,7 +31,7 @@ use crate::{
     world::{
         components::StreamingCamera,
         environment::interior::{
-            LightFade, SceneEnvironment, point_light_fade_factor, resolve_light_fade,
+            CameraRoom, LightFade, SceneEnvironment, point_light_fade_factor, resolve_light_fade,
         },
     },
 };
@@ -272,6 +272,7 @@ pub(crate) fn update_light_dynamics(
     time: Res<Time>,
     config: Option<Res<EngineConfig>>,
     scene: Option<Res<SceneEnvironment>>,
+    camera_room: Option<Res<CameraRoom>>,
     camera: Query<&GlobalTransform, With<StreamingCamera>>,
     mut lights: Query<
         (
@@ -293,13 +294,11 @@ pub(crate) fn update_light_dynamics(
     let config = config.as_deref().unwrap_or(&defaults);
     let (start, range) = (config.light_lod_start_fade, config.light_lod_range);
     // The current room's pair, else the cell's, else the exterior's. A cell without lighting data
-    // has no pair: its lights are not dimmed. Unverified: `active_render` is also `None` for an
+    // has no pair: its lights are not dimmed. Unverified: `render_of` is also `None` for an
     // interior in sky mode 3 and for a pack without the lighting table, and those scenes get the
     // exterior pair here. The findings say nothing about them.
-    let fade = match scene
-        .as_deref()
-        .and_then(|scene| scene.active_render(Some(camera)))
-    {
+    let room_id = camera_room.as_deref().and_then(CameraRoom::room_id);
+    let fade = match scene.as_deref().and_then(|scene| scene.render_of(room_id)) {
         Some(render) => render
             .light_fade
             .map(|pair| resolve_light_fade(Some(pair), start, range)),

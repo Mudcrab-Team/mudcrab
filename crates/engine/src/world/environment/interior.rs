@@ -11,9 +11,10 @@
 //! RF-LIGHT-GPU-010, RF-IMGS-001 and RF-WATER-011 (scene fog form). The registry is a private
 //! research note and is not in the tree; the spec says where each row matters.
 
+pub(crate) use super::camera_room::CameraRoom;
+use super::camera_room::select_camera_room;
 use super::{DirectionalAmbient, EnvironmentCatalog, Lighting, RoomBound};
-use crate::streaming::{ActiveSpace, creation_rotation_to_bevy, creation_to_bevy};
-use crate::world::components::StreamingCamera;
+use crate::streaming::{ActiveSpace, creation_to_bevy};
 use bevy::{
     ecs::system::SystemParam,
     pbr::{DirectionalAmbientCube, DistanceFog, FogFalloff},
@@ -667,13 +668,10 @@ impl FogFields {
     }
 }
 
-/// A room marker box with a lighting template, in engine axes.
+/// A room marker's resolved lighting template.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RoomLighting {
     pub ref_id: u32,
-    center: Vec3,
-    inverse_rotation: Quat,
-    half: Vec3,
     pub render: InteriorRender,
 }
 
@@ -681,19 +679,8 @@ impl RoomLighting {
     fn new(bound: &RoomBound, render: InteriorRender) -> Self {
         Self {
             ref_id: bound.ref_id,
-            center: creation_to_bevy(Vec3::from_array(bound.position)),
-            inverse_rotation: creation_rotation_to_bevy(bound.rotation).inverse(),
-            // The box axes map like any Creation vector; only the extent's size matters.
-            half: creation_to_bevy(Vec3::from_array(bound.half)).abs(),
             render,
         }
-    }
-
-    /// Interiors use absolute coordinates (`crate::door_crossing`), so `position` is the
-    /// camera translation.
-    fn contains(&self, position: Vec3) -> bool {
-        let local = self.inverse_rotation * (position - self.center);
-        local.abs().cmple(self.half).all()
     }
 }
 
@@ -770,15 +757,14 @@ impl SceneEnvironment {
         }
     }
 
-    /// The values to apply now, or `None` in mode 3. The first room (in `ref_id` order) whose
-    /// box holds the camera takes precedence over the cell (RF-LIGHT-CPU-013). Retail tracks the
-    /// current room through the portal system (`Sky+0x30`/`+0x34`); which reference it names is a
-    /// medium-confidence lead, so the camera position stands in for it.
-    pub(crate) fn active_render(&self, camera: Option<Vec3>) -> Option<&InteriorRender> {
+    /// What one room lookup applies: the room's lighting, or the cell's when `room` is `None`
+    /// or names no templated room of this cell. `None` in mode 3.
+    pub(crate) fn render_of(&self, room: Option<u32>) -> Option<&InteriorRender> {
         let cell = self.cell_render.as_ref()?;
-        let room =
-            camera.and_then(|position| self.rooms.iter().find(|room| room.contains(position)));
-        Some(room.map_or(cell, |room| &room.render))
+        Some(
+            room.and_then(|id| self.rooms.iter().find(|room| room.ref_id == id))
+                .map_or(cell, |room| &room.render),
+        )
     }
 }
 
@@ -815,6 +801,7 @@ pub(crate) struct InteriorEnvironmentPlugin;
 impl Plugin for InteriorEnvironmentPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SceneEnvironment>()
+            .init_resource::<CameraRoom>()
             .init_resource::<InteriorFog>()
             .init_resource::<InteriorRetailFog>()
             .init_resource::<crate::retail_hdr::RetailImageSpace>()
@@ -822,6 +809,7 @@ impl Plugin for InteriorEnvironmentPlugin {
                 PostUpdate,
                 (
                     select_environment,
+                    select_camera_room,
                     crate::retail_hdr::select_retail_image_space,
                     apply_interior_lighting,
                 )
@@ -903,7 +891,7 @@ struct AmbientTargets<'w, 's> {
 /// current setting.
 fn apply_interior_lighting(
     scene: Res<SceneEnvironment>,
-    cameras: Query<&Transform, (With<StreamingCamera>, Without<WorldSun>)>,
+    camera_room: Res<CameraRoom>,
     mut suns: Query<
         (
             Entity,
@@ -918,8 +906,7 @@ fn apply_interior_lighting(
     lights: AmbientTargets,
     mut commands: Commands,
 ) {
-    let camera = cameras.iter().next().map(|transform| transform.translation);
-    let wanted = scene.active_render(camera).copied();
+    let wanted = scene.render_of(camera_room.room_id()).copied();
     let wanted_fog = InteriorFog(wanted.and_then(|render| render.fog));
     if *fog != wanted_fog {
         *fog = wanted_fog;
@@ -1093,6 +1080,7 @@ fn set_sun(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::world::components::StreamingCamera;
     use rusqlite::Connection;
 
     fn fixture() -> EnvironmentCatalog {
