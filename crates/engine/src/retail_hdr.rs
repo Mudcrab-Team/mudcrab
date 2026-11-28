@@ -800,6 +800,7 @@ pub(crate) fn select_retail_image_space(
     source: Option<Res<SceneGradeSource>>,
     catalog: Option<Res<EnvironmentCatalog>>,
     scene: Option<Res<interior::SceneEnvironment>>,
+    camera_room: Option<Res<interior::CameraRoom>>,
     space: Option<Res<crate::streaming::ActiveSpace>>,
     origin: Option<Res<crate::streaming::RenderOrigin>>,
     eye: Query<&Transform, With<StreamingCamera>>,
@@ -843,17 +844,17 @@ pub(crate) fn select_retail_image_space(
             .as_ref()
             .map(|lookup| lookup as &dyn Fn(u32) -> Option<ImageSpace>),
     );
-    let cell = space.as_deref().and_then(|space| space.interior);
-    let room_form =
-        cell.zip(catalog.as_deref())
-            .zip(position)
-            .and_then(|((cell, catalog), position)| {
-                catalog
-                    .room_bounds(cell)
-                    .iter()
-                    .find(|room| room.contains(position.translation))
-                    .and_then(|room| room.image_space)
-            });
+    let cell = camera_room
+        .as_deref()
+        .and_then(interior::CameraRoom::settled_cell);
+    let room_form = cell
+        .zip(
+            camera_room
+                .as_deref()
+                .and_then(interior::CameraRoom::room_id),
+        )
+        .zip(catalog.as_deref())
+        .and_then(|((cell, room_id), catalog)| catalog.room_image_space(cell, room_id));
     if let Some(lookup) = lookup.as_ref() {
         (block, report) = room.resolve(
             cell,

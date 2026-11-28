@@ -7,6 +7,7 @@
 //! consumes this catalog; other lighting and sky work can consume the remaining fields (#264).
 //! [`interior`] applies the authored interior lighting in sky modes 1 and 2 (RF-LIGHT-CPU-010).
 
+pub(crate) mod camera_room;
 pub mod interior;
 
 use bevy::prelude::*;
@@ -236,17 +237,6 @@ pub struct RoomBound {
     pub half: [f32; 3],
     pub lighting_template: Option<u32>,
     pub image_space: Option<u32>,
-}
-
-impl RoomBound {
-    pub(crate) fn contains(&self, position: bevy::prelude::Vec3) -> bool {
-        use crate::streaming::{creation_rotation_to_bevy, creation_to_bevy};
-        use bevy::prelude::Vec3;
-        let center = creation_to_bevy(Vec3::from_array(self.position));
-        let rotation = creation_rotation_to_bevy(self.rotation).inverse();
-        let half = creation_to_bevy(Vec3::from_array(self.half)).abs();
-        (rotation * (position - center)).abs().cmple(half).all()
-    }
 }
 
 /// A directional ambient block's 22 columns after `prefix`.
@@ -568,6 +558,14 @@ impl EnvironmentCatalog {
     /// The cell's room markers in reference ID order.
     pub fn room_bounds(&self, cell_id: u32) -> &[RoomBound] {
         self.room_bounds.get(&cell_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// The room marker's image space (`room_bounds.image_space_id`), by cell and `ref_id`.
+    pub fn room_image_space(&self, cell_id: u32, ref_id: u32) -> Option<u32> {
+        self.room_bounds(cell_id)
+            .iter()
+            .find(|room| room.ref_id == ref_id)
+            .and_then(|room| room.image_space)
     }
 
     /// CELL DATA flags, including independent Show Sky and Use Sky Lighting bits.
