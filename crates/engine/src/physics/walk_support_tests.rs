@@ -732,6 +732,60 @@ fn descending_stairs_bounds_vertical_velocity_and_cliff_stepoff_uses_normal_grav
     }
 }
 
+/// RF-CC-014: when the character is stationary (horizontal step within `0.05` game units per axis)
+/// during a walking unsupported glide, retail zeroes carried vertical velocity at the start of
+/// each substep so 4 x gravity never builds across substeps.
+#[test]
+fn stationary_unsupported_glide_does_not_accumulate_vertical_velocity() {
+    let mut app = app_with_ticks();
+    let platform = app
+        .world_mut()
+        .spawn((
+            RigidBody::Fixed,
+            Collider::cuboid(100.0, 5.0, 100.0),
+            world_collision_groups(),
+            Transform::from_xyz(0.0, 55.0, Z),
+        ))
+        .id();
+    settle(&mut app, Vec3::new(0.0, 120.0, Z));
+    app.world_mut().entity_mut(platform).despawn();
+    app.insert_resource(WalkIntent {
+        wish_dir: Vec3::ZERO,
+        target_speed: 0.0,
+        jump_pressed: false,
+    });
+    for _ in 0..180 {
+        app.update();
+    }
+    let ticks = std::mem::take(&mut app.world_mut().resource_mut::<Ticks>().0);
+    let first_glide_v = glide_vertical_velocity(0.0, PHYSICS_TIMESTEP);
+    let glide_ticks: Vec<_> = ticks
+        .iter()
+        .filter(|tick| tick.state.vertical_velocity() < -1.0)
+        .collect();
+    assert!(
+        glide_ticks.len() >= 10,
+        "expected multi-tick stationary glide over the 60-unit drop, got {} tick(s)",
+        glide_ticks.len()
+    );
+    for tick in &glide_ticks {
+        let v = tick.state.vertical_velocity();
+        assert!(
+            (v - first_glide_v).abs() < 1.0e-3,
+            "stationary glide accumulated vertical velocity to {v:.3} u/s instead of holding one substep ({first_glide_v:.3} u/s)"
+        );
+    }
+    assert!(
+        ticks.iter().all(|tick| !tick.state.airborne),
+        "stationary drop within UNSUPPORTED_CAST_LENGTH entered airborne state"
+    );
+    let last = ticks.last().unwrap();
+    assert!(
+        last.position.y < 60.0 && last.state.vertical_velocity() == 0.0,
+        "player did not settle on lower floor with zero vertical velocity: {last:?}"
+    );
+}
+
 /// Regression for cause (a2): walking over a convex ridge onto a 26.6-degree downhill thin
 /// trimesh slope (the slope of Tamriel cell (0, 2) at the bug-report site) must stay grounded
 /// without looping in `glide` or accumulating downward speed, and stepping off a cliff at the
