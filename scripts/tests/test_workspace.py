@@ -56,6 +56,65 @@ class WorkspaceTests(unittest.TestCase):
             self.ws.cargo(args, None, 0, **kwargs)
         return observed[-1]
 
+    def cargo_env(self, args, label, extra_env=None, sccache="/fake/sccache", server_ok=True):
+        """The environment the cargo child process receives."""
+        # A developer's own wrapper or opt-out must not leak into these tests.
+        clean = {key: value for key, value in os.environ.items()
+                 if key not in ("RUSTC_WRAPPER", "MUDCRAB_NO_SCCACHE", "SCCACHE_CACHE_SIZE",
+                                "SCCACHE_DIR", "SCCACHE_BASEDIRS")}
+        seen = []
+        original_run = subprocess.run
+        def run(command, **run_kwargs):
+            if command[0] == "git":
+                return original_run(command, **run_kwargs)
+            if os.path.basename(str(command[0])) == "lsof":
+                return subprocess.CompletedProcess(command, 1, "", "")
+            seen.append(run_kwargs.get("env", {}))
+            return subprocess.CompletedProcess(command, 0)
+        with patch.dict(os.environ, {**clean, **(extra_env or {})}, clear=True), \
+                patch.object(workspace.Workspace, "sccache_path", return_value=sccache), \
+                patch.object(workspace.Workspace, "sccache_server_uses", return_value=server_ok), \
+                patch.object(self.ws, "build_key", return_value="compatible"), \
+                patch.object(workspace.subprocess, "run", side_effect=run):
+            self.ws.cargo(args, label, 0)
+        return seen[-1]
+
+    def test_isolated_builds_share_compiled_crates_through_sccache(self):
+        env = self.cargo_env(["check", "--locked"], "share")
+        self.assertEqual(env["RUSTC_WRAPPER"], "/fake/sccache")
+        self.assertEqual(Path(env["SCCACHE_DIR"]), self.ws.root / "sccache")
+        self.assertTrue((self.ws.root / "sccache").is_dir())
+        # The checkout root is stripped from cache keys, so other worktrees hit the same entries.
+        self.assertEqual(env["SCCACHE_BASEDIRS"], str(self.ws.repo))
+        self.assertEqual(env["CARGO_INCREMENTAL"], "0")
+
+    def test_shared_slots_and_opt_outs_do_not_use_sccache(self):
+        self.assertNotIn("RUSTC_WRAPPER", self.cargo_env(["check"], None))
+        self.assertNotIn("RUSTC_WRAPPER", self.cargo_env(["check"], "share", {"MUDCRAB_NO_SCCACHE": "1"}))
+        self.assertNotIn("RUSTC_WRAPPER", self.cargo_env(["check"], "share", sccache=None))
+        kept = self.cargo_env(["check"], "share", {"RUSTC_WRAPPER": "/caller/wrapper"})
+        self.assertEqual(kept["RUSTC_WRAPPER"], "/caller/wrapper")
+        self.assertNotIn("SCCACHE_DIR", kept)
+        # A server that runs with another cache directory is left alone and not used.
+        foreign = self.cargo_env(["check"], "share", server_ok=False)
+        self.assertNotIn("RUSTC_WRAPPER", foreign)
+        self.assertNotIn("SCCACHE_DIR", foreign)
+
+    def test_sccache_server_check_reads_the_cache_location(self):
+        cache = self.ws.root / "sccache"
+        def shown(location):
+            out = json.dumps({"cache_location": f'Local disk: "{location}"'})
+            return subprocess.CompletedProcess([], 0, out, "")
+        with patch.object(workspace.subprocess, "run", return_value=shown(cache)):
+            self.assertTrue(workspace.Workspace.sccache_server_uses("/fake/sccache", {}, cache))
+        with patch.object(workspace.subprocess, "run", return_value=shown("/elsewhere")):
+            self.assertFalse(workspace.Workspace.sccache_server_uses("/fake/sccache", {}, cache))
+        # A directory that only starts with ours is a different cache.
+        with patch.object(workspace.subprocess, "run", return_value=shown(f"{cache}-old")):
+            self.assertFalse(workspace.Workspace.sccache_server_uses("/fake/sccache", {}, cache))
+        with patch.object(workspace.subprocess, "run", side_effect=OSError("missing")):
+            self.assertFalse(workspace.Workspace.sccache_server_uses("/fake/sccache", {}, cache))
+
     def test_builds_and_tests_run_at_low_priority(self):
         prefix = workspace.Workspace.low_priority_prefix()
         self.assertTrue(prefix, "no priority tool found")
