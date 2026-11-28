@@ -2493,6 +2493,9 @@ mod tests {
         ("workspace.py", "--keep"),
         ("workspace.py", "--keep-days"),
         ("workspace.py", "--normal-priority"),
+        // sccache options: workspace.py asks the sccache server where it caches.
+        ("workspace.py", "--show-stats"),
+        ("workspace.py", "--stats-format"),
         ("workspace.py", "--isolated-ttl-hours"),
         ("workspace.py", "--message-format"),
         ("workspace.py", "--no-run"),
