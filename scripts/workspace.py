@@ -368,11 +368,32 @@ class Workspace:
             return
         cache = self.root / "sccache"
         cache.mkdir(exist_ok=True)
+        wrapped = {"SCCACHE_DIR": str(cache),
+                   "SCCACHE_CACHE_SIZE": env.get("SCCACHE_CACHE_SIZE")
+                   or os.environ.get("MUDCRAB_SCCACHE_SIZE", "30G"),
+                   "SCCACHE_BASEDIRS": str(self.repo)}
+        # sccache runs one background server, and the server keeps the cache directory it started
+        # with. A server that another command started with other settings would ignore ours, so
+        # check it (this starts a server with our settings when none runs) and never stop it.
+        if not self.sccache_server_uses(sccache, {**env, **wrapped}, cache):
+            print("workspace: a running sccache server uses another cache directory; "
+                  "building without the shared compile cache", file=sys.stderr, flush=True)
+            return
+        env.update(wrapped)
         env["RUSTC_WRAPPER"] = sccache
-        env["SCCACHE_DIR"] = str(cache)
-        env.setdefault("SCCACHE_CACHE_SIZE", os.environ.get("MUDCRAB_SCCACHE_SIZE", "30G"))
-        env["SCCACHE_BASEDIRS"] = str(self.repo)
         print(f"workspace: sharing compiled crates through sccache ({cache})", file=sys.stderr, flush=True)
+
+    @staticmethod
+    def sccache_server_uses(sccache: str, env: dict[str, str], cache: Path) -> bool:
+        """Whether the sccache server (started now with `env` if none runs) caches in `cache`."""
+        try:
+            shown = subprocess.run([sccache, "--show-stats", "--stats-format", "json"], env=env,
+                                   capture_output=True, text=True, timeout=60)
+            location = json.loads(shown.stdout or "{}").get("cache_location", "")
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            print(f"workspace: could not read the sccache server state: {exc}", file=sys.stderr)
+            return False
+        return str(cache) in location
 
     def cargo(self, args: list[str], label: str | None, needed_gib: float,
               keep: bool = False, keep_days: float = KEEP_DAYS, normal_priority: bool = False) -> int:

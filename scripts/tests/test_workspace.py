@@ -56,8 +56,11 @@ class WorkspaceTests(unittest.TestCase):
             self.ws.cargo(args, None, 0, **kwargs)
         return observed[-1]
 
-    def cargo_env(self, args, label, extra_env=None, sccache="/fake/sccache"):
+    def cargo_env(self, args, label, extra_env=None, sccache="/fake/sccache", server_ok=True):
         """The environment the cargo child process receives."""
+        # A developer's own wrapper or opt-out must not leak into these tests.
+        clean = {key: value for key, value in os.environ.items()
+                 if key not in ("RUSTC_WRAPPER", "MUDCRAB_NO_SCCACHE", "SCCACHE_CACHE_SIZE")}
         seen = []
         original_run = subprocess.run
         def run(command, **run_kwargs):
@@ -67,8 +70,9 @@ class WorkspaceTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 1, "", "")
             seen.append(run_kwargs.get("env", {}))
             return subprocess.CompletedProcess(command, 0)
-        with patch.dict(os.environ, extra_env or {}), \
+        with patch.dict(os.environ, {**clean, **(extra_env or {})}, clear=True), \
                 patch.object(workspace.Workspace, "sccache_path", return_value=sccache), \
+                patch.object(workspace.Workspace, "sccache_server_uses", return_value=server_ok), \
                 patch.object(self.ws, "build_key", return_value="compatible"), \
                 patch.object(workspace.subprocess, "run", side_effect=run):
             self.ws.cargo(args, label, 0)
@@ -90,6 +94,22 @@ class WorkspaceTests(unittest.TestCase):
         kept = self.cargo_env(["check"], "share", {"RUSTC_WRAPPER": "/caller/wrapper"})
         self.assertEqual(kept["RUSTC_WRAPPER"], "/caller/wrapper")
         self.assertNotIn("SCCACHE_DIR", kept)
+        # A server that runs with another cache directory is left alone and not used.
+        foreign = self.cargo_env(["check"], "share", server_ok=False)
+        self.assertNotIn("RUSTC_WRAPPER", foreign)
+        self.assertNotIn("SCCACHE_DIR", foreign)
+
+    def test_sccache_server_check_reads_the_cache_location(self):
+        cache = self.ws.root / "sccache"
+        def shown(location):
+            out = json.dumps({"cache_location": f'Local disk: "{location}"'})
+            return subprocess.CompletedProcess([], 0, out, "")
+        with patch.object(workspace.subprocess, "run", return_value=shown(cache)):
+            self.assertTrue(workspace.Workspace.sccache_server_uses("/fake/sccache", {}, cache))
+        with patch.object(workspace.subprocess, "run", return_value=shown("/elsewhere")):
+            self.assertFalse(workspace.Workspace.sccache_server_uses("/fake/sccache", {}, cache))
+        with patch.object(workspace.subprocess, "run", side_effect=OSError("missing")):
+            self.assertFalse(workspace.Workspace.sccache_server_uses("/fake/sccache", {}, cache))
 
     def test_builds_and_tests_run_at_low_priority(self):
         prefix = workspace.Workspace.low_priority_prefix()

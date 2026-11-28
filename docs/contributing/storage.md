@@ -64,10 +64,11 @@ from a leased command; keep the parent alive until every child using its build d
 
 The wrapper overrides inherited `CARGO_TARGET_DIR` and refuses Cargo output/config/manifest
 overrides. It runs from the selected checkout and defaults development debug information
-to level 1; an explicit `CARGO_PROFILE_DEV_DEBUG` remains respected. It does not install or
-enable a compiler cache. An existing `sccache`/`kache` wrapper remains supported, but its
-separate cache needs its own size limit. Rust binaries and incremental state still consume
-space when using a compiler cache.
+to level 1; an explicit `CARGO_PROFILE_DEV_DEBUG` remains respected. It does not install a
+compiler cache, and it does not enable one for shared slots. Isolated builds use `sccache`
+when it is installed (see the next section). A `RUSTC_WRAPPER` that you set yourself, such
+as your own `sccache` or `kache`, is kept, and its separate cache needs its own size limit.
+Rust binaries and incremental state still consume space when using a compiler cache.
 
 ## Shared compile cache for isolated builds
 
@@ -82,6 +83,13 @@ returns the output of the exact same compiler inputs, so build results do not ch
 Shared slots are not wrapped: they use incremental compilation, which sccache cannot cache.
 Set `MUDCRAB_NO_SCCACHE=1` to turn the cache off for one command. A `RUSTC_WRAPPER` that you
 set yourself is kept. `MUDCRAB_SCCACHE_SIZE` sets the cache limit (default `30G`).
+
+sccache runs one background server, and the first command that starts it fixes its cache
+directory and size limit. Before each wrapped build, the wrapper asks the server where it
+caches (this starts the server with the settings above when none runs). If another server
+already runs with a different directory, the build runs without the cache and prints a
+warning; the wrapper never stops that server. A server that another Mudcrab build started
+can have a different size limit; `sccache --stop-server` while no build runs resets it.
 
 ## Exact-head validation
 
