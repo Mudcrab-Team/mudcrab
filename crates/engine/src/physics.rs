@@ -42,12 +42,27 @@ use crate::{
     console::{AppConsoleExt, ConsoleCommand, ConsoleState, console_closed},
     profiling::ProfilingState,
     streaming::{StreamingMetrics, TerrainCollider},
-    world::components::StreamingCamera,
+    world::{actor_scale::race_heights_at_offsets, components::StreamingCamera},
+};
+use retail_rules::scale::{
+    DEFAULT_NPC_HEIGHT, NpcHeights, RaceHeights, SEX_INDEX_FEMALE, npc_scale, race_height,
+    sex_index,
 };
 
 /// Fixed physics step: 60 Hz Rapier simulation (V15, V18).
 pub const PHYSICS_TIMESTEP: f32 = 1.0 / 60.0;
 const PLAYER_CONTROLLER_OFFSET: f32 = 2.0;
+/// Unscaled player capsule radius in Creation units.
+/// STAND-IN(#1117): keeps Mudcrab's 28.0 capsule radius until retail skeleton BSBound (`BBX`, 18.0, RF-CC-020) replaces it.
+const BASE_CAPSULE_RADIUS: f32 = 28.0;
+/// Unscaled player standing capsule height in Creation units.
+/// STAND-IN(#1117): keeps Mudcrab's 100.8 unscaled height until retail skeleton BSBound (`BBX`, 128.0, RF-CC-020) replaces it.
+const BASE_CAPSULE_STANDING_HEIGHT: f32 = 100.8;
+/// Unscaled first-person eye offset above capsule center in Creation units.
+/// STAND-IN(#1118): keeps Mudcrab's 89.6 center-relative offset until `Camera1st [Cam1]` (120.5 above feet, RF-CAM-008) replaces it.
+const BASE_EYE_HEIGHT: f32 = 89.6;
+/// Synthetic unit-scale fallback for `fJumpHeightMin` when no world database is loaded.
+const SYNTHETIC_JUMP_HEIGHT_MIN: f32 = 76.0;
 /// The movement type both default objects name in Skyrim.esm. It is used only for a package
 /// whose `default_objects` table holds no rows, which was converted before that table existed.
 const NPC_DEFAULT_MOVT_FORM_ID: u32 = 0x0003_580D;
@@ -72,6 +87,33 @@ pub const MAX_LINEAR_SPEED: f32 = 20_000.0;
 /// when their cell loads next, if earlier bodies have unloaded by then.
 pub const MAX_LIVE_DYNAMIC_CLUTTER: usize = 256;
 
+/// Player sizing inputs retained so a runtime race change updates capsule height, eye height,
+/// and jump height together from one `npc_scale` factor (RF-NPC-004, RF-NPC-005, RF-CC-004).
+///
+/// Neither `Skyrim_Default.ini` nor `Ultra.ini` defines player capsule or eye-height keys. Retail
+/// derives the capsule from the skeleton `BSBound` (`BBX`, RF-CC-020) and the eye from the
+/// `Camera1st [Cam1]` bone (RF-CAM-008); both scale with the actor's `npc_scale`.
+#[derive(Debug, Clone)]
+struct PlayerSizing {
+    heights: NpcHeights,
+    jump_height_min: f32,
+    jump_setting_source: String,
+    player_source: String,
+    race_source: String,
+}
+
+impl Default for PlayerSizing {
+    fn default() -> Self {
+        Self {
+            heights: NpcHeights::default(),
+            jump_height_min: SYNTHETIC_JUMP_HEIGHT_MIN,
+            jump_setting_source: String::new(),
+            player_source: String::new(),
+            race_source: "synthetic unit race".to_owned(),
+        }
+    }
+}
+
 /// Movement tuning with one source-attributed effective character jump height.
 #[derive(Debug, Clone, Resource)]
 pub struct MovementTuning {
@@ -93,6 +135,7 @@ pub struct MovementTuning {
     pub autostep_height: f32,
     /// Selected MOVT's left/right/forward/back walk/run speeds, when packaged.
     pub record_speeds: Option<DirectionalMovementSpeeds>,
+    player_sizing: PlayerSizing,
 }
 
 #[derive(Debug, Clone)]
@@ -122,13 +165,14 @@ impl Default for MovementTuning {
             jump_height: JumpHeight::synthetic(
                 "synthetic unit actor; fJumpHeightMin=76; runtime reference scale=1 policy",
             ),
-            capsule_radius: 28.0,
-            capsule_standing_height: 100.8,
-            eye_height: 89.6,
+            capsule_radius: BASE_CAPSULE_RADIUS,
+            capsule_standing_height: BASE_CAPSULE_STANDING_HEIGHT,
+            eye_height: BASE_EYE_HEIGHT,
             slope_climb_degrees: 50.0,
             slope_slide_degrees: 55.0,
             autostep_height: 36.0,
             record_speeds: None,
+            player_sizing: PlayerSizing::default(),
         }
     }
 }
@@ -311,6 +355,74 @@ pub(crate) fn load_race_movement_type(
     })
 }
 
+fn has_movement_types_table(conn: &Connection) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='movement_types')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+struct LoadedRaceSpeeds {
+    walk_speed: f32,
+    run_speed: f32,
+    record_speeds: DirectionalMovementSpeeds,
+}
+
+fn load_race_directional_speeds(
+    conn: &Connection,
+    race_id: u32,
+    speed_multiplier: SpeedMultiplier,
+) -> Result<LoadedRaceSpeeds> {
+    let (walk_link, run_link): (Option<u32>, Option<u32>) = conn
+        .query_row(
+            "SELECT walk_movt_id, run_movt_id FROM race_movement_links WHERE id=?1",
+            [race_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .wrap_err_with(|| {
+            format!(
+                "RACE {race_id:08X} movement links missing; run a metadata rebuild (--reuse-assets)"
+            )
+        })?;
+    let defaults = DefaultObjects::read(conn)?;
+    let walk = load_race_movement_type(conn, walk_link, "WKMV", &defaults, FORWARD_WALK)?;
+    let run = load_race_movement_type(conn, run_link, "RNMV", &defaults, FORWARD_RUN)?;
+    let mut warnings = Vec::new();
+    if walk.legacy_rule || run.legacy_rule {
+        warnings.push(
+            "package has no default_objects table (converted before default movement types were exported): an unset WKMV or RNMV uses NPC_Default_MT 0003580D by the earlier project rule. Run a metadata rebuild (--reuse-assets) to publish the table"
+                .to_owned(),
+        );
+    }
+    warnings.extend(walk.warnings.iter().chain(&run.warnings).cloned());
+    if speed_multiplier.percent() == 0 {
+        warnings.push(
+            "Player NPC_ 00000007 ACBS speed multiplier is 0%; movement speeds scale to 0"
+                .to_owned(),
+        );
+    }
+    Ok(LoadedRaceSpeeds {
+        walk_speed: walk.profile.values[FORWARD_WALK],
+        run_speed: run.profile.values[FORWARD_RUN],
+        record_speeds: DirectionalMovementSpeeds {
+            walk_directions: walk.profile.directions(),
+            run_directions: run.profile.directions(),
+            source: format!(
+                "{}: {} ({}); {}: {} ({})",
+                walk.via,
+                walk.profile.editor_id,
+                walk.profile.plugin,
+                run.via,
+                run.profile.editor_id,
+                run.profile.plugin
+            ),
+            warnings,
+        },
+    })
+}
+
 impl MovementTuning {
     pub fn capsule_half_height(&self) -> f32 {
         (self.capsule_standing_height * 0.5 - self.capsule_radius).max(1.0)
@@ -323,11 +435,7 @@ impl MovementTuning {
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .wrap_err_with(|| format!("opening movement records in {}", path.display()))?;
         let conn = connection.unchecked_transaction()?;
-        let has_table: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='movement_types')",
-            [], |row| row.get(0),
-        )?;
-        if !has_table {
+        if !has_movement_types_table(&conn)? {
             let speed_multiplier = legacy_player_speed_multiplier(&conn)?;
             if speed_multiplier.percent() == 0 {
                 warn!(
@@ -357,57 +465,142 @@ impl MovementTuning {
             race_type == "RACE",
             "Player NPC_ 00000007 RNAM {race_id:08X} is {race_type}, expected RACE"
         );
-        let (walk_link, run_link): (Option<u32>, Option<u32>) = conn
-            .query_row(
-                "SELECT walk_movt_id, run_movt_id FROM race_movement_links WHERE id=?1",
-                [race_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .wrap_err_with(|| {
-                format!("RACE {race_id:08X} movement links missing; run a metadata rebuild (--reuse-assets)")
-            })?;
-        let defaults = DefaultObjects::read(&conn)?;
-        let walk = load_race_movement_type(&conn, walk_link, "WKMV", &defaults, FORWARD_WALK)?;
-        let run = load_race_movement_type(&conn, run_link, "RNMV", &defaults, FORWARD_RUN)?;
-        let mut warnings = Vec::new();
-        if walk.legacy_rule || run.legacy_rule {
-            warnings.push(
-                "package has no default_objects table (converted before default movement types were exported): an unset WKMV or RNMV uses NPC_Default_MT 0003580D by the earlier project rule. Run a metadata rebuild (--reuse-assets) to publish the table"
-                    .to_owned(),
-            );
-        }
-        warnings.extend(walk.warnings.iter().chain(&run.warnings).cloned());
-        let jump_height = load_player_jump_height(&conn, race_id)
-            .wrap_err("record-backed jump inputs are incomplete or unsupported")?;
         let speed_multiplier = player_speed_multiplier(&conn)
             .wrap_err("Player NPC_ 00000007 ACBS speed multiplier is unreadable")?;
-        if speed_multiplier.percent() == 0 {
-            warnings.push(
-                "Player NPC_ 00000007 ACBS speed multiplier is 0%; movement speeds scale to 0"
-                    .to_owned(),
+        let loaded_speeds = load_race_directional_speeds(&conn, race_id, speed_multiplier)?;
+        let player_sizing = load_player_sizing(&conn, race_id)
+            .wrap_err("record-backed jump inputs are incomplete or unsupported")?;
+        let mut tuning = Self {
+            walk_speed: loaded_speeds.walk_speed,
+            run_speed: loaded_speeds.run_speed,
+            speed_multiplier,
+            record_speeds: Some(loaded_speeds.record_speeds),
+            player_sizing,
+            ..Self::default()
+        };
+        tuning.apply_player_sizing()?;
+        Ok(tuning)
+    }
+
+    /// Recomputes `capsule_standing_height`, `eye_height`, and `jump_height` from
+    /// [`Self::player_sizing`] using `retail_rules::scale::npc_scale` (RF-NPC-004, RF-CC-004).
+    /// Fails before mutating `self` if any height factor or derived value is invalid.
+    fn apply_player_sizing(&mut self) -> Result<()> {
+        let heights = self.player_sizing.heights;
+        if let Some(race) = heights.race {
+            ensure!(
+                race.male.is_finite()
+                    && race.male > 0.0
+                    && race.female.is_finite()
+                    && race.female > 0.0,
+                "{} DATA heights are invalid: [{}, {}]",
+                self.player_sizing.race_source,
+                race.male,
+                race.female
             );
         }
-        Ok(Self {
-            jump_height,
-            walk_speed: walk.profile.values[FORWARD_WALK],
-            run_speed: run.profile.values[FORWARD_RUN],
-            speed_multiplier,
-            record_speeds: Some(DirectionalMovementSpeeds {
-                walk_directions: walk.profile.directions(),
-                run_directions: run.profile.directions(),
-                source: format!(
-                    "{}: {} ({}); {}: {} ({})",
-                    walk.via,
-                    walk.profile.editor_id,
-                    walk.profile.plugin,
-                    run.via,
-                    run.profile.editor_id,
-                    run.profile.plugin
-                ),
-                warnings,
-            }),
-            ..Self::default()
-        })
+        if let Some(npc_height) = heights.npc_height {
+            ensure!(
+                npc_height.is_finite() && npc_height > 0.0,
+                "Player NPC_ NAM6 height is invalid: {npc_height}"
+            );
+        }
+        let actor_scale = npc_scale(heights.race, heights.sex_index, heights.npc_height);
+        ensure!(
+            actor_scale.is_finite() && actor_scale > 0.0,
+            "Player NPC_/RACE height product overflows"
+        );
+        let capsule_standing_height = BASE_CAPSULE_STANDING_HEIGHT * actor_scale;
+        let eye_height = BASE_EYE_HEIGHT * actor_scale;
+        ensure!(
+            capsule_standing_height.is_finite()
+                && capsule_standing_height > 0.0
+                && eye_height.is_finite()
+                && eye_height > 0.0,
+            "Player scaled capsule/eye height is invalid for scale {actor_scale}"
+        );
+        let reference_scale = 1.0_f32;
+        let effective = self.player_sizing.jump_height_min * (actor_scale * reference_scale);
+        let source = if self.player_sizing.jump_setting_source.is_empty() {
+            format!(
+                "synthetic unit actor; fJumpHeightMin={}; {}; sex={}; runtime reference scale=1 policy",
+                self.player_sizing.jump_height_min,
+                self.player_sizing.race_source,
+                if heights.sex_index == SEX_INDEX_FEMALE {
+                    "female"
+                } else {
+                    "male"
+                },
+            )
+        } else {
+            let selected_race_height = race_height(heights.race, heights.sex_index);
+            // retail-default: RF-NPC-004 (NPC_ without NAM6 uses DEFAULT_NPC_HEIGHT = 1.0)
+            let npc_height = heights.npc_height.unwrap_or(DEFAULT_NPC_HEIGHT);
+            format!(
+                "{}; {}; sex={}; NAM6={npc_height}; {}; selected DATA height={selected_race_height}; runtime reference scale=1 policy (no save mutation or swimming)",
+                self.player_sizing.jump_setting_source,
+                self.player_sizing.player_source,
+                if heights.sex_index == SEX_INDEX_FEMALE {
+                    "female"
+                } else {
+                    "male"
+                },
+                self.player_sizing.race_source,
+            )
+        };
+        let jump_height = JumpHeight::new(effective, source)?;
+        self.capsule_standing_height = capsule_standing_height;
+        self.eye_height = eye_height;
+        self.jump_height = jump_height;
+        Ok(())
+    }
+
+    /// Updates the player's race heights in memory and keeps capsule height, eye height, and
+    /// jump height consistent with `npc_scale` (RF-NPC-004, RF-CC-004).
+    pub fn set_player_race(
+        &mut self,
+        race: RaceHeights,
+        race_source: impl Into<String>,
+    ) -> Result<()> {
+        let previous = self.player_sizing.clone();
+        self.player_sizing.heights.race = Some(race);
+        self.player_sizing.race_source = race_source.into();
+        if let Err(error) = self.apply_player_sizing() {
+            self.player_sizing = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Switches the player to `race_id` in the world database and updates race movement speeds,
+    /// capsule height, eye height, and jump height together. Leaves `self` unchanged on error.
+    pub fn set_player_race_from_database(&mut self, path: &Path, race_id: u32) -> Result<()> {
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .wrap_err_with(|| format!("opening race records in {}", path.display()))?;
+        let conn = connection.unchecked_transaction()?;
+        let (race_heights, race_source) = load_race_heights(&conn, race_id)?;
+        let next_speeds = if has_movement_types_table(&conn)? {
+            Some(load_race_directional_speeds(
+                &conn,
+                race_id,
+                self.speed_multiplier,
+            )?)
+        } else {
+            None
+        };
+        let previous_sizing = self.player_sizing.clone();
+        self.player_sizing.heights.race = Some(race_heights);
+        self.player_sizing.race_source = race_source;
+        if let Err(error) = self.apply_player_sizing() {
+            self.player_sizing = previous_sizing;
+            return Err(error);
+        }
+        if let Some(loaded_speeds) = next_speeds {
+            self.walk_speed = loaded_speeds.walk_speed;
+            self.run_speed = loaded_speeds.run_speed;
+            self.record_speeds = Some(loaded_speeds.record_speeds);
+        }
+        Ok(())
     }
 
     /// The wish speed for one input. `NPC_.ACBS` speed multiplier scales the result, whichever
@@ -588,10 +781,34 @@ fn player_speed_multiplier(conn: &Connection) -> Result<SpeedMultiplier> {
     SpeedMultiplier::from_acbs(acbs)
 }
 
-fn load_player_jump_height(conn: &Connection, race_id: u32) -> Result<JumpHeight> {
+fn load_race_heights(conn: &Connection, race_id: u32) -> Result<(RaceHeights, String)> {
+    let race = jump_input_record(conn, race_id, "RACE")?;
+    let data = race
+        .field(b"DATA")?
+        .ok_or_else(|| color_eyre::eyre::eyre!("RACE {race_id:08X} lacks DATA heights"))?;
+    ensure!(
+        matches!(data.len(), 124 | 128 | 164),
+        "RACE {race_id:08X} DATA length {} is unsupported; expected 124, 128, or 164 bytes",
+        data.len()
+    );
+    let heights = race_heights_at_offsets(data);
+    ensure!(
+        heights.male.is_finite()
+            && heights.male > 0.0
+            && heights.female.is_finite()
+            && heights.female > 0.0,
+        "RACE {race_id:08X} DATA heights are invalid: [{}, {}]",
+        heights.male,
+        heights.female
+    );
+    Ok((heights, race.source))
+}
+
+fn load_player_sizing(conn: &Connection, race_id: u32) -> Result<PlayerSizing> {
     let player = jump_input_record(conn, 7, "NPC_")?;
     let acbs = player.required(b"ACBS", 24)?;
-    let female = u32::from_le_bytes(acbs[..4].try_into()?) & 1 != 0;
+    let acbs_flags = u32::from_le_bytes(acbs[..4].try_into()?);
+    let sex = sex_index(true, acbs_flags);
     let template_flags = u16::from_le_bytes(acbs[18..20].try_into()?);
     let template = player
         .field(b"TPLT")?
@@ -614,26 +831,7 @@ fn load_player_jump_height(conn: &Connection, race_id: u32) -> Result<JumpHeight
         npc_height.is_finite() && npc_height > 0.0,
         "Player NPC_ NAM6 height is invalid: {npc_height}"
     );
-    let race = jump_input_record(conn, race_id, "RACE")?;
-    let data = race
-        .field(b"DATA")?
-        .ok_or_else(|| color_eyre::eyre::eyre!("RACE {race_id:08X} lacks DATA heights"))?;
-    ensure!(
-        matches!(data.len(), 124 | 128 | 164),
-        "RACE {race_id:08X} DATA length {} is unsupported; expected 124, 128, or 164 bytes",
-        data.len()
-    );
-    let heights = [
-        f32::from_le_bytes(data[16..20].try_into()?),
-        f32::from_le_bytes(data[20..24].try_into()?),
-    ];
-    ensure!(
-        heights
-            .iter()
-            .all(|height| height.is_finite() && *height > 0.0),
-        "RACE {race_id:08X} DATA heights are invalid: {heights:?}"
-    );
-    let race_height = heights[usize::from(female)];
+    let (race_heights, race_source) = load_race_heights(conn, race_id)?;
     let mut query = conn.prepare(
         "SELECT id,value,load_order FROM movement_game_settings WHERE editor_id='fJumpHeightMin' COLLATE NOCASE"
     ).wrap_err("missing movement_game_settings; reconvert assets")?;
@@ -657,23 +855,20 @@ fn load_player_jump_height(conn: &Connection, race_id: u32) -> Result<JumpHeight
     );
     let (setting_id, setting, priority) = settings[0];
     ensure!(setting.is_finite(), "GMST fJumpHeightMin is nonfinite");
-    let actor_scale = race_height * npc_height;
-    ensure!(
-        actor_scale.is_finite(),
-        "Player NPC_/RACE height product overflows"
-    );
-    let reference_scale = 1.0;
-    let effective = setting * (actor_scale * reference_scale);
-    JumpHeight::new(
-        effective,
-        format!(
-            "GMST {setting_id:08X} fJumpHeightMin={setting} priority={priority} ({}); {}; sex={}; NAM6={npc_height}; {}; selected DATA height={race_height}; runtime reference scale=1 policy (no save mutation or swimming)",
-            winning_plugin(conn, priority)?,
-            player.source,
-            if female { "female" } else { "male" },
-            race.source,
+    Ok(PlayerSizing {
+        heights: NpcHeights {
+            race: Some(race_heights),
+            sex_index: sex,
+            npc_height: Some(npc_height),
+        },
+        jump_height_min: setting,
+        jump_setting_source: format!(
+            "GMST {setting_id:08X} fJumpHeightMin={setting} priority={priority} ({})",
+            winning_plugin(conn, priority)?
         ),
-    )
+        player_source: player.source,
+        race_source,
+    })
 }
 
 /// Debug tankard fixture bounds in Creation units (V15).
@@ -950,12 +1145,14 @@ fn report_movement_tuning(tuning: Res<MovementTuning>) {
         .as_ref()
         .map_or("legacy provisional constants", |s| s.source.as_str());
     info!(
-        "WALK speeds: forward walk={} run={} Creation units/s (first-pass factor 1); speed multiplier={}%; provisional sprint={} ({}x directional run); source={source}; effective jump height={} Creation; jump source={}; character gravity=9.81 Havok; rigid-body gravity=900 Creation",
+        "WALK speeds: forward walk={} run={} Creation units/s (first-pass factor 1); speed multiplier={}%; provisional sprint={} ({}x directional run); source={source}; capsule_height={} eye_height={}; effective jump height={} Creation; jump source={}; character gravity=9.81 Havok; rigid-body gravity=900 Creation",
         tuning.walk_speed,
         tuning.run_speed,
         tuning.speed_multiplier.percent(),
         tuning.target_speed(Vec2::new(0.0, -1.0), false, true),
         tuning.sprint_multiplier,
+        tuning.capsule_standing_height,
+        tuning.eye_height,
         tuning.jump_height.creation(),
         tuning.jump_height.source()
     );
@@ -1028,6 +1225,7 @@ impl Plugin for PlayerControlsPlugin {
                     // No player wishes during a crossing; safe landing physics settles below.
                     walk_intent_system.run_if(crate::door_crossing::no_door_crossing),
                     toggle_mode_system.run_if(console_closed),
+                    sync_player_capsule_to_tuning,
                     walk_camera_follow_system,
                     overlay_system,
                 )
@@ -1042,6 +1240,7 @@ impl Plugin for PlayerControlsPlugin {
                 (
                     neutralize_blocked_walk_input,
                     release_walk_spawn_hold,
+                    sync_player_capsule_to_tuning,
                     walk_movement_system,
                 )
                     .chain()
@@ -1475,6 +1674,12 @@ mod tests {
         assert_eq!(race, 0x0200_0811);
         let tuning = MovementTuning::from_world_database(&path).unwrap();
         assert_eq!(tuning.jump_height.creation(), 100.0 * (1.25_f32 * 1.2_f32));
+        let expected_scale = 1.25_f32 * 1.2_f32;
+        assert!(
+            (tuning.capsule_standing_height - BASE_CAPSULE_STANDING_HEIGHT * expected_scale).abs()
+                < 1.0e-5
+        );
+        assert!((tuning.eye_height - BASE_EYE_HEIGHT * expected_scale).abs() < 1.0e-5);
         let source = tuning.jump_height.source();
         assert!(source.contains("fJumpHeightMin=100"), "{source}");
         assert!(source.contains("sex=female"), "{source}");
@@ -1499,7 +1704,16 @@ mod tests {
                 .copy_from_slice(&0_u32.to_le_bytes());
         });
         let male = MovementTuning::from_world_database(&path).unwrap();
-        assert_eq!(male.jump_height.creation(), 100.0 * (0.8_f32 * 1.2_f32));
+        let male_scale = 0.8_f32 * 1.2_f32;
+        assert_eq!(
+            male.jump_height.creation().to_bits(),
+            (100.0 * male_scale).to_bits()
+        );
+        assert!(
+            (male.capsule_standing_height - BASE_CAPSULE_STANDING_HEIGHT * male_scale).abs()
+                < 1.0e-5
+        );
+        assert!((male.eye_height - BASE_EYE_HEIGHT * male_scale).abs() < 1.0e-5);
         for setting in [-100.0_f32, 0.0] {
             conn.execute(
                 "UPDATE movement_game_settings SET value=?1 WHERE editor_id='fJumpHeightMin'",
@@ -1514,6 +1728,253 @@ mod tests {
                 setting * (0.8_f32 * 1.2_f32)
             );
         }
+    }
+
+    #[test]
+    fn player_capsule_eye_and_jump_scale_for_nord_altmer_bosmer_and_race_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        // Set fJumpHeightMin=76 and player NAM6=1.0, male.
+        conn.execute(
+            "UPDATE movement_game_settings SET value=76.0 WHERE editor_id='fJumpHeightMin'",
+            [],
+        )
+        .unwrap();
+        rewrite_jump_record(&conn, 7, |record| {
+            record
+                .subrecords
+                .iter_mut()
+                .find(|field| field.tag == *b"ACBS")
+                .unwrap()
+                .data[..4]
+                .copy_from_slice(&0_u32.to_le_bytes());
+            record
+                .subrecords
+                .iter_mut()
+                .find(|field| field.tag == *b"NAM6")
+                .unwrap()
+                .data
+                .copy_from_slice(&1.0_f32.to_le_bytes());
+        });
+
+        let add_race = |form_id: u32, edid: &[u8], male: f32, female: f32, walk: f32, run: f32| {
+            let mut data = vec![0; 128];
+            data[16..20].copy_from_slice(&male.to_le_bytes());
+            data[20..24].copy_from_slice(&female.to_le_bytes());
+            let record = ArchivedRecordData {
+                subrecords: vec![
+                    shared::records::ArchivedSubRecord {
+                        tag: *b"EDID",
+                        data: edid.to_vec(),
+                    },
+                    shared::records::ArchivedSubRecord {
+                        tag: *b"DATA",
+                        data,
+                    },
+                ],
+            };
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&record).unwrap();
+            conn.execute(
+                "INSERT INTO records(form_id, record_type, load_order, data) VALUES (?1, 'RACE', 0, ?2)",
+                params![form_id, bytes.as_slice()],
+            )
+            .unwrap();
+            let movt_id = form_id + 0x1000;
+            let speeds = [walk, run, walk, run, walk, run, walk, run];
+            conn.execute(
+                "INSERT INTO movement_types(id, editor_id, left_walk, left_run, right_walk, right_run, forward_walk, forward_run, back_walk, back_run, load_order) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+                params![
+                    movt_id,
+                    String::from_utf8_lossy(edid).trim_end_matches('\0'),
+                    speeds[0],
+                    speeds[1],
+                    speeds[2],
+                    speeds[3],
+                    speeds[4],
+                    speeds[5],
+                    speeds[6],
+                    speeds[7],
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO race_movement_links(id, walk_movt_id, run_movt_id, load_order) VALUES (?1, ?2, ?2, 0)",
+                params![form_id, movt_id],
+            )
+            .unwrap();
+        };
+
+        let nord_id = 0x0001_3746_u32;
+        let altmer_id = 0x0001_3743_u32;
+        let bosmer_id = 0x0001_3749_u32;
+        add_race(nord_id, b"NordRace\0", 1.03, 1.03, 80.0, 350.0);
+        add_race(altmer_id, b"HighElfRace\0", 1.08, 1.08, 82.0, 360.0);
+        add_race(bosmer_id, b"WoodElfRace\0", 0.98, 1.00, 78.0, 340.0);
+
+        let check_race = |tuning: &MovementTuning, scale: f32, walk: f32, run: f32| {
+            assert!(
+                (tuning.capsule_standing_height - BASE_CAPSULE_STANDING_HEIGHT * scale).abs()
+                    < 1.0e-5
+            );
+            assert!((tuning.eye_height - BASE_EYE_HEIGHT * scale).abs() < 1.0e-5);
+            assert!(
+                (tuning.capsule_half_height()
+                    - (BASE_CAPSULE_STANDING_HEIGHT * scale * 0.5 - BASE_CAPSULE_RADIUS))
+                    .abs()
+                    < 1.0e-5
+            );
+            assert!((tuning.jump_height.creation() - 76.0 * scale).abs() < 1.0e-5);
+            assert_eq!(tuning.walk_speed.to_bits(), walk.to_bits());
+            assert_eq!(tuning.run_speed.to_bits(), run.to_bits());
+        };
+
+        // Nord (1.03)
+        conn.execute("UPDATE npcs SET race_id=?1 WHERE id=7", [nord_id])
+            .unwrap();
+        let mut tuning = MovementTuning::from_world_database(&path).unwrap();
+        check_race(&tuning, 1.03, 80.0, 350.0);
+
+        // Altmer (1.08) via runtime race change
+        tuning
+            .set_player_race_from_database(&path, altmer_id)
+            .unwrap();
+        check_race(&tuning, 1.08, 82.0, 360.0);
+
+        // Bosmer male (0.98) via runtime race change
+        tuning
+            .set_player_race_from_database(&path, bosmer_id)
+            .unwrap();
+        check_race(&tuning, 0.98, 78.0, 340.0);
+
+        // Invalid race change fails without mutating current Bosmer sizing.
+        assert!(
+            tuning
+                .set_player_race_from_database(&path, 0xDEAD_BEEF)
+                .is_err()
+        );
+        check_race(&tuning, 0.98, 78.0, 340.0);
+
+        // Bosmer female (1.00) with NAM6=1.1 -> scale 1.10
+        rewrite_jump_record(&conn, 7, |record| {
+            record
+                .subrecords
+                .iter_mut()
+                .find(|field| field.tag == *b"ACBS")
+                .unwrap()
+                .data[..4]
+                .copy_from_slice(&1_u32.to_le_bytes());
+            record
+                .subrecords
+                .iter_mut()
+                .find(|field| field.tag == *b"NAM6")
+                .unwrap()
+                .data
+                .copy_from_slice(&1.1_f32.to_le_bytes());
+        });
+        conn.execute("UPDATE npcs SET race_id=?1 WHERE id=7", [bosmer_id])
+            .unwrap();
+        let female_bosmer = MovementTuning::from_world_database(&path).unwrap();
+        check_race(&female_bosmer, 1.00 * 1.1_f32, 78.0, 340.0);
+    }
+
+    #[test]
+    fn runtime_race_change_updates_collider_camera_feet_and_jump_apex() {
+        let mut app = headless::fixture_app();
+        let nord = RaceHeights {
+            male: 1.03,
+            female: 1.03,
+        };
+        let altmer = RaceHeights {
+            male: 1.08,
+            female: 1.08,
+        };
+        let bosmer = RaceHeights {
+            male: 0.98,
+            female: 1.00,
+        };
+        app.world_mut()
+            .resource_mut::<MovementTuning>()
+            .set_player_race(nord, "NordRace")
+            .unwrap();
+        let initial_tuning = app.world().resource::<MovementTuning>().clone();
+        headless::place_player(
+            &mut app,
+            Vec3::new(0.0, body_height_above_feet(&initial_tuning) + 2.0, 0.0),
+        );
+        for _ in 0..20 {
+            app.update();
+        }
+        let measure = |app: &mut App| -> (f32, f32, f32, f32) {
+            let mut bodies = app
+                .world_mut()
+                .query_filtered::<(&Transform, &Collider), With<PlayerBody>>();
+            let (body, collider) = bodies.single(app.world()).unwrap();
+            let body_y = body.translation.y;
+            let capsule = collider.as_capsule().unwrap();
+            let collider_height = 2.0 * (capsule.raw.half_height() + capsule.radius());
+            let feet_y = body_y - (capsule.raw.half_height() + capsule.radius());
+            let mut cameras = app
+                .world_mut()
+                .query_filtered::<&Transform, With<StreamingCamera>>();
+            let camera_y = cameras.single(app.world()).unwrap().translation.y;
+            let eye_above_feet = camera_y - feet_y;
+            (collider_height, feet_y, eye_above_feet, body_y)
+        };
+        let jump_apex = |app: &mut App, start_y: f32| -> f32 {
+            app.world_mut().resource_mut::<WalkIntent>().jump_pressed = true;
+            let mut peak = start_y;
+            for _ in 0..90 {
+                app.update();
+                let mut bodies = app
+                    .world_mut()
+                    .query_filtered::<&Transform, With<PlayerBody>>();
+                let y = bodies.single(app.world()).unwrap().translation.y;
+                peak = peak.max(y);
+            }
+            peak - start_y
+        };
+
+        let (h_nord, feet_nord, eye_nord, body_y_nord) = measure(&mut app);
+        assert!((h_nord - 100.8 * 1.03).abs() < 1.0e-3);
+        assert!((feet_nord - PLAYER_CONTROLLER_OFFSET).abs() < 0.05);
+        assert!((eye_nord - 140.0 * 1.03).abs() < 0.05);
+        let apex_nord = jump_apex(&mut app, body_y_nord);
+
+        // Switch Nord (1.03) -> Altmer (1.08)
+        app.world_mut()
+            .resource_mut::<MovementTuning>()
+            .set_player_race(altmer, "HighElfRace")
+            .unwrap();
+        app.update();
+        let (h_altmer, feet_altmer, eye_altmer, body_y_altmer) = measure(&mut app);
+        assert!((h_altmer - 100.8 * 1.08).abs() < 1.0e-3);
+        assert!(
+            (feet_altmer - feet_nord).abs() < 0.05,
+            "feet shifted from {feet_nord} to {feet_altmer}"
+        );
+        assert!((eye_altmer - 140.0 * 1.08).abs() < 0.05);
+        let apex_altmer = jump_apex(&mut app, body_y_altmer);
+        assert!(apex_altmer > apex_nord + 2.0);
+        assert!((apex_altmer / apex_nord - (1.08 / 1.03)).abs() < 0.05);
+
+        // Switch Altmer (1.08) -> Bosmer (0.98)
+        app.world_mut()
+            .resource_mut::<MovementTuning>()
+            .set_player_race(bosmer, "WoodElfRace")
+            .unwrap();
+        app.update();
+        let (h_bosmer, feet_bosmer, eye_bosmer, body_y_bosmer) = measure(&mut app);
+        assert!((h_bosmer - 100.8 * 0.98).abs() < 1.0e-3);
+        assert!(
+            (feet_bosmer - feet_nord).abs() < 0.05,
+            "feet shifted from {feet_nord} to {feet_bosmer}"
+        );
+        assert!((eye_bosmer - 140.0 * 0.98).abs() < 0.05);
+        let apex_bosmer = jump_apex(&mut app, body_y_bosmer);
+        assert!(apex_bosmer < apex_nord - 2.0);
+        assert!((apex_bosmer / apex_nord - (0.98 / 1.03)).abs() < 0.05);
     }
 
     #[test]
@@ -2930,6 +3391,64 @@ impl WalkState {
 /// Upward search budget when entering WALK inside geometry (V8).
 pub const WALK_ENTRY_SEARCH_STEPS: u32 = 12;
 pub const WALK_ENTRY_STEP_HEIGHT: f32 = 28.0;
+
+/// Keeps the spawned `PlayerBody` collider, feet elevation, camera reference heights, and slope
+/// limits aligned with `MovementTuning` when a runtime race or scale change alters player sizing.
+fn sync_player_capsule_to_tuning(
+    tuning: Res<MovementTuning>,
+    mode: Res<MoveMode>,
+    mut pose: Option<ResMut<WalkViewPose>>,
+    mut follow: Option<ResMut<WalkCameraFollowState>>,
+    mut player: Query<
+        (
+            &mut Transform,
+            &mut Collider,
+            &mut KinematicCharacterController,
+            &mut WalkState,
+        ),
+        With<PlayerBody>,
+    >,
+) {
+    if !tuning.is_changed() {
+        return;
+    }
+    let new_half_height = tuning.capsule_half_height();
+    let new_radius = tuning.capsule_radius;
+    let new_climb = tuning.slope_climb_degrees.to_radians();
+    let new_slide = tuning.slope_slide_degrees.to_radians();
+    for (mut body, mut collider, mut controller, mut walk_state) in &mut player {
+        if let Some(capsule) = collider.as_capsule() {
+            let old_half_height = capsule.raw.half_height();
+            let old_radius = capsule.radius();
+            if (old_half_height - new_half_height).abs() > 1.0e-5
+                || (old_radius - new_radius).abs() > 1.0e-5
+            {
+                let old_body_height = old_half_height + old_radius;
+                let new_body_height = new_half_height + new_radius;
+                let delta_y = new_body_height - old_body_height;
+                *collider = Collider::capsule_y(new_half_height, new_radius);
+                if *mode == MoveMode::Walk {
+                    body.translation.y += delta_y;
+                    walk_state.fall_start_height += delta_y;
+                    walk_state.vertical.shift_heights(delta_y);
+                    if let Some(pose) = pose.as_deref_mut()
+                        && pose.valid
+                    {
+                        pose.previous.y += delta_y;
+                        pose.latest.y += delta_y;
+                    }
+                    if let Some(follow) = follow.as_deref_mut()
+                        && let Some(spring) = &mut follow.spring
+                    {
+                        spring.smoothed.y += delta_y;
+                    }
+                }
+            }
+        }
+        controller.max_slope_climb_angle = new_climb;
+        controller.min_slope_slide_angle = new_slide;
+    }
+}
 
 /// Build the upright player capsule + controller from tuning (V9, V12).
 pub fn player_controller_bundle(tuning: &MovementTuning) -> impl Bundle {
