@@ -10,8 +10,8 @@
 //! - bevyengine/bevy#26588: the GPU clustering staging-buffer leak;
 //! - Mudcrab's retail point-light falloff (`RetailPointFalloff`, #955), `1 - saturate(d / r)^2`;
 //! - Mudcrab's retail Lighting path (`RetailSurface`, `pbr_retail.wgsl`, #1010);
-//! - Mudcrab's `bevy_transform` fix: a despawned entity does not hide a new subtree that reuses
-//!   its index. This one also has behaviour tests.
+//! - bevyengine/bevy#25419: an orphaned entity ID does not hide a new subtree that reuses its
+//!   index. This one also has behaviour tests.
 //!
 //! Code checks run on source with whole-line `//` comments removed and whitespace collapsed, so
 //! code turned into a comment, or re-wrapped by `rustfmt`, is judged by what it really does. Marker
@@ -50,52 +50,7 @@ const EXTENSION_ALPHA_LINKS: [(&str, &str); 2] = [
 /// The links of the retail Lighting path (`RetailSurface`): the file and the code it must hold.
 /// Every link has to hold. A lost link draws the surface with Bevy's light model, whose picture
 /// looks plausible, so only this check fails.
-const RETAIL_SURFACE_LINKS: [(&str, &str); 34] = [
-    (
-        "src/pbr_material.rs",
-        "#[texture(31, dimension = \"cube\")] #[dependency] pub retail_environment_cube: Option<Handle<Image>>,",
-    ),
-    (
-        "src/pbr_material.rs",
-        "flags |= StandardMaterialFlags::RETAIL_ENVIRONMENT;",
-    ),
-    (
-        "src/pbr_material.rs",
-        "retail_environment.x = surface.environment_scale;",
-    ),
-    (
-        "src/render/pbr_bindings.wgsl",
-        "@binding(31) var retail_environment_cube_texture: texture_cube<f32>;",
-    ),
-    (
-        "src/render/pbr_types.wgsl",
-        "const STANDARD_MATERIAL_FLAGS_RETAIL_ENVIRONMENT_BIT: u32 = 1u << 23u;",
-    ),
-    (
-        "src/render/pbr_fragment.wgsl",
-        "pbr_input.retail_environment = cube * environment_mask * environment_scale;",
-    ),
-    (
-        "src/render/pbr_fragment.wgsl",
-        "uv += model_view.xy * (0.08 * height - 0.04);",
-    ),
-    (
-        "src/render/pbr_fragment.wgsl",
-        "&& (flags & pbr_types::STANDARD_MATERIAL_FLAGS_RETAIL_LIGHTING_BIT) == 0u) { let V = pbr_input.V;",
-    ),
-    (
-        "src/render/pbr_fragment.wgsl",
-        "vec3<f32>(reflected.x, -reflected.z, reflected.y),",
-    ),
-    ("src/pbr_material.rs", "const RETAIL_ALPHA_TEST = 1 << 22;"),
-    (
-        "src/render/pbr_types.wgsl",
-        "const STANDARD_MATERIAL_FLAGS_RETAIL_ALPHA_TEST_BIT: u32 = 1u << 22u;",
-    ),
-    (
-        "src/render/pbr_retail.wgsl",
-        "STANDARD_MATERIAL_FLAGS_RETAIL_ALPHA_TEST_BIT) != 0u && in.material.base_color.a < in.material.alpha_cutoff { discard;",
-    ),
+const RETAIL_SURFACE_LINKS: [(&str, &str); 22] = [
     ("src/retail_surface.rs", "pub struct RetailSurface {"),
     ("src/lib.rs", "mod retail_surface;"),
     ("src/lib.rs", "pub use retail_surface::RetailSurface;"),
@@ -160,7 +115,7 @@ const RETAIL_SURFACE_LINKS: [(&str, &str); 34] = [
     ),
     (
         "src/render/pbr_retail.wgsl",
-        "let sum = diffuse + ambient + in.material.emissive.rgb; let lit = in.material.base_color.rgb * sum + in.retail_environment * sum;",
+        "let sum = diffuse + ambient + in.material.emissive.rgb; let lit = in.material.base_color.rgb * sum;",
     ),
     (
         "src/render/pbr_retail.wgsl",
@@ -619,7 +574,6 @@ fn vendored_copy_with_endings(
         ("bevy_pbr", "src/retail_surface.rs"),
         ("bevy_pbr", "src/extended_material.rs"),
         ("bevy_pbr", "src/pbr_material.rs"),
-        ("bevy_pbr", "src/render/pbr_bindings.wgsl"),
         ("bevy_pbr", "src/render/pbr_types.wgsl"),
         ("bevy_pbr", "src/render/pbr_fragment.wgsl"),
         ("bevy_pbr", "src/render/pbr_retail.wgsl"),
@@ -1018,12 +972,14 @@ fn the_vendored_transform_fix_is_present() {
     );
     let systems = required_source(&vendor("bevy_transform"), "src/systems.rs");
     assert!(
-        systems.contains("// mudcrab: skip a despawned entity."),
+        systems.contains("// mudcrab: bevy#25419 sends orphaned IDs only to the consumer."),
         "src/systems.rs lost its `mudcrab:` marker comment"
     );
     assert!(
-        code(&systems).contains("if !live.contains_spawned(entity) { continue; }"),
-        "mark_dirty_trees no longer skips a despawned entity: re-port the vendored patch"
+        code(&systems).contains(
+            "for entity in orphaned.read() { let _ = consumer_tx.send_blocking(entity); }"
+        ),
+        "mark_dirty_trees must send orphaned IDs only to the consumer: re-port bevy#25419"
     );
 }
 

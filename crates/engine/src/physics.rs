@@ -3084,10 +3084,17 @@ pub fn walk_movement_system(
         // Still rising right after take-off: the air state continues.
     } else if glide {
         // RF-CC-013, RF-CC-014: a hit keeps the walking state; 4 x gravity accelerates the body
-        // onto the surface. No fall state, no fall start height, no landing.
+        // onto the surface. No fall state, no fall start height, no landing. Retail clears
+        // carried vertical velocity at the start of any stationary OnGround substep (horizontal
+        // step move within 0.05 game units per axis), so glide speed builds only while moving.
+        let carried_vertical = if walk_support::is_stationary_step(state.horizontal_velocity, dt) {
+            0.0
+        } else {
+            previous_vertical
+        };
         state
             .vertical
-            .glide(body.translation.y, previous_vertical, dt);
+            .glide(body.translation.y, carried_vertical, dt);
     } else if !state.airborne {
         // RF-CC-013: a miss, or a jump launched from a cast hit, starts the air state.
         state.airborne = true;
@@ -3116,10 +3123,10 @@ pub fn walk_movement_system(
             ));
         }
         if drop.landed {
-            // STAND-IN(#1108): inferred, unverified in the binary (see `walk_support` module doc):
-            // the downward sweep reached a surface, approximating Havok's proxy contact solve
-            // arresting downward velocity. Leaving the old 4 x gravity speed in `Phase::Gliding`
-            // would accumulate unbounded fall speed across stair treads or downhill ticks.
+            // RF-CC-014: Havok's character proxy contact solve projects the velocity onto the
+            // contact plane on impact, removing downward velocity on level treads and keeping only
+            // surface-tangent velocity on slopes. Resetting to `Supported` prevents 4 x gravity
+            // from accumulating across treads or downhill ticks.
             state.vertical.set_supported(body.translation.y);
         }
     }
