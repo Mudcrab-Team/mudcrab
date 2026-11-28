@@ -60,7 +60,8 @@ class WorkspaceTests(unittest.TestCase):
         """The environment the cargo child process receives."""
         # A developer's own wrapper or opt-out must not leak into these tests.
         clean = {key: value for key, value in os.environ.items()
-                 if key not in ("RUSTC_WRAPPER", "MUDCRAB_NO_SCCACHE", "SCCACHE_CACHE_SIZE")}
+                 if key not in ("RUSTC_WRAPPER", "MUDCRAB_NO_SCCACHE", "SCCACHE_CACHE_SIZE",
+                                "SCCACHE_DIR", "SCCACHE_BASEDIRS")}
         seen = []
         original_run = subprocess.run
         def run(command, **run_kwargs):
@@ -107,6 +108,9 @@ class WorkspaceTests(unittest.TestCase):
         with patch.object(workspace.subprocess, "run", return_value=shown(cache)):
             self.assertTrue(workspace.Workspace.sccache_server_uses("/fake/sccache", {}, cache))
         with patch.object(workspace.subprocess, "run", return_value=shown("/elsewhere")):
+            self.assertFalse(workspace.Workspace.sccache_server_uses("/fake/sccache", {}, cache))
+        # A directory that only starts with ours is a different cache.
+        with patch.object(workspace.subprocess, "run", return_value=shown(f"{cache}-old")):
             self.assertFalse(workspace.Workspace.sccache_server_uses("/fake/sccache", {}, cache))
         with patch.object(workspace.subprocess, "run", side_effect=OSError("missing")):
             self.assertFalse(workspace.Workspace.sccache_server_uses("/fake/sccache", {}, cache))

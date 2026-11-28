@@ -393,7 +393,9 @@ class Workspace:
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             print(f"workspace: could not read the sccache server state: {exc}", file=sys.stderr)
             return False
-        return str(cache) in location
+        # The server reports `Local disk: "<directory>"`; compare the whole directory.
+        match = re.fullmatch(r'Local disk: "(.*)"', location.strip())
+        return bool(match) and Path(match.group(1)) == cache
 
     def cargo(self, args: list[str], label: str | None, needed_gib: float,
               keep: bool = False, keep_days: float = KEEP_DAYS, normal_priority: bool = False) -> int:
