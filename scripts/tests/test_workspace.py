@@ -56,6 +56,41 @@ class WorkspaceTests(unittest.TestCase):
             self.ws.cargo(args, None, 0, **kwargs)
         return observed[-1]
 
+    def cargo_env(self, args, label, extra_env=None, sccache="/fake/sccache"):
+        """The environment the cargo child process receives."""
+        seen = []
+        original_run = subprocess.run
+        def run(command, **run_kwargs):
+            if command[0] == "git":
+                return original_run(command, **run_kwargs)
+            if os.path.basename(str(command[0])) == "lsof":
+                return subprocess.CompletedProcess(command, 1, "", "")
+            seen.append(run_kwargs.get("env", {}))
+            return subprocess.CompletedProcess(command, 0)
+        with patch.dict(os.environ, extra_env or {}), \
+                patch.object(workspace.Workspace, "sccache_path", return_value=sccache), \
+                patch.object(self.ws, "build_key", return_value="compatible"), \
+                patch.object(workspace.subprocess, "run", side_effect=run):
+            self.ws.cargo(args, label, 0)
+        return seen[-1]
+
+    def test_isolated_builds_share_compiled_crates_through_sccache(self):
+        env = self.cargo_env(["check", "--locked"], "share")
+        self.assertEqual(env["RUSTC_WRAPPER"], "/fake/sccache")
+        self.assertEqual(Path(env["SCCACHE_DIR"]), self.ws.root / "sccache")
+        self.assertTrue((self.ws.root / "sccache").is_dir())
+        # The checkout root is stripped from cache keys, so other worktrees hit the same entries.
+        self.assertEqual(env["SCCACHE_BASEDIRS"], str(self.ws.repo))
+        self.assertEqual(env["CARGO_INCREMENTAL"], "0")
+
+    def test_shared_slots_and_opt_outs_do_not_use_sccache(self):
+        self.assertNotIn("RUSTC_WRAPPER", self.cargo_env(["check"], None))
+        self.assertNotIn("RUSTC_WRAPPER", self.cargo_env(["check"], "share", {"MUDCRAB_NO_SCCACHE": "1"}))
+        self.assertNotIn("RUSTC_WRAPPER", self.cargo_env(["check"], "share", sccache=None))
+        kept = self.cargo_env(["check"], "share", {"RUSTC_WRAPPER": "/caller/wrapper"})
+        self.assertEqual(kept["RUSTC_WRAPPER"], "/caller/wrapper")
+        self.assertNotIn("SCCACHE_DIR", kept)
+
     def test_builds_and_tests_run_at_low_priority(self):
         prefix = workspace.Workspace.low_priority_prefix()
         self.assertTrue(prefix, "no priority tool found")

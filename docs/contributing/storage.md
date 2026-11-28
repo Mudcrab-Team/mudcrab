@@ -27,6 +27,7 @@ all worktrees and lifecycle hooks must use the same override.
 | `builds/slot-0`, `builds/slot-1` | Two reusable Cargo output directories | `incremental` trimmed above a cap; idle pruning |
 | `pins/` | `--keep` pins for isolated builds | Expire by themselves |
 | `builds/isolated-*` | Validation builds owned by a checkout and task | Retired after a successful check or test, when superseded, or by `prune` |
+| `sccache/` | Compiled crates shared by isolated builds (see below) | sccache evicts the oldest entries above `MUDCRAB_SCCACHE_SIZE` (default 30G) |
 | `packs/` | Named converted packs and adjacent conversion caches | Explicit owner review |
 | `scratch/` | Temporary task-owned experiments | Owner checks consumers and removes finished work |
 | `evidence/` | Reports, checksums, receipts, selected binaries | Retain what supports current claims |
@@ -67,6 +68,20 @@ to level 1; an explicit `CARGO_PROFILE_DEV_DEBUG` remains respected. It does not
 enable a compiler cache. An existing `sccache`/`kache` wrapper remains supported, but its
 separate cache needs its own size limit. Rust binaries and incremental state still consume
 space when using a compiler cache.
+
+## Shared compile cache for isolated builds
+
+Isolated builds have their own target directory, so without help each one compiles every
+dependency again. When `sccache` is installed (`brew install sccache`; the wrapper looks in
+`/opt/homebrew/bin`, `/usr/local/bin` and `~/.cargo/bin`), `workspace.py cargo --isolated`
+sets `RUSTC_WRAPPER` to it with one cache in `<storage>/sccache`. Isolated builds already turn
+incremental compilation off, so every crate is cacheable. The checkout root is passed as
+`SCCACHE_BASEDIRS`, so the same source in another worktree gets the same cache key. A hit
+returns the output of the exact same compiler inputs, so build results do not change.
+
+Shared slots are not wrapped: they use incremental compilation, which sccache cannot cache.
+Set `MUDCRAB_NO_SCCACHE=1` to turn the cache off for one command. A `RUSTC_WRAPPER` that you
+set yourself is kept. `MUDCRAB_SCCACHE_SIZE` sets the cache limit (default `30G`).
 
 ## Exact-head validation
 

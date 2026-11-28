@@ -345,6 +345,35 @@ class Workspace:
             prefix += [nice, "-n", "19"]
         return prefix
 
+    @staticmethod
+    def sccache_path() -> str | None:
+        """The sccache binary, from fixed install paths (not a PATH lookup, so tests stay hermetic)."""
+        candidates = ("/opt/homebrew/bin/sccache", "/usr/local/bin/sccache",
+                      str(Path.home() / ".cargo" / "bin" / "sccache"))
+        return next((path for path in candidates if Path(path).is_file()), None)
+
+    def share_compile_cache(self, env: dict[str, str]) -> None:
+        """Let isolated builds reuse compiled crates through one sccache store in shared storage.
+
+        Isolated builds disable incremental compilation, so sccache can cache every crate. Each
+        checkout lives at a different path, so the checkout root is a sccache base directory:
+        identical sources then give identical cache keys across worktrees. The cache keys on the
+        exact compiler inputs, so a hit gives the same output as a fresh compile.
+        MUDCRAB_NO_SCCACHE=1 turns it off; a caller's own RUSTC_WRAPPER is kept.
+        """
+        if env.get("MUDCRAB_NO_SCCACHE") == "1" or env.get("RUSTC_WRAPPER"):
+            return
+        sccache = self.sccache_path()
+        if sccache is None:
+            return
+        cache = self.root / "sccache"
+        cache.mkdir(exist_ok=True)
+        env["RUSTC_WRAPPER"] = sccache
+        env["SCCACHE_DIR"] = str(cache)
+        env.setdefault("SCCACHE_CACHE_SIZE", os.environ.get("MUDCRAB_SCCACHE_SIZE", "30G"))
+        env["SCCACHE_BASEDIRS"] = str(self.repo)
+        print(f"workspace: sharing compiled crates through sccache ({cache})", file=sys.stderr, flush=True)
+
     def cargo(self, args: list[str], label: str | None, needed_gib: float,
               keep: bool = False, keep_days: float = KEEP_DAYS, normal_priority: bool = False) -> int:
         if not args or args[0] not in {"build", "check", "clippy", "test", "nextest", "run", "fmt", "doc"}:
@@ -442,6 +471,8 @@ class Workspace:
             env["CARGO_BUILD_BUILD_DIR"] = env["CARGO_TARGET_DIR"]
             env["MUDCRAB_BUILD_LEASE"] = str(path)
             env["MUDCRAB_STORAGE"] = str(self.root)
+            if label and command[:1] == ["cargo"]:
+                self.share_compile_cache(env)
             print(f"CARGO_TARGET_DIR={env['CARGO_TARGET_DIR']}", file=sys.stderr, flush=True)
             launched = [*self.low_priority_prefix(), *command] if low_priority else command
             result = subprocess.run(launched, cwd=self.repo, env=env).returncode
