@@ -213,6 +213,13 @@ impl DoorCrossing {
         self.active.is_some()
     }
 
+    /// Whether the crossing currently holds a full-black screen waiting on the destination.
+    pub(crate) fn is_black_screen(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| matches!(active.stage, Stage::Landing { .. }))
+    }
+
     /// Permit placement and gravity only after the destination's assets have settled behind black.
     fn settling_walk(&self) -> bool {
         self.active.as_ref().is_some_and(|active| {

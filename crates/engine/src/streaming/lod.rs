@@ -337,6 +337,7 @@ pub(super) fn plan_lod_chunks(
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
     runtime: Option<Res<super::runtime::StreamingRuntime>>,
+    loading_phase: Option<Res<super::LoadingPhase>>,
     mut previous_distances: Local<Option<crate::config::TerrainLodDistances>>,
 ) {
     let started = Instant::now();
@@ -441,12 +442,19 @@ pub(super) fn plan_lod_chunks(
     enqueue_due_lod_retries(&mut streaming, Instant::now());
     budget.reserve_for_lod(
         streaming.has_queued_chunks(),
-        runtime
-            .as_ref()
-            .and_then(|runtime| runtime.decision)
-            .map_or(config.max_cell_commits_per_frame, |decision| {
-                decision.budgets.max_cell_commits
-            }),
+        if loading_phase
+            .as_deref()
+            .is_some_and(super::LoadingPhase::is_active)
+        {
+            usize::MAX
+        } else {
+            runtime
+                .as_ref()
+                .and_then(|runtime| runtime.decision)
+                .map_or(config.max_cell_commits_per_frame, |decision| {
+                    decision.budgets.max_cell_commits
+                })
+        },
     );
     update_counts(&streaming, &mut metrics, &mut profiler);
     profiler.record_elapsed("lod/plan", started);
@@ -544,7 +552,7 @@ pub(super) fn collect_lod_chunks(
             });
     }
     while budget.remaining > 0 {
-        if budget.elapsed_limit_reached(runtime.as_deref()) {
+        if budget.elapsed_limit_reached(runtime.as_deref(), &config) {
             break;
         }
         let Some((generation, metadata, retry_attempt)) = streaming.pending_chunks.pop_front()
