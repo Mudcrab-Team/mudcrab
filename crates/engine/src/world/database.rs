@@ -1164,6 +1164,7 @@ fn handle_lod_chunks_request(
         }),
     };
     let query_micros = elapsed_micros(started);
+    // silent-ok: the error stays in `result`, which is sent in the same response.
     let chunk_count = result.as_ref().ok().map(Vec::len);
     lod_responses
         .send(LodChunkResponse {
