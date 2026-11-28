@@ -543,26 +543,38 @@ fn bind_swapped<M: SwappedMaterial>(
             let image = |path: Option<&str>| path.map(|path| handles[path].clone());
             // A parallax surface reads the new height map, and an empty slot is black.
             // `retail_environment` makes the view read the stored bytes.
-            if standard.retail_surface.is_some() && standard.depth_map.is_some() {
+            if let Some(model_height) = standard
+                .depth_map
+                .as_ref()
+                .filter(|_| standard.retail_surface.is_some())
+            {
                 match image(paths.retail.height) {
                     None => {
                         standard.depth_map = Some(images.add(crate::nif_material::texel_image(
                             crate::nif_material::EMPTY_HEIGHT_TEXEL,
                         )));
                     }
-                    Some(height)
-                        if images
+                    Some(height) => {
+                        if let Some(replacement) = images
                             .get(&height)
-                            .is_some_and(crate::nif_material::is_flat_image) =>
-                    {
-                        standard.depth_map = Some(height);
+                            .filter(|image| crate::nif_material::is_flat_image(image))
+                        {
+                            standard.depth_map = Some(match images.get(model_height) {
+                                Some(model_image) => {
+                                    let mut replacement = replacement.clone();
+                                    replacement.sampler = model_image.sampler.clone();
+                                    images.add(replacement)
+                                }
+                                None => height,
+                            });
+                        } else {
+                            warn!(
+                                "a swapped height map is not a flat 2D image; the surface keeps its \
+                                 model's height map: {:?}",
+                                height.path()
+                            );
+                        }
                     }
-                    // A 2D binding cannot take another shape: the model's height map stays.
-                    Some(height) => warn!(
-                        "a swapped height map is not a flat 2D image; the surface keeps its \
-                         model's height map: {:?}",
-                        height.path()
-                    ),
                 }
             }
             standard.retail_environment_cube = None;

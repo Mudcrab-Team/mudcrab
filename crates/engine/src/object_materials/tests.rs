@@ -1222,7 +1222,7 @@ fn a_swap_requests_only_the_slots_its_surface_reads() {
 /// A swapped height map that is a cube cannot take the 2D binding: the surface keeps the
 /// model's height map and the rest of the swap applies.
 #[test]
-fn a_swapped_height_map_that_is_not_flat_is_not_bound() {
+fn a_height_swap_requires_a_flat_image_and_keeps_the_model_sampler() {
     for (height, flat) in [("red.dds", true), ("cube.dds", false)] {
         let directory = tempfile::tempdir().unwrap();
         fixture(directory.path());
@@ -1243,12 +1243,20 @@ fn a_swapped_height_map_that_is_not_flat_is_not_bound() {
         let mut app = object_app(directory.path());
         app.insert_resource(crate::visual_profile::VisualProfile::Skyrim);
         let scene = load_scene(&mut app, "shared.glb");
-        let model =
-            app.world_mut()
-                .resource_mut::<Assets<Image>>()
-                .add(crate::nif_material::texel_image(
-                    crate::nif_material::EMPTY_HEIGHT_TEXEL,
-                ));
+        let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::MirrorRepeat,
+            address_mode_v: ImageAddressMode::ClampToEdge,
+            mag_filter: bevy::image::ImageFilterMode::Nearest,
+            min_filter: bevy::image::ImageFilterMode::Linear,
+            ..default()
+        });
+        let mut model_image =
+            crate::nif_material::texel_image(crate::nif_material::EMPTY_HEIGHT_TEXEL);
+        model_image.sampler = sampler.clone();
+        let model = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(model_image);
         let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
         let models: Vec<_> = materials.ids().collect();
         for id in models {
@@ -1269,10 +1277,13 @@ fn a_swapped_height_map_that_is_not_flat_is_not_bound() {
         let material = material_of(&app, &surface(&app, root).1);
         let bound = material.depth_map.as_ref().expect("a height map");
         if flat {
-            assert_eq!(
-                bound.path().map(ToString::to_string).as_deref(),
-                Some("textures/red.ktx2")
-            );
+            let requested = &app.world().get::<RequestedImages>(root).unwrap().0;
+            let images = app.world().resource::<Assets<Image>>();
+            let swapped = images.get(bound).unwrap();
+            let source = images.get(&requested["textures/red.ktx2"]).unwrap();
+            assert_ne!(bound, &model);
+            assert_eq!(swapped.data, source.data);
+            assert_eq!(swapped.sampler, sampler);
         } else {
             assert_eq!(bound, &model);
         }

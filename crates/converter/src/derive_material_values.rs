@@ -60,7 +60,7 @@ pub struct DeriveMaterialValuesReport {
     pub environment_materials: usize,
     /// Meshes whose recorded source bytes were not found.
     pub missing_sources: Vec<String>,
-    /// What could not be read, with the reason: a path below the data folder, or an archive copy
+    /// What could not be read, with the reason: a data path, an archive, or an archive copy
     /// of a listed mesh (`<archive>: <mesh>`). Another copy may still have supplied the mesh.
     pub read_failures: Vec<(String, String)>,
     /// Meshes whose source did not parse, with the reason.
@@ -157,7 +157,7 @@ pub fn run(options: &DeriveMaterialValuesOptions) -> Result<DeriveMaterialValues
         if wanted.is_empty() {
             break;
         }
-        archive::for_each_bsa_entry(&path, &mut |name, decompress| {
+        if let Err(error) = archive::for_each_bsa_entry(&path, &mut |name, decompress| {
             let source = MaterialValuesFile::key(name);
             if !wanted.contains_key(&source) {
                 return Ok(());
@@ -170,8 +170,9 @@ pub fn run(options: &DeriveMaterialValuesOptions) -> Result<DeriveMaterialValues
                 ),
             }
             Ok(())
-        })
-        .wrap_err_with(|| format!("cannot read archive {}", path.display()))?;
+        }) {
+            report.read_failed(path.display().to_string(), &format!("{error:#}"));
+        }
     }
     report.missing_sources = wanted.into_keys().collect();
     if report.meshes > 0 && report.missing_sources.len() == report.meshes {
@@ -531,6 +532,28 @@ mod tests {
         assert_eq!(report.unreadable.len(), 1);
         assert_eq!(report.read_failures.len(), 1);
         assert!(report.read_failures[0].0.contains("a.bsa: meshes/a.nif"));
+    }
+
+    #[test]
+    fn a_malformed_archive_header_leaves_the_other_archives_searched() {
+        use dummy_content::{Entry, bsa};
+        let root = tempfile::tempdir().unwrap();
+        let options = one_mesh_pack(root.path());
+        let broken = options.data.join("a.bsa");
+        fs::write(&broken, b"BSA\0").unwrap();
+        let entries = [Entry::new("meshes/a.nif", b"recorded")];
+        fs::write(
+            options.data.join("b.bsa"),
+            bsa::v105(&entries, bsa::Compression::None).unwrap(),
+        )
+        .unwrap();
+
+        let report = run(&options).unwrap();
+        assert!(report.missing_sources.is_empty(), "{report:?}");
+        assert_eq!(report.read_failures.len(), 1);
+        assert_eq!(report.read_failures[0].0, broken.display().to_string());
+        assert!(!report.read_failures[0].1.is_empty());
+        assert!(options.output.exists());
     }
 
     #[cfg(unix)]
