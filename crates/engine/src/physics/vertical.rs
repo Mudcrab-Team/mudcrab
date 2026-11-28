@@ -9,7 +9,7 @@ const GRAVITY_HAVOK: f32 = f32::from_bits(0x411c_f5c3);
 const FALLING_HISTORY_MULTIPLIER: f32 = 1.35;
 
 /// Finite signed effective Creation height. Native launch uses its magnitude.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JumpHeight {
     creation: f32,
     source: String,

@@ -560,7 +560,7 @@ fn unpack_color(value: u32) -> [u8; 3] {
     [bytes[0], bytes[1], bytes[2]]
 }
 
-#[derive(Resource, Default)]
+#[derive(Debug, Resource, Default, PartialEq)]
 pub struct AssetCatalog {
     pub(crate) large_references: LargeReferenceIndex,
     object_texture_swaps: crate::object_materials::ObjectTextureCatalog,
@@ -2093,7 +2093,7 @@ impl ReferenceQuery {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct LargeReferenceIndex {
     pub(crate) members: HashMap<CellKey, HashSet<u32>>,
     bucket_omissions: HashMap<CellKey, usize>,

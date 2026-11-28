@@ -4,7 +4,7 @@ use memmap2::Mmap;
 use rkyv::rancor::Error;
 use std::{collections::HashMap, fs::File, path::Path};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TerrainSnapshot {
     pub cell_id: u32,
     pub width: u16,
@@ -26,7 +26,7 @@ impl TerrainSnapshot {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TerrainLayerSnapshot {
     pub texture_form_id: u32,
     pub quadrant: u8,
@@ -127,6 +127,13 @@ impl CellCache {
 
     pub fn is_empty(&self) -> bool {
         self.index.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cell_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.index.keys().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 }
 

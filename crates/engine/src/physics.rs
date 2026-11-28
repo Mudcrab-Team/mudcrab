@@ -73,7 +73,7 @@ pub const MAX_LINEAR_SPEED: f32 = 20_000.0;
 pub const MAX_LIVE_DYNAMIC_CLUTTER: usize = 256;
 
 /// Movement tuning with one source-attributed effective character jump height.
-#[derive(Debug, Clone, Resource)]
+#[derive(Debug, Clone, PartialEq, Resource)]
 pub struct MovementTuning {
     /// Forward walk speed of the walk slot's `MOVT`, before [`Self::speed_multiplier`].
     pub walk_speed: f32,
@@ -95,7 +95,7 @@ pub struct MovementTuning {
     pub record_speeds: Option<DirectionalMovementSpeeds>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirectionalMovementSpeeds {
     /// The walk movement type's [walk, run] pairs, ordered left/right/forward/back.
     pub walk_directions: [[f32; 2]; 4],

@@ -39126,7 +39126,7 @@
           "path": "crates/converter/src/material.rs"
         },
         {
-          "anchor": "let mut sets = if has_sets {",
+          "anchor": "let joined = if has_sets {",
           "path": "crates/engine/src/object_materials.rs"
         },
         {
@@ -39162,7 +39162,7 @@
           "path": "crates/converter/src/material.rs"
         },
         {
-          "anchor": "let mut sets = if has_sets {",
+          "anchor": "let joined = if has_sets {",
           "path": "crates/engine/src/object_materials.rs"
         },
         {
