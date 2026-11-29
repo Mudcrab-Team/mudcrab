@@ -530,7 +530,12 @@ jobs:
   clippy:
     needs: [orchestrate]
     if: needs.orchestrate.outputs.check_rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ vars.MUDCRAB_HOMELAB_RUNNER == 'true'
+          && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+              || (github.event_name == 'pull_request'
+                  && github.event.pull_request.head.repo.full_name == github.repository))
+          && 'mudcrab-homelab' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -623,7 +628,12 @@ jobs:
     needs: [orchestrate]
     # A change that only touches the world-data inventory still needs the extraction-backed check.
     if: needs.orchestrate.outputs.check_rust == 'true' || needs.orchestrate.outputs.check_world_data == 'true'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ vars.MUDCRAB_HOMELAB_RUNNER == 'true'
+          && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+              || (github.event_name == 'pull_request'
+                  && github.event.pull_request.head.repo.full_name == github.repository))
+          && 'mudcrab-homelab' || 'ubuntu-latest' }}
     # Cold test builds can take 26 minutes; the partition jobs reuse this build.
     timeout-minutes: 45
     steps:
@@ -753,7 +763,12 @@ jobs:
     needs: [orchestrate, test_build]
     # Run only after the build job succeeded. A skipped build means this change needs no Rust tests.
     if: needs.test_build.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ vars.MUDCRAB_HOMELAB_RUNNER == 'true'
+          && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+              || (github.event_name == 'pull_request'
+                  && github.event.pull_request.head.repo.full_name == github.repository))
+          && 'mudcrab-homelab' || 'ubuntu-latest' }}
     # One test share, not a build.
     timeout-minutes: 20
     strategy:
