@@ -31,6 +31,7 @@
     "crates/engine/src/object_materials.rs::prepare::1429786664bbdd1f::1": "664c2ff5efc5f71b",
     "crates/engine/src/object_materials.rs::prepare::4177215aa8856abc::1": "d2fed0968284910c",
     "crates/engine/src/object_materials.rs::query_row::0117638460bd2ff7::1": "7d47d5c6bf784799",
+    "crates/engine/src/object_materials.rs::query_row::59bb2c022875d4f2::1": "62352631de527863",
     "crates/engine/src/papyrus_host.rs::prepare::bf7a41145fa868a6::1": "de6336d08b4d3a9d",
     "crates/engine/src/papyrus_host.rs::prepare_cached::00b2f0a3d212f5c3::1": "c8c4b4b4f231471c",
     "crates/engine/src/papyrus_host.rs::prepare_cached::4ec7c53222c8a758::1": null,

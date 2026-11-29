@@ -84,7 +84,7 @@ expression: manifest
     "pex": "35dd4c67bbcbedf2d8307dbb1eb4db725ef8a9a5128afafe249aeaf361d19994"
   },
   "complete": true,
-  "configuration_hash": "a2decf50d20bb0ebca36622a3d1d9ab0ac1e23f0686569a1bf3f490e8a12c35b",
+  "configuration_hash": "5ecb9f352d95684390cf85736493500cba5e5002435d7b61561ad484249bf5df",
   "entries": {
     "derived/grass-cache": {
       "output": "grass_cache.rkyv",
@@ -95,7 +95,7 @@ expression: manifest
     "meshes/generated.nif": {
       "output": "meshes/generated.glb",
       "output_hash": "[output_hash]",
-      "output_size": 2560,
+      "output_size": 2652,
       "source_hash": "[source_hash]"
     },
     "scripts/generated.pex": {
