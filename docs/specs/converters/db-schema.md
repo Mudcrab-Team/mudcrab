@@ -2333,7 +2333,9 @@ CREATE TABLE IF NOT EXISTS projection_omission_samples ( -- the lowest FormIDs, 
 | `occluder_unusable_links` | PlaneMarker with a malformed `XORD` or unresolved target leaves its cell incomplete | data loss |
 | `lighting_template_unusable_data` | `LGTM` with missing or unsupported-size `DATA`: DATA lighting columns NULL, other fields retained | data loss |
 | `race_unreadable_authoring` | `RACE` with unreadable animation model slots: no `race_animation_sources` row | data loss |
-| `perk_effect_undecoded` | `PERK` top-level `CTDA` or `PRKE`..`PRKF` effect with unreadable/missing required fields: section omitted | data loss |
+| `perk_unusable_data` | `PERK` whose top-level `DATA` is present with a length other than 5 bytes: no `perks` row | data loss |
+| `perk_effect_undecoded` | `PERK` top-level `CTDA` or `PRKE`..`PRKF` effect with unreadable/missing required fields: section omitted (`perks.conditions_complete = 0` for top-level conditions) | data loss |
+| `perk_cleared_link` | Authored non-zero FormID link in `PERK` (`NNAM`, quest/ability `DATA`, or `CTDA` comparison global/`param1`/`param2`/reference) cleared to `NULL` because target is absent, deleted, or wrong type | data loss |
 | `emittance_target_absent` | `XEMI` target not in the load order, or deleted: no `emittance` row | fallback |
 | `emittance_light_unusable_data` | `XEMI` target `LIGH` without a usable `DATA`: no `emittance` row | fallback |
 | `emittance_region_no_weather` | `XEMI` target `REGN` whose `RDWT` names no weather: no `emittance` row | fallback |
@@ -2449,7 +2451,8 @@ CREATE TABLE IF NOT EXISTS perks (
     rank_count INTEGER,
     playable INTEGER,
     hidden INTEGER,
-    next_perk_id INTEGER
+    next_perk_id INTEGER,
+    conditions_complete INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_perks_editor_id ON perks(editor_id);
 
@@ -2488,16 +2491,16 @@ CREATE TABLE IF NOT EXISTS record_conditions (
     owner_id INTEGER NOT NULL,
     owner_kind TEXT NOT NULL,      -- 'PERK' | 'PERK_EFFECT'
     parent_index INTEGER NOT NULL, -- 0 for 'PERK', effect_index for 'PERK_EFFECT'
-    condition_tab INTEGER NOT NULL DEFAULT 0,
+    condition_tab INTEGER,         -- PRKC byte when present; NULL when no PRKC precedes the condition
     position INTEGER NOT NULL,
     operator INTEGER NOT NULL,
     flags INTEGER NOT NULL,
     comparison_value REAL,
     comparison_global_id INTEGER,
     function_index INTEGER NOT NULL,
-    param1_raw INTEGER NOT NULL,
+    param1_raw INTEGER,            -- authored word; NULL if a non-zero FormID link was cleared
     param1_form_id INTEGER,
-    param2_raw INTEGER NOT NULL,
+    param2_raw INTEGER,            -- authored word; NULL if a non-zero FormID link was cleared
     param2_form_id INTEGER,
     run_on INTEGER NOT NULL,
     reference_id INTEGER,
@@ -2513,19 +2516,29 @@ Top-level `PERK` `CTDA` conditions (even on perks with zero effects) and effects
 whose `PRKE`, effect `DATA`, `EPFT`, `EPF2`, `EPF3`, `EPFD`, `PRKF`, or `CTDA` payload cannot be
 decoded (including missing or non-empty `PRKF`, or missing/rejected required numeric/link/text
 `EPFD` parameters) are counted in `projection_omission_stats` under `perk_effect_undecoded`
-(`severity = 'data_loss'`) with bounded FormID samples in `projection_omission_samples`. Genuine
-absent `EPFD` on `EPFT = 5` (`select_spell`) and label/flag-backed `EPFT = 4`
-(`add_activate_choice`) stay nullable (`target_form_id = NULL`) without an omission. On
-`record_conditions`, unresolved or wrong-type `form_id`-typed `param1`/`param2` words are warned
-and cleared to `0` (`param*_form_id = NULL`).
+(`severity = 'data_loss'`) with bounded FormID samples in `projection_omission_samples`. When
+top-level conditions fail to decode, the `perks` row sets `conditions_complete = 0` so consumers
+can distinguish an undecoded condition list from a perk with no requirements. A `PERK` whose
+top-level `DATA` is present with a length other than 5 bytes emits no `perks` row (rejected at
+decode time by the in-house schema and recorded under `perk_unusable_data` on the legacy/direct
+export path). Genuine absent `EPFD` on `EPFT = 5` (`select_spell`) and label/flag-backed
+`EPFT = 4` (`add_activate_choice`) stay nullable (`target_form_id = NULL`) without an omission.
+
+Authored non-zero FormID links in `NNAM` (`next_perk_id`), quest/ability effect `DATA`
+(`quest_id`/`ability_spell_id`), and `record_conditions` (`comparison_global_id`, `param1`/`param2`
+when typed as `form_id`, and `run_on = 2` `reference_id`) that cannot resolve to a live record of
+an allowed type are cleared to `NULL` (including `param1_raw`/`param2_raw = NULL`, while authored
+zero stays `0`) and counted under `perk_cleared_link` (`severity = 'data_loss'`) with FormID
+samples. `condition_tab` is `NULL` whenever no `PRKC` subrecord precedes the condition (including
+every top-level perk condition).
 
 For `parameter_type = 2` (`actor_value_multiplier` on entry-point functions `5`, `12`, `13`, `14`),
 retail Skyrim SE stores an IEEE-754 `f32` in the first four bytes of `EPFD` (e.g., `145.0f32` for
 actor value `145`; see xEdit's `wbEPFDActorValueToStr` in
 <https://github.com/TES5Edit/TES5Edit/blob/dev-4.1.5/Core/wbDefinitionsTES5.pas>);
-`perk_entry_points.actor_value` decodes that `f32` and rounds it to the semantic integer
-actor-value ID, while typed record output in `crates/converter/src/records/families/perks.json`
-continues to retain raw `u32` bits.
+`perk_entry_points.actor_value` decodes exact integral `f32` values into the semantic integer
+actor-value ID and rejects non-integral values as `perk_effect_undecoded`, while typed record
+output in `crates/converter/src/records/families/perks.json` continues to retain raw `u32` bits.
 
 ## Optional terrain default metadata
 

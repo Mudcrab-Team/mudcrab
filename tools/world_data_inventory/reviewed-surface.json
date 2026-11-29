@@ -566,6 +566,7 @@
     "perk_entry_points.value_float_1",
     "perk_entry_points.value_float_2",
     "perk_entry_points.value_text",
+    "perks.conditions_complete",
     "perks.description",
     "perks.editor_id",
     "perks.full_name",

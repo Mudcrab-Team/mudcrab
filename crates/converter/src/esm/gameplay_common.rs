@@ -3,7 +3,10 @@
 //! Projected from the canonical winning records so both the legacy and in-house
 //! readers produce identical rows (`docs/specs/converters/db-schema.md`).
 
-use super::records::RawRecord;
+use super::{
+    projection_omissions::{OmissionCategory, ProjectionOmissions},
+    records::RawRecord,
+};
 use crate::records::deciders::conditions::parameter_kinds;
 use rusqlite::{Result, Transaction, params};
 use std::collections::HashMap;
@@ -17,16 +20,16 @@ CREATE TABLE IF NOT EXISTS record_conditions (
     owner_id INTEGER NOT NULL,
     owner_kind TEXT NOT NULL,
     parent_index INTEGER NOT NULL,
-    condition_tab INTEGER NOT NULL DEFAULT 0,
+    condition_tab INTEGER,
     position INTEGER NOT NULL,
     operator INTEGER NOT NULL,
     flags INTEGER NOT NULL,
     comparison_value REAL,
     comparison_global_id INTEGER,
     function_index INTEGER NOT NULL,
-    param1_raw INTEGER NOT NULL,
+    param1_raw INTEGER,
     param1_form_id INTEGER,
-    param2_raw INTEGER NOT NULL,
+    param2_raw INTEGER,
     param2_form_id INTEGER,
     run_on INTEGER NOT NULL,
     reference_id INTEGER,
@@ -224,36 +227,87 @@ pub(crate) fn condition_link_offsets(ctda: &[u8]) -> Vec<usize> {
         .collect()
 }
 
+/// Link slots inside one 32-byte `CTDA` whose authored non-zero FormID was cleared to zero
+/// by a reader pass before projection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClearedConditionSlots {
+    pub(crate) comparison_global: bool,
+    pub(crate) param1: bool,
+    pub(crate) param2: bool,
+    pub(crate) reference: bool,
+}
+
+impl ClearedConditionSlots {
+    pub(crate) fn mark_offset(&mut self, offset: usize) {
+        match offset {
+            4 => self.comparison_global = true,
+            12 => self.param1 = true,
+            16 => self.param2 = true,
+            24 => self.reference = true,
+            _ => {}
+        }
+    }
+}
+
 /// A decoded condition paired with its optional `PRKC` tab and `CIS1`/`CIS2` strings.
 pub(crate) struct ConditionEntry<'a> {
-    pub(crate) condition_tab: i8,
+    pub(crate) condition_tab: Option<i8>,
     pub(crate) ctda: &'a [u8],
     pub(crate) param1_string: Option<String>,
     pub(crate) param2_string: Option<String>,
+    pub(crate) cleared: ClearedConditionSlots,
+}
+
+struct ConditionParam<'a> {
+    owner_kind: &'a str,
+    owner_id: u32,
+    position: usize,
+    slot: &'a str,
+    raw: u32,
+    kind: &'a str,
+    reader_cleared: bool,
 }
 
 fn resolve_condition_param(
     links: &Links<'_>,
-    owner_kind: &str,
-    owner_id: u32,
-    position: usize,
-    slot: &str,
-    raw: u32,
-    kind: &str,
-) -> (u32, Option<u32>) {
-    match condition_param_targets(kind) {
+    param: ConditionParam<'_>,
+    omissions: &mut ProjectionOmissions,
+) -> (Option<u32>, Option<u32>) {
+    match condition_param_targets(param.kind) {
         Some(targets) => {
-            let resolved = links.resolve(Some(raw), targets);
-            if resolved.is_none()
-                && let Some(reason) = links.mismatch_reason(raw, targets)
-            {
-                eprintln!(
-                    "warning: {owner_kind} {owner_id:08X} CTDA[{position}] {slot} target {raw:08X} {reason}; cleared to 0/NULL"
+            if param.reader_cleared && param.raw == 0 {
+                omissions.record(
+                    OmissionCategory::PerkClearedLink,
+                    param.owner_id,
+                    format!(
+                        "{} {:08X} CTDA[{}] {} target cleared by reader",
+                        param.owner_kind, param.owner_id, param.position, param.slot
+                    ),
                 );
+                return (None, None);
             }
-            (resolved.unwrap_or(0), resolved)
+            if param.raw == 0 {
+                return (Some(0), None);
+            }
+            match links.resolve(Some(param.raw), targets) {
+                Some(id) => (Some(id), Some(id)),
+                None => {
+                    let reason = links
+                        .mismatch_reason(param.raw, targets)
+                        .unwrap_or_else(|| "could not be resolved".to_owned());
+                    omissions.record(
+                        OmissionCategory::PerkClearedLink,
+                        param.owner_id,
+                        format!(
+                            "{} {:08X} CTDA[{}] {} target {:08X} {reason}",
+                            param.owner_kind, param.owner_id, param.position, param.slot, param.raw
+                        ),
+                    );
+                    (None, None)
+                }
+            }
         }
-        None => (raw, None),
+        None => (Some(param.raw), None),
     }
 }
 
@@ -274,6 +328,7 @@ pub(crate) fn insert_conditions(
     owner_kind: &str,
     parent_index: i64,
     entries: &[ConditionEntry<'_>],
+    omissions: &mut ProjectionOmissions,
 ) -> Result<()> {
     tx.prepare_cached(
         "DELETE FROM record_conditions WHERE owner_id=?1 AND owner_kind=?2 AND parent_index=?3",
@@ -298,14 +353,30 @@ pub(crate) fn insert_conditions(
         let flags = raw_flags & 0x1F;
         let comparison_word = u32::from_le_bytes([ctda[4], ctda[5], ctda[6], ctda[7]]);
         let (comparison_value, comparison_global_id) = if flags & 0x04 != 0 {
-            let resolved = links.resolve(Some(comparison_word), &[b"GLOB"]);
-            if resolved.is_none()
-                && let Some(reason) = links.mismatch_reason(comparison_word, &[b"GLOB"])
-            {
-                eprintln!(
-                    "warning: {owner_kind} {owner_id:08X} CTDA[{position}] comparison_global target {comparison_word:08X} {reason}; cleared to NULL"
+            let resolved = if entry.cleared.comparison_global && comparison_word == 0 {
+                omissions.record(
+                    OmissionCategory::PerkClearedLink,
+                    owner_id,
+                    format!(
+                        "{owner_kind} {owner_id:08X} CTDA[{position}] comparison_global target cleared by reader"
+                    ),
                 );
-            }
+                None
+            } else {
+                let resolved = links.resolve(Some(comparison_word), &[b"GLOB"]);
+                if resolved.is_none()
+                    && let Some(reason) = links.mismatch_reason(comparison_word, &[b"GLOB"])
+                {
+                    omissions.record(
+                        OmissionCategory::PerkClearedLink,
+                        owner_id,
+                        format!(
+                            "{owner_kind} {owner_id:08X} CTDA[{position}] comparison_global target {comparison_word:08X} {reason}"
+                        ),
+                    );
+                }
+                resolved
+            };
             (None, resolved)
         } else {
             let value = f32::from_bits(comparison_word);
@@ -315,38 +386,61 @@ pub(crate) fn insert_conditions(
         let (first_kind, second_kind) = condition_param_kinds(ctda);
         let (param1_raw, param1_form_id) = resolve_condition_param(
             links,
-            owner_kind,
-            owner_id,
-            position,
-            "param1",
-            u32::from_le_bytes([ctda[12], ctda[13], ctda[14], ctda[15]]),
-            first_kind,
+            ConditionParam {
+                owner_kind,
+                owner_id,
+                position,
+                slot: "param1",
+                raw: u32::from_le_bytes([ctda[12], ctda[13], ctda[14], ctda[15]]),
+                kind: first_kind,
+                reader_cleared: entry.cleared.param1,
+            },
+            omissions,
         );
         let (param2_raw, param2_form_id) = resolve_condition_param(
             links,
-            owner_kind,
-            owner_id,
-            position,
-            "param2",
-            u32::from_le_bytes([ctda[16], ctda[17], ctda[18], ctda[19]]),
-            second_kind,
+            ConditionParam {
+                owner_kind,
+                owner_id,
+                position,
+                slot: "param2",
+                raw: u32::from_le_bytes([ctda[16], ctda[17], ctda[18], ctda[19]]),
+                kind: second_kind,
+                reader_cleared: entry.cleared.param2,
+            },
+            omissions,
         );
         let run_on = u32::from_le_bytes([ctda[20], ctda[21], ctda[22], ctda[23]]);
         let reference_raw = u32::from_le_bytes([ctda[24], ctda[25], ctda[26], ctda[27]]);
         let reference_id = if run_on == 2 {
-            const REFR_TARGETS: &[&[u8; 4]] = &[
-                b"PLYR", b"ACHR", b"REFR", b"PGRE", b"PHZD", b"PMIS", b"PARW", b"PBAR", b"PBEA",
-                b"PCON", b"PFLA",
-            ];
-            let resolved = links.resolve(Some(reference_raw), REFR_TARGETS);
-            if resolved.is_none()
-                && let Some(reason) = links.mismatch_reason(reference_raw, REFR_TARGETS)
-            {
-                eprintln!(
-                    "warning: {owner_kind} {owner_id:08X} CTDA[{position}] reference target {reference_raw:08X} {reason}; cleared to NULL"
+            if entry.cleared.reference && reference_raw == 0 {
+                omissions.record(
+                    OmissionCategory::PerkClearedLink,
+                    owner_id,
+                    format!(
+                        "{owner_kind} {owner_id:08X} CTDA[{position}] reference target cleared by reader"
+                    ),
                 );
+                None
+            } else {
+                const REFR_TARGETS: &[&[u8; 4]] = &[
+                    b"PLYR", b"ACHR", b"REFR", b"PGRE", b"PHZD", b"PMIS", b"PARW", b"PBAR",
+                    b"PBEA", b"PCON", b"PFLA",
+                ];
+                let resolved = links.resolve(Some(reference_raw), REFR_TARGETS);
+                if resolved.is_none()
+                    && let Some(reason) = links.mismatch_reason(reference_raw, REFR_TARGETS)
+                {
+                    omissions.record(
+                        OmissionCategory::PerkClearedLink,
+                        owner_id,
+                        format!(
+                            "{owner_kind} {owner_id:08X} CTDA[{position}] reference target {reference_raw:08X} {reason}"
+                        ),
+                    );
+                }
+                resolved
             }
-            resolved
         } else {
             None
         };
@@ -355,16 +449,16 @@ pub(crate) fn insert_conditions(
             owner_id,
             owner_kind,
             parent_index,
-            i64::from(entry.condition_tab),
+            entry.condition_tab.map(i64::from),
             sql_index(position)?,
             i64::from(operator),
             i64::from(flags),
             comparison_value,
             comparison_global_id,
             i64::from(function_index),
-            i64::from(param1_raw),
+            param1_raw.map(i64::from),
             param1_form_id,
-            i64::from(param2_raw),
+            param2_raw.map(i64::from),
             param2_form_id,
             i64::from(run_on),
             reference_id,

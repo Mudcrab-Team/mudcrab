@@ -660,8 +660,20 @@ async fn damaged_perks_publish_neighbors_and_prior_winners_with_bounded_diagnost
         .warnings
         .iter()
         .cloned()
-        .partition(|warning| warning.contains("perk_effect_undecoded: 1 record (data_loss)"));
-    assert_eq!(omission_warnings.len(), 1, "{:?}", report.warnings);
+        .partition(|warning| warning.starts_with("world database projection left rows out: "));
+    assert_eq!(omission_warnings.len(), 2, "{:?}", report.warnings);
+    assert!(
+        omission_warnings
+            .iter()
+            .any(|warning| warning.contains("perk_cleared_link: 1 record (data_loss)")),
+        "{omission_warnings:?}"
+    );
+    assert!(
+        omission_warnings
+            .iter()
+            .any(|warning| warning.contains("perk_effect_undecoded: 9 records (data_loss)")),
+        "{omission_warnings:?}"
+    );
     let mut reader_report = report.clone();
     reader_report.warnings = reader_warnings;
     common::assert_reader_warning_publication(&reader_report, &output);

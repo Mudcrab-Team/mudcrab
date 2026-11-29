@@ -433,18 +433,20 @@ fn both_readers_publish_identical_perk_entry_points_and_conditions() {
         .unwrap();
     assert_eq!(ability_cond_kw, Some(0x901));
 
-    let bad_conds: Vec<(u32, Option<u32>)> = inhouse
+    let bad_conds: Vec<(Option<i64>, Option<u32>, Option<u32>)> = inhouse
         .prepare(
-            "SELECT param1_raw, param1_form_id FROM record_conditions
+            "SELECT condition_tab, param1_raw, param1_form_id FROM record_conditions
              WHERE owner_id = ?1 AND owner_kind = 'PERK' AND function_index = 560
              ORDER BY position",
         )
         .unwrap()
-        .query_map([perks::FIRST_ID], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map([perks::FIRST_ID], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    assert_eq!(bad_conds, vec![(0, None), (0, None)]);
+    assert_eq!(bad_conds, vec![(None, None, None), (None, None, None)]);
 
     let activate_labels: Vec<(Option<String>, Option<u32>)> = inhouse
         .prepare(
@@ -484,13 +486,18 @@ fn both_readers_publish_identical_perk_entry_points_and_conditions() {
         .unwrap();
     assert_eq!(spell_target, Some(perks::SPELL_ID));
 
-    // Zero undecoded entry points.
+    // Zero undecoded entry points; the two broken top-level CTDA links are reported as cleared.
     let omissions = ProjectionOmissions::read(&inhouse).unwrap();
     assert!(
         !omissions
             .categories
             .contains_key(OmissionCategory::PerkEffectUndecoded.name()),
         "expected zero undecoded perk effects, got {omissions:?}"
+    );
+    assert_eq!(
+        omissions.categories[OmissionCategory::PerkClearedLink.name()].count,
+        2,
+        "expected two cleared CTDA links, got {omissions:?}"
     );
 }
 
@@ -1550,15 +1557,19 @@ fn wrong_type_condition_target_warns_and_clears_on_both_readers() {
             conversion.notices
         );
         let conn = Connection::open(db).unwrap();
-        let row: (i64, Option<u32>) = conn
+        let row: (Option<i64>, Option<u32>, Option<u32>) = conn
             .query_row(
-                "SELECT param1_raw, param1_form_id FROM record_conditions
+                "SELECT condition_tab, param1_raw, param1_form_id FROM record_conditions
                  WHERE owner_id = ?1 AND owner_kind = 'PERK' AND position = 0",
                 [perks::FIRST_ID],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .unwrap();
-        assert_eq!(row, (0, None), "{reader:?}");
+        assert_eq!(row, (None, None, None), "{reader:?}");
+        let omissions = ProjectionOmissions::read(&conn).unwrap();
+        let cleared = &omissions.categories[OmissionCategory::PerkClearedLink.name()];
+        assert_eq!(cleared.count, 1, "{reader:?}: {omissions:?}");
+        assert_eq!(cleared.samples[0].form_id, perks::FIRST_ID, "{reader:?}");
     }
 }
 
@@ -1678,5 +1689,240 @@ fn trailing_effect_without_prkf_at_eof_is_omitted_on_both_readers() {
             1,
             "{reader:?}: {omissions:?}"
         );
+    }
+}
+
+#[test]
+fn cleared_links_vs_authored_zero_and_all_link_slots_report_omissions_on_both_readers() {
+    for reader in [RecordReader::Legacy, RecordReader::Inhouse] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut skyrim = esm::plugin(&esm::Plugin {
+            author: layout::GENERATED_AUTHOR,
+            worldspace: layout::GENERATED_WORLDSPACE,
+            cells: &[esm::PRESET_EXTERIOR_CELL],
+            model_path: layout::GENERATED_MODEL_PATH,
+            diffuse: layout::GENERATED_DIFFUSE_PATH,
+            normal_texture: layout::GENERATED_NORMAL_PATH,
+        })
+        .unwrap();
+        skyrim.extend(perks::targets());
+        let missing_id: u32 = 0x0000_DEAD;
+        let mut perk = perks::prefix(10);
+        // 1. Cleared NNAM (next_perk_id -> absent record).
+        perk.extend(sub(b"NNAM", &missing_id.to_le_bytes()));
+        // 2. Authored zero param1 on HasKeyword (560) stays 0, NOT NULL, NO omission.
+        perk.extend(sub(
+            b"CTDA",
+            &cond::condition(0, 1.0f32.to_bits(), 560, 0, 0, 0, 0),
+        ));
+        // 3. Broken param1 + broken comparison global (flags=0x04) + broken run_on=2 reference.
+        perk.extend(sub(
+            b"CTDA",
+            &cond::condition(0x04, missing_id, 560, perks::SPELL_ID, 0, 2, missing_id),
+        ));
+        // 4. Effect 0: quest_stage with broken quest_id (absent).
+        let mut bad_quest_data = missing_id.to_le_bytes().to_vec();
+        bad_quest_data.extend([10, 0, 0, 0]);
+        perk.extend(sub(b"PRKE", &[0, 0, 0]));
+        perk.extend(sub(b"DATA", &bad_quest_data));
+        perk.extend(sub(b"PRKF", &[]));
+        // 5. Effect 1: ability with broken ability_spell_id (wrong type: QUST instead of SPEL).
+        perk.extend(sub(b"PRKE", &[1, 0, 0]));
+        perk.extend(sub(b"DATA", &perks::QUEST_ID.to_le_bytes()));
+        perk.extend(sub(b"PRKF", &[]));
+        // 6. Effect 2: quest_stage with authored zero quest_id -> NULL, NO omission.
+        perk.extend(sub(b"PRKE", &[0, 0, 0]));
+        perk.extend(sub(b"DATA", &[0, 0, 0, 0, 5, 0, 0, 0]));
+        perk.extend(sub(b"PRKF", &[]));
+        // 7. Effect 3: entry point with explicit PRKC=0 vs top-level no PRKC (NULL).
+        perk.extend(sub(b"PRKE", &[2, 0, 0]));
+        perk.extend(sub(b"DATA", &[0, 3, 1]));
+        perk.extend(sub(b"PRKC", &[0]));
+        perk.extend(sub(
+            b"CTDA",
+            &cond::condition(0, 1.0f32.to_bits(), 560, 0, 0, 0, 0),
+        ));
+        perk.extend(sub(b"EPFT", &[1]));
+        perk.extend(sub(b"EPFD", &1.5f32.to_le_bytes()));
+        perk.extend(sub(b"PRKF", &[]));
+        skyrim.extend(top(
+            b"PERK",
+            &record_with_flags(b"PERK", perks::FIRST_ID, 0, &perk),
+        ));
+        let skyrim_path = dir.path().join("Skyrim.esm");
+        fs::write(&skyrim_path, skyrim).unwrap();
+        let db = dir.path().join("skyrim_world.db");
+
+        EsmParser::convert_plugins_with_reader(&[skyrim_path], &db, reader, dir.path()).unwrap();
+        let conn = Connection::open(db).unwrap();
+
+        let (next_perk, complete): (Option<u32>, i64) = conn
+            .query_row(
+                "SELECT next_perk_id, conditions_complete FROM perks WHERE id = ?1",
+                [perks::FIRST_ID],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((next_perk, complete), (None, 1), "{reader:?}");
+
+        type ConditionLinkRow = (
+            String,
+            Option<i64>,
+            Option<u32>,
+            Option<u32>,
+            Option<u32>,
+            Option<u32>,
+        );
+        let cond_rows: Vec<ConditionLinkRow> = conn
+            .prepare(
+                "SELECT owner_kind, condition_tab, comparison_global_id, param1_raw, param1_form_id, reference_id
+                 FROM record_conditions WHERE owner_id = ?1 ORDER BY owner_kind, parent_index, position",
+            )
+            .unwrap()
+            .query_map([perks::FIRST_ID], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            cond_rows,
+            vec![
+                // Top-level pos 0: no PRKC -> NULL tab, authored 0 -> param1_raw = Some(0).
+                ("PERK".to_owned(), None, None, Some(0), None, None),
+                // Top-level pos 1: no PRKC -> NULL tab, broken links -> NULL param1_raw / global / ref.
+                ("PERK".to_owned(), None, None, None, None, None),
+                // Effect 3 pos 0: explicit PRKC=0 -> Some(0) tab, authored 0 -> Some(0).
+                ("PERK_EFFECT".to_owned(), Some(0), None, Some(0), None, None),
+            ],
+            "{reader:?}"
+        );
+
+        let effect_links: Vec<(i64, Option<u32>, Option<u32>)> = conn
+            .prepare(
+                "SELECT effect_index, quest_id, ability_spell_id FROM perk_effects
+                 WHERE perk_id = ?1 AND effect_index IN (0, 1, 2) ORDER BY effect_index",
+            )
+            .unwrap()
+            .query_map([perks::FIRST_ID], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            effect_links,
+            vec![(0, None, None), (1, None, None), (2, None, None)],
+            "{reader:?}"
+        );
+
+        // 6 cleared authored non-zero links: NNAM + comparison_global + param1 + reference + quest_id + ability_spell_id.
+        let omissions = ProjectionOmissions::read(&conn).unwrap();
+        let cleared = &omissions.categories[OmissionCategory::PerkClearedLink.name()];
+        assert_eq!(cleared.count, 6, "{reader:?}: {omissions:?}");
+        assert_eq!(cleared.samples[0].form_id, perks::FIRST_ID, "{reader:?}");
+    }
+}
+
+#[test]
+fn optional_guards_non_integral_av_bad_perk_data_and_incomplete_top_conditions() {
+    for reader in [RecordReader::Legacy, RecordReader::Inhouse] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut skyrim = esm::plugin(&esm::Plugin {
+            author: layout::GENERATED_AUTHOR,
+            worldspace: layout::GENERATED_WORLDSPACE,
+            cells: &[esm::PRESET_EXTERIOR_CELL],
+            model_path: layout::GENERATED_MODEL_PATH,
+            diffuse: layout::GENERATED_DIFFUSE_PATH,
+            normal_texture: layout::GENERATED_NORMAL_PATH,
+        })
+        .unwrap();
+        skyrim.extend(perks::targets());
+
+        // Perk 0: non-integral actor-value float (24.7) in EPFT=2 fn=5 must be rejected as undecodable.
+        let mut perk0 = perks::prefix(10);
+        let mut frac_av = 24.7f32.to_le_bytes().to_vec();
+        frac_av.extend(1.5f32.to_le_bytes());
+        perk0.extend(perks::entry_effect(0, 5, 2, Some(&frac_av), None));
+        // Perk 1: short top-level DATA (3 bytes instead of 5) must emit no perks row on either reader.
+        let mut perk1 = sub(b"EDID", b"BadDataPerk\0");
+        perk1.extend(sub(b"DATA", &[0, 1, 2]));
+        // Perk 2: undecodable top-level CTDA (short 16 bytes) marks conditions_complete = 0.
+        let mut perk2 = perks::prefix(11);
+        perk2.extend(sub(b"CTDA", &[0u8; 16]));
+
+        skyrim.extend(top(
+            b"PERK",
+            &[
+                record_with_flags(b"PERK", perks::FIRST_ID, 0, &perk0),
+                record_with_flags(b"PERK", perks::FIRST_ID + 1, 0, &perk1),
+                record_with_flags(b"PERK", perks::FIRST_ID + 2, 0, &perk2),
+            ]
+            .concat(),
+        ));
+        let skyrim_path = dir.path().join("Skyrim.esm");
+        fs::write(&skyrim_path, skyrim).unwrap();
+        let db = dir.path().join("skyrim_world.db");
+
+        EsmParser::convert_plugins_with_reader(&[skyrim_path], &db, reader, dir.path()).unwrap();
+        let conn = Connection::open(db).unwrap();
+
+        let ep_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM perk_entry_points WHERE perk_id = ?1",
+                [perks::FIRST_ID],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            ep_count, 0,
+            "{reader:?}: non-integral actor_value must be omitted"
+        );
+
+        let bad_data_rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM perks WHERE id = ?1",
+                [perks::FIRST_ID + 1],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            bad_data_rows, 0,
+            "{reader:?}: short perk DATA must emit no row"
+        );
+
+        let complete_flags: Vec<(u32, i64)> = conn
+            .prepare("SELECT id, conditions_complete FROM perks ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            complete_flags,
+            vec![(perks::FIRST_ID, 1), (perks::FIRST_ID + 2, 0)],
+            "{reader:?}"
+        );
+
+        let omissions = ProjectionOmissions::read(&conn).unwrap();
+        assert_eq!(
+            omissions.categories[OmissionCategory::PerkEffectUndecoded.name()].count,
+            2,
+            "{reader:?}: {omissions:?}"
+        );
+        if reader == RecordReader::Legacy {
+            assert_eq!(
+                omissions.categories[OmissionCategory::PerkUnusableData.name()].count,
+                1,
+                "{reader:?}: {omissions:?}"
+            );
+        }
     }
 }

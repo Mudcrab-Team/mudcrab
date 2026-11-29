@@ -641,7 +641,7 @@ impl EsmParser {
             order,
             &warnings,
         );
-        sanitize_legacy_perk_condition_links(&mut merged, order, &warnings);
+        sanitize_legacy_perk_condition_links(&mut merged, order, &warnings, &mut perk_rejections);
         let omissions = warnings.omissions();
         let (remap_warnings, notices) = warnings.report();
         summaries.extend(remap_warnings);
@@ -676,6 +676,7 @@ fn sanitize_legacy_perk_condition_links(
     merged: &mut HashMap<u32, RawRecord>,
     order: &load_order::LoadOrder,
     warnings: &RemapWarnings,
+    perk_rejections: &mut HashMap<u32, perks::PerkRejectedSections>,
 ) {
     let mut perk_ids: Vec<u32> = merged
         .iter()
@@ -683,7 +684,13 @@ fn sanitize_legacy_perk_condition_links(
         .map(|(&id, _)| id)
         .collect();
     perk_ids.sort_unstable();
-    let mut invalid_offsets: Vec<(u32, usize, usize)> = Vec::new();
+    struct InvalidConditionLink {
+        perk_id: u32,
+        sub_index: usize,
+        offset: usize,
+        section_and_idx: Option<(Option<usize>, usize)>,
+    }
+    let mut invalid_offsets: Vec<InvalidConditionLink> = Vec::new();
     {
         let links = gameplay_common::Links { master: merged };
         for &perk_id in &perk_ids {
@@ -695,10 +702,38 @@ fn sanitize_legacy_perk_condition_links(
                 .get(record.load_order as usize)
                 .map(String::as_str)
                 .unwrap_or("<unknown>");
+            let mut current_effect: Option<usize> = None;
+            let mut next_effect = 0usize;
+            let mut top_ctda = 0usize;
+            let mut effect_ctda = 0usize;
             for (sub_index, (tag, data)) in record.subrecords.iter().enumerate() {
-                if tag.as_slice() != b"CTDA" || data.len() != 32 {
-                    continue;
+                match tag.as_slice() {
+                    b"PRKE" => {
+                        current_effect = Some(next_effect);
+                        next_effect += 1;
+                        effect_ctda = 0;
+                        continue;
+                    }
+                    b"PRKF" => {
+                        current_effect = None;
+                        continue;
+                    }
+                    b"CTDA" if data.len() == 32 => {}
+                    _ => continue,
                 }
+                let section_and_idx = match current_effect {
+                    Some(eff) => {
+                        let idx = effect_ctda;
+                        effect_ctda += 1;
+                        Some((Some(eff), idx))
+                    }
+                    None if next_effect == 0 => {
+                        let idx = top_ctda;
+                        top_ctda += 1;
+                        Some((None, idx))
+                    }
+                    None => None,
+                };
                 for (offset, slot, targets) in gameplay_common::condition_link_slots(data) {
                     let raw = u32::from_le_bytes([
                         data[offset],
@@ -711,18 +746,38 @@ fn sanitize_legacy_perk_condition_links(
                             plugin,
                             format!("PERK {perk_id:08X} CTDA {slot} target {raw:08X} {reason}"),
                         );
-                        invalid_offsets.push((perk_id, sub_index, offset));
+                        invalid_offsets.push(InvalidConditionLink {
+                            perk_id,
+                            sub_index,
+                            offset,
+                            section_and_idx,
+                        });
                     }
                 }
             }
         }
     }
-    for (perk_id, sub_index, offset) in invalid_offsets {
+    for InvalidConditionLink {
+        perk_id,
+        sub_index,
+        offset,
+        section_and_idx,
+    } in invalid_offsets
+    {
         if let Some(record) = merged.get_mut(&perk_id)
             && let Some((_, data)) = record.subrecords.get_mut(sub_index)
             && data.len() >= offset + 4
         {
             data[offset..offset + 4].fill(0);
+        }
+        if let Some((section, ctda_idx)) = section_and_idx {
+            perk_rejections
+                .entry(perk_id)
+                .or_default()
+                .cleared_condition_links
+                .entry((section, ctda_idx))
+                .or_default()
+                .mark_offset(offset);
         }
     }
 }
@@ -1597,10 +1652,20 @@ fn remap_record_form_ids(
     }
     let mut malformed_subrecords = Vec::new();
     let mut rejected_perk_effects = std::collections::BTreeSet::new();
+    let mut cleared_perk_next = false;
+    let mut cleared_perk_effect_links = std::collections::BTreeSet::new();
+    let mut cleared_perk_condition_links: std::collections::BTreeMap<
+        (Option<usize>, usize),
+        gameplay_common::ClearedConditionSlots,
+    > = std::collections::BTreeMap::new();
     let mut perk_effect_index: Option<usize> = None;
     let mut next_perk_effect = 0usize;
     let mut perk_effect_type: Option<u8> = None;
     let mut perk_epft: Option<u8> = None;
+    let mut saw_perk_nnam = false;
+    let mut saw_perk_effect_data = false;
+    let mut perk_top_ctda = 0usize;
+    let mut perk_effect_ctda = 0usize;
     for (index, (tag, data)) in record.subrecords.iter_mut().enumerate() {
         if record_type == *b"PERK" {
             match tag.as_slice() {
@@ -1609,12 +1674,15 @@ fn remap_record_form_ids(
                     next_perk_effect += 1;
                     perk_effect_type = (data.len() == 3).then(|| data[0]);
                     perk_epft = None;
+                    saw_perk_effect_data = false;
+                    perk_effect_ctda = 0;
                     continue;
                 }
                 b"PRKF" => {
                     perk_effect_index = None;
                     perk_effect_type = None;
                     perk_epft = None;
+                    saw_perk_effect_data = false;
                     continue;
                 }
                 b"EPFT" => {
@@ -1622,6 +1690,8 @@ fn remap_record_form_ids(
                     continue;
                 }
                 b"DATA" if perk_effect_type.is_some() => {
+                    let is_first_data = !saw_perk_effect_data;
+                    saw_perk_effect_data = true;
                     let has_link =
                         matches!((perk_effect_type, data.len()), (Some(0), 8) | (Some(1), 4));
                     if has_link {
@@ -1631,6 +1701,12 @@ fn remap_record_form_ids(
                                 plugin_name,
                                 format!("PERK source {source_id:08X} (load-order {:08X}) effect DATA reference {value:08X}: {error}", record.form_id),
                             );
+                            if is_first_data
+                                && value != 0
+                                && let Some(effect_index) = perk_effect_index
+                            {
+                                cleared_perk_effect_links.insert(effect_index);
+                            }
                             0
                         });
                         data[..4].copy_from_slice(&resolved.to_le_bytes());
@@ -1663,6 +1739,19 @@ fn remap_record_form_ids(
                     continue;
                 }
                 b"CTDA" if data.len() == 32 => {
+                    let section_and_idx = match perk_effect_index {
+                        Some(eff) => {
+                            let idx = perk_effect_ctda;
+                            perk_effect_ctda += 1;
+                            Some((Some(eff), idx))
+                        }
+                        None if next_perk_effect == 0 => {
+                            let idx = perk_top_ctda;
+                            perk_top_ctda += 1;
+                            Some((None, idx))
+                        }
+                        None => None,
+                    };
                     for offset in gameplay_common::condition_link_offsets(data) {
                         let value = u32::from_le_bytes([
                             data[offset],
@@ -1679,6 +1768,14 @@ fn remap_record_form_ids(
                                     record.form_id
                                 ),
                             );
+                            if value != 0
+                                && let Some((section, ctda_idx)) = section_and_idx
+                            {
+                                cleared_perk_condition_links
+                                    .entry((section, ctda_idx))
+                                    .or_default()
+                                    .mark_offset(offset);
+                            }
                             0
                         });
                         data[offset..offset + 4].copy_from_slice(&resolved.to_le_bytes());
@@ -1853,9 +1950,20 @@ fn remap_record_form_ids(
                         {
                             malformed_subrecords.push(index);
                         }
+                        if record_type == *b"PERK"
+                            && tag.as_slice() == b"NNAM"
+                            && next_perk_effect == 0
+                            && !saw_perk_nnam
+                            && value != 0
+                        {
+                            cleared_perk_next = true;
+                        }
                         0
                     }
                 };
+                if record_type == *b"PERK" && tag.as_slice() == b"NNAM" && next_perk_effect == 0 {
+                    saw_perk_nnam = true;
+                }
                 data[offset..offset + 4].copy_from_slice(&resolved.to_le_bytes());
             }
             continue;
@@ -1874,14 +1982,21 @@ fn remap_record_form_ids(
             );
         }
     }
-    let rejected = if (!malformed_subrecords.is_empty() || !rejected_perk_effects.is_empty())
-        && record.record_type == *b"PERK"
+    let rejected = if record.record_type == *b"PERK"
+        && (!malformed_subrecords.is_empty()
+            || !rejected_perk_effects.is_empty()
+            || cleared_perk_next
+            || !cleared_perk_effect_links.is_empty()
+            || !cleared_perk_condition_links.is_empty())
     {
-        let sections = perks::remap_rejected_sections(
+        let mut sections = perks::remap_rejected_sections(
             &record.subrecords,
             &malformed_subrecords,
             &rejected_perk_effects,
         );
+        sections.cleared_next_perk = cleared_perk_next;
+        sections.cleared_effect_links = cleared_perk_effect_links;
+        sections.cleared_condition_links = cleared_perk_condition_links;
         (!sections.is_empty()).then_some(sections)
     } else {
         None

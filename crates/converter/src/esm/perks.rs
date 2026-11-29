@@ -6,11 +6,15 @@
 
 use super::{
     extractors::SubrecordView,
-    gameplay_common::{ConditionEntry, Links, decode_subrecord_text, insert_conditions, sql_index},
+    gameplay_common::{
+        ClearedConditionSlots, ConditionEntry, Links, condition_link_offsets,
+        decode_subrecord_text, insert_conditions, sql_index,
+    },
     projection_omissions::{OmissionCategory, ProjectionOmissions},
     records::RawRecord,
 };
 use rusqlite::{OptionalExtension, Result, Transaction, params};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Tables owned by this module. A complete export drops and recreates them.
 pub(crate) const PERK_TABLES: [&str; 3] = ["perks", "perk_effects", "perk_entry_points"];
@@ -29,7 +33,8 @@ CREATE TABLE IF NOT EXISTS perks (
     rank_count INTEGER,
     playable INTEGER,
     hidden INTEGER,
-    next_perk_id INTEGER
+    next_perk_id INTEGER,
+    conditions_complete INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_perks_editor_id ON perks(editor_id);
 CREATE TABLE IF NOT EXISTS perk_effects (
@@ -81,32 +86,40 @@ fn f32_at(bytes: &[u8], offset: usize) -> Option<f32> {
 }
 
 /// Decode Skyrim's `EPFD[0..4]` actor-value `f32` into its semantic integer actor-value ID
-/// (matching xEdit's `wbEPFDActorValueToStr` rounding of a Single to the actor-value enum).
+/// (rejecting non-integral values so modded fractional floats are reported as undecodable).
 fn actor_value_id_from_f32(value: f32) -> Option<i64> {
-    let rounded = f64::from(value.round());
-    if !(rounded.is_finite() && rounded >= 0.0 && rounded <= f64::from(i32::MAX)) {
+    let exact = f64::from(value);
+    if !(exact.is_finite() && exact.fract() == 0.0 && exact >= 0.0 && exact <= f64::from(i32::MAX))
+    {
         return None;
     }
     #[allow(
         clippy::cast_possible_truncation,
-        reason = "rounded finite f32 is already bounds-checked to 0..=i32::MAX"
+        reason = "integral finite f32 is already bounds-checked to 0..=i32::MAX"
     )]
-    Some(rounded as i64)
+    Some(exact as i64)
 }
 
 type Subrecord = (Vec<u8>, Vec<u8>);
 type PerkSections<'a> = (&'a [Subrecord], Vec<&'a [Subrecord]>);
 
-/// Reader-dropped fields within a winning `PERK` whose owning section cannot be projected whole.
+/// Reader-dropped fields and reader-cleared authored links within a winning `PERK`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct PerkRejectedSections {
     /// True if top-level condition fields before the first `PRKE` were rejected.
     pub(crate) top_level: bool,
     /// Source `effect_index` values whose effect subrecords had a reader-level rejection.
-    pub(crate) effect_indices: std::collections::BTreeSet<usize>,
+    pub(crate) effect_indices: BTreeSet<usize>,
     /// Source `effect_index` for each surviving canonical `PRKE` block when an earlier invalid
     /// `PRKE` header was omitted by the in-house decoder.
     pub(crate) canonical_effect_indices: Vec<usize>,
+    /// True when an authored non-zero `NNAM` (`next_perk_id`) link was cleared to zero by the reader.
+    pub(crate) cleared_next_perk: bool,
+    /// Source `effect_index` values whose authored non-zero quest/ability `DATA` link was cleared.
+    pub(crate) cleared_effect_links: BTreeSet<usize>,
+    /// Cleared authored non-zero `CTDA` link slots keyed by `(section, ctda_index)`:
+    /// `section = None` for top-level conditions, `Some(effect_index)` for an effect's conditions.
+    pub(crate) cleared_condition_links: BTreeMap<(Option<usize>, usize), ClearedConditionSlots>,
 }
 
 impl PerkRejectedSections {
@@ -114,6 +127,9 @@ impl PerkRejectedSections {
         !self.top_level
             && self.effect_indices.is_empty()
             && self.canonical_effect_indices.is_empty()
+            && !self.cleared_next_perk
+            && self.cleared_effect_links.is_empty()
+            && self.cleared_condition_links.is_empty()
     }
 
     pub(crate) fn effect_index_for_canonical(&self, canonical_index: usize) -> usize {
@@ -245,17 +261,76 @@ fn block_epft_epfd<'a, T>(
     (epft, epfd)
 }
 
-/// Returns true if any entry-point effect holds a four-byte zero `EPFD` under a link-valued `EPFT`.
-pub(crate) fn has_zero_link_epfd(canonical: &RawRecord) -> bool {
-    let (_, blocks) = split_perk_sections(&canonical.subrecords);
+fn has_zero_ctda_link(ctda: &[u8]) -> bool {
+    ctda.len() == 32
+        && condition_link_offsets(ctda)
+            .into_iter()
+            .any(|offset| u32_at(ctda, offset) == Some(0))
+}
+
+/// Returns true if any link-valued slot in `canonical` holds a four-byte zero word and therefore
+/// may have been cleared from a non-zero authored FormID by the in-house link pass.
+pub(crate) fn has_zero_link_slot(canonical: &RawRecord) -> bool {
+    let (top, blocks) = split_perk_sections(&canonical.subrecords);
+    if top.iter().any(|(tag, data)| {
+        (tag.as_slice() == b"NNAM" && data.as_slice() == [0, 0, 0, 0])
+            || (tag.as_slice() == b"CTDA" && has_zero_ctda_link(data))
+    }) {
+        return true;
+    }
     blocks.into_iter().any(|block| {
+        let effect_type = block
+            .first()
+            .filter(|(tag, bytes)| tag.as_slice() == b"PRKE" && bytes.len() == 3)
+            .map(|(_, bytes)| bytes[0]);
+        let has_zero_data_link = matches!(effect_type, Some(0 | 1))
+            && first_block_subrecord(block, b"DATA").is_some_and(|bytes| {
+                ((effect_type == Some(0) && bytes.len() == 8)
+                    || (effect_type == Some(1) && bytes.len() == 4))
+                    && u32_at(bytes, 0) == Some(0)
+            });
         let (epft, epfd) = block_epft_epfd(block, |(tag, _)| tag.as_slice(), |(_, b)| b.as_slice());
-        matches!(epft, Some([3..=5])) && epfd == Some([0, 0, 0, 0].as_slice())
+        let has_zero_epfd = matches!(epft, Some([3..=5])) && epfd == Some([0, 0, 0, 0].as_slice());
+        let has_zero_ctda = block
+            .iter()
+            .any(|(tag, data)| tag.as_slice() == b"CTDA" && has_zero_ctda_link(data));
+        has_zero_data_link || has_zero_epfd || has_zero_ctda
     })
 }
 
+fn collect_cleared_ctda_links(
+    raw_subs: &[RawSubrecord<'_>],
+    canon_subs: &[Subrecord],
+    section: Option<usize>,
+    cleared: &mut BTreeMap<(Option<usize>, usize), ClearedConditionSlots>,
+) {
+    let raw_ctdas = raw_subs
+        .iter()
+        .filter(|(tag, data)| tag == b"CTDA" && data.len() == 32)
+        .map(|(_, data)| *data);
+    let canon_ctdas = canon_subs
+        .iter()
+        .filter(|(tag, data)| tag.as_slice() == b"CTDA" && data.len() == 32)
+        .map(|(_, data)| data.as_slice());
+    for (ctda_index, (raw_ctda, canon_ctda)) in raw_ctdas.zip(canon_ctdas).enumerate() {
+        let mut slots = ClearedConditionSlots::default();
+        let mut any = false;
+        for offset in condition_link_offsets(raw_ctda) {
+            if u32_at(raw_ctda, offset).is_some_and(|id| id != 0)
+                && u32_at(canon_ctda, offset) == Some(0)
+            {
+                slots.mark_offset(offset);
+                any = true;
+            }
+        }
+        if any {
+            cleared.insert((section, ctda_index), slots);
+        }
+    }
+}
+
 /// Map in-house `rejected_fields` (already stripped from `DecodedRecord::fields`), truncated
-/// payloads, and link-cleared `EPFD` references back to `PERK` sections.
+/// payloads, and link-cleared references back to `PERK` sections.
 pub(crate) fn inhouse_rejected_sections(
     raw_payload: &[u8],
     canonical: &RawRecord,
@@ -263,8 +338,8 @@ pub(crate) fn inhouse_rejected_sections(
     payload_complete: bool,
 ) -> PerkRejectedSections {
     let mut sections = PerkRejectedSections::default();
-    let has_zero_epfd = has_zero_link_epfd(canonical);
-    if rejected_fields.is_empty() && payload_complete && !has_zero_epfd {
+    let has_zero_link = has_zero_link_slot(canonical);
+    if rejected_fields.is_empty() && payload_complete && !has_zero_link {
         return sections;
     }
     let (raw_subs, truncated_tag, raw_complete) = extract_raw_subrecords(raw_payload);
@@ -276,6 +351,27 @@ pub(crate) fn inhouse_rejected_sections(
             && count_raw_tag(raw_top, tag) > count_subrecord_tag(canon_top, tag)
     }) || (raw_blocks.is_empty()
         && matches!(truncated_tag, Some(tag) if matches!(&tag, b"CTDA" | b"CIS1" | b"CIS2")));
+    if has_zero_link {
+        let raw_nnam = raw_top
+            .iter()
+            .find(|(tag, _)| tag == b"NNAM")
+            .and_then(|(_, b)| (b.len() == 4).then(|| u32_at(b, 0)).flatten());
+        let canon_nnam = canon_top
+            .iter()
+            .find(|(tag, _)| tag.as_slice() == b"NNAM")
+            .and_then(|(_, b)| (b.len() == 4).then(|| u32_at(b, 0)).flatten());
+        if raw_nnam.is_some_and(|id| id != 0) && canon_nnam == Some(0) {
+            sections.cleared_next_perk = true;
+        }
+        if !sections.top_level {
+            collect_cleared_ctda_links(
+                raw_top,
+                canon_top,
+                None,
+                &mut sections.cleared_condition_links,
+            );
+        }
+    }
     let mut canon_cursor = 0usize;
     let mut aligned_indices = Vec::with_capacity(canon_blocks.len());
     for (effect_index, raw_block) in raw_blocks.iter().enumerate() {
@@ -299,7 +395,7 @@ pub(crate) fn inhouse_rejected_sections(
             sections.effect_indices.insert(effect_index);
             continue;
         }
-        if has_zero_epfd {
+        if has_zero_link {
             let (raw_epft, raw_epfd) =
                 block_epft_epfd(raw_block, |(tag, _)| tag.as_slice(), |(_, b)| *b);
             let (canon_epft, canon_epfd) = block_epft_epfd(
@@ -315,7 +411,31 @@ pub(crate) fn inhouse_rejected_sections(
                 && canon_b == [0, 0, 0, 0]
             {
                 sections.effect_indices.insert(effect_index);
+                continue;
             }
+            let effect_type = raw_block.first().map(|(_, b)| b[0]);
+            if matches!(effect_type, Some(0 | 1)) {
+                let expected_len = if effect_type == Some(0) { 8 } else { 4 };
+                let raw_data = raw_block
+                    .get(1..)
+                    .and_then(|rest| rest.iter().find(|(tag, _)| tag == b"DATA"))
+                    .map(|(_, b)| *b);
+                let canon_data = first_block_subrecord(canon_block, b"DATA");
+                if let (Some(raw_b), Some(canon_b)) = (raw_data, canon_data)
+                    && raw_b.len() == expected_len
+                    && canon_b.len() == expected_len
+                    && u32_at(raw_b, 0).is_some_and(|id| id != 0)
+                    && u32_at(canon_b, 0) == Some(0)
+                {
+                    sections.cleared_effect_links.insert(effect_index);
+                }
+            }
+            collect_cleared_ctda_links(
+                raw_block,
+                canon_block,
+                Some(effect_index),
+                &mut sections.cleared_condition_links,
+            );
         }
     }
     for extra in canon_cursor..canon_blocks.len() {
@@ -406,9 +526,11 @@ fn function_allows_parameter_type(function: u8, parameter_type: Option<u8>) -> b
 /// Returns `Err(reason)` if any `CTDA` is not 32 bytes.
 fn collect_conditions<'a>(
     subs: &'a [(Vec<u8>, Vec<u8>)],
+    section: Option<usize>,
+    rejected: Option<&PerkRejectedSections>,
 ) -> std::result::Result<Vec<ConditionEntry<'a>>, String> {
     let mut entries: Vec<ConditionEntry<'a>> = Vec::new();
-    let mut current_tab: i8 = 0;
+    let mut current_tab: Option<i8> = None;
     let mut active_condition = false;
     for (tag, data) in subs {
         match tag.as_slice() {
@@ -416,7 +538,7 @@ fn collect_conditions<'a>(
                 if data.len() != 1 {
                     return Err(format!("PRKC has {} bytes, expected 1", data.len()));
                 }
-                current_tab = i8::from_le_bytes([data[0]]);
+                current_tab = Some(i8::from_le_bytes([data[0]]));
                 active_condition = false;
             }
             b"CTDA" => {
@@ -429,11 +551,19 @@ fn collect_conditions<'a>(
                 {
                     return Err("CTDA has non-finite literal comparison".into());
                 }
+                let ctda_index = entries.len();
+                let cleared = match rejected
+                    .and_then(|r| r.cleared_condition_links.get(&(section, ctda_index)))
+                {
+                    Some(&slots) => slots,
+                    None => ClearedConditionSlots::default(),
+                };
                 entries.push(ConditionEntry {
                     condition_tab: current_tab,
                     ctda: data.as_slice(),
                     param1_string: None,
                     param2_string: None,
+                    cleared,
                 });
                 active_condition = true;
             }
@@ -494,7 +624,23 @@ pub(crate) fn insert_record(
     let (top_subs, effect_blocks) = split_perk_sections(&record.subrecords);
     let (_, canonical_blocks) = split_perk_sections(&canonical.subrecords);
     let top_view = SubrecordView::new(top_subs);
-    let data = top_view.find(b"DATA").filter(|bytes| bytes.len() == 5);
+    let data = match top_view.find(b"DATA") {
+        None => None,
+        Some(bytes) if bytes.len() == 5 => Some(bytes),
+        Some(other) => {
+            tx.prepare_cached("DELETE FROM perks WHERE id=?1")?
+                .execute([perk_id])?;
+            omissions.record(
+                OmissionCategory::PerkUnusableData,
+                perk_id,
+                format!(
+                    "PERK {perk_id:08X}: DATA is {} bytes, expected 5",
+                    other.len()
+                ),
+            );
+            return Ok(());
+        }
+    };
     let is_trait = data.map(|bytes| i64::from(bytes[0]));
     let level = data.map(|bytes| i64::from(bytes[1]));
     let rank_count = data.map(|bytes| i64::from(bytes[2]));
@@ -512,12 +658,51 @@ pub(crate) fn insert_record(
         },
         None => None,
     };
+    if next_perk_id.is_none() {
+        if raw_next_perk == Some(0) && rejected.is_some_and(|r| r.cleared_next_perk) {
+            omissions.record(
+                OmissionCategory::PerkClearedLink,
+                perk_id,
+                format!("PERK {perk_id:08X} NNAM next_perk target cleared by reader"),
+            );
+        } else if let Some(raw_id) = raw_next_perk.filter(|&id| id != 0) {
+            let reason = links
+                .mismatch_reason(raw_id, &[b"PERK"])
+                .unwrap_or_else(|| "could not be resolved".to_owned());
+            omissions.record(
+                OmissionCategory::PerkClearedLink,
+                perk_id,
+                format!("PERK {perk_id:08X} NNAM next_perk target {raw_id:08X} {reason}"),
+            );
+        }
+    }
+
+    let (top_conditions, conditions_complete) = if rejected.is_some_and(|r| r.top_level) {
+        omissions.record(
+            OmissionCategory::PerkEffectUndecoded,
+            perk_id,
+            format!("PERK {perk_id:08X} top-level conditions: reader rejected subrecord"),
+        );
+        (None, 0i64)
+    } else {
+        match collect_conditions(top_subs, None, rejected) {
+            Ok(top_conditions) => (Some(top_conditions), 1i64),
+            Err(reason) => {
+                omissions.record(
+                    OmissionCategory::PerkEffectUndecoded,
+                    perk_id,
+                    format!("PERK {perk_id:08X} top-level conditions: {reason}"),
+                );
+                (None, 0i64)
+            }
+        }
+    };
 
     tx.prepare_cached(
         "INSERT OR REPLACE INTO perks(
             id, editor_id, full_name, description, large_icon, small_icon,
-            is_trait, level, rank_count, playable, hidden, next_perk_id
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            is_trait, level, rank_count, playable, hidden, next_perk_id, conditions_complete
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?
     .execute(params![
         perk_id,
@@ -532,27 +717,11 @@ pub(crate) fn insert_record(
         playable,
         hidden,
         next_perk_id,
+        conditions_complete,
     ])?;
 
-    if rejected.is_some_and(|r| r.top_level) {
-        omissions.record(
-            OmissionCategory::PerkEffectUndecoded,
-            perk_id,
-            format!("PERK {perk_id:08X} top-level conditions: reader rejected subrecord"),
-        );
-    } else {
-        match collect_conditions(top_subs) {
-            Ok(top_conditions) => {
-                insert_conditions(tx, links, perk_id, "PERK", 0, &top_conditions)?;
-            }
-            Err(reason) => {
-                omissions.record(
-                    OmissionCategory::PerkEffectUndecoded,
-                    perk_id,
-                    format!("PERK {perk_id:08X} top-level conditions: {reason}"),
-                );
-            }
-        }
+    if let Some(top_conditions) = top_conditions {
+        insert_conditions(tx, links, perk_id, "PERK", 0, &top_conditions, omissions)?;
     }
 
     let mut seen_effect_indices = std::collections::BTreeSet::new();
@@ -630,36 +799,49 @@ pub(crate) fn insert_record(
 
         match effect_type {
             0 | 1 => {
-                let (quest_id, quest_stage, ability_spell_id) = if effect_type == 0 {
-                    let Some(bytes) = effect_data.filter(|b| b.len() == 8) else {
-                        omissions.record(
-                            OmissionCategory::PerkEffectUndecoded,
-                            perk_id,
-                            format!(
-                                "PERK {perk_id:08X} effect {effect_index}: quest_stage missing 8-byte DATA"
-                            ),
-                        );
-                        continue;
+                let (raw_link, link_slot, link_targets, quest_id, quest_stage, ability_spell_id) =
+                    if effect_type == 0 {
+                        let Some(bytes) = effect_data.filter(|b| b.len() == 8) else {
+                            omissions.record(
+                                OmissionCategory::PerkEffectUndecoded,
+                                perk_id,
+                                format!(
+                                    "PERK {perk_id:08X} effect {effect_index}: quest_stage missing 8-byte DATA"
+                                ),
+                            );
+                            continue;
+                        };
+                        let raw_quest = u32_at(bytes, 0);
+                        (
+                            raw_quest,
+                            "quest_id",
+                            &[b"QUST"][..],
+                            links.resolve(raw_quest, &[b"QUST"]),
+                            Some(i64::from(bytes[4])),
+                            None,
+                        )
+                    } else {
+                        let Some(bytes) = effect_data.filter(|b| b.len() == 4) else {
+                            omissions.record(
+                                OmissionCategory::PerkEffectUndecoded,
+                                perk_id,
+                                format!(
+                                    "PERK {perk_id:08X} effect {effect_index}: ability missing 4-byte DATA"
+                                ),
+                            );
+                            continue;
+                        };
+                        let raw_spell = u32_at(bytes, 0);
+                        (
+                            raw_spell,
+                            "ability_spell_id",
+                            &[b"SPEL"][..],
+                            None,
+                            None,
+                            links.resolve(raw_spell, &[b"SPEL"]),
+                        )
                     };
-                    (
-                        links.resolve(u32_at(bytes, 0), &[b"QUST"]),
-                        Some(i64::from(bytes[4])),
-                        None,
-                    )
-                } else {
-                    let Some(bytes) = effect_data.filter(|b| b.len() == 4) else {
-                        omissions.record(
-                            OmissionCategory::PerkEffectUndecoded,
-                            perk_id,
-                            format!(
-                                "PERK {perk_id:08X} effect {effect_index}: ability missing 4-byte DATA"
-                            ),
-                        );
-                        continue;
-                    };
-                    (None, None, links.resolve(u32_at(bytes, 0), &[b"SPEL"]))
-                };
-                let conditions = match collect_conditions(block) {
+                let conditions = match collect_conditions(block, Some(effect_index), rejected) {
                     Ok(conditions) => conditions,
                     Err(reason) => {
                         omissions.record(
@@ -672,6 +854,30 @@ pub(crate) fn insert_record(
                         continue;
                     }
                 };
+                if quest_id.is_none() && ability_spell_id.is_none() {
+                    if raw_link == Some(0)
+                        && rejected.is_some_and(|r| r.cleared_effect_links.contains(&effect_index))
+                    {
+                        omissions.record(
+                            OmissionCategory::PerkClearedLink,
+                            perk_id,
+                            format!(
+                                "PERK {perk_id:08X} effect {effect_index} {link_slot} target cleared by reader"
+                            ),
+                        );
+                    } else if let Some(raw_id) = raw_link.filter(|&id| id != 0) {
+                        let reason = links
+                            .mismatch_reason(raw_id, link_targets)
+                            .unwrap_or_else(|| "could not be resolved".to_owned());
+                        omissions.record(
+                            OmissionCategory::PerkClearedLink,
+                            perk_id,
+                            format!(
+                                "PERK {perk_id:08X} effect {effect_index} {link_slot} target {raw_id:08X} {reason}"
+                            ),
+                        );
+                    }
+                }
                 tx.prepare_cached(
                     "INSERT INTO perk_effects(
                         perk_id, effect_index, effect_type, rank, priority,
@@ -695,6 +901,7 @@ pub(crate) fn insert_record(
                     "PERK_EFFECT",
                     sql_index(effect_index)?,
                     &conditions,
+                    omissions,
                 )?;
             }
             2 => {
@@ -836,7 +1043,7 @@ pub(crate) fn insert_record(
                     continue;
                 }
 
-                let conditions = match collect_conditions(block) {
+                let conditions = match collect_conditions(block, Some(effect_index), rejected) {
                     Ok(conditions) => conditions,
                     Err(reason) => {
                         omissions.record(
@@ -896,6 +1103,7 @@ pub(crate) fn insert_record(
                     "PERK_EFFECT",
                     sql_index(effect_index)?,
                     &conditions,
+                    omissions,
                 )?;
             }
             other => {

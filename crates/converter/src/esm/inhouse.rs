@@ -1206,7 +1206,7 @@ fn convert_plugins_with_text_sources_report_impl(
             && (!record.rejected_fields.is_empty()
                 || !record.payload_complete
                 || !malformed_perk_effects.is_empty()
-                || super::perks::has_zero_link_epfd(&raw)))
+                || super::perks::has_zero_link_slot(&raw)))
         .then(|| {
             let mut sections = super::perks::inhouse_rejected_sections(
                 &record.raw_payload,

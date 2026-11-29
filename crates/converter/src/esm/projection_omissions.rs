@@ -70,8 +70,13 @@ pub enum OmissionCategory {
     EmittanceWeatherNoLighting,
     /// An `XEMI` target that is neither a `LIGH` nor a `REGN`.
     EmittanceTargetWrongType,
+    /// A `PERK` whose top-level `DATA` is present with a length other than 5 bytes gets no perk row.
+    PerkUnusableData,
     /// A `PERK` effect (`PRKE`..`PRKF`) whose payload or entry-point parameters could not be decoded.
     PerkEffectUndecoded,
+    /// An authored non-zero FormID link in a `PERK` (`NNAM`, quest/ability `DATA`, or `CTDA`)
+    /// cleared to `NULL` because its target was absent, deleted, or had the wrong record type.
+    PerkClearedLink,
 }
 
 impl OmissionCategory {
@@ -99,7 +104,9 @@ impl OmissionCategory {
             Self::EmittanceRegionNoWeather => "emittance_region_no_weather",
             Self::EmittanceWeatherNoLighting => "emittance_weather_no_lighting",
             Self::EmittanceTargetWrongType => "emittance_target_wrong_type",
+            Self::PerkUnusableData => "perk_unusable_data",
             Self::PerkEffectUndecoded => "perk_effect_undecoded",
+            Self::PerkClearedLink => "perk_cleared_link",
         }
     }
 
@@ -127,7 +134,9 @@ impl OmissionCategory {
             | Self::OccluderUnusableLinks
             | Self::LightingTemplateUnusableData
             | Self::RaceUnreadableAuthoring
-            | Self::PerkEffectUndecoded => Severity::DataLoss,
+            | Self::PerkUnusableData
+            | Self::PerkEffectUndecoded
+            | Self::PerkClearedLink => Severity::DataLoss,
             Self::EmittanceTargetAbsent
             | Self::EmittanceLightUnusableData
             | Self::EmittanceRegionNoWeather
