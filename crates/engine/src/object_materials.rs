@@ -495,7 +495,7 @@ struct SwapTextures {
 }
 
 /// Replaces the texture set of the material `binding` draws with. `None` when the model's
-/// material has not loaded yet.
+/// material or a source image for its sampler has not loaded yet.
 #[allow(clippy::too_many_arguments)]
 fn bind_swapped<M: SwappedMaterial>(
     commands: &mut Commands,
@@ -523,10 +523,26 @@ fn bind_swapped<M: SwappedMaterial>(
     let derived = match derived {
         Some(derived) => derived,
         None => {
-            let mut derived = materials
-                .get(&original)
-                .expect("source checked above")
-                .clone();
+            let model = materials.get(&original)?;
+            let standard = model.standard_ref();
+            let model_height = standard
+                .depth_map
+                .as_ref()
+                .filter(|_| standard.retail_surface.is_some());
+            // Wait before creating any derived assets so a retry can use the model's samplers.
+            if [
+                standard.base_color_texture.as_ref(),
+                standard.normal_map_texture.as_ref(),
+                standard.emissive_texture.as_ref(),
+                model_height,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|handle| images.get(handle).is_none())
+            {
+                return None;
+            }
+            let mut derived = model.clone();
             let textures = match swap_textures(
                 derived.standard_ref(),
                 base,
@@ -559,11 +575,7 @@ fn bind_swapped<M: SwappedMaterial>(
             let image = |path: Option<&str>| path.map(|path| handles[path].clone());
             // A parallax surface reads the new height map, and an empty slot is black.
             // `retail_environment` makes the view read the stored bytes.
-            if let Some(model_height) = standard
-                .depth_map
-                .as_ref()
-                .filter(|_| standard.retail_surface.is_some())
-            {
+            if let Some(model_height) = model_height {
                 match paths.retail.height {
                     None => {
                         standard.depth_map = Some(images.add(crate::nif_material::texel_image(
@@ -587,14 +599,9 @@ fn bind_swapped<M: SwappedMaterial>(
                                 })
                                 .is_ok()
                         }) {
-                            standard.depth_map = Some(match images.get(model_height) {
-                                Some(model_image) => {
-                                    let mut replacement = replacement.clone();
-                                    replacement.sampler = model_image.sampler.clone();
-                                    images.add(replacement)
-                                }
-                                None => height,
-                            });
+                            let mut replacement = replacement.clone();
+                            replacement.sampler = images.get(model_height)?.sampler.clone();
+                            standard.depth_map = Some(images.add(replacement));
                         }
                     }
                 }

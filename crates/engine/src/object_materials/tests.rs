@@ -1223,7 +1223,11 @@ fn a_swap_requests_only_the_slots_its_surface_reads() {
 /// model's height map and the rest of the swap applies.
 #[test]
 fn a_height_swap_requires_a_flat_image_and_keeps_the_model_sampler() {
-    for (height, flat) in [("red.dds", true), ("cube.dds", false)] {
+    for (height, delayed_slot) in [
+        ("red.dds", Some("depth_map")),
+        ("red.dds", Some("base_color_texture")),
+        ("cube.dds", None),
+    ] {
         let directory = tempfile::tempdir().unwrap();
         fixture(directory.path());
         let (conn, mut records) = database();
@@ -1253,18 +1257,71 @@ fn a_height_swap_requires_a_flat_image_and_keeps_the_model_sampler() {
         let mut model_image =
             crate::nif_material::texel_image(crate::nif_material::EMPTY_HEIGHT_TEXEL);
         model_image.sampler = sampler.clone();
-        let model = app
-            .world_mut()
-            .resource_mut::<Assets<Image>>()
-            .add(model_image);
+        let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+        let model = images.reserve_handle();
+        let diffuse = images.reserve_handle();
+        if delayed_slot != Some("depth_map") {
+            images.insert(model.id(), model_image.clone()).unwrap();
+        }
+        if delayed_slot != Some("base_color_texture") {
+            images.insert(diffuse.id(), model_image.clone()).unwrap();
+        }
         let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
         let models: Vec<_> = materials.ids().collect();
         for id in models {
             let mut material = materials.get_mut(id).unwrap();
             material.retail_surface = Some(bevy::pbr::RetailSurface::MATTE);
             material.depth_map = Some(model.clone());
+            material.base_color_texture = Some(diffuse.clone());
         }
+        let control = spawn(&mut app, &scene, None);
         let root = spawn(&mut app, &scene, catalog.get(1));
+        if let Some(slot) = delayed_slot {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                app.update();
+                let images = app.world().resource::<Assets<Image>>();
+                if app
+                    .world()
+                    .get::<RequestedImages>(root)
+                    .is_some_and(|requests| {
+                        requests
+                            .0
+                            .values()
+                            .all(|handle| images.get(handle).is_some())
+                    })
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "replacement images did not load"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            app.update();
+            assert_eq!(
+                app.world().get::<ObjectTextureSwapState>(root),
+                Some(&ObjectTextureSwapState::Pending),
+                "{slot}"
+            );
+            assert_eq!(surface(&app, root).1, surface(&app, control).1);
+            assert!(
+                app.world()
+                    .resource::<DiffuseMaterials<StandardMaterial>>()
+                    .0
+                    .is_empty()
+            );
+            let missing = if slot == "depth_map" {
+                &model
+            } else {
+                &diffuse
+            };
+            app.world_mut()
+                .resource_mut::<Assets<Image>>()
+                .insert(missing.id(), model_image)
+                .unwrap();
+        }
         settle(&mut app, &[root]);
         assert_eq!(
             app.world().get::<ObjectTextureSwapState>(root),
@@ -1276,7 +1333,7 @@ fn a_height_swap_requires_a_flat_image_and_keeps_the_model_sampler() {
         );
         let material = material_of(&app, &surface(&app, root).1);
         let bound = material.depth_map.as_ref().expect("a height map");
-        if flat {
+        if delayed_slot.is_some() {
             let requested = &app.world().get::<RequestedImages>(root).unwrap().0;
             let images = app.world().resource::<Assets<Image>>();
             let swapped = images.get(bound).unwrap();
@@ -1284,6 +1341,9 @@ fn a_height_swap_requires_a_flat_image_and_keeps_the_model_sampler() {
             assert_ne!(bound, &model);
             assert_eq!(swapped.data, source.data);
             assert_eq!(swapped.sampler, sampler);
+            let swapped_diffuse = material.base_color_texture.as_ref().unwrap();
+            assert_ne!(swapped_diffuse, &diffuse);
+            assert_eq!(images.get(swapped_diffuse).unwrap().sampler, sampler);
         } else {
             assert_eq!(bound, &model);
         }
