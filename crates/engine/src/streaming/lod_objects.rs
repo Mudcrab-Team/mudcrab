@@ -31,7 +31,7 @@
 
 use super::{
     ActiveSpace, CellStatus, PendingAssetProfile, PendingModel, RenderOrigin,
-    StreamingCommitBudget, StreamingWorld,
+    StreamingCommitBudget, StreamingMetrics, StreamingWorld,
     large_references::LargeReferences,
     lod::{LodChunkGridOrigin, chunk_min_grid, lod_worldspace},
     runtime::StreamingRuntime,
@@ -56,8 +56,9 @@ use bevy::{
 };
 use shared::lod::{ChunkKey, LodTier};
 use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -100,6 +101,10 @@ struct RetiringRoot {
 
 /// An engineering limit for a scene that never attaches or a stalled commit budget.
 const HANDOVER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum concurrent object LOD verification tasks while foreground cells or models load.
+const MAX_FOREGROUND_CHECK_WORKERS: usize = 1;
+/// Maximum concurrent object LOD verification tasks when foreground loading is idle.
+const MAX_IDLE_CHECK_WORKERS: usize = 4;
 
 /// All tiers share a worldspace origin and tile each coarser chunk exactly.
 fn overlaps(first: ChunkKey, second: ChunkKey) -> bool {
@@ -114,8 +119,85 @@ fn overlaps(first: ChunkKey, second: ChunkKey) -> bool {
         && fine.anchor.y.div_euclid(ratio) == coarse.anchor.y
 }
 
-/// One payload check in flight.
-type Check = (LodChunkMetadata, Task<Result<(), String>>);
+struct PendingObjectChecks {
+    queue: VecDeque<LodChunkMetadata>,
+    cancelled: bool,
+}
+
+fn lock_pending(
+    pending: &Mutex<PendingObjectChecks>,
+) -> std::sync::MutexGuard<'_, PendingObjectChecks> {
+    match pending.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            error!("object LOD check queue mutex poisoned; recovering queue state");
+            poisoned.into_inner()
+        }
+    }
+}
+
+/// Orders object LOD chunks so wanted chunks come first, then nearest chunks to `camera`.
+fn prioritize_object_chunks(
+    chunks: &mut [LodChunkMetadata],
+    camera: Option<DVec2>,
+    distances: &TerrainLodDistances,
+    nama: f32,
+) {
+    let Some(camera) = camera.filter(|pos| pos.is_finite()) else {
+        chunks.sort_by_key(|chunk| chunk.key);
+        return;
+    };
+    let cell_size = f64::from(CELL_SIZE);
+    chunks.sort_by(|a, b| {
+        let rank = |chunk: &LodChunkMetadata| {
+            let (x, y) = chunk_min_grid(chunk.key, chunk.origin);
+            let cell = DVec2::new(x as f64, y as f64);
+            let origin = IVec2::new(chunk.origin.grid_x, chunk.origin.grid_y);
+            let not_wanted =
+                distances.object_tier(camera, cell, origin, nama) != Some(chunk.key.tier);
+            let min = cell * cell_size;
+            let max = min + DVec2::splat(f64::from(chunk.key.tier.side_cells()) * cell_size);
+            let dist_sq = (min - camera)
+                .max(camera - max)
+                .max(DVec2::ZERO)
+                .length_squared();
+            (not_wanted, dist_sq, chunk.key)
+        };
+        let ra = rank(a);
+        let rb = rank(b);
+        ra.0.cmp(&rb.0)
+            .then_with(|| ra.1.total_cmp(&rb.1))
+            .then_with(|| ra.2.cmp(&rb.2))
+    });
+}
+
+fn spawn_check_worker(
+    assets: PathBuf,
+    pending: Arc<Mutex<PendingObjectChecks>>,
+) -> Task<Result<Vec<LodChunkMetadata>, String>> {
+    IoTaskPool::get().spawn(async move {
+        let mut verified = Vec::new();
+        loop {
+            let next = {
+                let mut guard = lock_pending(&pending);
+                if guard.cancelled {
+                    return Ok(verified);
+                }
+                guard.queue.pop_front()
+            };
+            let Some(chunk) = next else {
+                return Ok(verified);
+            };
+            if let Err(error) = verify_lod_object_payloads(&assets, std::slice::from_ref(&chunk)) {
+                let mut guard = lock_pending(&pending);
+                guard.cancelled = true;
+                return Err(format!("{error:#}"));
+            }
+            verified.push(chunk);
+            bevy::tasks::futures_lite::future::yield_now().await;
+        }
+    })
+}
 
 /// Where the object chunks of the streamed worldspace stand.
 #[derive(Resource, Default)]
@@ -124,8 +206,10 @@ pub struct LodObjects {
     generation: u64,
     requested: bool,
     rows_received: bool,
-    /// One payload check per listed chunk, on the IO pool. Dropping the tasks cancels them.
-    checking: Vec<Check>,
+    /// Shared queue of chunks waiting to be verified by bounded workers.
+    pending_checks: Option<Arc<Mutex<PendingObjectChecks>>>,
+    /// Bounded payload check workers on the IO pool. Dropping the tasks cancels them.
+    checking: Vec<Task<Result<Vec<LodChunkMetadata>, String>>>,
     /// Chunks whose check has passed while the others are still running.
     checked: Vec<LodChunkMetadata>,
     /// Every listed chunk, after all checks passed. Object LOD draws only from this.
@@ -157,7 +241,22 @@ pub(super) enum LargeReferenceLod {
     Coarse,
 }
 
+impl Drop for LodObjects {
+    fn drop(&mut self) {
+        self.cancel_checks();
+    }
+}
+
 impl LodObjects {
+    fn cancel_checks(&mut self) {
+        if let Some(pending) = self.pending_checks.take() {
+            let mut guard = lock_pending(&pending);
+            guard.cancelled = true;
+            guard.queue.clear();
+        }
+        self.checking.clear();
+    }
+
     /// The visible or requested substitute for a large-reference bucket.
     pub(super) fn large_reference_lod(
         &self,
@@ -363,7 +462,7 @@ impl LodObjects {
         self.generation = self.generation.wrapping_add(1);
         self.requested = false;
         self.rows_received = false;
-        self.checking.clear();
+        self.cancel_checks();
         self.checked.clear();
         self.chunks.clear();
         self.atlas = None;
@@ -418,13 +517,18 @@ impl LodObjects {
         true
     }
 
-    /// Starts one payload check per row of every tier, and one for the shared atlas file.
+    /// Prioritizes wanted/near chunks and verifies every chunk through a bounded worker pool, plus
+    /// one check for the shared atlas file.
     fn start_checks(
         &mut self,
-        chunks: Vec<LodChunkMetadata>,
+        mut chunks: Vec<LodChunkMetadata>,
         atlas: Option<LodObjectAtlas>,
-        assets: &std::path::Path,
+        assets: &Path,
+        camera: Option<DVec2>,
+        distances: &TerrainLodDistances,
+        max_workers: usize,
     ) {
+        self.cancel_checks();
         self.checked.clear();
         self.atlas_ready = atlas.is_none();
         self.atlas_check = atlas.clone().map(|atlas| {
@@ -434,23 +538,25 @@ impl LodObjects {
             })
         });
         self.atlas = atlas;
-        self.checking = chunks
-            .into_iter()
-            .map(|chunk| {
-                let assets = assets.to_owned();
-                let listed = chunk.clone();
-                let task = IoTaskPool::get().spawn(async move {
-                    verify_lod_object_payloads(&assets, std::slice::from_ref(&listed))
-                        .map_err(|error| format!("{error:#}"))
-                });
-                (chunk, task)
-            })
+        if chunks.is_empty() {
+            return;
+        }
+        prioritize_object_chunks(&mut chunks, camera, distances, OBJECT_LOD_NAMA);
+        let worker_count = max_workers.clamp(1, chunks.len());
+        let pending = Arc::new(Mutex::new(PendingObjectChecks {
+            queue: VecDeque::from(chunks),
+            cancelled: false,
+        }));
+        self.checking = (0..worker_count)
+            .map(|_| spawn_check_worker(assets.to_owned(), Arc::clone(&pending)))
             .collect();
+        self.pending_checks = Some(pending);
     }
 
-    /// Collects finished checks. The first failure turns object LOD off for the pack and cancels
-    /// the rest; when every check passed, the chunks become drawable.
-    fn poll_checks(&mut self) {
+    /// Collects finished checks and scales active workers up to `max_workers`. The first failure
+    /// turns object LOD off for the pack and cancels the rest; when every check passed, the chunks
+    /// become drawable.
+    fn poll_checks(&mut self, assets: &Path, max_workers: usize) {
         if self.failure.is_some() {
             return;
         }
@@ -467,20 +573,38 @@ impl LodObjects {
                 self.atlas_check = Some(task);
             }
         }
-        for (chunk, task) in std::mem::take(&mut self.checking) {
+        for task in std::mem::take(&mut self.checking) {
             if !task.is_finished() {
-                self.checking.push((chunk, task));
+                self.checking.push(task);
                 continue;
             }
             match block_on(task) {
-                Ok(()) => self.checked.push(chunk),
+                Ok(verified) => self.checked.extend(verified),
                 Err(reason) => {
                     self.fail(format!("object LOD is off for this pack: {reason}"));
                     return;
                 }
             }
         }
-        if self.checking.is_empty() && self.atlas_ready && !self.checked.is_empty() {
+        if let Some(pending) = self.pending_checks.as_ref() {
+            let remaining = lock_pending(pending).queue.len();
+            let to_spawn = max_workers
+                .max(1)
+                .saturating_sub(self.checking.len())
+                .min(remaining);
+            for _ in 0..to_spawn {
+                self.checking
+                    .push(spawn_check_worker(assets.to_owned(), Arc::clone(pending)));
+            }
+            if remaining == 0 && self.checking.is_empty() {
+                self.pending_checks = None;
+            }
+        }
+        if self.pending_checks.is_none()
+            && self.checking.is_empty()
+            && self.atlas_ready
+            && !self.checked.is_empty()
+        {
             let mut chunks = std::mem::take(&mut self.checked);
             chunks.sort_by_key(|chunk| chunk.key);
             self.chunks = chunks;
@@ -491,7 +615,7 @@ impl LodObjects {
     fn fail(&mut self, reason: String) {
         error!("{reason}");
         self.failure = Some(reason);
-        self.checking.clear();
+        self.cancel_checks();
         self.checked.clear();
         self.atlas_check = None;
     }
@@ -557,6 +681,8 @@ pub(super) fn update_lod_objects(
     camera: Query<&Transform, With<StreamingCamera>>,
     asset_server: Res<AssetServer>,
     runtime: Option<Res<StreamingRuntime>>,
+    streaming: Option<Res<StreamingWorld>>,
+    metrics: Option<Res<StreamingMetrics>>,
     mut budget: ResMut<StreamingCommitBudget>,
     mut objects: ResMut<LodObjects>,
 ) {
@@ -586,6 +712,26 @@ pub(super) fn update_lod_objects(
     }
     objects.submit_request(&database, worldspace_id);
 
+    let camera = origin.0.as_dvec2() * f64::from(CELL_SIZE)
+        + DVec2::new(
+            f64::from(camera.translation.x),
+            -f64::from(camera.translation.z),
+        );
+    let foreground_loading = streaming
+        .as_deref()
+        .is_some_and(StreamingWorld::has_loading_cells)
+        || metrics.as_deref().is_some_and(|metrics| {
+            metrics.loading_cells > 0
+                || metrics.active_requests > 0
+                || metrics.arming_queue_depth > 0
+                || metrics.pending_asset_instances > 0
+        });
+    let max_check_workers = if foreground_loading {
+        MAX_FOREGROUND_CHECK_WORKERS
+    } else {
+        MAX_IDLE_CHECK_WORKERS
+    };
+
     // Rows arrive from the database worker; a failure turns object LOD off for this pack. A
     // response of an older generation belongs to a worldspace that is no longer streamed.
     while let Some(response) = database.try_lod_object_response() {
@@ -603,7 +749,14 @@ pub(super) fn update_lod_objects(
                 error!("{reason}");
                 objects.failure = Some(reason);
             }
-            (Ok(chunks), Ok(atlas)) => objects.start_checks(chunks, atlas, &config.assets_dir),
+            (Ok(chunks), Ok(atlas)) => objects.start_checks(
+                chunks,
+                atlas,
+                &config.assets_dir,
+                Some(camera),
+                &config.terrain_lod,
+                max_check_workers,
+            ),
             (Err(failure), _) => {
                 let reason = format!("object LOD chunk rows are invalid: {}", failure.reason);
                 error!("{reason}");
@@ -611,7 +764,7 @@ pub(super) fn update_lod_objects(
             }
         }
     }
-    objects.poll_checks();
+    objects.poll_checks(&config.assets_dir, max_check_workers);
     if objects.failure.is_some() || objects.chunks.is_empty() {
         return;
     }
@@ -622,11 +775,6 @@ pub(super) fn update_lod_objects(
     {
         objects.atlas_handle = Some(asset_server.load(atlas.payload_path.clone()));
     }
-    let camera = origin.0.as_dvec2() * f64::from(CELL_SIZE)
-        + DVec2::new(
-            f64::from(camera.translation.x),
-            -f64::from(camera.translation.z),
-        );
     let now = Instant::now();
     if objects.selection_changed(camera, &config.terrain_lod) {
         let wanted = wanted_object_chunks(
@@ -2229,5 +2377,57 @@ mod tests {
         );
         // The runtime controls are optional: the rig has none, as many headless tests do.
         assert!(rig.app.world().get_resource::<StreamingRuntime>().is_none());
+    }
+
+    #[test]
+    fn start_checks_prioritizes_wanted_and_near_chunks_and_bounds_concurrency() {
+        let mut rig = rig(false);
+        let distances = TerrainLodDistances::high_preset();
+        let camera = DVec2::new(f64::from(RIVERWOOD.x), -f64::from(RIVERWOOD.z));
+        // `chunk(4, 4)` at tier 16 is wanted from RIVERWOOD; create a mix of wanted and non-wanted
+        // chunks at different distances.
+        let wanted = chunk_of(LodTier::Tier16, 4, 4);
+        let near_unwanted = chunk_of(LodTier::Tier4, 1, -3);
+        let far_unwanted = chunk_of(LodTier::Tier16, 50, 50);
+        assert_eq!(
+            distances.object_tier(
+                camera,
+                DVec2::new(
+                    chunk_min_grid(wanted.key, wanted.origin).0 as f64,
+                    chunk_min_grid(wanted.key, wanted.origin).1 as f64
+                ),
+                IVec2::new(wanted.origin.grid_x, wanted.origin.grid_y),
+                OBJECT_LOD_NAMA,
+            ),
+            Some(LodTier::Tier16)
+        );
+        let mut ordered = vec![far_unwanted.clone(), near_unwanted.clone(), wanted.clone()];
+        prioritize_object_chunks(&mut ordered, Some(camera), &distances, OBJECT_LOD_NAMA);
+        assert_eq!(ordered[0].key, wanted.key);
+        assert_eq!(ordered[1].key, near_unwanted.key);
+        assert_eq!(ordered[2].key, far_unwanted.key);
+
+        // Many chunks must still produce only bounded worker tasks in `checking` while verifying every row.
+        let mut batch = Vec::new();
+        for i in 0..16 {
+            let mut c = chunk_of(LodTier::Tier16, 4 + i, 4);
+            rig.write_payload(&mut c, format!("payload-{i}").as_bytes());
+            batch.push(c);
+        }
+        rig.app.insert_resource(StreamingMetrics {
+            active_requests: 1,
+            ..default()
+        });
+        rig.answer(batch, 0);
+        rig.app.update();
+        assert!(
+            rig.objects().checking.len() <= MAX_FOREGROUND_CHECK_WORKERS,
+            "workers bounded while foreground loads run: {}",
+            rig.objects().checking.len()
+        );
+        rig.run_until("all chunks verified", |rig| {
+            rig.objects().chunks().len() == 16
+        });
+        assert!(rig.objects().failure().is_none());
     }
 }

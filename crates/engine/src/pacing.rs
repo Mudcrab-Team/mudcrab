@@ -60,7 +60,7 @@ impl WorldReadyInputs {
             && self.pending_surface_instances == 0
     }
 
-    fn from_streaming(
+    pub(crate) fn from_streaming(
         metrics: &StreamingMetrics,
         window_cells: usize,
         resident_window_cells: usize,
@@ -89,7 +89,7 @@ struct Mark {
 /// How many consecutive frames the predicate must hold before it counts. A cell that just
 /// committed is resident while its references are still in the command buffer, so the first frame
 /// it holds can be one frame early; the second cannot.
-const READY_FRAMES_REQUIRED: u32 = 2;
+pub(crate) const READY_FRAMES_REQUIRED: u32 = 2;
 
 /// Latches "ready" once the predicate has held on [`READY_FRAMES_REQUIRED`] consecutive frames,
 /// remembering the first frame of that run.

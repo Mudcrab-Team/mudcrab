@@ -389,9 +389,10 @@ pub struct EngineConfig {
     pub streaming_headroom_mib: usize,
     /// Controller frame target. Benchmark acceptance keeps its separate thresholds.
     pub streaming_frame_ms: f64,
-    /// Threads in the asset IO pool. `0` sizes it to the machine: a quarter of the hardware
-    /// threads, at least one and at most four. A nonzero count must be at most
-    /// `MAX_IO_THREADS`; a larger one is refused like a malformed number.
+    /// Threads in the asset IO pool. `0` sizes it to the machine: two-thirds of the hardware
+    /// threads while leaving at least two cores for main and render, clamped to `1..=16`. A
+    /// nonzero count must be at most `MAX_IO_THREADS`; a larger one is refused like a malformed
+    /// number.
     pub io_threads: usize,
     /// MiB of newly loaded render assets (meshes, textures) the renderer may
     /// prepare per frame. `0` prepares every asset the frame extracted.
@@ -711,7 +712,7 @@ impl Default for EngineConfig {
             streaming_costs: None,
             streaming_headroom_mib: 2_048,
             streaming_frame_ms: 16.67,
-            // A quarter of the hardware threads, chosen at startup (see `app::io_pool_threads`).
+            // Scaled to hardware threads, chosen at startup (see `app::io_pool_threads`).
             io_threads: 0,
             // Three 2K BC7/UASTC textures with a full mip chain (~5.3 MiB each):
             // a cell's new textures spread over a few frames instead of landing

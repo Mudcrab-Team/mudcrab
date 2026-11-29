@@ -1075,14 +1075,11 @@ fn io_task_pool_builder(threads: usize) -> TaskPoolBuilder {
         .stack_size(IO_TASK_STACK_BYTES)
 }
 
-/// IO pool size for `requested` threads; `0` means automatic: a quarter of the hardware threads,
-/// at least one and at most four (16 -> 4, 8 -> 2, 4 -> 1, 64 -> 4). A requested size is used as
-/// given, up to [`MAX_IO_THREADS`]: a caller that builds `EngineConfig` by hand skips the
-/// `--io-threads` check, and each thread reserves [`IO_TASK_STACK_BYTES`] of address space.
-///
-/// More threads were measured on a 16-thread machine: 8 loaded a world no faster than 4 (the
-/// ranges overlapped) and lengthened the worst frame while loading (27.5-33.6 ms against
-/// 14.7-20.4 ms, both arming 4 models a frame), so the automatic size stays as it was.
+/// IO pool size for `requested` threads; `0` means automatic: two-thirds of the hardware threads
+/// while leaving at least two cores for the main and render threads, clamped to `1..=16` (14 -> 9,
+/// 16 -> 10, 8 -> 5, 4 -> 2, 2 -> 1, 1 -> 1, 64 -> 16). A requested size is used as given, up to
+/// [`MAX_IO_THREADS`]: a caller that builds `EngineConfig` by hand skips the `--io-threads` check,
+/// and each thread reserves [`IO_TASK_STACK_BYTES`] of address space.
 fn io_pool_threads(requested: usize, available: usize) -> Result<usize> {
     if requested > MAX_IO_THREADS {
         let stack_mib = IO_TASK_STACK_BYTES / (1024 * 1024);
@@ -1094,7 +1091,9 @@ fn io_pool_threads(requested: usize, available: usize) -> Result<usize> {
     Ok(if requested > 0 {
         requested
     } else {
-        available.div_ceil(4).clamp(1, 4)
+        (available * 2 / 3)
+            .min(available.saturating_sub(2))
+            .clamp(1, 16)
     })
 }
 
@@ -4079,12 +4078,14 @@ mod tests {
     }
 
     #[test]
-    fn io_pool_is_a_quarter_of_the_hardware_threads_unless_requested() {
-        assert_eq!(io_pool_threads(0, 16).unwrap(), 4);
-        assert_eq!(io_pool_threads(0, 8).unwrap(), 2);
-        assert_eq!(io_pool_threads(0, 4).unwrap(), 1);
+    fn io_pool_scales_with_hardware_threads_and_leaves_room_for_main_and_render() {
+        assert_eq!(io_pool_threads(0, 14).unwrap(), 9);
+        assert_eq!(io_pool_threads(0, 16).unwrap(), 10);
+        assert_eq!(io_pool_threads(0, 8).unwrap(), 5);
+        assert_eq!(io_pool_threads(0, 4).unwrap(), 2);
+        assert_eq!(io_pool_threads(0, 2).unwrap(), 1);
         assert_eq!(io_pool_threads(0, 1).unwrap(), 1);
-        assert_eq!(io_pool_threads(0, 64).unwrap(), 4);
+        assert_eq!(io_pool_threads(0, 64).unwrap(), 16);
         assert_eq!(io_pool_threads(6, 16).unwrap(), 6);
         assert_eq!(io_pool_threads(32, 16).unwrap(), 32);
         assert_eq!(io_pool_threads(MAX_IO_THREADS, 16).unwrap(), MAX_IO_THREADS);

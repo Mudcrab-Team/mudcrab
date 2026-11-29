@@ -827,7 +827,18 @@ pub(super) fn update_streaming_control(world: &mut World) {
     let time = world
         .get_resource::<Time<Real>>()
         .map_or(0.0, Time::delta_secs_f64);
-    let hard_limits = configured_budgets(&config);
+    let loading_phase = world
+        .get_resource::<super::LoadingPhase>()
+        .is_some_and(super::LoadingPhase::is_active);
+    let mut hard_limits = configured_budgets(&config);
+    if loading_phase {
+        hard_limits.max_model_activations = usize::MAX;
+        hard_limits.max_cell_commits = usize::MAX;
+        hard_limits.max_upload_bytes_per_frame = u64::MAX;
+        hard_limits.max_activation_micros = u64::MAX;
+        hard_limits.max_collision_micros = config.max_commit_micros_per_frame;
+        hard_limits.max_admission_micros = config.max_commit_micros_per_frame;
+    }
     let decision = runtime.controller.tick(
         &runtime.settings,
         ControllerInput {
@@ -861,10 +872,16 @@ pub(super) fn update_streaming_control(world: &mut World) {
             hard_limits,
             memory_blocked: runtime.pressure_blocked,
             mandatory_collision_pending: mandatory,
+            loading_phase,
         },
     );
     if let Some(mut upload) = world.get_resource_mut::<RenderAssetBytesPerFrame>() {
-        upload.max_bytes = Some(decision.budgets.max_upload_bytes_per_frame as usize);
+        upload.max_bytes =
+            if loading_phase && decision.mode != super::control::ControllerMode::Recovery {
+                None
+            } else {
+                Some(decision.budgets.max_upload_bytes_per_frame as usize)
+            };
     }
     let totals = runtime.ledger.totals();
     let denied = totals
