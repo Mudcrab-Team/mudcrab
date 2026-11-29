@@ -329,6 +329,8 @@ fn open_world_catalogs_serial(
 /// Prepare the selected world or fixture and run the engine with its available optional resources.
 pub fn run(mut config: EngineConfig) -> Result<()> {
     validate_fixture_selection(&config)?;
+    // Before any asset or database file opens: macOS starts the engine with a soft limit of 256.
+    crate::open_file_limit::raise_and_report();
     let mut preferences = config
         .interactive_world_physics()
         .then(|| crate::settings::prepare_settings(&mut config));
