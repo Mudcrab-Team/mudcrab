@@ -314,11 +314,16 @@ def validate_configuration(experiment, record, run, samples, errors, warnings):
     for name, flag in flags.items():
         if str(mode.get(name)) != flag_value(argv, flag):
             errors.append(f"effective CLI setting differs for {flag}")
-    if ("--adaptive-streaming" in argv) != bool(mode.get("adaptive")):
+    protocol = experiment.get("protocol") or {}
+    if protocol.get("adaptive_by_default"):
+        adaptive = "--fixed-streaming" not in argv
+    else:
+        adaptive = "--adaptive-streaming" in argv
+    if adaptive != bool(mode.get("adaptive")):
         errors.append("effective adaptive mode differs from protocol")
     if "--prioritize-streaming" not in argv:
         errors.append("nearest-first prioritization was not enabled")
-    if (experiment.get("protocol") or {}).get("present_mode") == "AutoVsync" and "--benchmark-vsync" not in argv:
+    if protocol.get("present_mode") == "AutoVsync" and "--benchmark-vsync" not in argv:
         errors.append("effective presentation mode differs from protocol")
     if any(s["scene_admission"].get("configured_job_limit") != mode.get("jobs") or
            s["scene_admission"].get("prioritization_enabled") is not True or

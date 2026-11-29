@@ -1339,6 +1339,8 @@ mod tests {
         use super::super::batch_ready_lod_chunks;
         let mut app = test_app();
         app.insert_resource(EngineConfig {
+            adaptive_streaming: false,
+            prioritize_streaming: false,
             max_commit_micros_per_frame: 1_000_000,
             ..default()
         })
@@ -2577,6 +2579,8 @@ mod tests {
         use shared::lod::{ChunkAnchor, ChunkKey, LodOrigin};
         let mut app = test_app();
         let config = EngineConfig {
+            adaptive_streaming: false,
+            prioritize_streaming: false,
             max_commit_micros_per_frame: 1_000_000,
             ..default()
         };

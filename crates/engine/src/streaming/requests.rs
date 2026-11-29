@@ -631,27 +631,33 @@ mod tests {
     fn every_admission_or_pressure_switch_selects_the_request_path() {
         // Generated terrain batches allocate outside the scene ledger, so each switch that
         // selects this path must also keep those batches disabled.
-        assert!(!enabled(&EngineConfig::default()));
+        assert!(enabled(&EngineConfig::default()));
+        let fixed = EngineConfig {
+            adaptive_streaming: false,
+            prioritize_streaming: false,
+            ..default()
+        };
+        assert!(!enabled(&fixed));
         for config in [
             EngineConfig {
                 prioritize_streaming: true,
-                ..default()
+                ..fixed.clone()
             },
             EngineConfig {
                 max_scene_loads: 1,
-                ..default()
+                ..fixed.clone()
             },
             EngineConfig {
                 adaptive_streaming: true,
-                ..default()
+                ..fixed.clone()
             },
             EngineConfig {
                 max_streaming_backlog: 1,
-                ..default()
+                ..fixed.clone()
             },
             EngineConfig {
                 streaming_memory_mib: 1,
-                ..default()
+                ..fixed.clone()
             },
         ] {
             assert!(enabled(&config));

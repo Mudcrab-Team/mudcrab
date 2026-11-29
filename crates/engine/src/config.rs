@@ -693,20 +693,15 @@ impl Default for EngineConfig {
             terrain_lod: TerrainLodDistances::default(),
             lod_fade: LodFadeSettings::default(),
             large_ref_grid_size: ULTRA_LARGE_REF_LOD_GRID_SIZE,
-            max_cell_commits_per_frame: 1,
+            // Taylor's 2026-11-29 decision: use adaptive pacing without the old fixed caps.
+            // Use the menu maximum for cell commits and retain the commit time guard.
+            max_cell_commits_per_frame: 64,
             max_commit_micros_per_frame: 16_670,
-            max_cell_unloads_per_frame: 2,
-            // After a jump, the models of several cells are already loaded and reach the scene
-            // spawner together: on the stress scenario the backlog runs to about 2,000 models. At 4
-            // a frame that backlog took ~500 frames to clear; at 32 the world is ready 2.5x sooner
-            // with the same worst frame, because a frame hands over more of the queue without
-            // instantiating so many models at once that the frame blows past 60 fps. The limit
-            // still spreads a burst over frames; `0` arms the whole batch at once, the behaviour
-            // before this budget existed (docs/roadmap/02-profiling.md, "Load speed defaults").
-            max_model_spawns_per_frame: 32,
-            prioritize_streaming: false,
+            max_cell_unloads_per_frame: 0,
+            max_model_spawns_per_frame: 0,
+            prioritize_streaming: true,
             max_scene_loads: 0,
-            adaptive_streaming: false,
+            adaptive_streaming: true,
             max_streaming_backlog: 0,
             streaming_memory_mib: 0,
             streaming_costs: None,
@@ -714,11 +709,7 @@ impl Default for EngineConfig {
             streaming_frame_ms: 16.67,
             // Scaled to hardware threads, chosen at startup (see `app::io_pool_threads`).
             io_threads: 0,
-            // Three 2K BC7/UASTC textures with a full mip chain (~5.3 MiB each):
-            // a cell's new textures spread over a few frames instead of landing
-            // in one 13 ms upload burst, and at 60 fps the budget still admits
-            // far more new assets than the streaming radius can produce.
-            max_upload_mib_per_frame: 16,
+            max_upload_mib_per_frame: 0,
             grass: true,
             grass_disabled_by_terrain: false,
             grass_radius: grass.cell_radius,
@@ -850,18 +841,19 @@ Streaming:
   --ini <file>                        layer Skyrim INI settings; CLI options override files
   --stream-radius <cells>               cells streamed around the camera (default: 2)
   --max-commit-ms <ms>                  cell commit time allowed per frame (default: 16.67)
-  --max-unloads-per-frame <count>       cells despawned per frame; 0 despawns all at once (default: 2)
-  --max-model-spawns-per-frame <count>  models spawned per frame; 0 spawns all at once (default: 32)
+  --max-unloads-per-frame <count>       cells despawned per frame; 0 despawns all at once (default: 0)
+  --max-model-spawns-per-frame <count>  fixed models per frame; 0 removes the fixed cap (default: 0)
   --prioritize-streaming               prioritize nearby collision and view-facing bounds
   --max-scene-loads <count>             outstanding unique scene jobs; 0 is unlimited (default: 0)
-  --adaptive-streaming                 adapt startup/walking budgets; enables spatial priority
-  --max-streaming-backlog <count>      downstream queue limit; 0 disables it, adaptive uses 256
+  --adaptive-streaming                 accepted for compatibility; adaptive streaming is on by default
+  --fixed-streaming                    disable adaptation and spatial priority; use legacy budgets
+  --max-streaming-backlog <count>      outstanding cell and downstream queue limit; 0 disables it
   --streaming-memory-mib <mib>         estimated allowance; 0 disables it unless adaptive
                                      adaptive: half detected RAM, at most 16 GiB (fallback: 8 GiB)
   --streaming-costs <file>             override streaming cost metadata (default: asset pack metadata)
   --streaming-headroom-mib <mib>       system memory kept free (default: 2048)
   --streaming-frame-ms <ms>            controller frame target (default: 16.67)
-  --max-upload-mib-per-frame <mib>      render-asset upload budget per frame; 0 is unlimited (default: 16)
+  --max-upload-mib-per-frame <mib>      fixed render-asset upload MiB per frame; 0 removes the fixed cap (default: 0)
   --io-threads <count>                  asset IO threads, 0 to 64; 0 sizes the pool automatically (default: 0)
   --auto-fly-speed <units/s>            fly the camera forward at this speed; 0 holds it still
   --route <file>                        follow a route file's waypoints at its speed (a JSON file; see scripts/routes)
@@ -1129,14 +1121,6 @@ impl EngineConfig {
 
     pub fn streaming_controls_enabled(&self) -> bool {
         self.adaptive_streaming || self.max_streaming_backlog != 0 || self.streaming_memory_mib != 0
-    }
-
-    pub fn streaming_backlog_limit(&self) -> usize {
-        if self.max_streaming_backlog == 0 && self.adaptive_streaming {
-            256
-        } else {
-            self.max_streaming_backlog
-        }
     }
 
     /// A limit on estimated streaming allocations, not process RSS. Without an
@@ -1535,9 +1519,32 @@ impl EngineConfig {
                         args.next(),
                     )?;
                 }
-                "--adaptive-streaming" => {
-                    config.adaptive_streaming = true;
-                    config.prioritize_streaming = true;
+                "--adaptive-streaming" => {}
+                "--fixed-streaming" => {
+                    config.adaptive_streaming = false;
+                    config.prioritize_streaming = false;
+                    config.max_cell_commits_per_frame = 1;
+                    if !config
+                        .settings_overrides
+                        .iter()
+                        .any(|flag| flag == "--max-unloads-per-frame")
+                    {
+                        config.max_cell_unloads_per_frame = 2;
+                    }
+                    if !config
+                        .settings_overrides
+                        .iter()
+                        .any(|flag| flag == "--max-model-spawns-per-frame")
+                    {
+                        config.max_model_spawns_per_frame = 32;
+                    }
+                    if !config
+                        .settings_overrides
+                        .iter()
+                        .any(|flag| flag == "--max-upload-mib-per-frame")
+                    {
+                        config.max_upload_mib_per_frame = 16;
+                    }
                 }
                 "--max-streaming-backlog" => {
                     config.max_streaming_backlog = take_value(
@@ -2930,12 +2937,15 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_one_cell_commit_within_a_sixty_fps_frame() {
+    fn defaults_to_adaptive_pacing_with_a_cell_commit_time_guard() {
         let config = EngineConfig::default();
-        assert_eq!(config.max_cell_commits_per_frame, 1);
+        assert_eq!(config.max_cell_commits_per_frame, 64);
         assert_eq!(config.max_commit_micros_per_frame, 16_670);
-        assert_eq!(config.max_cell_unloads_per_frame, 2);
-        assert_eq!(config.max_model_spawns_per_frame, 32);
+        assert_eq!(config.max_cell_unloads_per_frame, 0);
+        assert_eq!(config.max_model_spawns_per_frame, 0);
+        assert_eq!(config.max_upload_mib_per_frame, 0);
+        assert!(config.adaptive_streaming);
+        assert!(config.prioritize_streaming);
         assert_eq!(config.io_threads, 0);
     }
 
@@ -2984,11 +2994,16 @@ mod tests {
     }
 
     #[test]
-    fn demand_scheduling_is_opt_in_and_keeps_zero_unlimited() {
+    fn demand_scheduling_defaults_to_no_scene_job_override() {
         let defaults = EngineConfig::default();
-        assert!(!defaults.prioritize_streaming);
+        assert!(defaults.prioritize_streaming);
         assert_eq!(defaults.max_scene_loads, 0);
-        let candidate = run_config(&["--prioritize-streaming", "--max-scene-loads", "32"]);
+        let candidate = run_config(&[
+            "--fixed-streaming",
+            "--prioritize-streaming",
+            "--max-scene-loads",
+            "32",
+        ]);
         assert!(candidate.prioritize_streaming);
         assert_eq!(candidate.max_scene_loads, 32);
         assert_eq!(run_config(&["--max-scene-loads", "0"]).max_scene_loads, 0);
@@ -2999,11 +3014,14 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_controls_default_off_and_preserve_fixed_limits() {
-        let config = run_config(&[]);
+    fn fixed_streaming_restores_legacy_limits() {
+        let config = run_config(&["--fixed-streaming", "--adaptive-streaming"]);
+        assert!(!config.prioritize_streaming);
+        assert_eq!(config.max_cell_commits_per_frame, 1);
+        assert_eq!(config.max_cell_unloads_per_frame, 2);
         assert!(!config.adaptive_streaming);
         assert!(!config.streaming_controls_enabled());
-        assert_eq!(config.streaming_backlog_limit(), 0);
+        assert_eq!(config.max_streaming_backlog, 0);
         assert_eq!(config.memory_budget_bytes(), None);
         assert_eq!(config.streaming_headroom_bytes(), 2_048 * 1024 * 1024);
         assert_eq!(config.streaming_frame_ms, 16.67);
@@ -3049,7 +3067,7 @@ mod tests {
         assert_eq!(config.streaming_benchmark_expected_water, Some(25));
         assert!(config.benchmark_vsync);
         assert!(!config.interactive_world_physics());
-        assert!(!config.streaming_controls_enabled());
+        assert!(config.adaptive_streaming);
     }
 
     #[test]
@@ -3131,17 +3149,15 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_mode_enables_priority_and_finite_automatic_pipeline_limits() {
+    fn adaptive_compatibility_flag_keeps_defaults() {
         let config = run_config(&["--adaptive-streaming"]);
         assert!(config.adaptive_streaming);
         assert!(config.prioritize_streaming);
         assert!(config.streaming_controls_enabled());
-        assert_eq!(config.streaming_backlog_limit(), 256);
+        assert_eq!(config.max_streaming_backlog, 0);
         assert_eq!(config.memory_budget_bytes(), Some(8_192 * 1024 * 1024));
-        // Legacy fields keep their meaning; the runtime translates unlimited
-        // values into finite controller ceilings only for adaptive mode.
         assert_eq!(config.max_scene_loads, 0);
-        assert_eq!(config.max_model_spawns_per_frame, 32);
+        assert_eq!(config.max_model_spawns_per_frame, 0);
     }
 
     #[test]
@@ -3159,7 +3175,7 @@ mod tests {
             "--streaming-costs",
             "metadata/custom-costs.json",
         ]);
-        assert_eq!(config.streaming_backlog_limit(), 48);
+        assert_eq!(config.max_streaming_backlog, 48);
         assert_eq!(config.memory_budget_bytes(), Some(4_096 * 1024 * 1024));
         assert_eq!(config.streaming_headroom_bytes(), 1_024 * 1024 * 1024);
         assert_eq!(config.streaming_frame_ms, 33.33);
@@ -3172,8 +3188,8 @@ mod tests {
     #[test]
     fn backlog_and_memory_admission_can_be_enabled_without_adaptation() {
         for args in [
-            vec!["--max-streaming-backlog", "64"],
-            vec!["--streaming-memory-mib", "1024"],
+            vec!["--fixed-streaming", "--max-streaming-backlog", "64"],
+            vec!["--fixed-streaming", "--streaming-memory-mib", "1024"],
         ] {
             let config = run_config(&args);
             assert!(config.streaming_controls_enabled());
@@ -3181,18 +3197,18 @@ mod tests {
             assert!(!config.prioritize_streaming);
         }
         for args in [
-            vec!["--max-streaming-backlog", "0"],
-            vec!["--streaming-memory-mib", "0"],
-            vec!["--streaming-costs", "costs.json"],
-            vec!["--streaming-frame-ms", "8.33"],
-            vec!["--streaming-headroom-mib", "0"],
+            vec!["--fixed-streaming", "--max-streaming-backlog", "0"],
+            vec!["--fixed-streaming", "--streaming-memory-mib", "0"],
+            vec!["--fixed-streaming", "--streaming-costs", "costs.json"],
+            vec!["--fixed-streaming", "--streaming-frame-ms", "8.33"],
+            vec!["--fixed-streaming", "--streaming-headroom-mib", "0"],
         ] {
             assert!(!run_config(&args).streaming_controls_enabled());
         }
     }
 
     #[test]
-    fn zero_pipeline_limits_select_automatic_limits_only_in_adaptive_mode() {
+    fn zero_pipeline_limits_use_automatic_memory_and_no_backlog_cap() {
         let config = run_config(&[
             "--adaptive-streaming",
             "--streaming-memory-mib",
@@ -3203,7 +3219,7 @@ mod tests {
             "0",
         ]);
         assert_eq!(config.memory_budget_bytes(), Some(8_192 * 1024 * 1024));
-        assert_eq!(config.streaming_backlog_limit(), 256);
+        assert_eq!(config.max_streaming_backlog, 0);
         assert_eq!(config.streaming_headroom_bytes(), 0);
     }
 
@@ -3586,11 +3602,8 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_a_sixteen_mib_upload_budget_per_frame() {
-        assert_eq!(
-            EngineConfig::default().max_upload_bytes_per_frame(),
-            Some(16 * 1024 * 1024)
-        );
+    fn defaults_to_no_fixed_upload_budget() {
+        assert_eq!(EngineConfig::default().max_upload_bytes_per_frame(), None);
     }
 
     #[test]

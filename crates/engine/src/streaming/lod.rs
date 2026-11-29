@@ -1009,7 +1009,7 @@ pub(super) fn batch_ready_lod_chunks(
     let pending_gpu = activation.pending_count();
     // Derived batches retain source scene assets and allocate additional meshes outside the
     // scene-admission ledger. While request controls are enabled, the original hierarchy stays
-    // active and no batch is activated; default-mode batching is unchanged.
+    // active and no batch is activated. Fixed mode can batch when request controls are off.
     if requests::enabled(&config) {
         if pending_cpu != 0 && !streaming.terrain_batch_controls_warned {
             warn!(

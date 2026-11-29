@@ -176,6 +176,7 @@ runner.run_one(args, {{'cache_policy': 'test'}}, run, lambda: {{}})
             self.assertIn("--no-grass", command)
         fixed = commands["fixed64"]
         self.assertNotIn("--adaptive-streaming", fixed)
+        self.assertLess(fixed.index("--fixed-streaming"), fixed.index("--prioritize-streaming"))
         self.assertNotIn("--streaming-costs", fixed)
         self.assertEqual(fixed[fixed.index("--max-scene-loads") + 1], "64")
         self.assertEqual(fixed[fixed.index("--max-streaming-backlog") + 1], "0")
