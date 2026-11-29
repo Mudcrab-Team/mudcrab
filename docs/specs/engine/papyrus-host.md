@@ -54,8 +54,23 @@ The class change from `Alias` to a subtype assumes that no alias class sets inst
 converted alias class that sets one gives `None` and an `error` line. A script that freezes a shared
 alias object (`table.freeze`) blocks the change in the same way.
 
-In an alias array, an element that cannot bind is `None`, and the array length can then be short
-(#1107).
+**Arrays.** Each Papyrus array is a Luau table with a fixed length in `__papyrus_length`.
+Numeric keys hold elements at the Papyrus index plus one. A `None` element leaves a nil slot.
+VMAD property seeding sets the length from the decoded element count, including unbound alias slots.
+`ArrayCreate` sets the length immediately and initializes each element to its type's default; a
+negative or non-integer length logs a script error and returns `None`.
+
+`Length`, `Find`, and `RFind` use the stored length. Assignments and array casts preserve the table
+reference. Valid indices run from zero through length minus one, and a `None` array has length
+zero. See [Creation Kit Arrays, revision 24878](https://ck.uesp.net/wiki/Special:PermanentLink/24878).
+An out-of-range read logs a script error and returns the destination type's default. An
+out-of-range write logs a script error and leaves the array unchanged. The Skyrim SE
+executable contains an array-index range diagnostic. The read result has not been
+verified in a retail runtime probe.
+
+Script ABI 6 routes these opcodes through the runtime. Older scripts still load, but their inline
+array operations retain the old behavior. The scripts-only rebuild lane in `--reuse-assets`
+regenerates the PEX-derived Luau scripts and the runtime copy (#1107).
 
 **Allowlist.** Four scripts: `defaultDisableSelfOnActivate`, `defaultUnlockOnLoad`,
 `dunDeadMensRotatingDoor` and `dunPOIDragonNoteScript`. Every other converted script stays detached

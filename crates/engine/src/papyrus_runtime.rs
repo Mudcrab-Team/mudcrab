@@ -229,6 +229,119 @@ mod tests {
 
     /// Rust registrations retain host tables and resolve names independently of their spelling.
     #[test]
+    fn fixed_length_arrays_keep_none_slots_and_reject_out_of_range_access() {
+        let lua = Lua::new();
+        let runtime = load_runtime(&lua).unwrap();
+        lua.load(
+            r#"
+            local rt = ...
+            local array = rt:array_create(5, "ObjectReference[]")
+            assert(rt:array_length(array) == 5)
+            assert(rt:array_find(array, nil) == 0)
+            assert(rt:array_rfind(array, nil) == 4)
+            rt:array_set(array, 1, "first")
+            rt:array_set(array, 3, "last")
+            assert(rt:array_get(array, 0) == nil)
+            assert(rt:array_get(array, 2) == nil)
+            assert(rt:array_get(array, 4) == nil)
+            assert(rt:array_find(array, "last") == 3)
+            assert(rt:array_rfind(array, "first") == 1)
+            assert(rt:array_find(array, nil, 1) == 2)
+            assert(rt:array_rfind(array, nil, 3) == 2)
+            assert(rt:array_get(array, -1, "ObjectReference") == nil)
+            assert(rt:array_get(array, 5, "Int") == 0)
+            rt:array_set(array, -1, "invalid")
+            rt:array_set(array, 5, "invalid")
+            assert(#rt.messages == 4)
+            for _, message in rt.messages do
+                assert(message.level == "error")
+            end
+            assert(rawget(array, 0) == nil and rawget(array, 6) == nil)
+            assert(rt:array_length(array) == 5)
+            assert(rt:array_length(nil) == 0)
+            assert(rt:array_find(nil, nil) == -1)
+            assert(rt:array_rfind(nil, nil) == -1)
+
+            for _, case in {{"Int[]", 0}, {"Float[]", 0}, {"Bool[]", false}, {"String[]", ""}} do
+                local primitive = rt:array_create(3, case[1])
+                assert(rt:array_length(primitive) == 3)
+                assert(rt:array_get(primitive, 2) == case[2])
+            end
+
+            local before = #rt.messages
+            assert(rt:array_create(-1, "Int[]") == nil)
+            assert(rt:array_get(nil, 0, "Int") == 0)
+            rt:array_set(nil, 0, 1)
+            assert(#rt.messages == before + 3)
+            "#,
+        )
+        .call::<()>(runtime)
+        .unwrap();
+    }
+
+    #[test]
+    fn guard_runtime_array_helpers_never_use_hash_length() {
+        let start = SOURCE
+            .find("function Runtime:array_create")
+            .expect("array_create in papyrus_runtime.luau");
+        let end = SOURCE[start..]
+            .find("\n-- ")
+            .map(|offset| start + offset)
+            .unwrap_or(SOURCE.len());
+        let array_section = &SOURCE[start..end];
+        assert!(
+            !array_section.contains('#'),
+            "Papyrus array runtime helpers must not use `#`:\n{array_section}"
+        );
+    }
+
+    #[test]
+    fn random_sparse_arrays_match_dense_search_oracle() {
+        let lua = Lua::new();
+        let runtime = load_runtime(&lua).unwrap();
+        lua.load(
+            r#"
+            local rt = ...
+            local seed = 1107
+            local function random(bound)
+                seed = (seed * 48271) % 2147483647
+                return seed % bound
+            end
+
+            for _ = 1, 256 do
+                local length = random(225)
+                local array = rt:array_create(length, "ObjectReference[]")
+                local expected = {}
+                for index = 0, length - 1 do
+                    local code = random(4)
+                    expected[index + 1] = code
+                    if code ~= 0 then rt:array_set(array, index, code) end
+                end
+                assert(rt:array_length(array) == length)
+                for index = 0, length - 1 do
+                    assert((rt:array_get(array, index) or 0) == expected[index + 1])
+                end
+                for code = 0, 4 do
+                    local first, last = -1, -1
+                    for index, item in ipairs(expected) do
+                        if item == code then
+                            if first == -1 then first = index - 1 end
+                            last = index - 1
+                        end
+                    end
+                    local value
+                    if code ~= 0 then value = code end
+                    assert(rt:array_find(array, value) == first)
+                    assert(rt:array_rfind(array, value) == last)
+                end
+            end
+            "#,
+        )
+        .call::<()>(runtime)
+        .unwrap();
+    }
+
+    #[test]
     fn host_registration_resolves_mixed_case_names() {
         let lua = new_sandboxed_lua(8 * 1024 * 1024, 10_000).unwrap();
         let runtime = load_runtime(&lua).unwrap();
