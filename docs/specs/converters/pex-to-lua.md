@@ -130,6 +130,11 @@ at ABI 3 or 4 still loads in the engine, which never reads a pack's ABI or its r
 `--papyrus-scripts` it runs the pack's scripts on the engine's built-in runtime. `--reuse-assets`
 on such a pack rebuilds the scripts only (no mesh or texture work) and rewrites the runtime copy.
 
+ABI 6 emits fixed-length array operations through the runtime helpers. The
+[Papyrus host array contract](../engine/papyrus-host.md) covers property arrays,
+indexing and searches. Use the scripts-only rebuild lane in `--reuse-assets`
+to regenerate ABI 5 and older Luau scripts from PEX.
+
 ## Future work
 
 World event delivery, game native bindings, latent continuation scheduling,

@@ -32991,7 +32991,7 @@
         },
         {
           "path": "crates/engine/src/physics.rs",
-          "anchor": "let walk = load_race_movement_type(&conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
+          "anchor": "let walk = load_race_movement_type(conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
         },
         {
           "path": "crates/engine/src/movement_speeds.rs",
@@ -33019,7 +33019,7 @@
         },
         {
           "path": "crates/engine/src/physics.rs",
-          "anchor": "let walk = load_race_movement_type(&conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
+          "anchor": "let walk = load_race_movement_type(conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
         },
         {
           "path": "crates/engine/src/movement_speeds.rs",
@@ -33047,7 +33047,7 @@
         },
         {
           "path": "crates/engine/src/physics.rs",
-          "anchor": "let walk = load_race_movement_type(&conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
+          "anchor": "let walk = load_race_movement_type(conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
         },
         {
           "path": "crates/engine/src/movement_speeds.rs",
@@ -33075,7 +33075,7 @@
         },
         {
           "path": "crates/engine/src/physics.rs",
-          "anchor": "let walk = load_race_movement_type(&conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
+          "anchor": "let walk = load_race_movement_type(conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
         },
         {
           "path": "crates/engine/src/movement_speeds.rs",
@@ -33103,7 +33103,7 @@
         },
         {
           "path": "crates/engine/src/physics.rs",
-          "anchor": "let walk = load_race_movement_type(&conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
+          "anchor": "let walk = load_race_movement_type(conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
         },
         {
           "path": "crates/engine/src/movement_speeds.rs",
@@ -33131,7 +33131,7 @@
         },
         {
           "path": "crates/engine/src/physics.rs",
-          "anchor": "let walk = load_race_movement_type(&conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
+          "anchor": "let walk = load_race_movement_type(conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
         },
         {
           "path": "crates/engine/src/movement_speeds.rs",
@@ -33159,7 +33159,7 @@
         },
         {
           "path": "crates/engine/src/physics.rs",
-          "anchor": "let walk = load_race_movement_type(&conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
+          "anchor": "let walk = load_race_movement_type(conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
         },
         {
           "path": "crates/engine/src/movement_speeds.rs",
@@ -33187,7 +33187,7 @@
         },
         {
           "path": "crates/engine/src/physics.rs",
-          "anchor": "let walk = load_race_movement_type(&conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
+          "anchor": "let walk = load_race_movement_type(conn, walk_link, \"WKMV\", &defaults, FORWARD_WALK)?;"
         },
         {
           "path": "crates/engine/src/movement_speeds.rs",
@@ -59864,13 +59864,13 @@
       "issue": "#1080"
     },
     "RACE.DATA.female_height": {
-      "disposition": "partial",
+      "disposition": "respected",
       "owner": "Mudcrab maintainers",
-      "reason": "Read in actor_scale.rs for placed NPC scale (streaming.rs) and in physics.rs for player jump height, while player standing capsule height (100.8) and camera eye height (89.6) in physics.rs still ignore race height (#1099).",
+      "reason": "Read via actor_scale::race_heights_at_offsets and retail_rules::scale::npc_scale for placed NPC scale (actor_scale.rs -> streaming.rs) and for player jump height, standing capsule height, and camera eye height (physics.rs, including runtime race changes).",
       "evidence": [
         {
           "path": "crates/engine/src/world/actor_scale.rs",
-          "anchor": "const RACE_DATA_FEMALE_HEIGHT: usize = 20;"
+          "anchor": "pub(crate) const RACE_DATA_FEMALE_HEIGHT: usize = 20;"
         },
         {
           "path": "crates/engine/src/streaming.rs",
@@ -59878,18 +59878,17 @@
         },
         {
           "path": "crates/engine/src/physics.rs",
-          "anchor": "capsule_standing_height: 100.8,"
+          "anchor": "let capsule_standing_height = BASE_CAPSULE_STANDING_HEIGHT * actor_scale;"
         },
         {
-          "path": "crates/retail-rules/src/scale.rs",
-          "anchor": "/// The male and female heights of a race, from `RACE/DATA` bytes 16 and 20 (RF-NPC-004)."
+          "path": "crates/engine/src/physics.rs",
+          "anchor": "let eye_height = BASE_EYE_HEIGHT * actor_scale;"
         },
         {
           "path": "crates/retail-rules/src/scale.rs",
           "anchor": "pub fn race_height(race: Option<RaceHeights>, sex_index: i32) -> f32 {"
         }
-      ],
-      "issue": "#1099"
+      ]
     },
     "RACE.DATA.flags": {
       "disposition": "covered-by-flag-audit",
@@ -59914,13 +59913,13 @@
       ]
     },
     "RACE.DATA.male_height": {
-      "disposition": "partial",
+      "disposition": "respected",
       "owner": "Mudcrab maintainers",
-      "reason": "Read in actor_scale.rs for placed NPC scale (streaming.rs) and in physics.rs for player jump height, while player standing capsule height (100.8) and camera eye height (89.6) in physics.rs still ignore race height (#1099).",
+      "reason": "Read via actor_scale::race_heights_at_offsets and retail_rules::scale::npc_scale for placed NPC scale (actor_scale.rs -> streaming.rs) and for player jump height, standing capsule height, and camera eye height (physics.rs, including runtime race changes).",
       "evidence": [
         {
           "path": "crates/engine/src/world/actor_scale.rs",
-          "anchor": "const RACE_DATA_MALE_HEIGHT: usize = 16;"
+          "anchor": "pub(crate) const RACE_DATA_MALE_HEIGHT: usize = 16;"
         },
         {
           "path": "crates/engine/src/streaming.rs",
@@ -59928,18 +59927,17 @@
         },
         {
           "path": "crates/engine/src/physics.rs",
-          "anchor": "capsule_standing_height: 100.8,"
+          "anchor": "let capsule_standing_height = BASE_CAPSULE_STANDING_HEIGHT * actor_scale;"
         },
         {
-          "path": "crates/retail-rules/src/scale.rs",
-          "anchor": "/// The male and female heights of a race, from `RACE/DATA` bytes 16 and 20 (RF-NPC-004)."
+          "path": "crates/engine/src/physics.rs",
+          "anchor": "let eye_height = BASE_EYE_HEIGHT * actor_scale;"
         },
         {
           "path": "crates/retail-rules/src/scale.rs",
           "anchor": "pub fn race_height(race: Option<RaceHeights>, sex_index: i32) -> f32 {"
         }
-      ],
-      "issue": "#1099"
+      ]
     },
     "RACE.DATA.unknown": {
       "disposition": "not-applicable",
@@ -71001,7 +70999,7 @@
         },
         {
           "path": "crates/engine/src/object_materials.rs",
-          "anchor": "match image(paths.retail.height) {"
+          "anchor": "match paths.retail.height {"
         }
       ],
       "spec": "SPEC-1 2.1-b, 9.2-d, 9.2-f"

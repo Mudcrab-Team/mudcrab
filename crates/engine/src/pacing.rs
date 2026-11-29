@@ -60,7 +60,7 @@ impl WorldReadyInputs {
             && self.pending_surface_instances == 0
     }
 
-    fn from_streaming(
+    pub(crate) fn from_streaming(
         metrics: &StreamingMetrics,
         window_cells: usize,
         resident_window_cells: usize,
@@ -89,7 +89,7 @@ struct Mark {
 /// How many consecutive frames the predicate must hold before it counts. A cell that just
 /// committed is resident while its references are still in the command buffer, so the first frame
 /// it holds can be one frame early; the second cannot.
-const READY_FRAMES_REQUIRED: u32 = 2;
+pub(crate) const READY_FRAMES_REQUIRED: u32 = 2;
 
 /// Latches "ready" once the predicate has held on [`READY_FRAMES_REQUIRED`] consecutive frames,
 /// remembering the first frame of that run.
@@ -436,6 +436,8 @@ pub(crate) fn track_world_ready(
     mut camera: Query<&mut Transform, With<StreamingCamera>>,
     mut tracker: ResMut<PacingTracker>,
     mut profiler: ResMut<ProfilingState>,
+    timings: Option<Res<crate::render_timing::RenderTimings>>,
+    mut pending_pipeline_settle: Local<Option<(u64, f64, usize)>>,
     // The window frame times come from the real clock; `window_delta_ms` is the one place that
     // choice is made, so it is also the one place a test has to pin.
     real_time: Res<Time<Real>>,
@@ -458,12 +460,33 @@ pub(crate) fn track_world_ready(
     tracker.record_frame_windows = config.is_benchmark_run();
     tracker.window_failed_cells = failed;
     let was_latched = tracker.first_ready.latched.is_some();
+    let was_jump_latched = tracker
+        .jump
+        .is_some_and(|jump| jump.latch.latched.is_some());
     let jump_now = tracker.observe(
         elapsed_millis,
         ready,
         config.benchmark_jump.is_some(),
         window_delta_ms(&real_time),
     );
+    let latest_pipelines = timings
+        .as_deref()
+        .and_then(crate::render_timing::RenderTimings::latest_pipelines);
+    if let Some((start_frame, start_ms, peak_waiting)) = *pending_pipeline_settle
+        && let Some(p) = latest_pipelines
+    {
+        if p.waiting == 0 {
+            info!(
+                frames_after_ready = tracker.frames.saturating_sub(start_frame),
+                ms_after_ready = elapsed_millis - start_ms,
+                peak_waiting,
+                "pipelines drained after world_ready"
+            );
+            *pending_pipeline_settle = None;
+        } else {
+            *pending_pipeline_settle = Some((start_frame, start_ms, peak_waiting.max(p.waiting)));
+        }
+    }
     if let Some(grid) = config.benchmark_jump.filter(|_| jump_now) {
         let position = benchmark_jump_position(&config, &cache, origin.0, grid);
         camera.translation = position;
@@ -478,7 +501,36 @@ pub(crate) fn track_world_ready(
     if let Some(mark) = tracker.first_ready.latched
         && !was_latched
     {
+        let waiting = latest_pipelines.map(|p| p.waiting);
+        info!(
+            elapsed_millis = mark.millis,
+            frames = mark.frames,
+            waiting_pipelines = waiting,
+            "world_ready latched"
+        );
+        if let Some(count) = waiting
+            && count > 0
+        {
+            *pending_pipeline_settle = Some((tracker.frames, elapsed_millis, count));
+        }
         profiler.event("pacing", "world_ready", Some(mark.millis));
+    }
+    if let Some(jump) = tracker.jump
+        && let Some(mark) = jump.latch.latched
+        && !was_jump_latched
+    {
+        let waiting = latest_pipelines.map(|p| p.waiting);
+        info!(
+            elapsed_millis = mark.millis - jump.started_millis,
+            frames = mark.frames - jump.started_frame,
+            waiting_pipelines = waiting,
+            "jump world_ready latched"
+        );
+        if let Some(count) = waiting
+            && count > 0
+        {
+            *pending_pipeline_settle = Some((tracker.frames, elapsed_millis, count));
+        }
     }
 }
 

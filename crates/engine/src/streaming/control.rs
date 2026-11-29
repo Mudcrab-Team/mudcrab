@@ -227,6 +227,9 @@ pub(crate) struct ControllerInput {
     pub hard_limits: StageBudgets,
     pub memory_blocked: bool,
     pub mandatory_collision_pending: bool,
+    /// True during non-gameplay loading phases (initial `world_ready` hold or door-crossing black
+    /// screen), where frame-time spikes must not trigger Recovery and budgets are lifted.
+    pub loading_phase: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -391,11 +394,17 @@ impl ControllerState {
             // A midgame teleport does not re-enter initial-startup mode. Nearby
             // demand still uses cruise budgets until stationary headroom returns.
         }
-        let frame_sample = sample(input.frame_ms);
+        let frame_sample = if input.loading_phase {
+            None
+        } else {
+            sample(input.frame_ms)
+        };
         let streaming_work_ms = duration(input.streaming_work_ms);
         let non_streaming_sample = frame_sample.map(|frame| (frame - streaming_work_ms).max(0.001));
         update_ema(&mut self.frame_ema_ms, frame_sample, alpha);
-        if sample(input.gpu_frame_ms).is_some() {
+        if input.loading_phase {
+            // Do not let black-screen or startup-hold stalls pollute gameplay EMAs or baselines.
+        } else if sample(input.gpu_frame_ms).is_some() {
             self.gpu_sample_age_seconds = 0.0;
         } else {
             self.gpu_sample_age_seconds += delta;
@@ -403,20 +412,22 @@ impl ControllerState {
                 self.gpu_frame_ema_ms = None;
             }
         }
-        update_ema(&mut self.gpu_frame_ema_ms, input.gpu_frame_ms, alpha);
-        update_ema(&mut self.non_streaming_ema_ms, non_streaming_sample, alpha);
-        update_ema(
-            &mut self.streaming_work_ema_ms,
-            Some(streaming_work_ms.max(0.001)),
-            alpha,
-        );
-        let baseline_sample = non_streaming_sample
-            .into_iter()
-            .chain(sample(input.gpu_frame_ms))
-            .reduce(f64::max);
-        if let Some(value) = baseline_sample {
-            self.baseline_samples
-                .push_back((self.elapsed_seconds, value));
+        if !input.loading_phase {
+            update_ema(&mut self.gpu_frame_ema_ms, input.gpu_frame_ms, alpha);
+            update_ema(&mut self.non_streaming_ema_ms, non_streaming_sample, alpha);
+            update_ema(
+                &mut self.streaming_work_ema_ms,
+                Some(streaming_work_ms.max(0.001)),
+                alpha,
+            );
+            let baseline_sample = non_streaming_sample
+                .into_iter()
+                .chain(sample(input.gpu_frame_ms))
+                .reduce(f64::max);
+            if let Some(value) = baseline_sample {
+                self.baseline_samples
+                    .push_back((self.elapsed_seconds, value));
+            }
         }
         while self.baseline_samples.front().is_some_and(|(time, _)| {
             self.elapsed_seconds - time > 2.0 || self.baseline_samples.len() > 256
@@ -474,19 +485,28 @@ impl ControllerState {
         let material_fraction = if stationary_startup { 0.5 } else { 0.25 };
         let immediate_fraction = if stationary_startup { 1.0 } else { 0.5 };
         let material_streaming = streaming_work_ms >= target * material_fraction;
-        let frame_pressure = settings.adaptive
+        let frame_pressure = !input.loading_phase
+            && settings.adaptive
             && (streaming_work_ms >= target * immediate_fraction
                 || (material_streaming
                     && observed_ms
                         .into_iter()
                         .chain(current_ms)
                         .any(|ms| ms >= effective_target * enter_ratio)));
-        let frame_spike =
-            settings.adaptive && current_ms.is_some_and(|ms| ms >= frame_spike_threshold);
-        let queue_pressure = input.backlog.any_at_or_above(settings.high_watermarks);
+        let frame_spike = !input.loading_phase
+            && settings.adaptive
+            && current_ms.is_some_and(|ms| ms >= frame_spike_threshold);
+        let queue_pressure =
+            !input.loading_phase && input.backlog.any_at_or_above(settings.high_watermarks);
         let reduced_pressure = input.memory_blocked || frame_pressure || frame_spike;
         let pressure = queue_pressure || reduced_pressure;
         self.recovery_memory_pressure |= input.memory_blocked;
+        if input.loading_phase && !input.memory_blocked && !self.recovery_memory_pressure {
+            self.recovery = false;
+            self.recovery_reduced = false;
+            self.recovering_low_seconds = 0.0;
+            self.recovering_drain_seconds = 0.0;
+        }
         let configured_hold = duration(settings.recovery_hold_seconds);
         let recovery_hold =
             if settings.adaptive && stationary_startup && !self.recovery_memory_pressure {
@@ -594,12 +614,14 @@ impl ControllerState {
             ControllerMode::Cruise
         };
         let desired = match mode {
+            ControllerMode::Fixed if input.loading_phase => input.hard_limits,
             ControllerMode::Fixed => settings.fixed,
             ControllerMode::Recovery if self.recovery_reduced => settings.minimum,
             ControllerMode::Recovery if !settings.adaptive => settings.fixed,
             ControllerMode::Recovery if moving => settings.cruise,
             ControllerMode::Recovery if !self.startup_complete => settings.startup,
             ControllerMode::Recovery => settings.cruise,
+            _ if input.loading_phase => input.hard_limits,
             ControllerMode::Cruise => settings.cruise,
             ControllerMode::Startup => settings.startup,
             ControllerMode::Quiet => settings.cruise.blend(
@@ -616,7 +638,9 @@ impl ControllerState {
                 + delta / positive_or(settings.quiet_ramp_seconds, 2.0))
             .min(1.0);
         }
-        let mut budgets = if settings.adaptive && mode != ControllerMode::Recovery {
+        let mut budgets = if input.loading_phase && mode != ControllerMode::Recovery {
+            desired
+        } else if settings.adaptive && mode != ControllerMode::Recovery {
             settings
                 .minimum
                 .bounded_by(desired)
@@ -626,7 +650,7 @@ impl ControllerState {
         }
         .bounded_by(input.hard_limits);
 
-        let scheduling_floor = if settings.adaptive {
+        let scheduling_floor = if settings.adaptive && !input.loading_phase {
             self.apply_timing_allowance(settings, input, &mut budgets, effective_target)
         } else {
             false
@@ -776,6 +800,7 @@ mod tests {
             hard_limits: ControllerSettings::default().startup,
             memory_blocked: false,
             mandatory_collision_pending: false,
+            loading_phase: false,
         }
     }
 
@@ -1997,5 +2022,68 @@ mod tests {
         let decision = advance(&mut state, &settings, input(), 60);
         assert_eq!(decision.gpu_frame_ema_ms, None);
         assert_ne!(decision.mode, ControllerMode::Recovery);
+    }
+
+    #[test]
+    fn shader_stall_during_loading_phase_does_not_enter_recovery() {
+        let settings = adaptive();
+        for startup_complete in [false, true] {
+            let mut state = ControllerState {
+                startup_complete,
+                ..Default::default()
+            };
+            let loading_hard = StageBudgets {
+                max_model_activations: usize::MAX,
+                max_cell_commits: usize::MAX,
+                max_upload_bytes_per_frame: u64::MAX,
+                ..input().hard_limits
+            };
+            let stall = state.tick(
+                &settings,
+                ControllerInput {
+                    frame_ms: Some(1_700.0),
+                    streaming_work_ms: 25.0,
+                    backlog: DownstreamBacklog {
+                        ready_placements: 1_000,
+                        cell_responses: 49,
+                        ..Default::default()
+                    },
+                    hard_limits: loading_hard,
+                    loading_phase: true,
+                    ..input()
+                },
+            );
+            assert_ne!(stall.mode, ControllerMode::Recovery);
+            assert!(!stall.reasons.frame_pressure);
+            assert!(!stall.reasons.frame_spike);
+            assert!(!stall.reasons.queue_pressure);
+            assert!(stall.allow_scene_intake);
+            assert!(stall.allow_cell_requests);
+            assert_eq!(stall.budgets.max_model_activations, usize::MAX);
+            assert_eq!(stall.budgets.max_cell_commits, usize::MAX);
+            assert_eq!(stall.frame_ema_ms, None);
+        }
+    }
+
+    #[test]
+    fn memory_pressure_during_loading_phase_still_enters_recovery() {
+        let settings = adaptive();
+        let mut state = ControllerState::default();
+        let blocked = state.tick(
+            &settings,
+            ControllerInput {
+                memory_blocked: true,
+                loading_phase: true,
+                ..input()
+            },
+        );
+        assert_eq!(blocked.mode, ControllerMode::Recovery);
+        assert!(blocked.reasons.memory_pressure);
+        assert!(!blocked.allow_scene_intake);
+        assert!(!blocked.allow_cell_requests);
+        assert_eq!(
+            blocked.budgets.max_model_activations,
+            settings.minimum.max_model_activations
+        );
     }
 }

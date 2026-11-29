@@ -81,10 +81,10 @@ expression: manifest
   "asset_configuration_hashes": {
     "dds": "1495cf3ec0f02a297c0bf31210e650b2c41df7f8b5e2bdda71f0a65f84b9db65",
     "nif": "33d8946c62c28124f7f820b91c3312c3eddd0df04060dfb8ff274a20905982d9",
-    "pex": "a9bb6648b0b0c8336196718a7f00773a39e6bd08fb94a3e6b1f4e1d76319e50d"
+    "pex": "35dd4c67bbcbedf2d8307dbb1eb4db725ef8a9a5128afafe249aeaf361d19994"
   },
   "complete": true,
-  "configuration_hash": "078085efae245b4d23597b24c1c050c78f61852138b48b8ec1dad9ecb20554de",
+  "configuration_hash": "5ecb9f352d95684390cf85736493500cba5e5002435d7b61561ad484249bf5df",
   "entries": {
     "derived/grass-cache": {
       "output": "grass_cache.rkyv",

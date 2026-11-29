@@ -131,6 +131,7 @@ struct AssetDirectoryReadLock {
 /// Disable optional grass without a world or readable cache, keeping camera settings and
 /// screenshot readiness consistent with the resources startup actually installs. Cache failure
 /// also restores the non-grass terrain radii in both the config and live preferences.
+#[cfg(test)]
 pub(crate) fn load_optional_grass_cache(
     config: &mut EngineConfig,
     world_active: bool,
@@ -138,6 +139,21 @@ pub(crate) fn load_optional_grass_cache(
         crate::settings::RenderingSettings,
         crate::settings::SettingsFile,
     )>,
+) -> Option<crate::world::grass_cache::GrassCache> {
+    let opened = (config.grass && world_active).then(|| {
+        crate::world::grass_cache::GrassCache::open(&config.assets_dir.join("grass_cache.rkyv"))
+    });
+    finish_optional_grass_cache(config, world_active, preferences, opened)
+}
+
+fn finish_optional_grass_cache(
+    config: &mut EngineConfig,
+    world_active: bool,
+    preferences: Option<&mut (
+        crate::settings::RenderingSettings,
+        crate::settings::SettingsFile,
+    )>,
+    opened: Option<Result<crate::world::grass_cache::GrassCache>>,
 ) -> Option<crate::world::grass_cache::GrassCache> {
     if !config.grass {
         return None;
@@ -152,14 +168,13 @@ pub(crate) fn load_optional_grass_cache(
         }
         None
     } else {
-        match crate::world::grass_cache::GrassCache::open(
-            &config.assets_dir.join("grass_cache.rkyv"),
-        ) {
-            Ok(cache) => Some(cache),
-            Err(error) => {
+        match opened {
+            Some(Ok(cache)) => Some(cache),
+            Some(Err(error)) => {
                 eprintln!("warning: grass disabled for this pack: {error}");
                 None
             }
+            None => None,
         }
     };
     if cache.is_none() {
@@ -176,6 +191,7 @@ pub(crate) fn load_optional_grass_cache(
 }
 
 /// Resolve the optional pack cache before validating enabled-grass requirements.
+#[cfg(test)]
 pub(crate) fn prepare_optional_grass_cache(
     config: &mut EngineConfig,
     world_active: bool,
@@ -191,9 +207,130 @@ pub(crate) fn prepare_optional_grass_cache(
     Ok(cache)
 }
 
+struct OpenedWorldCatalogs {
+    database: Result<WorldDatabase>,
+    asset_catalog: Result<AssetCatalog>,
+    cell_cache: Result<CellCache>,
+    grass_cache: Option<Result<crate::world::grass_cache::GrassCache>>,
+    environment: rusqlite::Result<crate::world::environment::EnvironmentCatalog>,
+    actor_catalog: ActorCatalog,
+    terrain_merge: crate::terrain_merge::TerrainMerge,
+    grade_source: Result<SceneGradeSource>,
+    movement_tuning: Option<Result<MovementTuning>>,
+    carry_tuning: Option<Result<crate::physics::carry::CarryTuning>>,
+}
+
+/// Open independent pre-Bevy caches and SQLite catalogs concurrently across worker threads.
+fn open_world_catalogs_parallel(
+    config: &EngineConfig,
+    database_path: &Path,
+    database_features: crate::world::database::WorldDatabaseFeatures,
+    retail_world: bool,
+    load_tuning: bool,
+) -> Result<OpenedWorldCatalogs> {
+    std::thread::scope(|scope| {
+        let grass_handle = config.grass.then(|| {
+            let grass_path = config.assets_dir.join("grass_cache.rkyv");
+            scope.spawn(move || crate::world::grass_cache::GrassCache::open(&grass_path))
+        });
+        let actor_handle = scope.spawn(|| ActorCatalog::open(database_path));
+        let environment_handle =
+            scope.spawn(|| crate::world::environment::EnvironmentCatalog::open(database_path));
+        let asset_handle = scope.spawn(|| AssetCatalog::open(database_path));
+        let aux_handle = scope.spawn(|| {
+            let database = WorldDatabase::open_with(database_path, database_features);
+            let terrain_merge = crate::terrain_merge::TerrainMerge::open(&config.assets_dir);
+            let grade_source = SceneGradeSource::load(config, retail_world);
+            let movement_tuning =
+                load_tuning.then(|| MovementTuning::from_world_database(database_path));
+            let carry_tuning = load_tuning
+                .then(|| crate::physics::carry::CarryTuning::from_world_database(database_path));
+            (
+                database,
+                terrain_merge,
+                grade_source,
+                movement_tuning,
+                carry_tuning,
+            )
+        });
+
+        let cell_cache = CellCache::open(&config.assets_dir.join("cell_cache.rkyv"));
+
+        let grass_cache = grass_handle
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| color_eyre::eyre::eyre!("grass cache worker panicked"))
+            })
+            .transpose()?;
+        let actor_catalog = actor_handle
+            .join()
+            .map_err(|_| color_eyre::eyre::eyre!("actor catalog worker panicked"))?;
+        let environment = environment_handle
+            .join()
+            .map_err(|_| color_eyre::eyre::eyre!("environment catalog worker panicked"))?;
+        let asset_catalog = asset_handle
+            .join()
+            .map_err(|_| color_eyre::eyre::eyre!("asset catalog worker panicked"))?;
+        let (database, terrain_merge, grade_source, movement_tuning, carry_tuning) = aux_handle
+            .join()
+            .map_err(|_| color_eyre::eyre::eyre!("auxiliary catalog worker panicked"))?;
+
+        Ok(OpenedWorldCatalogs {
+            database,
+            asset_catalog,
+            cell_cache,
+            grass_cache,
+            environment,
+            actor_catalog,
+            terrain_merge,
+            grade_source,
+            movement_tuning,
+            carry_tuning,
+        })
+    })
+}
+
+#[cfg(test)]
+fn open_world_catalogs_serial(
+    config: &EngineConfig,
+    database_path: &Path,
+    database_features: crate::world::database::WorldDatabaseFeatures,
+    retail_world: bool,
+    load_tuning: bool,
+) -> OpenedWorldCatalogs {
+    let cell_cache = CellCache::open(&config.assets_dir.join("cell_cache.rkyv"));
+    let database = WorldDatabase::open_with(database_path, database_features);
+    let asset_catalog = AssetCatalog::open(database_path);
+    let environment = crate::world::environment::EnvironmentCatalog::open(database_path);
+    let actor_catalog = ActorCatalog::open(database_path);
+    let terrain_merge = crate::terrain_merge::TerrainMerge::open(&config.assets_dir);
+    let grade_source = SceneGradeSource::load(config, retail_world);
+    let movement_tuning = load_tuning.then(|| MovementTuning::from_world_database(database_path));
+    let grass_cache = config.grass.then(|| {
+        crate::world::grass_cache::GrassCache::open(&config.assets_dir.join("grass_cache.rkyv"))
+    });
+    let carry_tuning =
+        load_tuning.then(|| crate::physics::carry::CarryTuning::from_world_database(database_path));
+    OpenedWorldCatalogs {
+        database,
+        asset_catalog,
+        cell_cache,
+        grass_cache,
+        environment,
+        actor_catalog,
+        terrain_merge,
+        grade_source,
+        movement_tuning,
+        carry_tuning,
+    }
+}
+
 /// Prepare the selected world or fixture and run the engine with its available optional resources.
 pub fn run(mut config: EngineConfig) -> Result<()> {
     validate_fixture_selection(&config)?;
+    // Before any asset or database file opens: macOS starts the engine with a soft limit of 256.
+    crate::open_file_limit::raise_and_report();
     let mut preferences = config
         .interactive_world_physics()
         .then(|| crate::settings::prepare_settings(&mut config));
@@ -285,29 +422,76 @@ pub fn run(mut config: EngineConfig) -> Result<()> {
     // The terrain heights along a route are read here, before the window opens, so that following
     // the ground costs nothing while the run is measured.
     let mut route_ground = None;
-    let runtime_data = if config.streaming_fixture {
+    let (
+        runtime_data,
+        environment,
+        actor_catalog,
+        terrain_merge,
+        mut grade_source,
+        movement_tuning,
+        opened_grass,
+        carry_tuning,
+    ) = if config.streaming_fixture {
         let database_path = config.assets_dir.join("skyrim_world.db");
         let (extensions, notices, database_features) =
             open_features(read_data_extensions(&config.assets_dir)?);
-        Some((
-            (
-                WorldDatabase::open_with(&database_path, database_features)?,
-                AssetCatalog::open(&database_path)?,
-                CellCache::open(&config.assets_dir.join("cell_cache.rkyv"))?,
-                InitialCameraGroundHeight(0.0),
-                None,
-            ),
-            extensions,
-            notices,
-        ))
+        let opened =
+            open_world_catalogs_parallel(&config, &database_path, database_features, false, false)?;
+        let database = opened.database?;
+        let asset_catalog = opened.asset_catalog?;
+        let cell_cache = opened.cell_cache?;
+        let environment = opened.environment.unwrap_or_else(|error| {
+            // LogPlugin is installed later, so report this startup failure directly.
+            eprintln!(
+                "warning: environment: cannot open the world database ({error}); using an empty catalog"
+            );
+            Default::default()
+        });
+        let grade_source = opened.grade_source?;
+        (
+            Some((
+                (
+                    database,
+                    asset_catalog,
+                    cell_cache,
+                    InitialCameraGroundHeight(0.0),
+                    None,
+                ),
+                extensions,
+                notices,
+            )),
+            Some(environment),
+            Some(opened.actor_catalog),
+            Some(opened.terrain_merge),
+            grade_source,
+            None,
+            opened.grass_cache,
+            None,
+        )
     } else if !config.loads_world() {
-        None
+        (
+            None,
+            None,
+            None,
+            None,
+            SceneGradeSource::load(&config, false)?,
+            None,
+            None,
+            None,
+        )
     } else {
         validate_runtime_assets(&config)?;
         let database_path = config.assets_dir.join("skyrim_world.db");
         let (extensions, notices, database_features) =
             open_features(read_data_extensions(&config.assets_dir)?);
-        let cache = CellCache::open(&config.assets_dir.join("cell_cache.rkyv"))?;
+        let opened = open_world_catalogs_parallel(
+            &config,
+            &database_path,
+            database_features,
+            true,
+            interactive_world_physics,
+        )?;
+        let cache = opened.cell_cache?;
         let ground_height = initial_camera_ground_height(&config, &database_path, &cache)?;
         let spawn_ground_height = if interactive_world_physics {
             initial_walk_ground_height(
@@ -327,46 +511,40 @@ pub fn run(mut config: EngineConfig) -> Result<()> {
                 &cache,
             )?);
         }
-        Some((
-            (
-                WorldDatabase::open_with(&database_path, database_features)?,
-                AssetCatalog::open(&database_path)?,
-                cache,
-                InitialCameraGroundHeight(ground_height),
-                spawn_ground_height,
-            ),
-            extensions,
-            notices,
-        ))
-    };
-    // Authored lighting, weather, climate and image space, when the database has them (#269).
-    // Read only. The sun consumes climate timing and GMST settings from this catalog, and
-    // InteriorEnvironmentPlugin applies the authored interior lighting from it (RF-LIGHT-CPU-010).
-    let environment = runtime_data.as_ref().map(|_| {
-        crate::world::environment::EnvironmentCatalog::open(
-            &config.assets_dir.join("skyrim_world.db"),
-        )
-        .unwrap_or_else(|error| {
+        let database = opened.database?;
+        let asset_catalog = opened.asset_catalog?;
+        // Authored lighting, weather, climate and image space, when the database has them (#269).
+        // Read only. The sun consumes climate timing and GMST settings from this catalog, and
+        // InteriorEnvironmentPlugin applies the authored interior lighting from it (RF-LIGHT-CPU-010).
+        let environment = opened.environment.unwrap_or_else(|error| {
             // LogPlugin is installed later, so report this startup failure directly.
             eprintln!(
                 "warning: environment: cannot open the world database ({error}); using an empty catalog"
             );
             Default::default()
-        })
-    });
-    // The actor model catalog (#109): the referenced `NPC_` bases this world converted. The spawn
-    // path reads it once per cell commit; a database without the optional tables gives an empty
-    // catalog and every reference spawns exactly as before.
-    let actor_catalog = runtime_data
-        .as_ref()
-        .map(|_| ActorCatalog::open(&config.assets_dir.join("skyrim_world.db")));
-    // The streamed world's merged terrain (#215): the land texture table of this conversion, if it
-    // has one. Opening it reads one small file; the arrays and chunks load as they are needed.
-    let terrain_merge = runtime_data
-        .is_some()
-        .then(|| crate::terrain_merge::TerrainMerge::open(&config.assets_dir));
-    let mut grade_source =
-        SceneGradeSource::load(&config, runtime_data.is_some() && !config.streaming_fixture)?;
+        });
+        let grade_source = opened.grade_source?;
+        (
+            Some((
+                (
+                    database,
+                    asset_catalog,
+                    cache,
+                    InitialCameraGroundHeight(ground_height),
+                    spawn_ground_height,
+                ),
+                extensions,
+                notices,
+            )),
+            Some(environment),
+            Some(opened.actor_catalog),
+            Some(opened.terrain_merge),
+            grade_source,
+            opened.movement_tuning,
+            opened.grass_cache,
+            opened.carry_tuning,
+        )
+    };
     // The sky and fog come from the active weather record (#891). A fixture run has no world
     // database and keeps the built-in `SkyrimClear` palette.
     let weather_note = match environment
@@ -441,21 +619,20 @@ pub fn run(mut config: EngineConfig) -> Result<()> {
         }
     }
     let sky_palette = grade_source.sky_palette(config.visual_preset, config.game_hour);
-    let movement_tuning = (interactive_world_physics
-        && runtime_data.is_some()
-        && !config.streaming_fixture)
-        .then(|| MovementTuning::from_world_database(&config.assets_dir.join("skyrim_world.db")))
-        .transpose()?;
-    let grass_cache =
-        prepare_optional_grass_cache(&mut config, runtime_data.is_some(), preferences.as_mut())?;
-    let carry_tuning =
-        (interactive_world_physics && runtime_data.is_some() && !config.streaming_fixture)
-            .then(|| {
-                crate::physics::carry::CarryTuning::from_world_database(
-                    &config.assets_dir.join("skyrim_world.db"),
-                )
-            })
-            .transpose()?;
+    let movement_tuning = movement_tuning.transpose()?;
+    let grass_cache = {
+        let cache = finish_optional_grass_cache(
+            &mut config,
+            runtime_data.is_some(),
+            preferences.as_mut(),
+            opened_grass,
+        );
+        config
+            .validate_grass()
+            .map_err(|reason| color_eyre::eyre::eyre!(reason))?;
+        cache
+    };
+    let carry_tuning = carry_tuning.transpose()?;
     let benchmark_active = config.benchmark_frames.is_some()
         || config.benchmark_duration_secs.is_some()
         || config.streaming_benchmark_route_speed.is_some();
@@ -594,6 +771,7 @@ pub fn run(mut config: EngineConfig) -> Result<()> {
             crate::nif_material::NifMaterialPlugin,
             crate::emittance::EmittancePlugin,
             crate::object_materials::ObjectMaterialPlugin,
+            crate::texture_binding::TextureBindingPlugin,
         ))
         .add_plugins((
             crate::actor_skin_tone::ActorSkinTonePlugin,
@@ -1074,14 +1252,11 @@ fn io_task_pool_builder(threads: usize) -> TaskPoolBuilder {
         .stack_size(IO_TASK_STACK_BYTES)
 }
 
-/// IO pool size for `requested` threads; `0` means automatic: a quarter of the hardware threads,
-/// at least one and at most four (16 -> 4, 8 -> 2, 4 -> 1, 64 -> 4). A requested size is used as
-/// given, up to [`MAX_IO_THREADS`]: a caller that builds `EngineConfig` by hand skips the
-/// `--io-threads` check, and each thread reserves [`IO_TASK_STACK_BYTES`] of address space.
-///
-/// More threads were measured on a 16-thread machine: 8 loaded a world no faster than 4 (the
-/// ranges overlapped) and lengthened the worst frame while loading (27.5-33.6 ms against
-/// 14.7-20.4 ms, both arming 4 models a frame), so the automatic size stays as it was.
+/// IO pool size for `requested` threads; `0` means automatic: two-thirds of the hardware threads
+/// while leaving at least two cores for the main and render threads, clamped to `1..=16` (14 -> 9,
+/// 16 -> 10, 8 -> 5, 4 -> 2, 2 -> 1, 1 -> 1, 64 -> 16). A requested size is used as given, up to
+/// [`MAX_IO_THREADS`]: a caller that builds `EngineConfig` by hand skips the `--io-threads` check,
+/// and each thread reserves [`IO_TASK_STACK_BYTES`] of address space.
 fn io_pool_threads(requested: usize, available: usize) -> Result<usize> {
     if requested > MAX_IO_THREADS {
         let stack_mib = IO_TASK_STACK_BYTES / (1024 * 1024);
@@ -1093,7 +1268,9 @@ fn io_pool_threads(requested: usize, available: usize) -> Result<usize> {
     Ok(if requested > 0 {
         requested
     } else {
-        available.div_ceil(4).clamp(1, 4)
+        (available * 2 / 3)
+            .min(available.saturating_sub(2))
+            .clamp(1, 16)
     })
 }
 
@@ -4081,12 +4258,14 @@ mod tests {
     }
 
     #[test]
-    fn io_pool_is_a_quarter_of_the_hardware_threads_unless_requested() {
-        assert_eq!(io_pool_threads(0, 16).unwrap(), 4);
-        assert_eq!(io_pool_threads(0, 8).unwrap(), 2);
-        assert_eq!(io_pool_threads(0, 4).unwrap(), 1);
+    fn io_pool_scales_with_hardware_threads_and_leaves_room_for_main_and_render() {
+        assert_eq!(io_pool_threads(0, 14).unwrap(), 9);
+        assert_eq!(io_pool_threads(0, 16).unwrap(), 10);
+        assert_eq!(io_pool_threads(0, 8).unwrap(), 5);
+        assert_eq!(io_pool_threads(0, 4).unwrap(), 2);
+        assert_eq!(io_pool_threads(0, 2).unwrap(), 1);
         assert_eq!(io_pool_threads(0, 1).unwrap(), 1);
-        assert_eq!(io_pool_threads(0, 64).unwrap(), 4);
+        assert_eq!(io_pool_threads(0, 64).unwrap(), 16);
         assert_eq!(io_pool_threads(6, 16).unwrap(), 6);
         assert_eq!(io_pool_threads(32, 16).unwrap(), 32);
         assert_eq!(io_pool_threads(MAX_IO_THREADS, 16).unwrap(), MAX_IO_THREADS);
@@ -6410,5 +6589,209 @@ mod tests {
             app.update();
         }
         assert!(app.world().get::<Transform>(camera).unwrap().translation.y > 0.0);
+    }
+
+    #[test]
+    fn parallel_world_catalog_open_matches_serial_open_and_preserves_errors() {
+        use shared::grass::{GRASS_EXCLUSION_SIDE, GrassCell, GrassQuadrant};
+        use shared::records::{ArchivedRecordData, ArchivedSubRecord};
+
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("skyrim_world.db");
+        let connection = Connection::open(&database_path).unwrap();
+        converter::esm::exporter::create_tables(&connection).unwrap();
+
+        let archive = |subs: &[(&[u8; 4], Vec<u8>)]| {
+            let record = ArchivedRecordData {
+                subrecords: subs
+                    .iter()
+                    .map(|(tag, data)| ArchivedSubRecord {
+                        tag: **tag,
+                        data: data.clone(),
+                    })
+                    .collect(),
+            };
+            rkyv::to_bytes::<rkyv::rancor::Error>(&record)
+                .unwrap()
+                .to_vec()
+        };
+
+        let mut race_data = vec![0_u8; 124];
+        race_data[16..20].copy_from_slice(&1.02_f32.to_le_bytes());
+        race_data[20..24].copy_from_slice(&0.98_f32.to_le_bytes());
+        let mut npc_acbs = vec![0_u8; 24];
+        npc_acbs[14..16].copy_from_slice(&110_u16.to_le_bytes());
+        let mut gmst_jump = 84.0_f32.to_le_bytes().to_vec();
+        gmst_jump.resize(4, 0);
+
+        connection
+            .execute_batch(
+                "INSERT INTO plugins VALUES (1, 'Skyrim.esm', 0, X'00');
+                 INSERT INTO worldspaces(id, editor_id, parent_world, flags) VALUES (60, 'Tamriel', NULL, 0);
+                 INSERT INTO worldspace_environment(worldspace_id, data_flags, climate_id) VALUES (60, 0, 100);
+                 INSERT INTO climates(id, sunrise_begin, sunrise_end, sunset_begin, sunset_end) VALUES (100, 30, 48, 108, 126);
+                 INSERT INTO cells(id, worldspace_id, grid_x, grid_y, flags) VALUES (42, 60, 0, 0, 0);
+                 INSERT INTO cell_environment(cell_id, data_flags, image_space_id) VALUES (42, 1, 200);
+                 INSERT INTO cell_lighting(cell_id, fog_near) VALUES (42, 128.0);
+                 INSERT INTO image_spaces(id, saturation, dof_strength, dof_distance, dof_range) VALUES (200, 1.1, 0.5, 50.0, 200.0);
+                 INSERT INTO texture_sets(id, diffuse_path, normal_path) VALUES (10, 'landscape\\dirt.dds', 'landscape\\dirt_n.dds');
+                 INSERT INTO base_texture_swaps VALUES (500, 0, 'Rock:0', 0, 10, 'texture_set'), (501, 0, 'Hide:0', 0, 0, 'null_texture_set');
+                 INSERT INTO landscape_textures(id, editor_id, texture_set_id) VALUES (1, 'Dirt', 10);
+                 INSERT INTO movement_types VALUES (700, 'Default_MT', 10, 20, 10, 20, 80, 300, 10, 20, 0);
+                 INSERT INTO race_movement_links VALUES (13, 700, 700, 0);
+                 INSERT INTO default_objects VALUES ('DMWL', 700), ('DMRN', 700);
+                 INSERT INTO movement_game_settings VALUES (901, 'fJumpHeightMin', 76.0, 0);
+                 INSERT INTO npcs(id, race_id, flags) VALUES (7, 13, 0);
+                 INSERT INTO actor_models(id, race_id, sex, resolution) VALUES (7, 13, 'male', 'body');
+                 INSERT INTO actor_model_parts(npc_id, slot, model_path) VALUES (7, 'body', 'Meshes\\Actors\\Character\\Character Assets\\MaleBody_1.nif');",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO records(form_id, record_type, load_order, data) VALUES (13, 'RACE', 0, ?1), (7, 'NPC_', 0, ?2), (900, 'GMST', 0, ?3)",
+                params![
+                    archive(&[(b"DATA", race_data)]),
+                    archive(&[
+                        (b"ACBS", npc_acbs),
+                        (b"RNAM", 13_u32.to_le_bytes().to_vec()),
+                        (b"NAM6", 1.05_f32.to_le_bytes().to_vec()),
+                    ]),
+                    archive(&[(b"EDID", b"fZKeyMaxForce\0".to_vec()), (b"DATA", gmst_jump)]),
+                ],
+            )
+            .unwrap();
+        drop(connection);
+
+        let cell_cache_path = directory.path().join("cell_cache.rkyv");
+        let cell_cache_data = shared::CellCache {
+            version: shared::CELL_CACHE_VERSION,
+            cells: vec![shared::CachedLand {
+                cell_id: 42,
+                width: 2,
+                height: 2,
+                heights: vec![1.0, 2.0, 3.0, 4.0],
+                normals: vec![0; 12],
+                vertex_colors: vec![255; 12],
+                layers: vec![],
+                water_height: Some(5.0),
+                water_type_form_id: None,
+            }],
+        };
+        let cell_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&cell_cache_data).unwrap();
+        std::fs::write(&cell_cache_path, &cell_bytes).unwrap();
+
+        let grass_cache_path = directory.path().join("grass_cache.rkyv");
+        let grass_data = shared::grass::GrassCache {
+            version: shared::grass::GRASS_CACHE_VERSION,
+            types: vec![],
+            cells: vec![GrassCell {
+                cell_id: 42,
+                worldspace_id: 60,
+                grid_x: 0,
+                grid_y: 0,
+                input_hash: [0; 32],
+                obstruction_failures: vec![],
+                expanded_sampling: 0,
+                heights: vec![1.0; 33 * 33],
+                normals: vec![],
+                vertex_colors: vec![],
+                water_height: None,
+                quadrants: (0..4)
+                    .map(|quadrant| GrassQuadrant {
+                        quadrant,
+                        layers: vec![],
+                        exclusion: vec![0; GRASS_EXCLUSION_SIDE * GRASS_EXCLUSION_SIDE / 8],
+                    })
+                    .collect(),
+            }],
+        };
+        let grass_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&grass_data).unwrap();
+        std::fs::write(&grass_cache_path, &grass_bytes).unwrap();
+
+        let config = EngineConfig {
+            assets_dir: directory.path().to_owned(),
+            grass: true,
+            ..default()
+        };
+        let features = crate::world::database::WorldDatabaseFeatures::default();
+
+        let serial = open_world_catalogs_serial(&config, &database_path, features, true, true);
+        let parallel =
+            open_world_catalogs_parallel(&config, &database_path, features, true, true).unwrap();
+
+        let serial_cells = serial.cell_cache.unwrap();
+        let parallel_cells = parallel.cell_cache.unwrap();
+        assert_eq!(parallel_cells.cell_ids(), serial_cells.cell_ids());
+        for id in serial_cells.cell_ids() {
+            assert_eq!(parallel_cells.terrain(id), serial_cells.terrain(id));
+        }
+
+        let serial_grass = serial.grass_cache.unwrap().unwrap();
+        let parallel_grass = parallel.grass_cache.unwrap().unwrap();
+        parallel_grass.assert_equivalent(&serial_grass);
+
+        assert_eq!(parallel.actor_catalog, serial.actor_catalog);
+        assert_eq!(parallel.environment.unwrap(), serial.environment.unwrap());
+        assert_eq!(
+            parallel.asset_catalog.unwrap(),
+            serial.asset_catalog.unwrap()
+        );
+        assert_eq!(
+            parallel.movement_tuning.unwrap().unwrap(),
+            serial.movement_tuning.unwrap().unwrap()
+        );
+        assert_eq!(
+            parallel.carry_tuning.unwrap().unwrap(),
+            serial.carry_tuning.unwrap().unwrap()
+        );
+        assert_eq!(
+            parallel.grade_source.unwrap().record,
+            serial.grade_source.unwrap().record
+        );
+        assert!(parallel.database.is_ok() && serial.database.is_ok());
+
+        // Corrupt cell_cache.rkyv is still rejected with the exact same error message.
+        std::fs::write(&cell_cache_path, [0_u8; 7]).unwrap();
+        let serial_err = open_world_catalogs_serial(&config, &database_path, features, true, false)
+            .cell_cache
+            .err()
+            .unwrap()
+            .to_string();
+        let parallel_err =
+            open_world_catalogs_parallel(&config, &database_path, features, true, false)
+                .unwrap()
+                .cell_cache
+                .err()
+                .unwrap()
+                .to_string();
+        assert_eq!(parallel_err, serial_err);
+
+        // Corrupt grass_cache.rkyv is rejected identically and disables grass cleanly.
+        std::fs::write(&cell_cache_path, &cell_bytes).unwrap();
+        std::fs::write(&grass_cache_path, [0_u8; 7]).unwrap();
+        let serial_grass_err =
+            open_world_catalogs_serial(&config, &database_path, features, true, false)
+                .grass_cache
+                .unwrap()
+                .err()
+                .unwrap()
+                .to_string();
+        let parallel_grass_opened =
+            open_world_catalogs_parallel(&config, &database_path, features, true, false)
+                .unwrap()
+                .grass_cache;
+        let parallel_grass_err = parallel_grass_opened
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(parallel_grass_err, serial_grass_err);
+        let mut disabled = config;
+        assert!(
+            finish_optional_grass_cache(&mut disabled, true, None, parallel_grass_opened).is_none()
+        );
+        assert!(!disabled.grass);
     }
 }

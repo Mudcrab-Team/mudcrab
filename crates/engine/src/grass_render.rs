@@ -211,8 +211,9 @@ struct GrassAttachmentProgress(usize);
 
 /// The immutable instance array is shared through extraction, never copied per frame.
 #[derive(Component, Clone)]
-struct GrassPrimitive {
+pub(crate) struct GrassPrimitive {
     suppress_draw: bool,
+    model_path: String,
     instances: Arc<Vec<GrassInstance>>,
     /// Maximum displaced blade reach in cell coordinates, including scale and wind.
     blade_reach: f32,
@@ -569,6 +570,7 @@ fn attach_grass_primitives(
             let template = &templates[index];
             let primitive = GrassPrimitive {
                 suppress_draw: false,
+                model_path: batch.model_path.clone(),
                 instances: batch.instances.clone(),
                 blade_reach: vertex_meshes
                     .as_ref()
@@ -1124,6 +1126,192 @@ impl GrassLightUnits {
     }
 }
 
+/// Checks one grass primitive's main-world image handles before extraction. Mismatched slots log
+/// once, fall back to `Handle::default()`, and disable normal sampling when the normal map fails.
+pub(crate) fn sanitize_grass_primitives(
+    images: Res<Assets<Image>>,
+    mut image_events: MessageReader<AssetEvent<Image>>,
+    mut primitives: Query<&mut GrassPrimitive>,
+) {
+    let images_changed = image_events.read().any(|event| {
+        matches!(
+            event,
+            AssetEvent::Added { .. }
+                | AssetEvent::Modified { .. }
+                | AssetEvent::LoadedWithDependencies { .. }
+        )
+    });
+    for mut primitive in &mut primitives {
+        if !images_changed && !primitive.is_added() {
+            continue;
+        }
+        let model = if primitive.model_path.is_empty() {
+            "grass".to_owned()
+        } else {
+            primitive.model_path.clone()
+        };
+        if primitive.texture != Handle::default()
+            && let Some(image) = images.get(&primitive.texture)
+            && let Err(mismatch) = crate::texture_binding::check_image(
+                image,
+                crate::texture_binding::TextureSlotExpectation::FLAT_2D_FLOAT,
+            )
+        {
+            crate::texture_binding::report_mismatch(
+                &model,
+                "grass.albedo",
+                &crate::texture_binding::texture_path_label(&primitive.texture),
+                &mismatch,
+            );
+            primitive.texture = Handle::default();
+        }
+        if primitive.normal_texture != Handle::default()
+            && let Some(image) = images.get(&primitive.normal_texture)
+            && let Err(mismatch) = crate::texture_binding::check_image(
+                image,
+                crate::texture_binding::TextureSlotExpectation::FLAT_2D_LINEAR,
+            )
+        {
+            crate::texture_binding::report_mismatch(
+                &model,
+                "grass.normal_map",
+                &crate::texture_binding::texture_path_label(&primitive.normal_texture),
+                &mismatch,
+            );
+            primitive.normal_texture = Handle::default();
+            primitive.uniform.normal_params.x = 0.0;
+        }
+    }
+}
+
+/// Validates loaded `GpuImage` bindings for grass albedo and normal slots before creating the GPU
+/// bind group. Returns `None` while any requested handle is still preparing.
+fn resolve_grass_gpu_textures<'a>(
+    model_path: &str,
+    albedo_handle: &Handle<Image>,
+    normal_handle: &Handle<Image>,
+    images: &'a RenderAssets<GpuImage>,
+    fallback: &'a bevy::render::texture::FallbackImage,
+) -> Option<(&'a GpuImage, &'a GpuImage, bool)> {
+    let model = if model_path.is_empty() {
+        "grass"
+    } else {
+        model_path
+    };
+    let texture = if *albedo_handle == Handle::default() {
+        &fallback.d2
+    } else {
+        let image = images.get(albedo_handle)?;
+        match crate::texture_binding::check_gpu_image(
+            image,
+            crate::texture_binding::TextureSlotExpectation::FLAT_2D_FLOAT,
+        ) {
+            Ok(()) => image,
+            Err(mismatch) => {
+                crate::texture_binding::report_mismatch(
+                    model,
+                    "grass.albedo",
+                    &crate::texture_binding::texture_path_label(albedo_handle),
+                    &mismatch,
+                );
+                &fallback.d2
+            }
+        }
+    };
+    let mut normal_rejected = false;
+    let normal = if *normal_handle == Handle::default() {
+        &fallback.d2
+    } else {
+        let image = images.get(normal_handle)?;
+        match crate::texture_binding::check_gpu_image(
+            image,
+            crate::texture_binding::TextureSlotExpectation::FLAT_2D_LINEAR,
+        ) {
+            Ok(()) => image,
+            Err(mismatch) => {
+                crate::texture_binding::report_mismatch(
+                    model,
+                    "grass.normal_map",
+                    &crate::texture_binding::texture_path_label(normal_handle),
+                    &mismatch,
+                );
+                normal_rejected = true;
+                &fallback.d2
+            }
+        }
+    };
+    Some((texture, normal, normal_rejected))
+}
+
+#[cfg(test)]
+pub(crate) fn spawn_grass_primitive_for_binding_test(
+    world: &mut World,
+    model_path: &str,
+    texture: Handle<Image>,
+    normal_texture: Handle<Image>,
+) -> Entity {
+    let instances = Arc::new(vec![GrassInstance {
+        position: [0, 0, 0],
+        rotation: 0,
+        scale: 128,
+        color: 128,
+        normal: [0, 0, 127],
+        slot: 0,
+    }]);
+    let mut normal_params = Vec4::ZERO;
+    if normal_texture != Handle::default() {
+        normal_params.x = 1.0;
+    }
+    world
+        .spawn(GrassPrimitive {
+            suppress_draw: false,
+            model_path: model_path.to_owned(),
+            blade_reach: 1.0,
+            instances,
+            mesh: Handle::default(),
+            texture,
+            normal_texture,
+            model: Mat4::IDENTITY,
+            slot_count: 1,
+            drawn: GrassViewEvidence::default(),
+            culled: GrassViewEvidence::default(),
+            proof_view: None,
+            proof_pipeline: Arc::new(Mutex::new(None)),
+            uniform: GrassUniform {
+                world_from_cell: Mat4::IDENTITY,
+                model: Mat4::IDENTITY,
+                model_normal: Mat4::IDENTITY,
+                color: Vec4::ONE,
+                height_wind: Vec4::new(0.0, 1.0, 1.0, 0.5),
+                fade: Vec4::new(1000.0, 2000.0, 0.0, 0.0),
+                absolute_grid: Vec4::new(0.0, 0.0, 0.0, 1.0),
+                sun_direction: Vec4::Y,
+                sun_color: Vec4::ONE,
+                ambient: Vec4::ONE,
+                uv_transform: Mat3::IDENTITY,
+                normal_params,
+                tuning_light: crate::grass_tuning::GrassTuning::default().as_uniforms()[0],
+                tuning_surface: crate::grass_tuning::GrassTuning::default().as_uniforms()[1],
+                tuning_color: crate::grass_tuning::GrassTuning::default().as_uniforms()[2],
+                tuning_specular: crate::grass_tuning::GrassTuning::default().as_uniforms()[3],
+            },
+        })
+        .id()
+}
+
+#[cfg(test)]
+pub(crate) fn grass_primitive_binding_state(
+    world: &World,
+    entity: Entity,
+) -> (Handle<Image>, Handle<Image>, f32) {
+    let primitive = world.get::<GrassPrimitive>(entity).unwrap();
+    (
+        primitive.texture.clone(),
+        primitive.normal_texture.clone(),
+        primitive.uniform.normal_params.x,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Prepare shared instance buffers and per-primitive GPU bindings.
 fn prepare_grass(
@@ -1163,21 +1351,14 @@ fn prepare_grass(
             gpu.uniform.write_buffer(&device, &queue);
             continue;
         }
-        let texture = if data.texture == Handle::default() {
-            &fallback.d2
-        } else {
-            let Some(texture) = images.get(&data.texture) else {
-                continue;
-            };
-            texture
-        };
-        let normal = if data.normal_texture == Handle::default() {
-            &fallback.d2
-        } else {
-            let Some(image) = images.get(&data.normal_texture) else {
-                continue;
-            };
-            image
+        let Some((texture, normal, normal_rejected)) = resolve_grass_gpu_textures(
+            &data.model_path,
+            &data.texture,
+            &data.normal_texture,
+            &images,
+            &fallback,
+        ) else {
+            continue;
         };
         let key = Arc::as_ptr(&data.instances) as usize;
         let buffer = if let Some((_, buffer)) = buffers.0.get(&key) {
@@ -1198,6 +1379,9 @@ fn prepare_grass(
             buffer
         };
         let mut value = data.uniform.clone();
+        if normal_rejected {
+            value.normal_params.x = 0.0;
+        }
         value.normal_params.z = u32::from(matches!(
             normal.texture_descriptor.format,
             TextureFormat::Bc5RgUnorm | TextureFormat::Bc5RgSnorm
@@ -3024,6 +3208,7 @@ mod tests {
     fn primitive() -> GrassPrimitive {
         GrassPrimitive {
             suppress_draw: false,
+            model_path: String::new(),
             blade_reach: f32::INFINITY,
             instances: batch().instances,
             mesh: Handle::default(),

@@ -170,6 +170,7 @@ impl Plugin for StreamingPlugin {
         app.init_resource::<StreamingWorld>()
             .init_resource::<StreamingMetrics>()
             .init_resource::<StreamingCommitBudget>()
+            .insert_resource(LoadingPhase::initial_startup())
             .init_resource::<lod::LodStreaming>()
             .init_resource::<lod_objects::LodObjects>()
             .init_resource::<large_references::LargeReferences>()
@@ -213,28 +214,34 @@ impl Plugin for StreamingPlugin {
             .add_systems(
                 Update,
                 (
-                    runtime::update_streaming_control,
-                    plan_cells,
-                    despawn_cells,
-                    lod::plan_lod_chunks,
-                    (collect_cells, large_references::update).chain(),
-                    lod::collect_lod_chunks,
-                    requests::dispatch_scene_requests,
-                    arm_pending_models,
-                    (track_asset_readiness, large_references::set_deadlines).chain(),
-                    track_surface_readiness,
-                    track_merged_surface_readiness,
-                    lod::track_lod_readiness,
-                    lod::batch_ready_lod_chunks,
-                    lod::update_terrain_lod_visibility,
-                    near_terrain_blend::update_near_terrain_blend,
-                    finish_streaming_commit_budget,
-                    update_render_origin,
-                    validate_streaming_lifecycle,
-                    runtime::observe_streaming_ownership,
+                    begin_loading_phase
+                        .after(PlayerControlsSystems)
+                        .before(runtime::update_streaming_control),
+                    (
+                        runtime::update_streaming_control,
+                        plan_cells,
+                        despawn_cells,
+                        lod::plan_lod_chunks,
+                        (collect_cells, large_references::update).chain(),
+                        lod::collect_lod_chunks,
+                        requests::dispatch_scene_requests,
+                        arm_pending_models,
+                        (track_asset_readiness, large_references::set_deadlines).chain(),
+                        track_surface_readiness,
+                        track_merged_surface_readiness,
+                        lod::track_lod_readiness,
+                        lod::batch_ready_lod_chunks,
+                        lod::update_terrain_lod_visibility,
+                        near_terrain_blend::update_near_terrain_blend,
+                        finish_streaming_commit_budget,
+                        update_render_origin,
+                        validate_streaming_lifecycle,
+                        runtime::observe_streaming_ownership,
+                    )
+                        .chain()
+                        .after(PlayerControlsSystems),
+                    finish_loading_phase.after(runtime::observe_streaming_ownership),
                 )
-                    .chain()
-                    .after(PlayerControlsSystems)
                     .in_set(StreamingSystems),
             )
             // Bevy instantiates every ready converted model in one unbudgeted pass inside
@@ -256,7 +263,7 @@ impl Plugin for StreamingPlugin {
         {
             app.add_systems(
                 Update,
-                crate::pacing::track_world_ready.after(validate_streaming_lifecycle),
+                crate::pacing::track_world_ready.after(finish_loading_phase),
             );
         }
     }
@@ -401,6 +408,10 @@ impl StreamingWorld {
         false
     }
 
+    pub(super) fn has_loading_cells(&self) -> bool {
+        !self.outstanding_cells.is_empty() || !self.held_responses.is_empty()
+    }
+
     fn consume_cell_response(&mut self, key: CellKey, generation: u64) {
         if self.outstanding_cells.get(&key) == Some(&generation) {
             self.outstanding_cells.remove(&key);
@@ -450,15 +461,136 @@ impl StreamingCommitBudget {
             .saturating_sub(usize::from(self.reserved_for_lod))
     }
 
-    fn elapsed_limit_reached(&self, runtime: Option<&runtime::StreamingRuntime>) -> bool {
-        self.commits != 0
-            && runtime
-                .and_then(|runtime| runtime.decision)
-                .is_some_and(|decision| {
-                    self.frame_started.elapsed().as_micros()
-                        >= u128::from(decision.budgets.max_commit_micros)
-                })
+    fn elapsed_limit_reached(
+        &self,
+        runtime: Option<&runtime::StreamingRuntime>,
+        config: &EngineConfig,
+    ) -> bool {
+        let limit_micros = runtime
+            .and_then(|runtime| runtime.decision)
+            .map_or(config.max_commit_micros_per_frame, |decision| {
+                decision.budgets.max_commit_micros
+            });
+        self.commits != 0 && self.frame_started.elapsed().as_micros() >= u128::from(limit_micros)
     }
+}
+
+/// Tracks whether the engine is in a non-gameplay loading phase (initial `world_ready` hold or
+/// a door-crossing black screen) where per-frame spawn/commit/upload caps are lifted.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct LoadingPhase {
+    initial_hold: bool,
+    initial_ready_frames: u32,
+    active: bool,
+}
+
+impl LoadingPhase {
+    pub(crate) fn initial_startup() -> Self {
+        Self {
+            initial_hold: true,
+            initial_ready_frames: 0,
+            active: true,
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn set_active(
+        &mut self,
+        next: bool,
+        config: &EngineConfig,
+        upload: Option<&mut bevy::render::render_asset::RenderAssetBytesPerFrame>,
+    ) {
+        let was_active = self.active;
+        self.active = next;
+        if let Some(upload) = upload {
+            if next {
+                upload.max_bytes = None;
+            } else if was_active {
+                upload.max_bytes = config.max_upload_bytes_per_frame();
+            }
+        }
+    }
+}
+
+fn begin_loading_phase(
+    config: Res<EngineConfig>,
+    walk_hold: Option<Res<crate::physics::WalkSpawnHold>>,
+    crossing: Option<Res<crate::door_crossing::DoorCrossing>>,
+    mut phase: ResMut<LoadingPhase>,
+    mut upload: Option<ResMut<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
+) {
+    if phase.initial_hold
+        && phase.initial_ready_frames >= crate::pacing::READY_FRAMES_REQUIRED
+        && !walk_hold
+            .as_deref()
+            .is_some_and(crate::physics::WalkSpawnHold::is_active)
+    {
+        phase.initial_hold = false;
+    }
+    let door_black = crossing
+        .as_deref()
+        .is_some_and(crate::door_crossing::DoorCrossing::is_black_screen);
+    let active = phase.initial_hold || door_black;
+    phase.set_active(active, &config, upload.as_deref_mut());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_loading_phase(
+    config: Res<EngineConfig>,
+    space: Option<Res<ActiveSpace>>,
+    origin: Res<RenderOrigin>,
+    streaming: Res<StreamingWorld>,
+    metrics: Res<StreamingMetrics>,
+    walk_hold: Option<Res<crate::physics::WalkSpawnHold>>,
+    crossing: Option<Res<crate::door_crossing::DoorCrossing>>,
+    camera: Query<&Transform, With<StreamingCamera>>,
+    mut phase: ResMut<LoadingPhase>,
+    mut upload: Option<ResMut<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
+) {
+    if phase.initial_hold
+        && phase.initial_ready_frames < crate::pacing::READY_FRAMES_REQUIRED
+        && let Ok(camera) = camera.single()
+    {
+        let center = window_center(&config, camera.translation, origin.0);
+        let active_space = match space.as_deref() {
+            Some(space) => *space,
+            None => ActiveSpace::default(),
+        };
+        let (window_cells, resident, failed) = streaming.active_residency(
+            &active_space,
+            config.worldspace_id,
+            center,
+            config.stream_radius,
+        );
+        let ready = crate::pacing::WorldReadyInputs::from_streaming(
+            &metrics,
+            window_cells,
+            resident,
+            failed,
+        )
+        .is_ready();
+        if ready {
+            phase.initial_ready_frames += 1;
+        } else {
+            phase.initial_ready_frames = 0;
+        }
+    }
+    if phase.initial_hold
+        && phase.initial_ready_frames >= crate::pacing::READY_FRAMES_REQUIRED
+        && !walk_hold
+            .as_deref()
+            .is_some_and(crate::physics::WalkSpawnHold::is_active)
+    {
+        phase.initial_hold = false;
+    }
+    let door_black = crossing
+        .as_deref()
+        .is_some_and(crate::door_crossing::DoorCrossing::is_black_screen);
+    let active = phase.initial_hold || door_black;
+    phase.set_active(active, &config, upload.as_deref_mut());
 }
 
 #[derive(Resource, Debug, Clone, Default, Serialize)]
@@ -990,14 +1122,22 @@ fn plan_cells(
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
     mut runtime: Option<ResMut<runtime::StreamingRuntime>>,
+    loading_phase: Option<Res<LoadingPhase>>,
 ) {
     let plan_started = Instant::now();
-    commit_budget.remaining = runtime
-        .as_ref()
-        .and_then(|runtime| runtime.decision)
-        .map_or(config.max_cell_commits_per_frame, |decision| {
-            decision.budgets.max_cell_commits
-        });
+    commit_budget.remaining = if loading_phase
+        .as_deref()
+        .is_some_and(LoadingPhase::is_active)
+    {
+        usize::MAX
+    } else {
+        runtime
+            .as_ref()
+            .and_then(|runtime| runtime.decision)
+            .map_or(config.max_cell_commits_per_frame, |decision| {
+                decision.budgets.max_cell_commits
+            })
+    };
     commit_budget.commits = 0;
     commit_budget.lod_priority = !commit_budget.lod_priority;
     commit_budget.reserved_for_lod = false;
@@ -1273,9 +1413,10 @@ fn collect_cells(
     mut streaming: ResMut<StreamingWorld>,
     mut commit_budget: ResMut<StreamingCommitBudget>,
     mut continuity: ResMut<TerrainContinuity>,
-    (mut metrics, mut runtime): (
+    (mut metrics, mut runtime, loading_phase): (
         ResMut<StreamingMetrics>,
         Option<ResMut<runtime::StreamingRuntime>>,
+        Option<Res<LoadingPhase>>,
     ),
     mut profiler: ResMut<ProfilingState>,
 ) {
@@ -1290,7 +1431,14 @@ fn collect_cells(
     let frame_commit_started = Instant::now();
     commit_budget.frame_started = frame_commit_started;
     release_stale_held_responses(&mut streaming, &mut metrics, &mut profiler);
-    let response_scan_limit = config.max_cell_commits_per_frame.saturating_mul(8).max(8);
+    let loading_phase = loading_phase
+        .as_deref()
+        .is_some_and(LoadingPhase::is_active);
+    let response_scan_limit = if loading_phase {
+        usize::MAX
+    } else {
+        config.max_cell_commits_per_frame.saturating_mul(8).max(8)
+    };
     // Retry each previously deferred response once. Responses refused during
     // this scan wait until the next frame, leaving room for other arrivals.
     let mut deferred_remaining = runtime
@@ -1300,7 +1448,7 @@ fn collect_cells(
         if commit_budget.remaining_for_cells() == 0 {
             break;
         }
-        if commit_budget.elapsed_limit_reached(runtime.as_deref()) {
+        if commit_budget.elapsed_limit_reached(runtime.as_deref(), &config) {
             break;
         }
         let mut take_deferred = || {
@@ -1576,6 +1724,7 @@ fn finish_streaming_commit_budget(
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
     mut runtime: Option<ResMut<runtime::StreamingRuntime>>,
+    loading_phase: Option<Res<LoadingPhase>>,
 ) {
     if let Some(runtime) = runtime.as_mut() {
         runtime.previous_commit_ms = budget.frame_started.elapsed().as_secs_f64() * 1000.0;
@@ -1594,7 +1743,10 @@ fn finish_streaming_commit_budget(
         .saturating_add(frame_micros);
     metrics.max_frame_commit_micros = metrics.max_frame_commit_micros.max(frame_micros);
     metrics.commit_budget_micros = config.max_commit_micros_per_frame;
-    if commit_budget_exceeded(frame_micros, metrics.commit_budget_micros) {
+    let in_loading_phase = loading_phase
+        .as_deref()
+        .is_some_and(LoadingPhase::is_active);
+    if !in_loading_phase && commit_budget_exceeded(frame_micros, metrics.commit_budget_micros) {
         metrics.commit_budget_violations = metrics.commit_budget_violations.saturating_add(1);
         profiler.event(
             "streaming",
@@ -3352,6 +3504,7 @@ fn arm_pending_models(
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
     mut runtime: Option<ResMut<runtime::StreamingRuntime>>,
+    loading_phase: Option<Res<LoadingPhase>>,
 ) {
     use bevy::math::DVec3;
     let started = Instant::now();
@@ -3401,11 +3554,14 @@ fn arm_pending_models(
         })
         .collect();
     ready.sort_by_key(|(sequence, entity, _, _)| (*sequence, entity.to_bits()));
+    let loading_phase = loading_phase
+        .as_deref()
+        .is_some_and(LoadingPhase::is_active);
     let decision = runtime.as_ref().and_then(|runtime| runtime.decision);
     let budget = decision.map_or(config.max_model_spawns_per_frame, |decision| {
         decision.budgets.max_model_activations
     });
-    let armed = if budget == 0 && decision.is_none() {
+    let armed = if loading_phase || (budget == 0 && decision.is_none()) {
         ready.len()
     } else {
         budget.min(ready.len())
@@ -3433,7 +3589,8 @@ fn arm_pending_models(
     let mut actually_armed = 0usize;
     let activation_started = Instant::now();
     for (_, entity, handle, _) in selected {
-        if actually_armed != 0
+        if !loading_phase
+            && actually_armed != 0
             && decision.is_some_and(|decision| {
                 activation_started.elapsed().as_micros()
                     >= u128::from(decision.budgets.max_activation_micros)
@@ -4911,8 +5068,12 @@ pub(crate) fn validate_effect_palette_material(
     colour_srgb: bool,
 ) -> Result<usize, String> {
     let validated = validate_standard_material(&material.base, images, colour_srgb)?;
-    validate_material_image("palette", material.extension.palette(), true, images)?;
-    Ok(validated + 1)
+    if let Some(palette) = material.extension.palette() {
+        validate_material_image("palette", palette, true, images)?;
+        Ok(validated + 1)
+    } else {
+        Ok(validated)
+    }
 }
 
 fn validate_material_image(
@@ -13614,6 +13775,154 @@ mod tests {
             Some(&FormId(0x100)),
             "and the reference is still spawned"
         );
+    }
+
+    #[test]
+    fn loading_phase_lifts_cell_model_and_upload_budgets_then_restores_gameplay_budgets() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::render::render_asset::RenderAssetBytesPerFrame;
+
+        let mut app = model_app();
+        let config = EngineConfig {
+            stream_radius: 0,
+            max_model_spawns_per_frame: 2,
+            max_cell_commits_per_frame: 1,
+            max_upload_mib_per_frame: 16,
+            ..default()
+        };
+        let expected_upload = config.max_upload_bytes_per_frame();
+        app.insert_resource(config)
+            .insert_resource(LoadingPhase::initial_startup())
+            .insert_resource(RenderAssetBytesPerFrame {
+                max_bytes: expected_upload,
+            })
+            .insert_resource(RenderOrigin(IVec2::ZERO));
+        app.world_mut()
+            .spawn((StreamingCamera, Transform::default()));
+        let handle = add_converted_model(&mut app, empty_converted_scene());
+        for sequence in 0..5 {
+            spawn_pending_reference(&mut app, handle.clone(), sequence);
+        }
+
+        // During initial loading phase, upload budget is lifted and all 5 models arm in one frame.
+        app.world_mut()
+            .run_system_once(begin_loading_phase)
+            .unwrap();
+        assert!(app.world().resource::<LoadingPhase>().is_active());
+        assert_eq!(
+            app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
+            None
+        );
+        app.world_mut().run_system_once(arm_pending_models).unwrap();
+        assert_eq!(armed_and_pending(&mut app), (5, 0));
+
+        // Mark the single window cell resident and satisfy the 2-frame ready latch.
+        let cell_root = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .set_resident_for_test(exterior_key(0, 0), cell_root);
+        app.world_mut()
+            .run_system_once(finish_loading_phase)
+            .unwrap();
+        assert!(
+            app.world().resource::<LoadingPhase>().is_active(),
+            "one ready frame is not enough"
+        );
+        app.world_mut()
+            .run_system_once(finish_loading_phase)
+            .unwrap();
+        assert!(!app.world().resource::<LoadingPhase>().is_active());
+        assert_eq!(
+            app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
+            expected_upload,
+            "gameplay upload cap returns immediately after initial ready"
+        );
+
+        // Once gameplay begins, `arm_pending_models` enforces `max_model_spawns_per_frame = 2`.
+        for sequence in 5..10 {
+            spawn_pending_reference(&mut app, handle.clone(), sequence);
+        }
+        app.world_mut().run_system_once(arm_pending_models).unwrap();
+        assert_eq!(armed_and_pending(&mut app), (7, 3));
+    }
+
+    #[test]
+    fn door_crossing_black_screen_activates_loading_phase_and_restores_after_landing() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::render::render_asset::RenderAssetBytesPerFrame;
+
+        let mut app = App::new();
+        let config = EngineConfig {
+            max_upload_mib_per_frame: 16,
+            ..default()
+        };
+        let expected_upload = config.max_upload_bytes_per_frame();
+        app.insert_resource(config)
+            .insert_resource(LoadingPhase::default())
+            .insert_resource(RenderAssetBytesPerFrame {
+                max_bytes: expected_upload,
+            })
+            .insert_resource(crate::door_crossing::DoorCrossing::holding_for_test());
+
+        app.world_mut()
+            .run_system_once(begin_loading_phase)
+            .unwrap();
+        assert!(app.world().resource::<LoadingPhase>().is_active());
+        assert_eq!(
+            app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
+            None
+        );
+
+        app.insert_resource(crate::door_crossing::DoorCrossing::recovery_for_test());
+        app.world_mut()
+            .run_system_once(begin_loading_phase)
+            .unwrap();
+        assert!(!app.world().resource::<LoadingPhase>().is_active());
+        assert_eq!(
+            app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
+            expected_upload
+        );
+    }
+
+    #[test]
+    fn plan_cells_lifts_commit_count_in_loading_phase_and_time_budget_bounds_it() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut app = App::new();
+        let config = EngineConfig {
+            max_cell_commits_per_frame: 1,
+            max_commit_micros_per_frame: 16_670,
+            ..default()
+        };
+        let (database, _requests, _responses) = WorldDatabase::channel_fixture(4);
+        app.insert_resource(config.clone())
+            .insert_resource(database)
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(ActiveSpace::default())
+            .init_resource::<StreamingWorld>()
+            .init_resource::<StreamingCommitBudget>()
+            .init_resource::<TerrainContinuity>()
+            .init_resource::<StreamingMetrics>()
+            .init_resource::<ProfilingState>()
+            .insert_resource(LoadingPhase::initial_startup());
+
+        app.world_mut().run_system_once(plan_cells).unwrap();
+        assert_eq!(
+            app.world().resource::<StreamingCommitBudget>().remaining,
+            usize::MAX
+        );
+
+        let budget = StreamingCommitBudget {
+            frame_started: Instant::now() - std::time::Duration::from_millis(20),
+            remaining: usize::MAX,
+            commits: 1,
+            ..default()
+        };
+        assert!(budget.elapsed_limit_reached(None, &config));
+
+        app.insert_resource(LoadingPhase::default());
+        app.world_mut().run_system_once(plan_cells).unwrap();
+        assert_eq!(app.world().resource::<StreamingCommitBudget>().remaining, 1);
     }
 }
 

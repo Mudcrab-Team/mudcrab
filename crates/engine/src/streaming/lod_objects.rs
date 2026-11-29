@@ -31,7 +31,7 @@
 
 use super::{
     ActiveSpace, CellStatus, PendingAssetProfile, PendingModel, RenderOrigin,
-    StreamingCommitBudget, StreamingWorld,
+    StreamingCommitBudget, StreamingMetrics, StreamingWorld,
     large_references::LargeReferences,
     lod::{LodChunkGridOrigin, chunk_min_grid, lod_worldspace},
     runtime::StreamingRuntime,
@@ -56,8 +56,9 @@ use bevy::{
 };
 use shared::lod::{ChunkKey, LodTier};
 use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -100,6 +101,10 @@ struct RetiringRoot {
 
 /// An engineering limit for a scene that never attaches or a stalled commit budget.
 const HANDOVER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum concurrent object LOD verification tasks while foreground cells or models load.
+const MAX_FOREGROUND_CHECK_WORKERS: usize = 1;
+/// Maximum concurrent object LOD verification tasks when foreground loading is idle.
+const MAX_IDLE_CHECK_WORKERS: usize = 4;
 
 /// All tiers share a worldspace origin and tile each coarser chunk exactly.
 fn overlaps(first: ChunkKey, second: ChunkKey) -> bool {
@@ -114,8 +119,85 @@ fn overlaps(first: ChunkKey, second: ChunkKey) -> bool {
         && fine.anchor.y.div_euclid(ratio) == coarse.anchor.y
 }
 
-/// One payload check in flight.
-type Check = (LodChunkMetadata, Task<Result<(), String>>);
+struct PendingObjectChecks {
+    queue: VecDeque<LodChunkMetadata>,
+    cancelled: bool,
+}
+
+fn lock_pending(
+    pending: &Mutex<PendingObjectChecks>,
+) -> std::sync::MutexGuard<'_, PendingObjectChecks> {
+    match pending.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            error!("object LOD check queue mutex poisoned; recovering queue state");
+            poisoned.into_inner()
+        }
+    }
+}
+
+/// Orders object LOD chunks so wanted chunks come first, then nearest chunks to `camera`.
+fn prioritize_object_chunks(
+    chunks: &mut [LodChunkMetadata],
+    camera: Option<DVec2>,
+    distances: &TerrainLodDistances,
+    nama: f32,
+) {
+    let Some(camera) = camera.filter(|pos| pos.is_finite()) else {
+        chunks.sort_by_key(|chunk| chunk.key);
+        return;
+    };
+    let cell_size = f64::from(CELL_SIZE);
+    chunks.sort_by(|a, b| {
+        let rank = |chunk: &LodChunkMetadata| {
+            let (x, y) = chunk_min_grid(chunk.key, chunk.origin);
+            let cell = DVec2::new(x as f64, y as f64);
+            let origin = IVec2::new(chunk.origin.grid_x, chunk.origin.grid_y);
+            let not_wanted =
+                distances.object_tier(camera, cell, origin, nama) != Some(chunk.key.tier);
+            let min = cell * cell_size;
+            let max = min + DVec2::splat(f64::from(chunk.key.tier.side_cells()) * cell_size);
+            let dist_sq = (min - camera)
+                .max(camera - max)
+                .max(DVec2::ZERO)
+                .length_squared();
+            (not_wanted, dist_sq, chunk.key)
+        };
+        let ra = rank(a);
+        let rb = rank(b);
+        ra.0.cmp(&rb.0)
+            .then_with(|| ra.1.total_cmp(&rb.1))
+            .then_with(|| ra.2.cmp(&rb.2))
+    });
+}
+
+fn spawn_check_worker(
+    assets: PathBuf,
+    pending: Arc<Mutex<PendingObjectChecks>>,
+) -> Task<Result<Vec<LodChunkMetadata>, String>> {
+    IoTaskPool::get().spawn(async move {
+        let mut verified = Vec::new();
+        loop {
+            let next = {
+                let mut guard = lock_pending(&pending);
+                if guard.cancelled {
+                    return Ok(verified);
+                }
+                guard.queue.pop_front()
+            };
+            let Some(chunk) = next else {
+                return Ok(verified);
+            };
+            if let Err(error) = verify_lod_object_payloads(&assets, std::slice::from_ref(&chunk)) {
+                let mut guard = lock_pending(&pending);
+                guard.cancelled = true;
+                return Err(format!("{error:#}"));
+            }
+            verified.push(chunk);
+            bevy::tasks::futures_lite::future::yield_now().await;
+        }
+    })
+}
 
 /// Where the object chunks of the streamed worldspace stand.
 #[derive(Resource, Default)]
@@ -124,8 +206,10 @@ pub struct LodObjects {
     generation: u64,
     requested: bool,
     rows_received: bool,
-    /// One payload check per listed chunk, on the IO pool. Dropping the tasks cancels them.
-    checking: Vec<Check>,
+    /// Shared queue of chunks waiting to be verified by bounded workers.
+    pending_checks: Option<Arc<Mutex<PendingObjectChecks>>>,
+    /// Bounded payload check workers on the IO pool. Dropping the tasks cancels them.
+    checking: Vec<Task<Result<Vec<LodChunkMetadata>, String>>>,
     /// Chunks whose check has passed while the others are still running.
     checked: Vec<LodChunkMetadata>,
     /// Every listed chunk, after all checks passed. Object LOD draws only from this.
@@ -157,7 +241,22 @@ pub(super) enum LargeReferenceLod {
     Coarse,
 }
 
+impl Drop for LodObjects {
+    fn drop(&mut self) {
+        self.cancel_checks();
+    }
+}
+
 impl LodObjects {
+    fn cancel_checks(&mut self) {
+        if let Some(pending) = self.pending_checks.take() {
+            let mut guard = lock_pending(&pending);
+            guard.cancelled = true;
+            guard.queue.clear();
+        }
+        self.checking.clear();
+    }
+
     /// The visible or requested substitute for a large-reference bucket.
     pub(super) fn large_reference_lod(
         &self,
@@ -363,7 +462,7 @@ impl LodObjects {
         self.generation = self.generation.wrapping_add(1);
         self.requested = false;
         self.rows_received = false;
-        self.checking.clear();
+        self.cancel_checks();
         self.checked.clear();
         self.chunks.clear();
         self.atlas = None;
@@ -418,13 +517,18 @@ impl LodObjects {
         true
     }
 
-    /// Starts one payload check per row of every tier, and one for the shared atlas file.
+    /// Prioritizes wanted/near chunks and verifies every chunk through a bounded worker pool, plus
+    /// one check for the shared atlas file.
     fn start_checks(
         &mut self,
-        chunks: Vec<LodChunkMetadata>,
+        mut chunks: Vec<LodChunkMetadata>,
         atlas: Option<LodObjectAtlas>,
-        assets: &std::path::Path,
+        assets: &Path,
+        camera: Option<DVec2>,
+        distances: &TerrainLodDistances,
+        max_workers: usize,
     ) {
+        self.cancel_checks();
         self.checked.clear();
         self.atlas_ready = atlas.is_none();
         self.atlas_check = atlas.clone().map(|atlas| {
@@ -434,23 +538,25 @@ impl LodObjects {
             })
         });
         self.atlas = atlas;
-        self.checking = chunks
-            .into_iter()
-            .map(|chunk| {
-                let assets = assets.to_owned();
-                let listed = chunk.clone();
-                let task = IoTaskPool::get().spawn(async move {
-                    verify_lod_object_payloads(&assets, std::slice::from_ref(&listed))
-                        .map_err(|error| format!("{error:#}"))
-                });
-                (chunk, task)
-            })
+        if chunks.is_empty() {
+            return;
+        }
+        prioritize_object_chunks(&mut chunks, camera, distances, OBJECT_LOD_NAMA);
+        let worker_count = max_workers.clamp(1, chunks.len());
+        let pending = Arc::new(Mutex::new(PendingObjectChecks {
+            queue: VecDeque::from(chunks),
+            cancelled: false,
+        }));
+        self.checking = (0..worker_count)
+            .map(|_| spawn_check_worker(assets.to_owned(), Arc::clone(&pending)))
             .collect();
+        self.pending_checks = Some(pending);
     }
 
-    /// Collects finished checks. The first failure turns object LOD off for the pack and cancels
-    /// the rest; when every check passed, the chunks become drawable.
-    fn poll_checks(&mut self) {
+    /// Collects finished checks and scales active workers up to `max_workers`. The first failure
+    /// turns object LOD off for the pack and cancels the rest; when every check passed, the chunks
+    /// become drawable.
+    fn poll_checks(&mut self, assets: &Path, max_workers: usize) {
         if self.failure.is_some() {
             return;
         }
@@ -467,20 +573,38 @@ impl LodObjects {
                 self.atlas_check = Some(task);
             }
         }
-        for (chunk, task) in std::mem::take(&mut self.checking) {
+        for task in std::mem::take(&mut self.checking) {
             if !task.is_finished() {
-                self.checking.push((chunk, task));
+                self.checking.push(task);
                 continue;
             }
             match block_on(task) {
-                Ok(()) => self.checked.push(chunk),
+                Ok(verified) => self.checked.extend(verified),
                 Err(reason) => {
                     self.fail(format!("object LOD is off for this pack: {reason}"));
                     return;
                 }
             }
         }
-        if self.checking.is_empty() && self.atlas_ready && !self.checked.is_empty() {
+        if let Some(pending) = self.pending_checks.as_ref() {
+            let remaining = lock_pending(pending).queue.len();
+            let to_spawn = max_workers
+                .max(1)
+                .saturating_sub(self.checking.len())
+                .min(remaining);
+            for _ in 0..to_spawn {
+                self.checking
+                    .push(spawn_check_worker(assets.to_owned(), Arc::clone(pending)));
+            }
+            if remaining == 0 && self.checking.is_empty() {
+                self.pending_checks = None;
+            }
+        }
+        if self.pending_checks.is_none()
+            && self.checking.is_empty()
+            && self.atlas_ready
+            && !self.checked.is_empty()
+        {
             let mut chunks = std::mem::take(&mut self.checked);
             chunks.sort_by_key(|chunk| chunk.key);
             self.chunks = chunks;
@@ -491,7 +615,7 @@ impl LodObjects {
     fn fail(&mut self, reason: String) {
         error!("{reason}");
         self.failure = Some(reason);
-        self.checking.clear();
+        self.cancel_checks();
         self.checked.clear();
         self.atlas_check = None;
     }
@@ -557,6 +681,8 @@ pub(super) fn update_lod_objects(
     camera: Query<&Transform, With<StreamingCamera>>,
     asset_server: Res<AssetServer>,
     runtime: Option<Res<StreamingRuntime>>,
+    streaming: Option<Res<StreamingWorld>>,
+    metrics: Option<Res<StreamingMetrics>>,
     mut budget: ResMut<StreamingCommitBudget>,
     mut objects: ResMut<LodObjects>,
 ) {
@@ -586,6 +712,26 @@ pub(super) fn update_lod_objects(
     }
     objects.submit_request(&database, worldspace_id);
 
+    let camera = origin.0.as_dvec2() * f64::from(CELL_SIZE)
+        + DVec2::new(
+            f64::from(camera.translation.x),
+            -f64::from(camera.translation.z),
+        );
+    let foreground_loading = streaming
+        .as_deref()
+        .is_some_and(StreamingWorld::has_loading_cells)
+        || metrics.as_deref().is_some_and(|metrics| {
+            metrics.loading_cells > 0
+                || metrics.active_requests > 0
+                || metrics.arming_queue_depth > 0
+                || metrics.pending_asset_instances > 0
+        });
+    let max_check_workers = if foreground_loading {
+        MAX_FOREGROUND_CHECK_WORKERS
+    } else {
+        MAX_IDLE_CHECK_WORKERS
+    };
+
     // Rows arrive from the database worker; a failure turns object LOD off for this pack. A
     // response of an older generation belongs to a worldspace that is no longer streamed.
     while let Some(response) = database.try_lod_object_response() {
@@ -603,7 +749,14 @@ pub(super) fn update_lod_objects(
                 error!("{reason}");
                 objects.failure = Some(reason);
             }
-            (Ok(chunks), Ok(atlas)) => objects.start_checks(chunks, atlas, &config.assets_dir),
+            (Ok(chunks), Ok(atlas)) => objects.start_checks(
+                chunks,
+                atlas,
+                &config.assets_dir,
+                Some(camera),
+                &config.terrain_lod,
+                max_check_workers,
+            ),
             (Err(failure), _) => {
                 let reason = format!("object LOD chunk rows are invalid: {}", failure.reason);
                 error!("{reason}");
@@ -611,7 +764,7 @@ pub(super) fn update_lod_objects(
             }
         }
     }
-    objects.poll_checks();
+    objects.poll_checks(&config.assets_dir, max_check_workers);
     if objects.failure.is_some() || objects.chunks.is_empty() {
         return;
     }
@@ -622,11 +775,6 @@ pub(super) fn update_lod_objects(
     {
         objects.atlas_handle = Some(asset_server.load(atlas.payload_path.clone()));
     }
-    let camera = origin.0.as_dvec2() * f64::from(CELL_SIZE)
-        + DVec2::new(
-            f64::from(camera.translation.x),
-            -f64::from(camera.translation.z),
-        );
     let now = Instant::now();
     if objects.selection_changed(camera, &config.terrain_lod) {
         let wanted = wanted_object_chunks(
@@ -790,43 +938,344 @@ pub(super) fn tag_object_cells(
     }
 }
 
-/// Use actual cell roots and their model readiness. Retiring roots still draw until despawn.
-#[allow(clippy::type_complexity)]
-pub(super) fn hide_loaded_object_cells(
-    streaming: Res<StreamingWorld>,
-    children: Query<&Children>,
-    pending: Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
-    large: Option<Res<LargeReferences>>,
-    mut pieces: Query<(&LodObjectCell, Has<LargeReferencePiece>, &mut Visibility)>,
-    mut ready: Local<HashMap<CellKey, bool>>,
-) {
-    ready.clear();
-    for (cell, marked, mut visibility) in &mut pieces {
-        let loaded = *ready.entry(cell.0).or_insert_with(|| {
-            let Some(CellStatus::Resident { root } | CellStatus::Retiring { root }) =
-                streaming.cells.get(&cell.0)
-            else {
-                return false;
-            };
-            !std::iter::once(*root)
-                .chain(children.iter_descendants(*root))
-                .any(|entity| pending.contains(entity))
-        });
-        // The tier-4 tag proves node overlap when its cell is inside the active square.
-        let managed = if marked {
-            large
-                .as_ref()
-                .and_then(|large| large.marked_visibility(cell.0))
-        } else {
-            None
+/// Tracks loaded-cell readiness and `LargeReferences` ownership so `hide_loaded_object_cells`
+/// only updates object-LOD pieces in cells whose state changed.
+#[derive(Default)]
+pub(super) struct ObjectCellReadinessState {
+    cell_roots: HashMap<CellKey, Entity>,
+    root_to_cell: HashMap<Entity, CellKey>,
+    pending_by_cell: HashMap<CellKey, HashSet<Entity>>,
+    pending_owner: HashMap<Entity, CellKey>,
+    loaded_cells: HashMap<CellKey, bool>,
+    managed_visibility: HashMap<CellKey, Visibility>,
+    dirty_cells: HashSet<CellKey>,
+    pieces_by_cell: HashMap<CellKey, Vec<Entity>>,
+    piece_cell: HashMap<Entity, CellKey>,
+    #[cfg(test)]
+    pub(super) subtree_scans: usize,
+}
+
+impl ObjectCellReadinessState {
+    fn clear_cell_pending(&mut self, key: CellKey) {
+        if let Some(entities) = self.pending_by_cell.remove(&key) {
+            for entity in entities {
+                self.pending_owner.remove(&entity);
+            }
+        }
+    }
+
+    fn detach_pending_entity(&mut self, entity: Entity) {
+        let Some(key) = self.pending_owner.remove(&entity) else {
+            return;
         };
-        let wanted = managed.unwrap_or(if loaded {
+        if let Some(set) = self.pending_by_cell.get_mut(&key) {
+            set.remove(&entity);
+            if set.is_empty() {
+                self.pending_by_cell.remove(&key);
+                if self.cell_roots.contains_key(&key)
+                    && self.loaded_cells.insert(key, true) != Some(true)
+                {
+                    self.dirty_cells.insert(key);
+                }
+            }
+        }
+    }
+
+    fn attach_pending_entity(&mut self, entity: Entity, key: CellKey) {
+        self.pending_owner.insert(entity, key);
+        self.pending_by_cell.entry(key).or_default().insert(entity);
+        if self.loaded_cells.insert(key, false) != Some(false) {
+            self.dirty_cells.insert(key);
+        }
+    }
+
+    fn desired_visibility(&self, key: CellKey, marked: bool) -> Visibility {
+        if marked && let Some(visibility) = self.managed_visibility.get(&key) {
+            return *visibility;
+        }
+        if matches!(self.loaded_cells.get(&key), Some(true)) {
             Visibility::Hidden
         } else {
             Visibility::Inherited
+        }
+    }
+}
+
+/// Use actual cell roots and their model readiness. Retiring roots still draw until despawn.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn hide_loaded_object_cells(
+    streaming: Res<StreamingWorld>,
+    children: Query<&Children>,
+    parents: Query<&ChildOf>,
+    pending: Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
+    added_or_reparented_pending: Query<
+        Entity,
+        (
+            Or<(With<PendingModel>, With<PendingAssetProfile>)>,
+            Or<(
+                Added<PendingModel>,
+                Added<PendingAssetProfile>,
+                Changed<ChildOf>,
+            )>,
+        ),
+    >,
+    removed_pending_model: RemovedComponents<PendingModel>,
+    removed_pending_profile: RemovedComponents<PendingAssetProfile>,
+    removed_parent: RemovedComponents<ChildOf>,
+    large: Option<Res<LargeReferences>>,
+    removed_pieces: RemovedComponents<LodObjectCell>,
+    removed_large_pieces: RemovedComponents<LargeReferencePiece>,
+    changed_pieces: Query<
+        (Entity, &LodObjectCell),
+        Or<(
+            Added<LodObjectCell>,
+            Changed<LodObjectCell>,
+            Added<LargeReferencePiece>,
+        )>,
+    >,
+    pieces: Query<(&LodObjectCell, Has<LargeReferencePiece>, &mut Visibility)>,
+    mut state: Local<ObjectCellReadinessState>,
+) {
+    reconcile_loaded_object_cells(
+        &streaming,
+        &children,
+        &parents,
+        &pending,
+        &added_or_reparented_pending,
+        removed_pending_model,
+        removed_pending_profile,
+        removed_parent,
+        large.as_deref(),
+        removed_pieces,
+        removed_large_pieces,
+        &changed_pieces,
+        pieces,
+        &mut state,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn reconcile_loaded_object_cells(
+    streaming: &StreamingWorld,
+    children: &Query<&Children>,
+    parents: &Query<&ChildOf>,
+    pending: &Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
+    added_or_reparented_pending: &Query<
+        Entity,
+        (
+            Or<(With<PendingModel>, With<PendingAssetProfile>)>,
+            Or<(
+                Added<PendingModel>,
+                Added<PendingAssetProfile>,
+                Changed<ChildOf>,
+            )>,
+        ),
+    >,
+    mut removed_pending_model: RemovedComponents<PendingModel>,
+    mut removed_pending_profile: RemovedComponents<PendingAssetProfile>,
+    mut removed_parent: RemovedComponents<ChildOf>,
+    large: Option<&LargeReferences>,
+    mut removed_pieces: RemovedComponents<LodObjectCell>,
+    mut removed_large_pieces: RemovedComponents<LargeReferencePiece>,
+    changed_pieces: &Query<
+        (Entity, &LodObjectCell),
+        Or<(
+            Added<LodObjectCell>,
+            Changed<LodObjectCell>,
+            Added<LargeReferencePiece>,
+        )>,
+    >,
+    mut pieces: Query<(&LodObjectCell, Has<LargeReferencePiece>, &mut Visibility)>,
+    state: &mut ObjectCellReadinessState,
+) {
+    // 1. Reconcile resident/retiring cell roots with `streaming.cells` (one subtree scan only when
+    //    a cell enters Resident/Retiring or replaces its root).
+    let stale_cells: Vec<CellKey> = state
+        .cell_roots
+        .keys()
+        .copied()
+        .filter(|key| {
+            !matches!(
+                streaming.cells.get(key),
+                Some(CellStatus::Resident { .. } | CellStatus::Retiring { .. })
+            )
+        })
+        .collect();
+    for key in stale_cells {
+        if let Some(old_root) = state.cell_roots.remove(&key) {
+            state.root_to_cell.remove(&old_root);
+        }
+        state.clear_cell_pending(key);
+        if state.loaded_cells.remove(&key) == Some(true) {
+            state.dirty_cells.insert(key);
+        }
+    }
+
+    for (&key, status) in &streaming.cells {
+        let (CellStatus::Resident { root } | CellStatus::Retiring { root }) = *status else {
+            continue;
+        };
+        if state.cell_roots.get(&key) == Some(&root) {
+            continue;
+        }
+        if let Some(old_root) = state.cell_roots.insert(key, root) {
+            state.root_to_cell.remove(&old_root);
+        }
+        state.root_to_cell.insert(root, key);
+        state.clear_cell_pending(key);
+        #[cfg(test)]
+        {
+            state.subtree_scans += 1;
+        }
+        let mut pending_entities = HashSet::new();
+        for entity in std::iter::once(root).chain(children.iter_descendants(root)) {
+            if pending.contains(entity) {
+                pending_entities.insert(entity);
+                state.pending_owner.insert(entity, key);
+            }
+        }
+        let loaded = pending_entities.is_empty();
+        if !pending_entities.is_empty() {
+            state.pending_by_cell.insert(key, pending_entities);
+        }
+        if state.loaded_cells.insert(key, loaded) != Some(loaded) {
+            state.dirty_cells.insert(key);
+        }
+    }
+
+    // 2. Process pending-entity removals and despawns in O(1) per event.
+    for entity in removed_pending_model
+        .read()
+        .chain(removed_pending_profile.read())
+    {
+        if !pending.contains(entity) {
+            state.detach_pending_entity(entity);
+        }
+    }
+    for entity in removed_parent.read() {
+        if state.pending_owner.contains_key(&entity) && parents.get(entity).is_err() {
+            state.detach_pending_entity(entity);
+        }
+    }
+
+    // 3. Process newly added or reparented pending entities by walking ancestors up to the root.
+    for entity in added_or_reparented_pending {
+        let new_key = std::iter::once(entity)
+            .chain(parents.iter_ancestors(entity))
+            .find_map(|ancestor| state.root_to_cell.get(&ancestor).copied());
+        let old_key = state.pending_owner.get(&entity).copied();
+        if old_key != new_key {
+            if old_key.is_some() {
+                state.detach_pending_entity(entity);
+            }
+            if let Some(key) = new_key {
+                state.attach_pending_entity(entity, key);
+            }
+        }
+    }
+
+    // 4. Diff `LargeReferences::marked_visibility` (only active cells in the large-ref window).
+    match large {
+        Some(large) => {
+            let stale_managed: Vec<CellKey> = state
+                .managed_visibility
+                .keys()
+                .copied()
+                .filter(|&key| {
+                    let current = large.marked_visibility(key);
+                    current != state.managed_visibility.get(&key).copied()
+                })
+                .collect();
+            for key in stale_managed {
+                match large.marked_visibility(key) {
+                    Some(visibility) => {
+                        state.managed_visibility.insert(key, visibility);
+                    }
+                    None => {
+                        state.managed_visibility.remove(&key);
+                    }
+                }
+                state.dirty_cells.insert(key);
+            }
+            for &key in large.owner_keys() {
+                if let Some(visibility) = large.marked_visibility(key)
+                    && state.managed_visibility.get(&key).copied() != Some(visibility)
+                {
+                    state.managed_visibility.insert(key, visibility);
+                    state.dirty_cells.insert(key);
+                }
+            }
+        }
+        None => {
+            if !state.managed_visibility.is_empty() {
+                let keys: Vec<_> = state.managed_visibility.keys().copied().collect();
+                state.managed_visibility.clear();
+                state.dirty_cells.extend(keys);
+            }
+        }
+    }
+
+    // 5. Maintain the cell -> piece index and update newly added/changed pieces.
+    for entity in removed_pieces.read() {
+        if let Some(key) = state.piece_cell.remove(&entity)
+            && let Some(list) = state.pieces_by_cell.get_mut(&key)
+        {
+            list.retain(|&candidate| candidate != entity);
+            if list.is_empty() {
+                state.pieces_by_cell.remove(&key);
+            }
+        }
+    }
+    for entity in removed_large_pieces.read() {
+        if let Some(&key) = state.piece_cell.get(&entity) {
+            state.dirty_cells.insert(key);
+        }
+    }
+    for (entity, cell) in changed_pieces {
+        let key = cell.0;
+        if let Some(old_key) = state.piece_cell.insert(entity, key)
+            && old_key != key
+            && let Some(list) = state.pieces_by_cell.get_mut(&old_key)
+        {
+            list.retain(|&candidate| candidate != entity);
+            if list.is_empty() {
+                state.pieces_by_cell.remove(&old_key);
+            }
+        }
+        let list = state.pieces_by_cell.entry(key).or_default();
+        if !list.contains(&entity) {
+            list.push(entity);
+        }
+        if let Ok((_, marked, mut visibility)) = pieces.get_mut(entity) {
+            let wanted = state.desired_visibility(key, marked);
+            if *visibility != wanted {
+                *visibility = wanted;
+            }
+        }
+    }
+
+    // 6. Update only pieces belonging to dirty cells.
+    if state.dirty_cells.is_empty() {
+        return;
+    }
+    let dirty_cells: Vec<CellKey> = state.dirty_cells.drain().collect();
+    for key in dirty_cells {
+        let Some(mut list) = state.pieces_by_cell.remove(&key) else {
+            continue;
+        };
+        list.retain(|&entity| {
+            let Ok((_, marked, mut visibility)) = pieces.get_mut(entity) else {
+                state.piece_cell.remove(&entity);
+                return false;
+            };
+            let wanted = state.desired_visibility(key, marked);
+            if *visibility != wanted {
+                *visibility = wanted;
+            }
+            true
         });
-        if *visibility != wanted {
-            *visibility = wanted;
+        if !list.is_empty() {
+            state.pieces_by_cell.insert(key, list);
         }
     }
 }
@@ -1147,6 +1596,158 @@ mod tests {
             .cells
             .remove(&key);
         check(&mut app, Visibility::Inherited);
+    }
+
+    #[test]
+    fn hide_loaded_object_cells_skips_steady_state_scans_and_reacts_to_late_additions() {
+        #[derive(Resource, Default)]
+        struct TestReadinessState(ObjectCellReadinessState);
+
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        fn run_with_state(
+            streaming: Res<StreamingWorld>,
+            children: Query<&Children>,
+            parents: Query<&ChildOf>,
+            pending: Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
+            added_or_reparented_pending: Query<
+                Entity,
+                (
+                    Or<(With<PendingModel>, With<PendingAssetProfile>)>,
+                    Or<(
+                        Added<PendingModel>,
+                        Added<PendingAssetProfile>,
+                        Changed<ChildOf>,
+                    )>,
+                ),
+            >,
+            removed_pending_model: RemovedComponents<PendingModel>,
+            removed_pending_profile: RemovedComponents<PendingAssetProfile>,
+            removed_parent: RemovedComponents<ChildOf>,
+            large: Option<Res<LargeReferences>>,
+            removed_pieces: RemovedComponents<LodObjectCell>,
+            removed_large_pieces: RemovedComponents<LargeReferencePiece>,
+            changed_pieces: Query<
+                (Entity, &LodObjectCell),
+                Or<(
+                    Added<LodObjectCell>,
+                    Changed<LodObjectCell>,
+                    Added<LargeReferencePiece>,
+                )>,
+            >,
+            pieces: Query<(&LodObjectCell, Has<LargeReferencePiece>, &mut Visibility)>,
+            mut state: ResMut<TestReadinessState>,
+        ) {
+            reconcile_loaded_object_cells(
+                &streaming,
+                &children,
+                &parents,
+                &pending,
+                &added_or_reparented_pending,
+                removed_pending_model,
+                removed_pending_profile,
+                removed_parent,
+                large.as_deref(),
+                removed_pieces,
+                removed_large_pieces,
+                &changed_pieces,
+                pieces,
+                &mut state.0,
+            );
+        }
+
+        let mut app = App::new();
+        app.init_resource::<StreamingWorld>()
+            .init_resource::<TestReadinessState>()
+            .add_systems(Update, run_with_state);
+
+        let key = CellKey::Exterior {
+            worldspace_id: 60,
+            grid_x: 5,
+            grid_y: -12,
+        };
+        let root = app.world_mut().spawn_empty().id();
+        let model = app
+            .world_mut()
+            .spawn((
+                ChildOf(root),
+                PendingModel {
+                    handle: Handle::default(),
+                    sequence: 0,
+                },
+            ))
+            .id();
+        let piece = app
+            .world_mut()
+            .spawn((LodObjectCell(key), Visibility::Inherited))
+            .id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(key, CellStatus::Resident { root });
+
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        // Transitioning Resident -> Retiring with the same root must not rescan or flip visibility.
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(key, CellStatus::Retiring { root });
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        // Removing PendingModel marks the cell loaded -> Hidden.
+        app.world_mut().entity_mut(model).remove::<PendingModel>();
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        // A new piece added after the cell is already loaded is hidden immediately.
+        let late_piece = app
+            .world_mut()
+            .spawn((LodObjectCell(key), Visibility::Inherited))
+            .id();
+        app.update();
+        assert_eq!(app.world().get(late_piece), Some(&Visibility::Hidden));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        // Adding a new pending child to an already-loaded cell flips pieces back to Inherited.
+        let late_model = app
+            .world_mut()
+            .spawn((ChildOf(root), PendingAssetProfile::test_actor()))
+            .id();
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+        assert_eq!(app.world().get(late_piece), Some(&Visibility::Inherited));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        app.world_mut()
+            .entity_mut(late_model)
+            .remove::<PendingAssetProfile>();
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+        assert_eq!(app.world().get(late_piece), Some(&Visibility::Hidden));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
     }
 
     // ---- The real `update_lod_objects` system -------------------------------------------------
@@ -1776,5 +2377,57 @@ mod tests {
         );
         // The runtime controls are optional: the rig has none, as many headless tests do.
         assert!(rig.app.world().get_resource::<StreamingRuntime>().is_none());
+    }
+
+    #[test]
+    fn start_checks_prioritizes_wanted_and_near_chunks_and_bounds_concurrency() {
+        let mut rig = rig(false);
+        let distances = TerrainLodDistances::high_preset();
+        let camera = DVec2::new(f64::from(RIVERWOOD.x), -f64::from(RIVERWOOD.z));
+        // `chunk(4, 4)` at tier 16 is wanted from RIVERWOOD; create a mix of wanted and non-wanted
+        // chunks at different distances.
+        let wanted = chunk_of(LodTier::Tier16, 4, 4);
+        let near_unwanted = chunk_of(LodTier::Tier4, 1, -3);
+        let far_unwanted = chunk_of(LodTier::Tier16, 50, 50);
+        assert_eq!(
+            distances.object_tier(
+                camera,
+                DVec2::new(
+                    chunk_min_grid(wanted.key, wanted.origin).0 as f64,
+                    chunk_min_grid(wanted.key, wanted.origin).1 as f64
+                ),
+                IVec2::new(wanted.origin.grid_x, wanted.origin.grid_y),
+                OBJECT_LOD_NAMA,
+            ),
+            Some(LodTier::Tier16)
+        );
+        let mut ordered = vec![far_unwanted.clone(), near_unwanted.clone(), wanted.clone()];
+        prioritize_object_chunks(&mut ordered, Some(camera), &distances, OBJECT_LOD_NAMA);
+        assert_eq!(ordered[0].key, wanted.key);
+        assert_eq!(ordered[1].key, near_unwanted.key);
+        assert_eq!(ordered[2].key, far_unwanted.key);
+
+        // Many chunks must still produce only bounded worker tasks in `checking` while verifying every row.
+        let mut batch = Vec::new();
+        for i in 0..16 {
+            let mut c = chunk_of(LodTier::Tier16, 4 + i, 4);
+            rig.write_payload(&mut c, format!("payload-{i}").as_bytes());
+            batch.push(c);
+        }
+        rig.app.insert_resource(StreamingMetrics {
+            active_requests: 1,
+            ..default()
+        });
+        rig.answer(batch, 0);
+        rig.app.update();
+        assert!(
+            rig.objects().checking.len() <= MAX_FOREGROUND_CHECK_WORKERS,
+            "workers bounded while foreground loads run: {}",
+            rig.objects().checking.len()
+        );
+        rig.run_until("all chunks verified", |rig| {
+            rig.objects().chunks().len() == 16
+        });
+        assert!(rig.objects().failure().is_none());
     }
 }

@@ -48,7 +48,7 @@ pub(crate) const GREEN_AXIS: MeshVertexAttribute =
 const DEFAULT_SUNLIGHT_SCALE: f32 = 1.8;
 const SHADER: &str = "embedded://engine/streaming/lod_object.wgsl";
 
-type ObjectMaterial = ExtendedMaterial<StandardMaterial, ObjectAtlas>;
+pub(crate) type ObjectMaterial = ExtendedMaterial<StandardMaterial, ObjectAtlas>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType)]
 struct ObjectLighting {
@@ -75,12 +75,33 @@ impl ObjectLighting {
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Clone)]
-struct ObjectAtlas {
+pub(crate) struct ObjectAtlas {
     #[texture(100)]
     #[sampler(101)]
-    normal: Handle<Image>,
+    normal: Option<Handle<Image>>,
     #[uniform(102)]
     lighting: ObjectLighting,
+}
+
+impl ObjectAtlas {
+    /// Checks the object LOD normal atlas slot against a flat 2D linear binding.
+    pub(crate) fn sanitize_normal(&mut self, images: &Assets<Image>, model: &str) -> bool {
+        crate::texture_binding::sanitize_slot(
+            &mut self.normal,
+            images,
+            model,
+            "object_lod.normal_atlas",
+            crate::texture_binding::TextureSlotExpectation::FLAT_2D_LINEAR,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(normal: Option<Handle<Image>>) -> Self {
+        Self {
+            normal,
+            lighting: ObjectLighting::default(),
+        }
+    }
 }
 
 impl MaterialExtension for ObjectAtlas {
@@ -261,7 +282,21 @@ fn apply_object_atlases(
             commands.entity(entity).remove::<PendingObjectAtlas>();
             continue;
         }
-        if !images.contains(image.id()) {
+        let Some(atlas_image) = images.get(image.id()) else {
+            continue;
+        };
+        if let Err(mismatch) = crate::texture_binding::check_image(
+            atlas_image,
+            crate::texture_binding::TextureSlotExpectation::FLAT_2D_LINEAR,
+        ) {
+            crate::texture_binding::report_mismatch(
+                &world_editor_id(&config.assets_dir, world),
+                "object_lod.normal_atlas",
+                &crate::texture_binding::texture_path_label(&image),
+                &mismatch,
+            );
+            *normal = None;
+            commands.entity(entity).remove::<PendingObjectAtlas>();
             continue;
         }
         for piece in children.iter_descendants(entity) {
@@ -291,7 +326,7 @@ fn apply_object_atlases(
                 atlas_materials.add(ExtendedMaterial {
                     base: object_atlas_base(base),
                     extension: ObjectAtlas {
-                        normal: image.clone(),
+                        normal: Some(image.clone()),
                         lighting: ObjectLighting::for_profile(config.visual_profile),
                     },
                 })
@@ -536,6 +571,15 @@ mod tests {
         }
     }
 
+    fn linear_normal_atlas() -> Image {
+        let mut image = Image {
+            sampler: atlas_sampler(),
+            ..default()
+        };
+        image.texture_descriptor.format = bevy::render::render_resource::TextureFormat::Rgba8Unorm;
+        image
+    }
+
     fn test_app(pack: &std::path::Path) -> App {
         let db = rusqlite::Connection::open(pack.join("skyrim_world.db")).unwrap();
         db.execute_batch(
@@ -696,13 +740,7 @@ mod tests {
         );
         app.world_mut()
             .resource_mut::<Assets<Image>>()
-            .insert(
-                normal.id(),
-                Image {
-                    sampler: atlas_sampler(),
-                    ..default()
-                },
-            )
+            .insert(normal.id(), linear_normal_atlas())
             .unwrap();
 
         let warnings = Warnings::default();
@@ -720,7 +758,7 @@ mod tests {
             .resource::<Assets<ObjectMaterial>>()
             .get(&handle.0)
             .unwrap();
-        assert_eq!(material.extension.normal, normal);
+        assert_eq!(material.extension.normal, Some(normal.clone()));
         let images = world.resource::<Assets<Image>>();
         let diffuse = images
             .get(material.base.base_color_texture.as_ref().unwrap())
@@ -814,13 +852,7 @@ mod tests {
             app.update();
             app.world_mut()
                 .resource_mut::<Assets<Image>>()
-                .insert(
-                    normal.id(),
-                    Image {
-                        sampler: atlas_sampler(),
-                        ..default()
-                    },
-                )
+                .insert(normal.id(), linear_normal_atlas())
                 .unwrap();
             app.update();
             let handle = app
@@ -1054,7 +1086,7 @@ mod tests {
             .add(ObjectMaterial {
                 base: StandardMaterial::default(),
                 extension: ObjectAtlas {
-                    normal: Handle::default(),
+                    normal: Some(Handle::default()),
                     lighting: ObjectLighting::for_profile(profile),
                 },
             });

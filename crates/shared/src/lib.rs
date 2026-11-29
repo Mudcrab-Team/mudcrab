@@ -58,9 +58,11 @@ pub const WORLD_DATABASE_SCHEMA_VERSION: u32 = include!("../world-database-schem
 /// per-frame budgets (#703). Both changes reach packs through the same file, so ABI 4 packs made
 /// on either side must rebuild their script kind.
 ///
+/// 6: array opcodes use runtime helpers with a fixed length independent of None slots (#1107).
+///
 /// Existing packs still load: the engine never reads a pack's ABI or its runtime copy. It runs
 /// scripts only with `--papyrus-scripts`, and then uses its built-in runtime.
-pub const PAPYRUS_SCRIPT_ABI_VERSION: u32 = 5;
+pub const PAPYRUS_SCRIPT_ABI_VERSION: u32 = 6;
 /// Latest producer required when a package advertises the combined LOD contract.
 /// 27: collision coverage (sphere shapes as zero-length capsules, multi-sphere and cylinder
 /// shapes) changes GLB collision extras.

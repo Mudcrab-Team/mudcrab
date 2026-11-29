@@ -8,13 +8,11 @@
 //! its shape is checked and its sRGB view is replaced. A surface whose images cannot be used
 //! draws without a reflection.
 
-use crate::nif_depth::NifDepthMaterial;
-use bevy::{
-    image::Image,
-    platform::collections::HashSet,
-    prelude::*,
-    render::render_resource::{TextureDimension, TextureViewDimension},
+use crate::{
+    nif_depth::NifDepthMaterial,
+    texture_binding::{TextureSlotExpectation, check_image, is_flat_2d_image},
 };
+use bevy::{image::Image, platform::collections::HashSet, prelude::*};
 
 /// A material that holds a retail surface with environment sources.
 pub(super) trait EnvironmentSurface: Asset {
@@ -69,44 +67,22 @@ enum Prepared {
     Unusable(&'static str),
 }
 
-/// Whether a 2D binding, such as a mask or a height map, can take `image`: one 2D layer with no
-/// other view. A bind group with another shape is invalid.
-pub(crate) fn is_flat_image(image: &Image) -> bool {
-    let view = image
-        .texture_view_descriptor
-        .as_ref()
-        .and_then(|view| view.dimension);
-    image.texture_descriptor.dimension == TextureDimension::D2
-        && image.texture_descriptor.size.depth_or_array_layers == 1
-        && view.is_none_or(|view| view == TextureViewDimension::D2)
-}
-
 /// Checks the shape of a loaded image for `role` and makes its view read the stored bytes.
 fn prepare(images: &mut Assets<Image>, handle: &Handle<Image>, role: Role) -> Prepared {
     let Some(image) = images.get(handle) else {
         return Prepared::Loading;
     };
-    let descriptor = &image.texture_descriptor;
-    let view = image
-        .texture_view_descriptor
-        .as_ref()
-        .and_then(|view| view.dimension);
-    let fits = match role {
-        Role::Cube => {
-            descriptor.dimension == TextureDimension::D2
-                && descriptor.size.depth_or_array_layers == 6
-                && descriptor.size.width == descriptor.size.height
-                && view == Some(TextureViewDimension::Cube)
-        }
-        Role::Mask => is_flat_image(image),
+    let expectation = match role {
+        Role::Cube => TextureSlotExpectation::CUBE_FLOAT,
+        Role::Mask => TextureSlotExpectation::FLAT_2D_FLOAT,
     };
-    if !fits {
+    if check_image(image, expectation).is_err() {
         return Prepared::Unusable(match role {
-            Role::Cube => "the environment cube slot does not hold a cube map",
-            Role::Mask => "the environment mask slot does not hold a flat image",
+            Role::Cube => "the environment cube slot requires a filterable cube image",
+            Role::Mask => "the environment mask slot requires a filterable flat image",
         });
     }
-    let format = descriptor.format;
+    let format = image.texture_descriptor.format;
     if !format.is_srgb() {
         return Prepared::Ready;
     }
@@ -196,10 +172,10 @@ fn raw_height<M: EnvironmentSurface>(
         // A height map of another shape must not reach the bind group.
         if images
             .get(&height)
-            .is_some_and(|image| !is_flat_image(image))
+            .is_some_and(|image| !is_flat_2d_image(image))
         {
             warn!(
-                "parallax surface drawn without its height map: {} is not a flat 2D image",
+                "parallax surface drawn without its height map: {} is not a filterable flat 2D image",
                 height
                     .path()
                     .map_or_else(|| "an image".to_owned(), ToString::to_string)
@@ -232,6 +208,7 @@ fn raw_height<M: EnvironmentSurface>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::render::render_resource::{TextureDimension, TextureViewDimension};
     use bevy::{
         asset::AssetPlugin,
         render::render_resource::{Extent3d, TextureFormat, TextureViewDescriptor},

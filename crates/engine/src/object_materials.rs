@@ -44,14 +44,14 @@ use std::{
 };
 
 /// What one MODS entry asks for. `shape_name` is not kept: retail never reads it (RF-TEX-002).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TextureSwap {
     index: i32,
     texture_set: u32,
     kind: SwapKind,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SwapKind {
     /// A live TXST. Paths are converted texture paths; `None` is an empty slot (RF-TEX-004).
     Textures {
@@ -109,7 +109,7 @@ pub(crate) struct ReferenceTextureSwaps {
     swaps: Arc<Vec<TextureSwap>>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ObjectTextureCatalog {
     bases: HashMap<u32, Arc<Vec<TextureSwap>>>,
     /// What an older database lacks. The catalog is read before the log starts, so the first
@@ -133,50 +133,59 @@ impl ObjectTextureCatalog {
             });
         }
         let has_sets = has_table("texture_sets")?;
-        let mut statement = connection.prepare(
-            "SELECT base_id,shape_index,texture_set_id,disposition
-             FROM base_texture_swaps ORDER BY base_id,position",
-        )?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, u32>(0)?,
-                    row.get::<_, i32>(1)?,
-                    row.get::<_, u32>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Join `texture_sets` in one scan instead of issuing one lookup per swap row.
         // An older or reduced `texture_sets` table (a column missing) must not stop the catalog
-        // from loading: its entries then report that no texture-set row is available.
-        let mut sets = if has_sets {
+        // from loading: its entries fall back to the swap-only query and report no usable table.
+        let joined = if has_sets {
+            // silent-ok: a reduced or older texture_sets schema falls back to the swap-only query.
             connection
                 .prepare(
-                    "SELECT diffuse_path,normal_path,glow_path,height_path,environment_path,
-                            mask_path,specular_path,detail_path FROM texture_sets WHERE id=?1",
+                    "SELECT b.base_id, b.shape_index, b.texture_set_id, b.disposition,
+                            t.id, t.diffuse_path, t.normal_path, t.glow_path, t.height_path,
+                            t.environment_path, t.mask_path, t.specular_path, t.detail_path
+                     FROM base_texture_swaps b
+                     LEFT JOIN texture_sets t ON t.id = b.texture_set_id
+                     ORDER BY b.base_id, b.position",
                 )
                 .ok()
         } else {
             None
         };
+        let (mut statement, joined_sets) = match joined {
+            Some(statement) => (statement, true),
+            None => (
+                connection.prepare(
+                    "SELECT base_id,shape_index,texture_set_id,disposition
+                     FROM base_texture_swaps ORDER BY base_id,position",
+                )?,
+                false,
+            ),
+        };
         let mut bases: HashMap<u32, Vec<TextureSwap>> = HashMap::new();
-        for (base, index, texture_set, disposition) in rows {
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let base = row.get::<_, u32>(0)?;
+            let index = row.get::<_, i32>(1)?;
+            let texture_set = row.get::<_, u32>(2)?;
+            let disposition = row.get::<_, String>(3)?;
             let kind = match disposition.as_str() {
                 "null_texture_set" => SwapKind::Hide,
-                "texture_set" => match sets.as_mut() {
-                    Some(sets) => sets
-                        .query_row([texture_set], |row| {
-                            (0..8)
-                                .map(|column| row.get::<_, Option<String>>(column))
-                                .collect::<rusqlite::Result<Vec<_>>>()
-                        })
-                        .ok()
-                        .map_or_else(
-                            || SwapKind::Missing("texture set row absent".into()),
-                            |slots| set_kind(&slots),
-                        ),
-                    None => SwapKind::Missing("no usable texture_sets table".into()),
-                },
+                "texture_set" if !joined_sets => {
+                    SwapKind::Missing("no usable texture_sets table".into())
+                }
+                "texture_set" => {
+                    if row.get::<_, Option<u32>>(4)?.is_some() {
+                        match (5..13)
+                            .map(|column| row.get::<_, Option<String>>(column))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                        {
+                            Ok(slots) => set_kind(&slots),
+                            Err(_) => SwapKind::Missing("texture set row absent".into()),
+                        }
+                    } else {
+                        SwapKind::Missing("texture set row absent".into())
+                    }
+                }
                 other => SwapKind::Missing(other.to_owned()),
             };
             bases.entry(base).or_default().push(TextureSwap {
@@ -493,6 +502,7 @@ fn bind_swapped<M: SwappedMaterial>(
     entity: Entity,
     binding: &mut Mut<MeshMaterial3d<M>>,
     source: Option<&DiffuseSource<M>>,
+    base: u32,
     texture_set: u32,
     paths: SwapPaths<'_>,
     handles: &HashMap<String, Handle<Image>>,
@@ -517,11 +527,17 @@ fn bind_swapped<M: SwappedMaterial>(
                 .get(&original)
                 .expect("source checked above")
                 .clone();
-            let textures =
-                match swap_textures(derived.standard_ref(), paths, handles, colour_srgb, images) {
-                    Ok(textures) => textures,
-                    Err(reason) => return Some(Err(reason)),
-                };
+            let textures = match swap_textures(
+                derived.standard_ref(),
+                base,
+                paths,
+                handles,
+                colour_srgb,
+                images,
+            ) {
+                Ok(textures) => textures,
+                Err(reason) => return Some(Err(reason)),
+            };
             // RF-TEX-004: the new set comes from the TXST alone. Slots it leaves empty are
             // empty; the model's own textures are dropped.
             let standard = derived.standard();
@@ -548,17 +564,29 @@ fn bind_swapped<M: SwappedMaterial>(
                 .as_ref()
                 .filter(|_| standard.retail_surface.is_some())
             {
-                match image(paths.retail.height) {
+                match paths.retail.height {
                     None => {
                         standard.depth_map = Some(images.add(crate::nif_material::texel_image(
                             crate::nif_material::EMPTY_HEIGHT_TEXEL,
                         )));
                     }
-                    Some(height) => {
-                        if let Some(replacement) = images
-                            .get(&height)
-                            .filter(|image| crate::nif_material::is_flat_image(image))
-                        {
+                    Some(path) => {
+                        let height = handles[path].clone();
+                        if let Some(replacement) = images.get(&height).filter(|image| {
+                            use crate::texture_binding::{
+                                TextureSlotExpectation, check_image, report_mismatch,
+                            };
+                            check_image(image, TextureSlotExpectation::FLAT_2D_FLOAT)
+                                .inspect_err(|mismatch| {
+                                    report_mismatch(
+                                        &format!("base {base:08X}"),
+                                        "swap.depth_map",
+                                        path,
+                                        mismatch,
+                                    );
+                                })
+                                .is_ok()
+                        }) {
                             standard.depth_map = Some(match images.get(model_height) {
                                 Some(model_image) => {
                                     let mut replacement = replacement.clone();
@@ -567,12 +595,6 @@ fn bind_swapped<M: SwappedMaterial>(
                                 }
                                 None => height,
                             });
-                        } else {
-                            warn!(
-                                "a swapped height map is not a flat 2D image; the surface keeps its \
-                                 model's height map: {:?}",
-                                height.path()
-                            );
                         }
                     }
                 }
@@ -599,6 +621,7 @@ fn bind_swapped<M: SwappedMaterial>(
 /// colour, which only a profile that decodes sRGB views as sRGB; TX01 is direction data.
 fn swap_textures(
     model: &StandardMaterial,
+    base: u32,
     SwapPaths {
         diffuse,
         normal,
@@ -617,17 +640,26 @@ fn swap_textures(
     let diffuse_sampler = sampler_of(&model.base_color_texture);
     let normal_sampler = sampler_of(&model.normal_map_texture).or_else(|| diffuse_sampler.clone());
     let glow_sampler = sampler_of(&model.emissive_texture);
-    let mut build = |path: Option<&str>,
+    use crate::texture_binding::{TextureSlotExpectation, check_image, report_mismatch};
+    let model_label = format!("base {base:08X}");
+    let mut build = |slot: &str,
+                     path: Option<&str>,
                      srgb: bool,
                      sampler: Option<bevy::image::ImageSampler>|
      -> Result<Option<Handle<Image>>, String> {
         let Some(path) = path else {
             return Ok(None);
         };
-        use bevy::render::render_resource::{TextureDimension, TextureViewDimension};
         let image = images
             .get(&handles[path])
             .expect("every requested image is loaded");
+        let validate = |image, expectation| {
+            check_image(image, expectation).map_err(|mismatch| {
+                report_mismatch(&model_label, slot, path, &mismatch);
+                format!("{path}: {mismatch}")
+            })
+        };
+        validate(image, TextureSlotExpectation::FLAT_2D_FLOAT)?;
         // The shared image keeps the colour space its first requester chose; this copy takes
         // the slot's own.
         let format = if srgb {
@@ -635,19 +667,6 @@ fn swap_textures(
         } else {
             image.texture_descriptor.format.remove_srgb_suffix()
         };
-        if image.texture_descriptor.dimension != TextureDimension::D2
-            || image.texture_descriptor.size.depth_or_array_layers != 1
-            || image.texture_view_descriptor.as_ref().is_some_and(|view| {
-                view.dimension
-                    .is_some_and(|dimension| dimension != TextureViewDimension::D2)
-            })
-            || (srgb && !format.is_srgb())
-        {
-            return Err(format!(
-                "{path}: requires a 2D image{}",
-                if srgb { " with an sRGB view" } else { "" }
-            ));
-        }
         let mut replacement = image.clone();
         if let Some(sampler) = sampler {
             replacement.sampler = sampler;
@@ -656,12 +675,13 @@ fn swap_textures(
         if let Some(view) = &mut replacement.texture_view_descriptor {
             view.format = Some(format);
         }
+        validate(&replacement, TextureSlotExpectation::flat_2d_colour(srgb))?;
         Ok(Some(images.add(replacement)))
     };
     Ok(SwapTextures {
-        diffuse: build(diffuse, colour_srgb, diffuse_sampler)?,
-        normal: build(normal, false, normal_sampler)?,
-        glow: build(retail.glow, colour_srgb, glow_sampler)?,
+        diffuse: build("swap.base_color", diffuse, colour_srgb, diffuse_sampler)?,
+        normal: build("swap.normal_map", normal, false, normal_sampler)?,
+        glow: build("swap.emissive", retail.glow, colour_srgb, glow_sampler)?,
     })
 }
 
@@ -823,6 +843,7 @@ fn apply_swaps(
                                 entity,
                                 &mut binding,
                                 source,
+                                input.base,
                                 swap.texture_set,
                                 paths,
                                 &handles,
@@ -838,6 +859,7 @@ fn apply_swaps(
                                 entity,
                                 &mut binding,
                                 source,
+                                input.base,
                                 swap.texture_set,
                                 paths,
                                 &handles,

@@ -34,8 +34,8 @@ use std::collections::{HashMap, HashSet};
 const NPC_RECORD_TYPE: &str = "NPC_";
 
 /// Offsets of the male and female race height in `RACE/DATA` (registry RF-NPC-004).
-const RACE_DATA_MALE_HEIGHT: usize = 16;
-const RACE_DATA_FEMALE_HEIGHT: usize = 20;
+pub(crate) const RACE_DATA_MALE_HEIGHT: usize = 16;
+pub(crate) const RACE_DATA_FEMALE_HEIGHT: usize = 20;
 /// `RACE/DATA` is at least this long when it holds both heights.
 const RACE_DATA_HEIGHT_END: usize = RACE_DATA_FEMALE_HEIGHT + 4;
 
@@ -162,6 +162,23 @@ pub(crate) fn guarded_placed_scale(
     }
 }
 
+/// Reads the male and female heights from `RACE/DATA` bytes when the caller already verified
+/// that the payload covers `RACE_DATA_HEIGHT_END` (RF-NPC-004).
+pub(crate) fn race_heights_at_offsets(data: &[u8]) -> RaceHeights {
+    let height = |offset: usize| -> f32 {
+        f32::from_le_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ])
+    };
+    RaceHeights {
+        male: height(RACE_DATA_MALE_HEIGHT),
+        female: height(RACE_DATA_FEMALE_HEIGHT),
+    }
+}
+
 /// Parses the male and female heights from `RACE/DATA` (RF-NPC-004).
 fn race_heights(race_id: u32, data: &[u8]) -> Option<RaceHeights> {
     if data.len() < RACE_DATA_HEIGHT_END {
@@ -173,18 +190,7 @@ fn race_heights(race_id: u32, data: &[u8]) -> Option<RaceHeights> {
         );
         return None;
     }
-    let height = |offset: usize| -> f32 {
-        f32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ])
-    };
-    Some(RaceHeights {
-        male: height(RACE_DATA_MALE_HEIGHT),
-        female: height(RACE_DATA_FEMALE_HEIGHT),
-    })
+    Some(race_heights_at_offsets(data))
 }
 
 /// The fields of one `NPC_` record that the height factor needs.
@@ -283,33 +289,88 @@ pub(super) struct ActorHeightQuery {
     pub female: bool,
 }
 
-/// Reads `NPC_` and `RACE` records from the world database and returns the heights of each
-/// queried actor. An actor with no usable record gets the default heights (a factor of 1.0), so a
-/// database without a `records` table, or one converted before it held these types, sizes every
-/// actor as before.
-pub(super) fn read_npc_heights(
-    connection: &Connection,
-    actors: &[ActorHeightQuery],
-) -> HashMap<u32, NpcHeights> {
-    let has_records = match connection.query_row(
+/// Checks whether the world database has a `records` table.
+pub(super) fn has_records_table(connection: &Connection) -> bool {
+    match connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='records')",
         [],
         |row| row.get::<_, bool>(0),
     ) {
-        Ok(exists) => exists,
+        Ok(exists) => {
+            if !exists {
+                bevy::log::info!("actors: no `records` table; actors keep their reference scale");
+            }
+            exists
+        }
         Err(error) => {
             bevy::log::info!(
                 "actors: cannot check `records` table ({error}); actors keep their reference scale"
             );
-            return HashMap::new();
+            false
         }
-    };
-    if !has_records {
-        bevy::log::info!("actors: no `records` table; actors keep their reference scale");
+    }
+}
+
+/// Pre-parsed `NPC_` and `RACE` height inputs gathered from one `records` scan.
+#[derive(Default)]
+pub(super) struct NpcHeightInputs {
+    npcs: HashMap<u32, NpcHeightSource>,
+    races: HashMap<u32, Vec<u8>>,
+}
+
+impl NpcHeightInputs {
+    pub(super) fn insert_npc(&mut self, form_id: u32, record: &ArchivedRecordData) {
+        let fields = record
+            .subrecords
+            .iter()
+            .map(|sub| (&sub.tag, sub.data.as_slice()));
+        self.npcs
+            .insert(form_id, NpcHeightSource::from_subrecords(fields));
+    }
+
+    pub(super) fn insert_race(&mut self, form_id: u32, record: &ArchivedRecordData) {
+        if let Some(sub) = record.subrecords.iter().find(|sub| sub.tag == *b"DATA") {
+            self.races.insert(form_id, sub.data.as_slice().to_vec());
+        } else {
+            bevy::log::debug!("actors: RACE {form_id:08X} has no DATA subrecord");
+        }
+    }
+
+    pub(super) fn resolve(&self, actors: &[ActorHeightQuery]) -> HashMap<u32, NpcHeights> {
+        actors
+            .iter()
+            .map(|actor| {
+                let height = traits_root(actor.npc_id, &self.npcs).and_then(|root| root.height);
+                let race = self.races.get(&actor.race_id).map(Vec::as_slice);
+                if race.is_none() && actor.race_id != 0 {
+                    bevy::log::debug!(
+                        npc_id = format_args!("{:08X}", actor.npc_id),
+                        race_id = format_args!("{:08X}", actor.race_id),
+                        "actors: missing RACE/DATA record for actor height"
+                    );
+                }
+                (
+                    actor.npc_id,
+                    guarded_heights(actor.npc_id, actor.race_id, race, actor.female, height),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Reads `NPC_` and `RACE` records from the world database and returns the heights of each
+/// queried actor. An actor with no usable record gets the default heights (a factor of 1.0), so a
+/// database without a `records` table, or one converted before it held these types, sizes every
+/// actor as before.
+#[cfg(test)]
+pub(super) fn read_npc_heights(
+    connection: &Connection,
+    actors: &[ActorHeightQuery],
+) -> HashMap<u32, NpcHeights> {
+    if !has_records_table(connection) {
         return HashMap::new();
     }
-    let mut npcs = HashMap::new();
-    let mut races: HashMap<u32, Vec<u8>> = HashMap::new();
+    let mut inputs = NpcHeightInputs::default();
     let mut statement = match connection.prepare(
         "SELECT form_id, record_type, data FROM records WHERE record_type IN ('NPC_','RACE')",
     ) {
@@ -336,6 +397,7 @@ pub(super) fn read_npc_heights(
             return HashMap::new();
         }
     };
+    let mut aligned = rkyv::util::AlignedVec::<16>::new();
     for row in rows {
         let (form_id, record_type, data) = match row {
             Ok(row) => row,
@@ -344,42 +406,20 @@ pub(super) fn read_npc_heights(
                 continue;
             }
         };
-        let Ok(record) = rkyv::from_bytes::<ArchivedRecordData, rkyv::rancor::Error>(&data) else {
+        aligned.clear();
+        aligned.extend_from_slice(&data);
+        let Ok(record) = rkyv::from_bytes::<ArchivedRecordData, rkyv::rancor::Error>(&aligned)
+        else {
             bevy::log::debug!("actors: {record_type} {form_id:08X} has an unreadable payload");
             continue;
         };
-        let fields = || {
-            record
-                .subrecords
-                .iter()
-                .map(|sub| (&sub.tag, sub.data.as_slice()))
-        };
         if record_type == NPC_RECORD_TYPE {
-            npcs.insert(form_id, NpcHeightSource::from_subrecords(fields()));
-        } else if let Some((_, data)) = fields().find(|(tag, _)| *tag == b"DATA") {
-            races.insert(form_id, data.to_vec());
+            inputs.insert_npc(form_id, &record);
         } else {
-            bevy::log::debug!("actors: RACE {form_id:08X} has no DATA subrecord");
+            inputs.insert_race(form_id, &record);
         }
     }
-    actors
-        .iter()
-        .map(|actor| {
-            let height = traits_root(actor.npc_id, &npcs).and_then(|root| root.height);
-            let race = races.get(&actor.race_id).map(Vec::as_slice);
-            if race.is_none() && actor.race_id != 0 {
-                bevy::log::debug!(
-                    npc_id = format_args!("{:08X}", actor.npc_id),
-                    race_id = format_args!("{:08X}", actor.race_id),
-                    "actors: missing RACE/DATA record for actor height"
-                );
-            }
-            (
-                actor.npc_id,
-                guarded_heights(actor.npc_id, actor.race_id, race, actor.female, height),
-            )
-        })
-        .collect()
+    inputs.resolve(actors)
 }
 
 #[cfg(test)]

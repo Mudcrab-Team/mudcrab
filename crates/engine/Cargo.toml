@@ -35,7 +35,10 @@ url = "2.5.8"
 uuid = { version = "1.23.3", features = ["v4"] }
 zip = { version = "9", default-features = false }
 
+# wgpu's no-std error scopes are global across threads. Metal pipeline tasks
+# run concurrently, so use thread-local scopes on macOS.
 [target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "=29.0.4", default-features = false, features = ["std"] }
 objc2-app-kit = { version = "0.2.2", default-features = false, features = ["std", "NSApplication", "NSResponder", "NSRunningApplication", "NSWindow", "NSWorkspace", "libc"] }
 objc2-foundation = { version = "0.2.2", default-features = false, features = ["std"] }
 
@@ -59,6 +62,7 @@ naga_oil = { version = "0.22", default-features = false }
 # Parse the engine's own source in `tests/sqlite_null_guard.rs`. `span-locations` gives lines.
 syn = { version = "2", default-features = false, features = ["full", "parsing", "printing", "visit", "clone-impls"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
+proptest = { version = "1.11", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

@@ -245,7 +245,8 @@ pub struct LodChunkResponse {
     pub query_micros: u64,
     pub queue_wait_micros: u64,
     pub total_request_micros: u64,
-    pub chunk_count: usize,
+    /// Number of chunks the query returned. `None` when the query failed.
+    pub chunk_count: Option<usize>,
 }
 
 /// Generation-tagged result of loading a worldspace's object LOD chunks. It has its own channel,
@@ -318,11 +319,14 @@ pub struct WorldDatabaseFeatures {
 #[derive(Resource)]
 pub struct WorldDatabase {
     requests: Sender<DatabaseRequest>,
+    lod_requests: Sender<DatabaseRequest>,
     responses: Receiver<DatabaseResponse>,
     lod_responses: Receiver<LodChunkResponse>,
     lod_object_responses: Receiver<LodObjectResponse>,
     worker: Option<thread::JoinHandle<()>>,
     worker_stopped: Arc<AtomicBool>,
+    lod_worker: Option<thread::JoinHandle<()>>,
+    lod_worker_stopped: Arc<AtomicBool>,
 }
 
 /// A water's above-water fog, read from its WATR `DNAM` in the record bytes (`waters.data`), so it
@@ -560,7 +564,7 @@ fn unpack_color(value: u32) -> [u8; 3] {
     [bytes[0], bytes[1], bytes[2]]
 }
 
-#[derive(Resource, Default)]
+#[derive(Debug, Resource, Default, PartialEq)]
 pub struct AssetCatalog {
     pub(crate) large_references: LargeReferenceIndex,
     object_texture_swaps: crate::object_materials::ObjectTextureCatalog,
@@ -859,12 +863,15 @@ impl WorldDatabase {
         let (_lod_object_tx, lod_object_responses) = unbounded();
         (
             Self {
+                lod_requests: requests.clone(),
                 requests,
                 responses,
                 lod_responses,
                 lod_object_responses,
                 worker: None,
                 worker_stopped: Arc::new(AtomicBool::new(true)),
+                lod_worker: None,
+                lod_worker_stopped: Arc::new(AtomicBool::new(true)),
             },
             request_rx,
             response_tx,
@@ -883,12 +890,15 @@ impl WorldDatabase {
         let (lod_object_tx, lod_object_responses) = unbounded();
         (
             Self {
+                lod_requests: requests.clone(),
                 requests,
                 responses,
                 lod_responses,
                 lod_object_responses,
                 worker: None,
                 worker_stopped: Arc::new(AtomicBool::new(true)),
+                lod_worker: None,
+                lod_worker_stopped: Arc::new(AtomicBool::new(true)),
             },
             request_rx,
             lod_object_tx,
@@ -913,13 +923,17 @@ impl WorldDatabase {
             );
         }
         let path = path.to_owned();
+        let lod_path = path.clone();
         let (request_tx, request_rx) = bounded(128);
+        let (lod_request_tx, lod_request_rx) = bounded(128);
         // Responses must not block shutdown if the main world stops polling.
         let (response_tx, response_rx) = unbounded();
         let (lod_response_tx, lod_response_rx) = unbounded();
         let (lod_object_tx, lod_object_rx) = unbounded();
         let worker_stopped = Arc::new(AtomicBool::new(false));
         let stopped = worker_stopped.clone();
+        let worker_lod_response_tx = lod_response_tx.clone();
+        let worker_lod_object_tx = lod_object_tx.clone();
         let worker = thread::Builder::new()
             .name("mudcrab-world-db".into())
             .spawn(move || {
@@ -928,19 +942,39 @@ impl WorldDatabase {
                     features,
                     request_rx,
                     response_tx,
-                    lod_response_tx,
-                    lod_object_tx,
+                    worker_lod_response_tx,
+                    worker_lod_object_tx,
                 );
                 stopped.store(true, Ordering::Release);
             })
             .wrap_err("failed to start world database worker")?;
+        let lod_worker_stopped = Arc::new(AtomicBool::new(false));
+        let lod_stopped = lod_worker_stopped.clone();
+        let lod_worker = match thread::Builder::new()
+            .name("mudcrab-world-lod-db".into())
+            .spawn(move || {
+                lod_worker(lod_path, lod_request_rx, lod_response_tx, lod_object_tx);
+                lod_stopped.store(true, Ordering::Release);
+            })
+            .wrap_err("failed to start world LOD database worker")
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = request_tx.send(DatabaseRequest::Shutdown);
+                let _ = worker.join();
+                return Err(error);
+            }
+        };
         Ok(Self {
             requests: request_tx,
+            lod_requests: lod_request_tx,
             responses: response_rx,
             lod_responses: lod_response_rx,
             lod_object_responses: lod_object_rx,
             worker: Some(worker),
             worker_stopped,
+            lod_worker: Some(lod_worker),
+            lod_worker_stopped,
         })
     }
 
@@ -964,9 +998,9 @@ impl WorldDatabase {
         self.responses.len()
     }
 
-    /// Queue a world-space LOD chunk range query on the existing database worker.
+    /// Queue a world-space LOD chunk range query on the dedicated read-only LOD database worker.
     pub fn request_lod_chunks(&self, generation: u64, query: LodChunkQuery) -> Result<()> {
-        enqueue_lod_query(&self.requests, generation, query)
+        enqueue_lod_query(&self.lod_requests, generation, query)
     }
 
     /// Read the next LOD response without consuming ordinary cell responses.
@@ -974,10 +1008,10 @@ impl WorldDatabase {
         self.lod_responses.try_recv().ok()
     }
 
-    /// Queue a load of every object LOD chunk of `worldspace_id` on the existing worker.
+    /// Queue a load of every object LOD chunk of `worldspace_id` on the dedicated LOD worker.
     pub fn request_lod_object_chunks(&self, generation: u64, worldspace_id: u32) -> Result<()> {
         enqueue_request(
-            &self.requests,
+            &self.lod_requests,
             DatabaseRequest::LoadLodObjectChunks {
                 generation,
                 worldspace_id,
@@ -1023,7 +1057,12 @@ impl Drop for WorldDatabase {
             let _ = self.requests.send(DatabaseRequest::Shutdown);
             let _ = worker.join();
         }
+        if let Some(lod_worker) = self.lod_worker.take() {
+            let _ = self.lod_requests.send(DatabaseRequest::Shutdown);
+            let _ = lod_worker.join();
+        }
         debug_assert!(self.worker_stopped.load(Ordering::Acquire));
+        debug_assert!(self.lod_worker_stopped.load(Ordering::Acquire));
     }
 }
 
@@ -1049,6 +1088,128 @@ fn validate(path: &Path) -> Result<()> {
 }
 
 pub(crate) use shared::world_assets::validate_lod_build_contract;
+
+fn lod_worker(
+    path: std::path::PathBuf,
+    requests: Receiver<DatabaseRequest>,
+    lod_responses: Sender<LodChunkResponse>,
+    lod_object_responses: Sender<LodObjectResponse>,
+) {
+    let setup = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("world database {} is unusable: {error:#}", path.display()));
+    while let Ok(request) = requests.recv() {
+        match request {
+            DatabaseRequest::Shutdown => break,
+            DatabaseRequest::LoadLodChunks {
+                generation,
+                query,
+                queued_at,
+            } => {
+                if !handle_lod_chunks_request(
+                    setup.as_ref().map_err(String::as_str),
+                    &lod_responses,
+                    generation,
+                    query,
+                    queued_at,
+                ) {
+                    break;
+                }
+            }
+            DatabaseRequest::LoadLodObjectChunks {
+                generation,
+                worldspace_id,
+                queued_at: _,
+            } => {
+                if !handle_lod_object_chunks_request(
+                    setup.as_ref().map_err(String::as_str),
+                    &lod_object_responses,
+                    generation,
+                    worldspace_id,
+                ) {
+                    break;
+                }
+            }
+            DatabaseRequest::Load { key, .. } => {
+                debug_assert!(false, "cell request sent to LOD database worker");
+                bevy::log::error!(?key, "cell load request ignored on LOD database worker");
+            }
+            DatabaseRequest::LoadLargeReferences { key, .. } => {
+                debug_assert!(false, "large-reference request sent to LOD database worker");
+                bevy::log::error!(
+                    ?key,
+                    "large-reference request ignored on LOD database worker"
+                );
+            }
+        }
+    }
+}
+
+fn handle_lod_chunks_request(
+    connection: std::result::Result<&Connection, &str>,
+    lod_responses: &Sender<LodChunkResponse>,
+    generation: u64,
+    query: LodChunkQuery,
+    queued_at: Instant,
+) -> bool {
+    let queue_wait_micros = elapsed_micros(queued_at);
+    let started = Instant::now();
+    let result = match connection {
+        Ok(connection) => load_lod_chunks(connection, query).map_err(LodQueryFailure::from_error),
+        Err(error) => Err(LodQueryFailure {
+            transient: false,
+            reason: error.to_string(),
+        }),
+    };
+    let query_micros = elapsed_micros(started);
+    // silent-ok: the error stays in `result`, which is sent in the same response.
+    let chunk_count = result.as_ref().ok().map(Vec::len);
+    lod_responses
+        .send(LodChunkResponse {
+            generation,
+            query,
+            result,
+            query_micros,
+            queue_wait_micros,
+            total_request_micros: elapsed_micros(queued_at),
+            chunk_count,
+        })
+        .is_ok()
+}
+
+fn handle_lod_object_chunks_request(
+    connection: std::result::Result<&Connection, &str>,
+    lod_object_responses: &Sender<LodObjectResponse>,
+    generation: u64,
+    worldspace_id: u32,
+) -> bool {
+    let (result, atlas) = match connection {
+        Ok(connection) => (
+            load_lod_object_chunks(connection, worldspace_id).map_err(LodQueryFailure::from_error),
+            load_lod_object_atlas(connection, worldspace_id).map_err(LodQueryFailure::from_error),
+        ),
+        Err(error) => (
+            Err(LodQueryFailure {
+                transient: false,
+                reason: error.to_string(),
+            }),
+            Err(LodQueryFailure {
+                transient: false,
+                reason: error.to_string(),
+            }),
+        ),
+    };
+    lod_object_responses
+        .send(LodObjectResponse {
+            generation,
+            worldspace_id,
+            result,
+            atlas,
+        })
+        .is_ok()
+}
 
 fn worker(
     path: std::path::PathBuf,
@@ -1132,31 +1293,16 @@ fn worker(
                 query,
                 queued_at,
             } => {
-                let queue_wait_micros = elapsed_micros(queued_at);
-                let started = Instant::now();
-                let result = match &setup {
-                    Ok((connection, _)) => {
-                        load_lod_chunks(connection, query).map_err(LodQueryFailure::from_error)
-                    }
-                    Err(error) => Err(LodQueryFailure {
-                        transient: false,
-                        reason: error.clone(),
-                    }),
-                };
-                let query_micros = elapsed_micros(started);
-                let chunk_count = result.as_ref().map_or(0, Vec::len);
-                if lod_responses
-                    .send(LodChunkResponse {
-                        generation,
-                        query,
-                        result,
-                        query_micros,
-                        queue_wait_micros,
-                        total_request_micros: elapsed_micros(queued_at),
-                        chunk_count,
-                    })
-                    .is_err()
-                {
+                if !handle_lod_chunks_request(
+                    setup
+                        .as_ref()
+                        .map(|(connection, _)| connection)
+                        .map_err(String::as_str),
+                    &lod_responses,
+                    generation,
+                    query,
+                    queued_at,
+                ) {
                     break;
                 }
             }
@@ -1165,33 +1311,15 @@ fn worker(
                 worldspace_id,
                 queued_at: _,
             } => {
-                let (result, atlas) = match &setup {
-                    Ok((connection, _)) => (
-                        load_lod_object_chunks(connection, worldspace_id)
-                            .map_err(LodQueryFailure::from_error),
-                        load_lod_object_atlas(connection, worldspace_id)
-                            .map_err(LodQueryFailure::from_error),
-                    ),
-                    Err(error) => (
-                        Err(LodQueryFailure {
-                            transient: false,
-                            reason: error.clone(),
-                        }),
-                        Err(LodQueryFailure {
-                            transient: false,
-                            reason: error.clone(),
-                        }),
-                    ),
-                };
-                if lod_object_responses
-                    .send(LodObjectResponse {
-                        generation,
-                        worldspace_id,
-                        result,
-                        atlas,
-                    })
-                    .is_err()
-                {
+                if !handle_lod_object_chunks_request(
+                    setup
+                        .as_ref()
+                        .map(|(connection, _)| connection)
+                        .map_err(String::as_str),
+                    &lod_object_responses,
+                    generation,
+                    worldspace_id,
+                ) {
                     break;
                 }
             }
@@ -1202,6 +1330,17 @@ fn worker(
 fn elapsed_micros(started: Instant) -> u64 {
     started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
 }
+
+/// Force SQLite to enter through the spatial R-tree before looking up chunk rows by primary key,
+/// while preserving primary-key row order.
+const LOAD_LOD_CHUNKS_SQL: &str = "SELECT DISTINCT c.worldspace_id,c.tier,c.anchor_x,c.anchor_y,c.payload_path,c.content_hash,\
+     c.bounds_min_x,c.bounds_min_y,c.bounds_min_z,c.bounds_max_x,c.bounds_max_y,c.bounds_max_z,\
+     c.source_cells FROM lod_chunks_spatial r \
+     CROSS JOIN lod_chunks c ON c.worldspace_id=r.worldspace_id AND c.tier=r.tier \
+     AND c.anchor_x=r.anchor_x AND c.anchor_y=r.anchor_y \
+     WHERE r.worldspace_id=?1 AND r.tier=?2 \
+     AND r.minX<=?4 AND r.maxX>=?3 AND r.minY<=?6 AND r.maxY>=?5 \
+     ORDER BY c.worldspace_id,c.tier,c.anchor_x,c.anchor_y";
 
 fn load_lod_chunks(connection: &Connection, query: LodChunkQuery) -> Result<Vec<LodChunkMetadata>> {
     validate_lod_query(query)?;
@@ -1227,15 +1366,7 @@ fn load_lod_chunks(connection: &Connection, query: LodChunkQuery) -> Result<Vec<
     let origin = lod_worldspace_origin(connection, query.worldspace_id)?;
     let build_identity = lod_build_identity(connection)?;
 
-    let mut statement = connection.prepare_cached(
-        "SELECT DISTINCT c.worldspace_id,c.tier,c.anchor_x,c.anchor_y,c.payload_path,c.content_hash,\
-         c.bounds_min_x,c.bounds_min_y,c.bounds_min_z,c.bounds_max_x,c.bounds_max_y,c.bounds_max_z,\
-         c.source_cells FROM lod_chunks_spatial r \
-         JOIN lod_chunks c ON c.worldspace_id=r.worldspace_id AND c.tier=r.tier \
-         AND c.anchor_x=r.anchor_x AND c.anchor_y=r.anchor_y \
-         WHERE r.worldspace_id=?1 AND r.tier=?2 \
-         AND r.minX<=?4 AND r.maxX>=?3 AND r.minY<=?6 AND r.maxY>=?5",
-    )?;
+    let mut statement = connection.prepare_cached(LOAD_LOD_CHUNKS_SQL)?;
     let rows = statement.query_map(
         params![
             query.worldspace_id,
@@ -2093,7 +2224,7 @@ impl ReferenceQuery {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct LargeReferenceIndex {
     pub(crate) members: HashMap<CellKey, HashSet<u32>>,
     bucket_omissions: HashMap<CellKey, usize>,
@@ -4669,7 +4800,7 @@ pub(crate) mod tests {
 
         let response = lod_response_rx.try_recv().unwrap();
         assert_eq!(response.generation, 7);
-        assert_eq!(response.chunk_count, 1);
+        assert_eq!(response.chunk_count, Some(1));
         assert_eq!(response.result.unwrap().len(), 1);
         assert!(cell_response_rx.try_recv().is_err());
     }
@@ -5439,5 +5570,225 @@ pub(crate) mod tests {
         );
         assert!(warnings.contains(&CellXclcWarning::UnexpectedXclcLength));
         assert!(warnings.contains(&CellXclcWarning::UpperNibbleBits));
+    }
+
+    #[test]
+    fn load_lod_chunks_query_plan_uses_rtree_as_outer_loop() {
+        let connection = Connection::open_in_memory().unwrap();
+        lod_fixture(&connection);
+        let plan_sql = format!("EXPLAIN QUERY PLAN {LOAD_LOD_CHUNKS_SQL}");
+        let mut statement = connection.prepare(&plan_sql).unwrap();
+        let details: Vec<String> = statement
+            .query_map(
+                params![
+                    60u32,
+                    4i32,
+                    -50000.0f64,
+                    -40000.0f64,
+                    50000.0f64,
+                    60000.0f64
+                ],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+
+        let rtree_step = details
+            .iter()
+            .position(|detail| detail.contains("SCAN r VIRTUAL TABLE INDEX"))
+            .unwrap_or_else(|| panic!("expected R-tree scan in query plan: {details:?}"));
+        let chunk_step = details
+            .iter()
+            .position(|detail| detail.contains("SEARCH c USING INDEX"))
+            .unwrap_or_else(|| panic!("expected indexed chunk lookup in query plan: {details:?}"));
+        assert!(
+            rtree_step < chunk_step,
+            "R-tree scan must precede chunk lookup: {details:?}"
+        );
+    }
+
+    #[test]
+    fn load_lod_chunks_matches_unconstrained_join_for_tiers_4_8_16() {
+        let connection = Connection::open_in_memory().unwrap();
+        lod_fixture(&connection);
+        for (id, tier, anchor_x, anchor_y, min_x, min_y) in [
+            (4i64, 4i32, 0i32, 2i32, -30000.0f64, 50000.0f64),
+            (5, 4, 9, 9, 200000.0, 200000.0),
+            (6, 8, 0, 2, -20000.0, 50000.0),
+            (7, 8, 9, 9, 200000.0, 200000.0),
+            (8, 16, -1, 2, -50000.0, 50000.0),
+            (9, 16, 0, 2, 0.0, 50000.0),
+            (10, 16, 9, 9, 200000.0, 200000.0),
+        ] {
+            let max_x = min_x + 10000.0;
+            let max_y = min_y + 10000.0;
+            let payload = format!("lod/0000003c/{tier}/cell_{anchor_x}_{anchor_y}.glb");
+            let hash = format!("{id:064x}");
+            connection
+                .execute(
+                    "INSERT INTO lod_chunks VALUES(60,?1,?2,?3,?4,?5,?6,?7,0.0,?8,?9,100.0,'-12,20')",
+                    params![tier, anchor_x, anchor_y, payload, hash, min_x, min_y, max_x, max_y],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO lod_chunks_spatial VALUES(?1,?2,?3,?4,?5,60,?6,?7,?8)",
+                    params![id, min_x, max_x, min_y, max_y, tier, anchor_x, anchor_y],
+                )
+                .unwrap();
+        }
+
+        let origin = lod_worldspace_origin(&connection, 60).unwrap();
+        let build_identity = lod_build_identity(&connection).unwrap();
+        let legacy_sql = "SELECT DISTINCT c.worldspace_id,c.tier,c.anchor_x,c.anchor_y,\
+             c.payload_path,c.content_hash,c.bounds_min_x,c.bounds_min_y,c.bounds_min_z,\
+             c.bounds_max_x,c.bounds_max_y,c.bounds_max_z,c.source_cells \
+             FROM lod_chunks_spatial r \
+             JOIN lod_chunks c ON c.worldspace_id=r.worldspace_id AND c.tier=r.tier \
+             AND c.anchor_x=r.anchor_x AND c.anchor_y=r.anchor_y \
+             WHERE r.worldspace_id=?1 AND r.tier=?2 \
+             AND r.minX<=?4 AND r.maxX>=?3 AND r.minY<=?6 AND r.maxY>=?5";
+        let mut legacy_statement = connection.prepare(legacy_sql).unwrap();
+
+        for tier in [LodTier::Tier4, LodTier::Tier8, LodTier::Tier16] {
+            let query = LodChunkQuery {
+                worldspace_id: 60,
+                tier,
+                bounds_min: [-60000.0, 40000.0],
+                bounds_max: [20000.0, 70000.0],
+            };
+            let actual = load_lod_chunks(&connection, query).unwrap();
+            let expected: Vec<LodChunkMetadata> = legacy_statement
+                .query_map(
+                    params![
+                        query.worldspace_id,
+                        query.tier.side_cells(),
+                        query.bounds_min[0],
+                        query.bounds_max[0],
+                        query.bounds_min[1],
+                        query.bounds_max[1],
+                    ],
+                    RawLodChunk::from_row,
+                )
+                .unwrap()
+                .map(|row| {
+                    validate_lod_chunk(
+                        row.unwrap(),
+                        query.worldspace_id,
+                        origin,
+                        &build_identity,
+                        chunk_payload_path,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            assert!(!actual.is_empty(), "expected matching rows for {tier:?}");
+            assert_eq!(actual, expected, "row mismatch for {tier:?}");
+        }
+    }
+
+    #[test]
+    fn cell_loads_do_not_queue_behind_lod_queries_on_separate_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.db");
+        let connection = Connection::open(&path).unwrap();
+        fixture(&connection);
+        lod_fixture(&connection);
+        drop(connection);
+
+        let database = WorldDatabase::open(&path).unwrap();
+        let worker_stopped = database.worker_stopped.clone();
+        let lod_worker_stopped = database.lod_worker_stopped.clone();
+        database
+            .request_lod_chunks(1, lod_query([-46000.0, 54000.0], [-45000.0, 55000.0]))
+            .unwrap();
+        database
+            .try_request(DatabaseRequest::Load {
+                generation: 2,
+                key: CellKey::Interior(99),
+                queued_at: Instant::now(),
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let mut cell_response = None;
+        let mut lod_response = None;
+        while (cell_response.is_none() || lod_response.is_none()) && Instant::now() < deadline {
+            if cell_response.is_none() {
+                cell_response = database.try_response();
+            }
+            if lod_response.is_none() {
+                lod_response = database.try_lod_response();
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(cell_response.unwrap().row_count, 1);
+        assert_eq!(lod_response.unwrap().chunk_count, Some(1));
+        drop(database);
+        assert!(worker_stopped.load(Ordering::Acquire));
+        assert!(lod_worker_stopped.load(Ordering::Acquire));
+
+        let (request_tx, request_rx) = bounded(4);
+        let (lod_request_tx, _held_lod_rx) = bounded(1);
+        let (response_tx, response_rx) = unbounded();
+        let (lod_tx, lod_responses) = unbounded();
+        let (lod_obj_tx, lod_object_responses) = unbounded();
+        let cell_worker_stopped = Arc::new(AtomicBool::new(false));
+        let cell_stopped_flag = cell_worker_stopped.clone();
+        let worker = thread::Builder::new()
+            .spawn(move || {
+                worker(
+                    path,
+                    WorldDatabaseFeatures::default(),
+                    request_rx,
+                    response_tx,
+                    lod_tx,
+                    lod_obj_tx,
+                );
+                cell_stopped_flag.store(true, Ordering::Release);
+            })
+            .unwrap();
+        let isolated = WorldDatabase {
+            requests: request_tx,
+            lod_requests: lod_request_tx,
+            responses: response_rx,
+            lod_responses,
+            lod_object_responses,
+            worker: Some(worker),
+            worker_stopped: cell_worker_stopped,
+            lod_worker: None,
+            lod_worker_stopped: Arc::new(AtomicBool::new(true)),
+        };
+
+        isolated
+            .request_lod_chunks(1, lod_query([0.0, 0.0], [1.0, 1.0]))
+            .unwrap();
+        let error = isolated
+            .request_lod_chunks(2, lod_query([0.0, 0.0], [1.0, 1.0]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("queue is full"), "{error}");
+
+        isolated
+            .try_request(DatabaseRequest::Load {
+                generation: 3,
+                key: CellKey::Interior(99),
+                queued_at: Instant::now(),
+            })
+            .unwrap();
+        let reply_deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let response = loop {
+            if let Some(reply) = isolated.try_response() {
+                break reply;
+            }
+            assert!(
+                Instant::now() < reply_deadline,
+                "timed out waiting for cell response while LOD queue was full"
+            );
+            thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(response.generation, 3);
+        assert_eq!(response.row_count, 1);
     }
 }
