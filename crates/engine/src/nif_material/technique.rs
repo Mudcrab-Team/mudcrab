@@ -121,7 +121,11 @@ mod tests {
     /// The flag numbers that a source reads: `has(n)` calls, and the bits of the `SLSF1_` and
     /// `SLSF2_` constants.
     fn flags_read(source: &str, read: &mut BTreeSet<u32>) {
-        let code = source.split("#[cfg(test)]").next().unwrap_or(source);
+        // Test modules start at the top level. A test-only method inside an impl
+        // does not end the production source.
+        let code = source
+            .split_once("\n#[cfg(test)]")
+            .map_or(source, |(production, _)| production);
         for call in code.split("has(").skip(1) {
             let digits: String = call.chars().take_while(char::is_ascii_digit).collect();
             read.extend(digits.parse::<u32>().ok());
