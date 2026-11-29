@@ -18,7 +18,7 @@ pub(crate) type NoisyTerrainLodMaterial = ExtendedMaterial<StandardMaterial, Lan
 pub(crate) struct LandNoise {
     #[texture(100)]
     #[sampler(101)]
-    pub image: Handle<Image>,
+    pub image: Option<Handle<Image>>,
 }
 
 impl MaterialExtension for LandNoise {

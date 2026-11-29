@@ -2854,6 +2854,7 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation 0.2.2",
  "proc-macro2",
+ "proptest",
  "regex",
  "retail-rules",
  "rkyv",

@@ -519,6 +519,14 @@ pub fn validate_array_image(
     if !sampler_repeats(&image.sampler) {
         return Err(describe("did not load with a repeating sampler".to_owned()));
     }
+    let expect = crate::texture_binding::TextureSlotExpectation::d2_array(
+        Some(slot.layers),
+        crate::texture_binding::ExpectedFormatClass::for_colour(
+            usage == LandTextureUsage::DiffuseSrgb && colour_srgb,
+        ),
+    );
+    crate::texture_binding::check_image(image, expect)
+        .map_err(|mismatch| describe(mismatch.to_string()))?;
     Ok(())
 }
 

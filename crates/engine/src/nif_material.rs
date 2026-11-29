@@ -134,7 +134,7 @@ pub struct EffectPalette {
     #[texture(101)]
     #[sampler(102)]
     #[dependency]
-    palette: Handle<Image>,
+    palette: Option<Handle<Image>>,
     /// The source texture (the palette index) holds authored bytes rather than an sRGB-decoded
     /// colour, so the shader must not encode it again before indexing the palette.
     raw_colour_texels: bool,
@@ -184,14 +184,37 @@ impl EffectPalette {
                     0.0,
                 ),
             },
-            palette,
+            palette: Some(palette),
             raw_colour_texels,
             image_holder: None,
         }
     }
 
-    pub fn palette(&self) -> &Handle<Image> {
-        &self.palette
+    pub fn palette(&self) -> Option<&Handle<Image>> {
+        self.palette.as_ref()
+    }
+
+    /// Checks the palette texture against a flat 2D filterable float binding. On mismatch, logs
+    /// once, unbinds the palette, and turns off the palette lookup flags so the shader falls back
+    /// to the unpaletted source colour and alpha.
+    pub(crate) fn sanitize_palette(&mut self, images: &Assets<Image>, model: &str) -> bool {
+        let ok = crate::texture_binding::sanitize_slot(
+            &mut self.palette,
+            images,
+            model,
+            "effect.palette",
+            crate::texture_binding::TextureSlotExpectation::FLAT_2D_FLOAT,
+        );
+        if !ok {
+            self.settings.lookup.x = 0.0;
+            self.settings.lookup.y = 0.0;
+        }
+        ok
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup_flags(&self) -> (f32, f32) {
+        (self.settings.lookup.x, self.settings.lookup.y)
     }
 }
 
@@ -1644,7 +1667,7 @@ mod tests {
             state,
         );
         assert_eq!(wrapped.extension.state, state);
-        assert_eq!(wrapped.base.extension.palette(), &palette);
+        assert_eq!(wrapped.base.extension.palette(), Some(&palette));
         assert_eq!(wrapped.base.base.alpha_mode, AlphaMode::Mask(0.5));
         assert_eq!(bevy::pbr::Material::alpha_mode(&wrapped), AlphaMode::Blend);
     }

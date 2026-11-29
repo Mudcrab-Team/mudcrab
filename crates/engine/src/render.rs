@@ -766,6 +766,17 @@ fn weight_field(overlay_weights: &[Vec<f32>]) -> [Vec4; WEIGHT_FIELD_WORDS] {
 impl TerrainSettings {
     /// Marks which layers have a normal map bound, for the shader to blend only those.
     fn set_normal_layers(&mut self, normals: &[Option<Handle<Image>>; 6]) {
+        self.set_normal_layers_ref([
+            &normals[0],
+            &normals[1],
+            &normals[2],
+            &normals[3],
+            &normals[4],
+            &normals[5],
+        ]);
+    }
+
+    fn set_normal_layers_ref(&mut self, normals: [&Option<Handle<Image>>; 6]) {
         let present = |index: usize| if normals[index].is_some() { 1.0 } else { 0.0 };
         self.normal_layers_0 = Vec4::new(present(0), present(1), present(2), present(3));
         self.normal_layers_1 = Vec4::new(present(4), present(5), 0.0, 0.0);
@@ -1016,6 +1027,103 @@ impl TerrainExtension {
     #[cfg(test)]
     pub(crate) fn has_normal_maps(&self) -> bool {
         self.settings.normal_layers_0 != Vec4::ZERO || self.settings.normal_layers_1 != Vec4::ZERO
+    }
+
+    /// Checks every terrain colour, normal, sampler-source, and seam-blend slot before binding.
+    /// Mismatched slots log once and clear to `None`, updating shader flags and sampler source.
+    pub(crate) fn sanitize_textures(&mut self, images: &Assets<Image>, model: &str) -> usize {
+        use crate::texture_binding::{TextureSlotExpectation, sanitize_slot};
+        let mut cleared = 0;
+        if !sanitize_slot(
+            &mut self.seam_overlay,
+            images,
+            model,
+            "terrain.seam_overlay",
+            TextureSlotExpectation::FLAT_2D_FLOAT,
+        ) {
+            self.seam_settings.atlas.w = 0.0;
+            cleared += 1;
+        }
+        if !sanitize_slot(
+            &mut self.seam_noise,
+            images,
+            model,
+            "terrain.seam_noise",
+            TextureSlotExpectation::FLAT_2D_LINEAR,
+        ) {
+            self.seam_settings.atlas.w = 0.0;
+            cleared += 1;
+        }
+        for (slot, handle) in [
+            ("terrain.layer_0", &mut self.layer_0),
+            ("terrain.layer_1", &mut self.layer_1),
+            ("terrain.layer_2", &mut self.layer_2),
+            ("terrain.layer_3", &mut self.layer_3),
+            ("terrain.layer_4", &mut self.layer_4),
+            ("terrain.layer_5", &mut self.layer_5),
+        ] {
+            if !sanitize_slot(
+                handle,
+                images,
+                model,
+                slot,
+                TextureSlotExpectation::FLAT_2D_FLOAT,
+            ) {
+                cleared += 1;
+            }
+        }
+        if !sanitize_slot(
+            &mut self.sampler_source,
+            images,
+            model,
+            "terrain.sampler_source",
+            TextureSlotExpectation::FLAT_2D_FLOAT,
+        ) {
+            self.sampler_source = [
+                &self.layer_0,
+                &self.layer_1,
+                &self.layer_2,
+                &self.layer_3,
+                &self.layer_4,
+                &self.layer_5,
+            ]
+            .into_iter()
+            .flatten()
+            .next()
+            .cloned();
+            cleared += 1;
+        }
+        let mut normals_cleared = false;
+        for (slot, handle) in [
+            ("terrain.normal_0", &mut self.normal_0),
+            ("terrain.normal_1", &mut self.normal_1),
+            ("terrain.normal_2", &mut self.normal_2),
+            ("terrain.normal_3", &mut self.normal_3),
+            ("terrain.normal_4", &mut self.normal_4),
+            ("terrain.normal_5", &mut self.normal_5),
+        ] {
+            if !sanitize_slot(
+                handle,
+                images,
+                model,
+                slot,
+                TextureSlotExpectation::FLAT_2D_LINEAR,
+            ) {
+                normals_cleared = true;
+                cleared += 1;
+            }
+        }
+        if normals_cleared {
+            self.settings.set_normal_layers_ref([
+                &self.normal_0,
+                &self.normal_1,
+                &self.normal_2,
+                &self.normal_3,
+                &self.normal_4,
+                &self.normal_5,
+            ]);
+        }
+        cleared
     }
 }
 
@@ -1485,6 +1593,105 @@ impl WaterExtension {
         self.settings.shallow_color = linear_rgb(water_srgb(shallow, self.multiplier));
         self.settings.body = water_body(opacity, fog);
         self
+    }
+
+    /// Checks every water reflection, flow, noise, and depth slot before binding. Mismatched slots
+    /// log once, clear to `None`, and disable the matching shader terms so water keeps its fallback.
+    pub(crate) fn sanitize_textures(&mut self, images: &Assets<Image>, model: &str) -> usize {
+        use crate::texture_binding::{TextureSlotExpectation, sanitize_slot};
+        let mut cleared = 0;
+        if !sanitize_slot(
+            &mut self.reflection,
+            images,
+            model,
+            "water.reflection",
+            TextureSlotExpectation::FLAT_2D_FLOAT,
+        ) {
+            cleared += 1;
+        }
+        if !sanitize_slot(
+            &mut self.flow_normal,
+            images,
+            model,
+            "water.flow_normal",
+            TextureSlotExpectation::FLAT_2D_LINEAR,
+        ) {
+            self.settings.flow.z = 0.0;
+            cleared += 1;
+        }
+        if !sanitize_slot(
+            &mut self.bed_depth,
+            images,
+            model,
+            "water.bed_depth",
+            TextureSlotExpectation::FLAT_2D_UNFILTERABLE_FLOAT,
+        ) {
+            self.settings.depth_params.x = 0.0;
+            cleared += 1;
+        }
+        for (index, (slot, handle)) in [
+            ("water.noise_normal_0", &mut self.noise_normal_0),
+            ("water.noise_normal_1", &mut self.noise_normal_1),
+            ("water.noise_normal_2", &mut self.noise_normal_2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if !sanitize_slot(
+                handle,
+                images,
+                model,
+                slot,
+                TextureSlotExpectation::FLAT_2D_LINEAR,
+            ) {
+                self.settings.noise_amplitude[index] = 0.0;
+                cleared += 1;
+            }
+        }
+        if self.noise_normal_0.is_none()
+            && self.noise_normal_1.is_none()
+            && self.noise_normal_2.is_none()
+        {
+            self.settings.noise_uv_scale.w = 0.0;
+        }
+        if !sanitize_slot(
+            &mut self.flow_map,
+            images,
+            model,
+            "water.flow_map",
+            TextureSlotExpectation::FLAT_2D_UNFILTERABLE_FLOAT,
+        ) {
+            self.settings.flow.z = 0.0;
+            self.settings.flow.w = 0.0;
+            self.flow_map_east = None;
+            self.flow_map_south = None;
+            self.flow_map_south_east = None;
+            cleared += 1;
+        }
+        let mut neighbour_cleared = false;
+        for (slot, handle) in [
+            ("water.flow_map_east", &mut self.flow_map_east),
+            ("water.flow_map_south", &mut self.flow_map_south),
+            ("water.flow_map_south_east", &mut self.flow_map_south_east),
+        ] {
+            if !sanitize_slot(
+                handle,
+                images,
+                model,
+                slot,
+                TextureSlotExpectation::FLAT_2D_UNFILTERABLE_FLOAT,
+            ) {
+                neighbour_cleared = true;
+                cleared += 1;
+            }
+        }
+        if neighbour_cleared {
+            let mask = u8::from(self.flow_map_east.is_some())
+                | (u8::from(self.flow_map_south.is_some()) << 1)
+                | (u8::from(self.flow_map_south_east.is_some()) << 2);
+            self.settings.flow.w = f32::from(mask);
+        }
+        cleared
     }
 }
 
