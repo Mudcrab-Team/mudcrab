@@ -657,7 +657,7 @@ mod tests {
             },
             EngineConfig {
                 streaming_memory_mib: 1,
-                ..fixed.clone()
+                ..fixed
             },
         ] {
             assert!(enabled(&config));
