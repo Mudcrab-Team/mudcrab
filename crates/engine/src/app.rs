@@ -5867,17 +5867,18 @@ mod tests {
     #[test]
     fn the_upload_budget_resource_carries_the_configured_option() {
         let mut app = App::new();
-        app.insert_resource(upload_budget(&EngineConfig::default()));
+        let budgeted = EngineConfig {
+            max_upload_mib_per_frame: 16,
+            ..default()
+        };
+        app.insert_resource(upload_budget(&budgeted));
         assert_eq!(
             app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
             Some(16 * 1024 * 1024)
         );
 
-        let unlimited = EngineConfig {
-            max_upload_mib_per_frame: 0,
-            ..default()
-        };
-        app.insert_resource(upload_budget(&unlimited));
+        // The default is unlimited (#1151).
+        app.insert_resource(upload_budget(&EngineConfig::default()));
         assert_eq!(
             app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
             None
