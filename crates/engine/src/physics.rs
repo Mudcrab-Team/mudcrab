@@ -93,7 +93,7 @@ pub const MAX_LIVE_DYNAMIC_CLUTTER: usize = 256;
 /// Neither `Skyrim_Default.ini` nor `Ultra.ini` defines player capsule or eye-height keys. Retail
 /// derives the capsule from the skeleton `BSBound` (`BBX`, RF-CC-020) and the eye from the
 /// `Camera1st [Cam1]` bone (RF-CAM-008); both scale with the actor's `npc_scale`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct PlayerSizing {
     heights: NpcHeights,
     jump_height_min: f32,
