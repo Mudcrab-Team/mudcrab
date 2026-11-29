@@ -25547,11 +25547,11 @@
           "path": "crates/engine/src/streaming.rs"
         },
         {
-          "anchor": "let female = u32::from_le_bytes(acbs[..4].try_into()?) & 1 != 0;",
+          "anchor": "let sex = sex_index(true, acbs_flags);",
           "path": "crates/engine/src/physics.rs"
         },
         {
-          "anchor": "let race_height = heights[usize::from(female)];",
+          "anchor": "let selected_race_height = race_height(heights.race, heights.sex_index);",
           "path": "crates/engine/src/physics.rs"
         },
         {
@@ -25560,7 +25560,7 @@
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "Read from effective Traits root ACBS bytes 0..4 bit 0, exported to actor_models.sex, and consumed for composed/armature body selection, default head, skin texture set, outfit model, animation clips, and player jump height."
+      "reason": "Read from effective Traits root ACBS bytes 0..4 bit 0, exported to actor_models.sex, and consumed for composed/armature body selection, default head, skin texture set, outfit model, animation clips, and player jump, capsule, and eye heights."
     },
     "NPC_.ACBS.invulnerable": {
       "disposition": "system-not-implemented",

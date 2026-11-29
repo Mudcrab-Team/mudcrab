@@ -192,4 +192,16 @@ impl VerticalMotion {
     pub(super) fn jump_apex(&self) -> f32 {
         self.observation.map_or(0.0, |observation| observation.apex)
     }
+
+    /// Shifts stored vertical reference heights when the player's capsule resizes with fixed feet.
+    pub(super) fn shift_heights(&mut self, delta_y: f32) {
+        match &mut self.phase {
+            Phase::Uninitialized => {}
+            Phase::Supported { y } | Phase::Gliding { y, .. } => *y += delta_y,
+            Phase::Airborne { maximum_y, .. } => *maximum_y += delta_y,
+        }
+        if let Some(observation) = &mut self.observation {
+            observation.origin_y += delta_y;
+        }
+    }
 }

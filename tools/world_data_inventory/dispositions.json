@@ -466,7 +466,7 @@
           "path": "crates/converter/src/esm/exporter.rs"
         },
         {
-          "anchor": "load_race_movement_type(&conn, run_link",
+          "anchor": "load_race_movement_type(conn, run_link",
           "path": "crates/engine/src/physics.rs"
         }
       ],
@@ -482,7 +482,7 @@
       ],
       "sink": [
         {
-          "anchor": "load_race_movement_type(&conn, run_link",
+          "anchor": "load_race_movement_type(conn, run_link",
           "path": "crates/engine/src/physics.rs"
         }
       ],
@@ -508,7 +508,7 @@
           "path": "crates/converter/src/esm/exporter.rs"
         },
         {
-          "anchor": "load_race_movement_type(&conn, walk_link",
+          "anchor": "load_race_movement_type(conn, walk_link",
           "path": "crates/engine/src/physics.rs"
         }
       ],
@@ -524,7 +524,7 @@
       ],
       "sink": [
         {
-          "anchor": "load_race_movement_type(&conn, walk_link",
+          "anchor": "load_race_movement_type(conn, walk_link",
           "path": "crates/engine/src/physics.rs"
         }
       ],

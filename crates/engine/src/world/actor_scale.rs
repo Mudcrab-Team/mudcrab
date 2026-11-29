@@ -34,8 +34,8 @@ use std::collections::{HashMap, HashSet};
 const NPC_RECORD_TYPE: &str = "NPC_";
 
 /// Offsets of the male and female race height in `RACE/DATA` (registry RF-NPC-004).
-const RACE_DATA_MALE_HEIGHT: usize = 16;
-const RACE_DATA_FEMALE_HEIGHT: usize = 20;
+pub(crate) const RACE_DATA_MALE_HEIGHT: usize = 16;
+pub(crate) const RACE_DATA_FEMALE_HEIGHT: usize = 20;
 /// `RACE/DATA` is at least this long when it holds both heights.
 const RACE_DATA_HEIGHT_END: usize = RACE_DATA_FEMALE_HEIGHT + 4;
 
@@ -162,6 +162,23 @@ pub(crate) fn guarded_placed_scale(
     }
 }
 
+/// Reads the male and female heights from `RACE/DATA` bytes when the caller already verified
+/// that the payload covers `RACE_DATA_HEIGHT_END` (RF-NPC-004).
+pub(crate) fn race_heights_at_offsets(data: &[u8]) -> RaceHeights {
+    let height = |offset: usize| -> f32 {
+        f32::from_le_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ])
+    };
+    RaceHeights {
+        male: height(RACE_DATA_MALE_HEIGHT),
+        female: height(RACE_DATA_FEMALE_HEIGHT),
+    }
+}
+
 /// Parses the male and female heights from `RACE/DATA` (RF-NPC-004).
 fn race_heights(race_id: u32, data: &[u8]) -> Option<RaceHeights> {
     if data.len() < RACE_DATA_HEIGHT_END {
@@ -173,18 +190,7 @@ fn race_heights(race_id: u32, data: &[u8]) -> Option<RaceHeights> {
         );
         return None;
     }
-    let height = |offset: usize| -> f32 {
-        f32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ])
-    };
-    Some(RaceHeights {
-        male: height(RACE_DATA_MALE_HEIGHT),
-        female: height(RACE_DATA_FEMALE_HEIGHT),
-    })
+    Some(race_heights_at_offsets(data))
 }
 
 /// The fields of one `NPC_` record that the height factor needs.
