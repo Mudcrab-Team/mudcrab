@@ -2286,7 +2286,9 @@ fn spawn_cell(
                     ));
                 }
                 if let Some(speeds) = plan.movement {
-                    entity.insert(speeds);
+                    // RF-MOVE-001: the catalog's per-base speeds times this reference's placed
+                    // scale (`XSCL * race height * NAM6`), which `reference_placement` resolved.
+                    entity.insert(speeds.scaled(transform.scale.x));
                 }
                 if plan.uses_composed_body() {
                     entity.insert((

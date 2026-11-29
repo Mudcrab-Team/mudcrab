@@ -79,7 +79,8 @@ impl SpeedMultiplier {
 }
 
 /// The walk and run speed of one actor in Creation units per second, with the actor's `ACBS`
-/// speed multiplier already applied.
+/// speed multiplier already applied. The catalog holds one per actor base; the spawned reference
+/// carries it after [`Self::scaled`] has applied the reference's own scale.
 #[derive(Debug, Clone, Copy, PartialEq, Component)]
 pub struct ActorMovementSpeeds {
     pub walk: f32,
@@ -95,6 +96,17 @@ impl ActorMovementSpeeds {
             walk: walk_forward * factor,
             run: run_forward * factor,
             multiplier,
+        }
+    }
+
+    /// Scales the walk and run speeds by the placed reference's scale, `XSCL * (race height *
+    /// NAM6)` from `retail_rules::scale::placed_reference_scale` (RF-MOVE-001: forward speed is
+    /// `MOVT base * scale * SpeedMult / 100`, with `scale` from `TESObjectREFR::GetScale`).
+    pub fn scaled(self, scale: f32) -> Self {
+        Self {
+            walk: self.walk * scale,
+            run: self.run * scale,
+            ..self
         }
     }
 }
@@ -571,6 +583,21 @@ mod tests {
         assert_eq!((speeds.walk, speeds.run), (120.0, 555.0));
         let neutral = ActorMovementSpeeds::new(80.0, 370.0, SpeedMultiplier::NEUTRAL);
         assert_eq!((neutral.walk, neutral.run), (80.0, 370.0));
+    }
+
+    /// RF-MOVE-001: an Altmer (scale 1.08) moves about 10.2% faster than a male Bosmer (0.98).
+    #[test]
+    fn speeds_scale_walk_and_run_by_the_actor_scale() {
+        let base = ActorMovementSpeeds::new(80.0, 370.0, SpeedMultiplier::new(150));
+        let altmer = base.scaled(1.08);
+        let bosmer = base.scaled(0.98);
+        assert!((altmer.walk - 120.0 * 1.08).abs() < 1e-3, "{altmer:?}");
+        assert!((altmer.run - 555.0 * 1.08).abs() < 1e-3, "{altmer:?}");
+        assert!((bosmer.walk - 120.0 * 0.98).abs() < 1e-3, "{bosmer:?}");
+        assert!((bosmer.run - 555.0 * 0.98).abs() < 1e-3, "{bosmer:?}");
+        assert!((altmer.run / bosmer.run - 1.08 / 0.98).abs() < 1e-5);
+        assert_eq!(altmer.multiplier.percent(), 150);
+        assert_eq!(base.scaled(1.0), base);
     }
 
     #[test]
