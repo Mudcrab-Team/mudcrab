@@ -40,14 +40,15 @@ fn platform_cap() -> u64 {
     }
 }
 
-/// Other platforms enforce the hard limit itself.
-#[cfg(not(target_os = "macos"))]
+/// Other Unix platforms enforce the hard limit itself.
+#[cfg(all(unix, not(target_os = "macos")))]
 fn platform_cap() -> u64 {
     u64::MAX
 }
 
 /// The soft limit to request: the hard limit, capped for the platform, and never lower than the
 /// current soft limit.
+#[cfg(unix)]
 pub(crate) fn target_soft_limit(current: u64, hard: u64, platform_cap: u64) -> u64 {
     hard.min(platform_cap).max(current)
 }
@@ -115,7 +116,7 @@ pub fn raise_and_report() {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -134,7 +135,6 @@ mod tests {
         assert_eq!(target_soft_limit(4_096, 4_096, 10_240), 4_096);
     }
 
-    #[cfg(unix)]
     #[test]
     fn raising_leaves_a_soft_limit_of_at_least_the_old_value() {
         let before = {
