@@ -29,6 +29,7 @@ use bevy::{
         schedule::{Core3d, Core3dSystems},
         tonemapping::tonemapping,
     },
+    ecs::{schedule::ScheduleConfigs, system::BoxedSystem},
     prelude::*,
     render::{
         Render, RenderApp, RenderStartup, RenderSystems,
@@ -126,6 +127,14 @@ pub(crate) fn underwater_fog_share(depth: f32, near: f32, far: f32) -> f32 {
     ((depth - near) / (far - near)).clamp(0.0, 1.0)
 }
 
+/// The pass with its place in `PostProcess`: before the tone mapping, so also before the retail
+/// tonemap (`post_process_order.rs`).
+pub(crate) fn post_process_systems() -> ScheduleConfigs<BoxedSystem> {
+    run_underwater_pass
+        .in_set(Core3dSystems::PostProcess)
+        .before(tonemapping)
+}
+
 pub(crate) struct UnderwaterPassPlugin;
 
 impl Plugin for UnderwaterPassPlugin {
@@ -150,12 +159,7 @@ impl Plugin for UnderwaterPassPlugin {
                     prepare_underwater_pipelines.in_set(RenderSystems::Prepare),
                 ),
             )
-            .add_systems(
-                Core3d,
-                run_underwater_pass
-                    .in_set(Core3dSystems::PostProcess)
-                    .before(tonemapping),
-            );
+            .add_systems(Core3d, post_process_systems());
     }
 }
 
@@ -420,13 +424,25 @@ fn run_underwater_pass(
         return;
     };
     // The depth is the water snapshot: no snapshot, no depth, no pass.
-    let Some(depth) = snapshot
+    let Some((depth_handle, depth_image)) = snapshot
         .image()
-        .and_then(|handle| images.get(handle))
-        .map(|image| &image.texture_view)
+        .and_then(|handle| images.get(handle).map(|image| (handle, image)))
     else {
         return;
     };
+    if let Err(mismatch) = crate::texture_binding::check_gpu_image(
+        depth_image,
+        crate::texture_binding::TextureSlotExpectation::FLAT_2D_UNFILTERABLE_FLOAT,
+    ) {
+        crate::texture_binding::report_mismatch(
+            "underwater_pass",
+            "underwater.depth_snapshot",
+            &crate::texture_binding::texture_path_label(depth_handle),
+            &mismatch,
+        );
+        return;
+    }
+    let depth = &depth_image.texture_view;
     let post_process = target.post_process_write();
     let device = ctx.render_device().clone();
     let blur_layout = pipeline_cache.get_bind_group_layout(&pipeline.blur_layout);

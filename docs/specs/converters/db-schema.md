@@ -410,7 +410,8 @@ text uses Windows-1252. Both record readers publish the same UTF-8 text:
   `DESC`, `RNAM` and others where the subrecord is unambiguous. This changed the legacy
   projection; version 4 introduced language/encoding. Version 5 also publishes every schema-declared
   projectile/hazard placement and its base model (#498). Version 6 adds the STAT MODS alternate-texture
-  table (`base_texture_swaps`). The in-house adapter is version 14.
+  table (`base_texture_swaps`) for `STAT`; version 7 adds its rows for every other base with a world
+  model. The in-house adapter is version 16.
   Version-3 retained proofs are accepted only for their historical English setting; all older
   metadata rebuilds use the configured language. Retained assets keep their independent proof.
 
@@ -941,6 +942,49 @@ The additive table `lod_object_atlases(worldspace_id PRIMARY KEY, payload_path, 
 the shared atlas of a worldspace (`lod/<world>/objects_atlas.opensky-srgb.ktx2`, KTX2, SHA-256 of the file) that
 its object chunks reference. A worldspace without a row has chunks that embed the atlas. The manifest
 field `object_atlases` maps each atlas path to its SHA-256.
+
+#### Large-reference membership (`large_references`)
+
+This additive projection stores the defining plugin's filtered `WRLD.RNAM` membership.
+The importer remaps each FormID in the supplying plugin's load order and accepts tuples whose
+header and placement cell keys match. It omits and counts malformed or unresolved input.
+The cell coordinates describe the placement bucket, including when the reference's parent
+cell differs. See [reviewed retail facts, G01](https://github.com/Mudcrab-Team/skyrim_decomp/pull/821/files).
+
+```sql
+CREATE TABLE IF NOT EXISTS large_references (
+    worldspace_id INTEGER NOT NULL,
+    grid_x INTEGER NOT NULL,
+    grid_y INTEGER NOT NULL,
+    reference_id INTEGER NOT NULL,
+    PRIMARY KEY (worldspace_id, grid_x, grid_y, reference_id)
+);
+```
+
+The engine uses the first three columns to find exterior buckets. It checks that the winning
+reference has a placement in the matching exterior worldspace and bucket.
+
+`large_reference_omissions` records incomplete input. A row covers one bucket when both
+coordinates are present, or the whole worldspace when both are NULL. The count covers rejected
+RNAM subrecords, unresolved FormIDs, and members without a projected reference or worldspace.
+The separate `confirmed_removed_count` records membership entries with a winning deleted REFR.
+These entries have a known outcome and do not make their bucket incomplete.
+
+```sql
+CREATE TABLE IF NOT EXISTS large_reference_omissions (
+    worldspace_id INTEGER NOT NULL,
+    grid_x INTEGER,
+    grid_y INTEGER,
+    omitted_count INTEGER NOT NULL CHECK(omitted_count >= 0),
+    confirmed_removed_count INTEGER NOT NULL CHECK(confirmed_removed_count >= 0),
+    CHECK(omitted_count > 0 OR confirmed_removed_count > 0),
+    CHECK(confirmed_removed_count = 0 OR grid_x IS NOT NULL),
+    CHECK((grid_x IS NULL) = (grid_y IS NULL))
+);
+```
+
+The engine requires both tables for promotion and preserves marked object LOD for incomplete
+buckets. The schema version is unchanged.
 
 ---
 
@@ -1983,6 +2027,11 @@ is not a placed `DOOR` reference in a stored cell (an exterior cell needs its gr
 record decides: an override that removes `XTEL` removes the link. The `XTEL` flags word is not
 projected; it stays in `records.data`.
 
+The table keeps every placed load door, including references flagged Inaccessible (`REFR` header
+bit 8, `0x100`) and doors whose base `DOOR.FNAM` is Automatic (`0x02`) or Hidden (`0x04`). The engine
+applies those flags at runtime from `references.header_flags` and the base record's `records.data`,
+so a metadata rebuild is not needed to respect them.
+
 A full load-order export clears and rebuilds the table on every conversion, like the grass and
 room tables. Placement edits refresh links to and from edited doors in the same transaction.
 When a plugin placement layer edits a door, the projection reads its effective fields from
@@ -2006,6 +2055,10 @@ it through a `LEFT JOIN` on `references`, only when the table exists with every 
 | Door without `XTEL`, or with a malformed one | no row | scenery |
 | Destination cell has no resolvable record | no row | scenery |
 | Row with a NULL arrival value | n/a | not a load door |
+| Reference flagged Inaccessible (`references.header_flags & 0x100`) | row kept | not a load door |
+| Old database without `references.header_flags` | n/a | door stays usable, logs once |
+| Base `DOOR` flags (`FNAM`) | stay in `records.data` | engine reads them: Automatic crosses on touch, Hidden is carried on `LoadDoor` for local-map visibility |
+| Old database without `records.data`, or an unreadable `DOOR` record | n/a | flags unknown: plain prompt door, logs once |
 
 ---
 
@@ -2084,6 +2137,23 @@ template inheritance is not resolved for it, matching `QNAM` and `RNAM`. The col
 the first catalog export without a schema bump (`WORLD_DATABASE_SCHEMA_VERSION` stays 9):
 `create_tables` adds it to an older reused `actor_models`, and the engine probes for it, so a
 database without it still loads.
+
+**Height scale (runtime only).** The game draws a placed actor at its reference scale times the
+race height for its sex times the NPC's own height. The race height is `RACE/DATA` at offset 16
+(male) or 20 (female), a little-endian `f32`. The NPC height is `NPC_/NAM6`. The engine reads both
+from the `records` table when it opens the actor catalog, so no column is published and an existing
+pack with `actor_models` and `records` needs no reconversion. It follows the same Traits chain as
+race and sex, so the race, the sex and the height come from one NPC. Static Ghidra analysis of
+`0x1403c1e30` confirms `Use Traits` (bit 0) copies `height`
+(`docs/research/retail/q10-npc-templates.md`), though no formal `RF-` registry row is published yet.
+A broken, cyclic, or `LVLN` `Use Traits` chain yields no `NAM6` height (`1.0`). A missing race
+defaults only the race height to 1.0, and a missing `NAM6` defaults only the NPC height to 1.0
+(for example, a missing `NAM6` on a 0.65 race gives 0.65); a database without `records` gives a
+factor of 1.0. A non-finite or non-positive NPC product gives 1.0, and a composed scale that falls
+below the transform validation floor (`<= 1e-6` or `|det| <= 1e-8`) or overflows a usable reference
+scale falls back to the reference scale; both guards are engine policy and not retail behaviour.
+The engine also drops the X and Y rotation of an actor reference and keeps Z, as the game does. See
+`crates/engine/src/world/actor_scale.rs`.
 
 **Sex.** `NPC_/ACBS` bit 0 (`1` = female). A base with no `ACBS` defaults to male and records a
 `missing_acbs` diagnostic.
@@ -2234,7 +2304,7 @@ and emittance resolution contribute categories. The category code is
 ```sql
 CREATE TABLE IF NOT EXISTS projection_omission_stats (   -- one row per category with omissions
     category TEXT PRIMARY KEY,     -- stable name, see the table below
-    severity TEXT NOT NULL,        -- 'data_loss' or 'fallback'
+    severity TEXT NOT NULL,        -- 'data_loss', 'fallback' or 'omitted'
     count INTEGER NOT NULL         -- exact number of records left out
 );
 CREATE TABLE IF NOT EXISTS projection_omission_samples ( -- the lowest FormIDs, at most 8 per category
@@ -2254,8 +2324,9 @@ CREATE TABLE IF NOT EXISTS projection_omission_samples ( -- the lowest FormIDs, 
 | `reference_missing_base` | Placed record without a four-byte `NAME`: no placement or spatial row | data loss |
 | `reference_short_scale` | Placed record whose `XSCL` is present but shorter than four bytes: no placement or spatial row | data loss |
 | `reference_missing_cell` | Placed record with no parent cell: no placement or spatial row | data loss |
-| `worldspace_missing_editor_id` | `WRLD` without `EDID`: no `worldspaces` row | data loss |
-| `land_missing_heights` | `LAND` without `VHGT`: no `land` row | data loss |
+| `worldspace_missing_editor_id` | `WRLD` without `EDID`: no `worldspaces` row | omitted |
+| `land_missing_heights` | `LAND` without `VHGT`: no `land` row | omitted |
+| `land_unusable_heights` | `LAND` whose `VHGT` is present but empty: no `land` row | data loss |
 | `armature_missing_race` | `ARMA` without a readable `RNAM`: `actor_model_parts.armature_race_id` is NULL | data loss |
 | `room_marker_unreadable_flags` | Room marker whose `XRMR` header is present but short, repeated or unframed: no `room_bounds` row; its cell is incomplete | data loss |
 | `occluder_unusable_geometry` | PlaneMarker with unusable geometry has no occluder row and leaves its cell incomplete | data loss |
@@ -2279,6 +2350,13 @@ incomplete. A reference whose emittance target does not resolve keeps the model'
 output stays complete. A severity the reader does not know is read as `data_loss`, so a category
 added by a newer converter cannot pass as success.
 
+An `omitted` category is an intended omission (#811): the record is in the source, an optional or
+required field is absent, and no value is invented. It adds one line to `notices`, adds a row to
+the report's and manifest's `intended_omissions`, and leaves the output complete. Only an absent
+field of an otherwise sound record qualifies. A field that is present but short or unreadable
+(`reference_short_scale`, `room_marker_unreadable_flags`), a missing placement base or cell, and a
+missing armature race stay `data_loss` until retail evidence shows they are authored absences (unverified).
+
 Placement omission reasons describe the `DATA` available to the runtime projection.
 An in-house typed-field rejection can make it unavailable there even though the original
 short field remains in `inhouse_source_records.payload`. The low-level `insert_reference`
@@ -2298,7 +2376,11 @@ them.
 
 ### 20. Per-Base Texture Assignments (`base_texture_swaps`)
 
-Optional STAT MODS (alternate texture) projection; world schema version is unchanged.
+Optional alternate-texture projection of every base record with a world model; world schema
+version is unchanged. A record gives its `MODS` entries. `ARMO` gives the `MO2S` entries of its
+male world model, else the `MO4S` entries of its female one. Rows of bases other than `STAT` need
+in-house adapter 16 or legacy projection 7 (a metadata rebuild with `--reuse-assets`). A database
+without them keeps the base's own textures.
 
 ```sql
 CREATE TABLE base_texture_swaps (
@@ -2312,7 +2394,7 @@ CREATE TABLE base_texture_swaps (
 );
 ```
 
-IDs use the reader's resolved load-order numbering. Every MODS entry gets a row, in authored
+IDs use the reader's resolved load-order numbering. Every entry gets a row, in authored
 order (`position`); no entry is dropped or gated. `shape_index` is the signed 3D Index: retail
 keys entries by it, skips -1 and lets a later entry with the same index win (RF-TEX-001), and the
 index counts geometry leaves in a pre-order depth-first walk of the model (RF-TEX-002).

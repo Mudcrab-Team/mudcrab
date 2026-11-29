@@ -397,6 +397,10 @@ impl TerrainMergePlugin {
 
 impl Plugin for TerrainMergePlugin {
     fn build(&self, app: &mut App) {
+        use crate::terrain_lod_noise::TerrainBlendShaderPlugin;
+        if !app.is_plugin_added::<TerrainBlendShaderPlugin>() {
+            app.add_plugins(TerrainBlendShaderPlugin);
+        }
         embedded_asset!(app, "terrain_merged.wgsl");
         let verdict = TerrainMergeVerdict::default();
         app.add_plugins(MaterialPlugin::<MergedTerrainMaterial>::default())
@@ -515,6 +519,14 @@ pub fn validate_array_image(
     if !sampler_repeats(&image.sampler) {
         return Err(describe("did not load with a repeating sampler".to_owned()));
     }
+    let expect = crate::texture_binding::TextureSlotExpectation::d2_array(
+        Some(slot.layers),
+        crate::texture_binding::ExpectedFormatClass::for_colour(
+            usage == LandTextureUsage::DiffuseSrgb && colour_srgb,
+        ),
+    );
+    crate::texture_binding::check_image(image, expect)
+        .map_err(|mismatch| describe(mismatch.to_string()))?;
     Ok(())
 }
 
@@ -756,6 +768,7 @@ fn advance_terrain_merge(
                     pending.join(", ")
                 )))
             } else {
+                let retail_surface = crate::render::retail_terrain_surface(colour_srgb);
                 // Every array the material binds, for the bridge's declaration of each cell.
                 let bound = diffuse.iter().chain(normal).map(Handle::id).collect();
                 match MergedTerrainExtension::new(diffuse, normal, entries.clone()) {
@@ -768,6 +781,7 @@ fn advance_terrain_merge(
                                 perceptual_roughness: 0.92,
                                 cull_mode: None,
                                 double_sided: true,
+                                retail_surface,
                                 ..default()
                             },
                             extension,
@@ -1021,7 +1035,7 @@ mod tests {
                 .unwrap_err()
                 .contains("repeating sampler")
         );
-        let mut flat = good.clone();
+        let mut flat = good;
         flat.texture_view_descriptor = None;
         assert!(
             validate_array_image(&flat, slot, usage, true)
@@ -1210,7 +1224,7 @@ mod tests {
     fn only_exterior_cells_with_terrain_wait_for_the_setup() {
         let classes = Arc::new(TerrainClasses::from_table(vanilla_table(6)).unwrap());
         let mut merge =
-            TerrainMerge::with_state(MergeState::AwaitingDevice(classes.clone()), PathBuf::new());
+            TerrainMerge::with_state(MergeState::AwaitingDevice(classes), PathBuf::new());
         assert!(merge.holds_cell(exterior(0, 0), true));
         assert!(!merge.holds_cell(exterior(0, 0), false), "no LAND");
         assert!(!merge.holds_cell(CellKey::Interior(7), true), "an interior");

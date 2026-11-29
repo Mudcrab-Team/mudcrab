@@ -26,15 +26,19 @@ use std::{
 };
 
 /// Decoder/adapter behavior version for output changes outside the authored schema.
-pub const ADAPTER_VERSION: u32 = 15;
+pub const ADAPTER_VERSION: u32 = 16;
 
 /// Legacy metadata projection contract: preserve WRLD payloads and record-aware VMAD links.
 /// Version 4 resolves localized string fields to the in-house reader's text (`legacy_text`).
 /// Version 5 changes database placement coverage.
 /// Version 6 projects STAT MODS alternate-texture entries (3D Index, TXST link) and remaps their TXST links.
+/// Version 7 projects the alternate textures of every base with a world model, and remaps their
+/// TXST links.
 /// Later LAND paint recovery shares version 6; reconvert to pick up recovered paint.
 /// This identity does not change the independent converted-asset producer/settings proofs.
-pub const LEGACY_PROJECTION_VERSION: u32 = 6;
+/// STAND-IN(#269): the legacy reader's record projection, which publishes only part of the
+/// decoded record data.
+pub const LEGACY_PROJECTION_VERSION: u32 = 7;
 
 /// Where localized plugins' string tables are found, and in which language.
 #[derive(Clone, Copy)]
@@ -88,6 +92,8 @@ const DEFERRED_RUNTIME_TABLES: &[&str] = &[
     "worldspaces",
     "cells",
     "references",
+    "large_reference_omissions",
+    "large_references",
     "exterior_spatial",
     "land",
     "statics",
@@ -568,7 +574,7 @@ impl Warnings {
                 .is_none_or(|chosen| key < *chosen)
             {
                 self.notice_keys.insert(plugin.to_owned(), key);
-                entry.1 = records::diagnostics::bounded_summary(message.clone());
+                entry.1 = records::diagnostics::bounded_summary(message);
             }
         } else {
             let entry = self.summary.entry(plugin.to_owned()).or_default();
@@ -579,7 +585,7 @@ impl Warnings {
                 .is_none_or(|chosen| key < *chosen)
             {
                 self.summary_keys.insert(plugin.to_owned(), key);
-                entry.1 = records::diagnostics::bounded_summary(message.clone());
+                entry.1 = records::diagnostics::bounded_summary(message);
             }
         }
     }
@@ -1518,6 +1524,12 @@ fn convert_plugins_with_text_sources_report_impl(
         .iter()
         .flat_map(|(name, diagnostics)| diagnostics.notice_summary_lines(name))
         .collect::<Vec<_>>();
+    let mut report_omissions = decoded
+        .diagnostics
+        .iter()
+        .flat_map(|(name, diagnostics)| diagnostics.intended_omission_rows(name))
+        .collect::<Vec<_>>();
+    crate::cache::merge_intended_omissions(&mut report_omissions);
     let release_stage = records::profile::ProfileStage::start("decoded_release");
     drop(decoded);
     release_stage.finish(master.len());
@@ -1533,6 +1545,7 @@ fn convert_plugins_with_text_sources_report_impl(
         records: master,
         warnings: report_warnings,
         notices: report_notices,
+        omissions: report_omissions,
     })
 }
 

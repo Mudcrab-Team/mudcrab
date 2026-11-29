@@ -363,6 +363,57 @@ impl IngestionJournal {
     }
 }
 
+/// A retail record the reader omitted on purpose because it has no usable value (#811).
+///
+/// This is the no-false-data rule at work: the record is in the source, the converter does not
+/// invent a value for it, and it says so here. It is not a reader failure. It never clears
+/// `record_data_complete` or `complete`, and it is never dropped from the report or the log.
+/// A parse error, an unexpected layout or an unknown subrecord is not listed here; those stay
+/// warnings and failures.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IntendedOmission {
+    /// Plugin file name, or `world database` for an omission made when the rows were projected.
+    pub source: String,
+    /// Four-letter record signature, for example `LAND`.
+    pub record_type: String,
+    /// Stable reason class, for example `land_missing_heights`.
+    pub class: String,
+    pub count: u64,
+    /// The first example in a stable order, with the form ID and the reason.
+    pub first_example: String,
+}
+
+impl IntendedOmission {
+    /// The notice that keeps this omission visible in the log and the report.
+    pub fn notice(&self) -> String {
+        format!(
+            "notice: {}: in-house reader omitted {} {} record(s), class {}: no usable value in the source, none invented; not a read failure (first: {})",
+            self.source, self.count, self.record_type, self.class, self.first_example
+        )
+    }
+}
+
+/// Fold equal `(source, record_type, class)` rows into one: sum the counts, keep the least example.
+pub fn merge_intended_omissions(omissions: &mut Vec<IntendedOmission>) {
+    omissions.sort();
+    let mut merged: Vec<IntendedOmission> = Vec::with_capacity(omissions.len());
+    for omission in omissions.drain(..) {
+        match merged.last_mut() {
+            Some(last)
+                if (&last.source, &last.record_type, &last.class)
+                    == (&omission.source, &omission.record_type, &omission.class) =>
+            {
+                last.count += omission.count;
+                if omission.first_example < last.first_example {
+                    last.first_example = omission.first_example;
+                }
+            }
+            _ => merged.push(omission),
+        }
+    }
+    *omissions = merged;
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConversionManifest {
     pub schema_version: u32,
@@ -378,6 +429,10 @@ pub struct ConversionManifest {
     /// Missing historical proof stays unknown; asset repair cannot establish it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_data_complete: Option<bool>,
+    /// Records omitted on purpose because they have no usable value, per plugin, record type
+    /// and reason class. They do not make the conversion incomplete. Absent in older manifests.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended_omissions: Vec<IntendedOmission>,
     #[serde(default)]
     pub configuration_hash: String,
     /// Ordered identities of the runtime schema add-ons used by this pack.
@@ -493,6 +548,7 @@ pub(crate) const MESH_OUTPUT_CONTRACTS: &[&str] = &[
     "non-finite-uv-repair-v1",
     "verified-static-drawable-spheres",
     "collision-body-node-rebind",
+    "nif-alpha-property-v1",
 ];
 
 /// Whether `schema`'s mesh settings proof carries [`MESH_OUTPUT_CONTRACTS`]. Historical
@@ -583,8 +639,8 @@ pub fn configuration_hash(config: &crate::config::PipelineConfig) -> Result<Stri
 /// non-MO2 calculation remains byte-identical. New publication uses `configuration_hash`.
 /// Matching this known hash is the conservative fallback when per-kind settings
 /// are absent; an arbitrary historical hash cannot establish those settings.
-/// MO2 instance/profile paths also bind source selection; winning input bytes
-/// remain independently hashed per source.
+/// MO2 profile identity binds the profile and enabled mods without paths;
+/// winning input bytes remain independently hashed per source.
 pub fn configuration_hash_for_schema(
     config: &crate::config::PipelineConfig,
     schema: u32,
@@ -607,12 +663,12 @@ pub(crate) fn current_configuration_hash_for_schema(
 }
 
 /// Reconstruct the exact adapter-10 reader proof for unchanged retained asset settings.
-/// These compatibility pairs are limited to metadata adapters 11 to 15; a future
+/// These compatibility pairs are limited to metadata adapters 11 to 16; a future
 /// adapter must establish its own retained-byte compatibility instead of inheriting it.
 pub(crate) fn inhouse_adapter10_reader_identity(
     schemas: &crate::records::addons::RuntimeSchemas,
 ) -> Option<serde_json::Value> {
-    if !matches!(crate::esm::inhouse::ADAPTER_VERSION, 11..=15) {
+    if !matches!(crate::esm::inhouse::ADAPTER_VERSION, 11..=16) {
         return None;
     }
     let mut identity = crate::esm::inhouse::reader_identity_with_schemas(
@@ -623,12 +679,12 @@ pub(crate) fn inhouse_adapter10_reader_identity(
     Some(identity)
 }
 
-/// Adapters 12 to 15 retain adapter-11 asset bytes. Adapter 14 rebuilds NIF output through its
+/// Adapters 12 to 16 retain adapter-11 asset bytes. Adapter 14 rebuilds NIF output through its
 /// own mesh contract, so retained DDS and PEX candidates stay reusable.
 pub(crate) fn inhouse_adapter11_reader_identity(
     schemas: &crate::records::addons::RuntimeSchemas,
 ) -> Option<serde_json::Value> {
-    if !matches!(crate::esm::inhouse::ADAPTER_VERSION, 12..=15) {
+    if !matches!(crate::esm::inhouse::ADAPTER_VERSION, 12..=16) {
         return None;
     }
     let mut identity = crate::esm::inhouse::reader_identity_with_schemas(
@@ -640,12 +696,12 @@ pub(crate) fn inhouse_adapter11_reader_identity(
 }
 
 /// Adapter 13 adds placed database rows without changing converted asset bytes. Adapter 14
-/// retains that proof for DDS and PEX candidates, as does metadata-only adapter 15.
+/// retains that proof for DDS and PEX candidates, as do metadata-only adapters 15 and 16.
 pub(crate) fn inhouse_adapter12_reader_identity(
     schemas: &crate::records::addons::RuntimeSchemas,
     language: &str,
 ) -> Option<serde_json::Value> {
-    if !matches!(crate::esm::inhouse::ADAPTER_VERSION, 13..=15) {
+    if !matches!(crate::esm::inhouse::ADAPTER_VERSION, 13..=16) {
         return None;
     }
     let mut identity = crate::esm::inhouse::reader_identity_with_schemas_in_language(
@@ -663,7 +719,7 @@ pub(crate) fn inhouse_adapter13_reader_identity(
     schemas: &crate::records::addons::RuntimeSchemas,
     language: &str,
 ) -> Option<serde_json::Value> {
-    if !matches!(crate::esm::inhouse::ADAPTER_VERSION, 14 | 15) {
+    if !matches!(crate::esm::inhouse::ADAPTER_VERSION, 14..=16) {
         return None;
     }
     let mut identity = crate::esm::inhouse::reader_identity_with_schemas_in_language(
@@ -680,7 +736,7 @@ pub(crate) fn inhouse_adapter14_reader_identity(
     schemas: &crate::records::addons::RuntimeSchemas,
     language: &str,
 ) -> Option<serde_json::Value> {
-    if crate::esm::inhouse::ADAPTER_VERSION != 15 {
+    if !matches!(crate::esm::inhouse::ADAPTER_VERSION, 15 | 16) {
         return None;
     }
     let mut identity = crate::esm::inhouse::reader_identity_with_schemas_in_language(
@@ -692,9 +748,27 @@ pub(crate) fn inhouse_adapter14_reader_identity(
     Some(identity)
 }
 
-/// Legacy projections 5 and 6 change database coverage, not the version-4 asset proof.
+/// Adapter 16 adds the alternate-texture rows of every model base without changing converted
+/// asset bytes.
+pub(crate) fn inhouse_adapter15_reader_identity(
+    schemas: &crate::records::addons::RuntimeSchemas,
+    language: &str,
+) -> Option<serde_json::Value> {
+    if crate::esm::inhouse::ADAPTER_VERSION != 16 {
+        return None;
+    }
+    let mut identity = crate::esm::inhouse::reader_identity_with_schemas_in_language(
+        crate::config::RecordReader::Inhouse,
+        schemas,
+        language,
+    );
+    identity["adapter_version"] = serde_json::json!(15);
+    Some(identity)
+}
+
+/// Legacy projections 5 to 7 change database coverage, not the version-4 asset proof.
 pub(crate) fn legacy_projection4_reader_identity(language: &str) -> Option<serde_json::Value> {
-    if !matches!(crate::esm::inhouse::LEGACY_PROJECTION_VERSION, 5 | 6) {
+    if !matches!(crate::esm::inhouse::LEGACY_PROJECTION_VERSION, 5..=7) {
         return None;
     }
     let mut identity = crate::esm::inhouse::reader_identity_in_language(
@@ -707,7 +781,7 @@ pub(crate) fn legacy_projection4_reader_identity(language: &str) -> Option<serde
 
 /// Legacy projection 6 adds STAT MODS diffuse rows, not the projection-5 asset proof.
 pub(crate) fn legacy_projection5_reader_identity(language: &str) -> Option<serde_json::Value> {
-    if crate::esm::inhouse::LEGACY_PROJECTION_VERSION != 6 {
+    if !matches!(crate::esm::inhouse::LEGACY_PROJECTION_VERSION, 6 | 7) {
         return None;
     }
     let mut identity = crate::esm::inhouse::reader_identity_in_language(
@@ -718,7 +792,27 @@ pub(crate) fn legacy_projection5_reader_identity(language: &str) -> Option<serde
     Some(identity)
 }
 
+/// Legacy projection 7 adds the alternate-texture rows of every model base without changing
+/// converted asset bytes.
+pub(crate) fn legacy_projection6_reader_identity(language: &str) -> Option<serde_json::Value> {
+    if crate::esm::inhouse::LEGACY_PROJECTION_VERSION != 7 {
+        return None;
+    }
+    let mut identity = crate::esm::inhouse::reader_identity_in_language(
+        crate::config::RecordReader::Legacy,
+        language,
+    );
+    identity["projection_version"] = serde_json::json!(6);
+    Some(identity)
+}
+
+// Version 1 was the unversioned path-based key; version 2 uses path-independent profile identity.
+const MO2_CONFIGURATION_KEY_VERSION: u32 = 2;
+
 /// Hash the unchanged settings payload with an explicitly selected metadata identity.
+///
+/// MO2 identity uses the profile name and enabled-mod list, not filesystem paths;
+/// winning input bytes are hashed separately per source.
 fn configuration_hash_with_identity(
     config: &crate::config::PipelineConfig,
     schema: u32,
@@ -736,14 +830,13 @@ fn configuration_hash_with_identity(
     }
     if let Some(selection) = &config.mo2 {
         let instance = mo2::Instance::open(&selection.instance_path)?;
-        let profile = instance.profile_dir(&selection.profile)?;
+        let identity = instance.profile_identity(&selection.profile)?;
+        let enabled_mods_hash = hash_bytes(&serde_json::to_vec(&identity.enabled_mods)?);
 
         relevant["mo2"] = serde_json::json!({
-            "instance": instance.instance_path,
-            "profile": profile,
-            "mods": instance.mods_dir,
-            "overwrite": instance.overwrite_dir,
-            "data": std::fs::canonicalize(&config.data_dir)?,
+            "version": MO2_CONFIGURATION_KEY_VERSION,
+            "profile": identity.profile,
+            "enabled_mods_hash": enabled_mods_hash,
         });
     }
     if schema >= 16 {
@@ -1391,6 +1484,7 @@ pub(crate) fn retained_configuration_matches_for_reader(
             inhouse_adapter12_reader_identity(config.schemas()?.as_ref(), &config.language),
             inhouse_adapter13_reader_identity(config.schemas()?.as_ref(), &config.language),
             inhouse_adapter14_reader_identity(config.schemas()?.as_ref(), &config.language),
+            inhouse_adapter15_reader_identity(config.schemas()?.as_ref(), &config.language),
         ]
         .iter()
         .any(|prior| prior.as_ref() == Some(identity))
@@ -1401,6 +1495,7 @@ pub(crate) fn retained_configuration_matches_for_reader(
         && [
             legacy_projection4_reader_identity(&config.language),
             legacy_projection5_reader_identity(&config.language),
+            legacy_projection6_reader_identity(&config.language),
         ]
         .iter()
         .any(|prior| prior.as_ref() == Some(identity))
@@ -1446,6 +1541,7 @@ pub(crate) fn retained_configuration_matches_for_lineage_reader(
             inhouse_adapter11_reader_identity(schemas.as_ref()),
             inhouse_adapter12_reader_identity(schemas.as_ref(), &config.language),
             inhouse_adapter14_reader_identity(schemas.as_ref(), &config.language),
+            inhouse_adapter15_reader_identity(schemas.as_ref(), &config.language),
         ]
         .iter()
         .any(|prior| prior.as_ref() == Some(&normalized));
@@ -1502,7 +1598,7 @@ pub fn hash_file_if_present(path: &Path) -> Result<Option<String>> {
     }
 }
 
-fn hash_open_file(mut file: &fs::File) -> std::io::Result<String> {
+pub(crate) fn hash_open_file(mut file: &fs::File) -> std::io::Result<String> {
     file.seek(SeekFrom::Start(0))?;
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
     let mut digest = Sha256::new();
@@ -2259,7 +2355,7 @@ mod tests {
             .unwrap()
         );
         let mut unknown = original;
-        unknown["projection_version"] = serde_json::json!(7);
+        unknown["projection_version"] = serde_json::json!(8);
         assert!(
             !retained_configuration_matches_for_reader(
                 &config,
@@ -2292,7 +2388,7 @@ mod tests {
             .unwrap()
         );
         assert_ne!(recorded, configuration_hash(&config).unwrap());
-        let mut changed = config.clone();
+        let mut changed = config;
         changed.texture_fallback_quality += 1;
         assert!(
             !retained_configuration_matches_for_reader(
@@ -2425,6 +2521,55 @@ mod tests {
         );
         assert_eq!(original["adapter_version"], 13);
         assert_ne!(recorded, configuration_hash(&config).unwrap());
+    }
+
+    #[test]
+    fn adapter15_and_projection6_asset_proofs_survive_the_swap_row_update() {
+        for (reader, original, key, version) in [
+            (
+                crate::config::RecordReader::Inhouse,
+                inhouse_adapter15_reader_identity(
+                    crate::config::PipelineConfig::new("Data", "output")
+                        .schemas()
+                        .unwrap()
+                        .as_ref(),
+                    "french",
+                ),
+                "adapter_version",
+                15,
+            ),
+            (
+                crate::config::RecordReader::Legacy,
+                legacy_projection6_reader_identity("french"),
+                "projection_version",
+                6,
+            ),
+        ] {
+            let mut config = crate::config::PipelineConfig::new("Data", "output");
+            config.record_reader = reader;
+            config.language = "french".into();
+            let original = original.unwrap();
+            assert_eq!(original[key], version);
+            let recorded = configuration_hash_with_identity(
+                &config,
+                CONVERTER_SCHEMA_VERSION,
+                Some(&original),
+            )
+            .unwrap();
+            let matches = |config: &crate::config::PipelineConfig| {
+                retained_configuration_matches_for_reader(
+                    config,
+                    CONVERTER_SCHEMA_VERSION,
+                    &recorded,
+                    &original,
+                )
+                .unwrap()
+            };
+            assert!(matches(&config), "{reader:?}");
+            assert_ne!(recorded, configuration_hash(&config).unwrap());
+            config.texture_fallback_quality += 1;
+            assert!(!matches(&config), "{reader:?}");
+        }
     }
 
     #[test]
@@ -2700,7 +2845,7 @@ mod tests {
             }))
             .unwrap();
         assert!(!recipe_less_converter_entry.covers(IngestionSelection::ConverterInputsV1));
-        let mut conflicting = raw_entry.clone();
+        let mut conflicting = raw_entry;
         conflicting.recipe = "all-v1".into();
         assert!(!conflicting.covers(IngestionSelection::All));
         conflicting.recipe = "unknown-v99".into();

@@ -203,6 +203,9 @@ pub mod nodes {
     }
 }
 
+/// Material name that identifies a chunk using game-supplied sRGB terrain colour.
+pub const RETAIL_TERRAIN_MATERIAL_NAME: &str = "lod_terrain_retail";
+
 /// Canonical chunk payload path inside the published asset set, relative to
 /// the assets root: `lod/<worldspace-id>/<tier>/cell_<ax>_<ay>.glb`. Lowercase hex
 /// worldspace id, decimal anchors (which may be negative). Both the compiler
@@ -238,6 +241,18 @@ pub fn object_chunk_payload_path(key: ChunkKey) -> String {
 /// `lod_object_atlases`, referenced by every object chunk of that worldspace.
 pub fn object_atlas_path(worldspace_id: u32) -> String {
     format!("lod/{worldspace_id:08x}/objects_atlas.opensky-srgb.ktx2")
+}
+
+/// glTF vertex attributes for the model-space axes of the red and green atlas channels.
+pub const OBJECT_ATLAS_RED: &str = "_OBJECT_ATLAS_RED";
+pub const OBJECT_ATLAS_GREEN: &str = "_OBJECT_ATLAS_GREEN";
+
+/// File name of the optional linear object LOD normal atlas.
+pub const OBJECT_NORMAL_ATLAS_FILE: &str = "objects_normal_atlas.opensky-linear.ktx2";
+
+/// Path of the optional linear object LOD normal atlas.
+pub fn object_normal_atlas_path(worldspace_id: u32) -> String {
+    format!("lod/{worldspace_id:08x}/{OBJECT_NORMAL_ATLAS_FILE}")
 }
 
 /// The image URI an object chunk GLB uses for the shared atlas. It is relative to the chunk file,

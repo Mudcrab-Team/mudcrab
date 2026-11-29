@@ -1,11 +1,13 @@
 use super::{
-    ActiveSpace, MergedTerrainCoverage, RenderOrigin, StreamingCommitBudget, StreamingMetrics,
-    StreamingWorld, TerrainCoverage, TerrainSurfaceReady, requests,
+    ActiveSpace, HiddenTerrainQuadrants, MergedTerrainCoverage, RenderOrigin,
+    StreamingCommitBudget, StreamingMetrics, StreamingWorld, TerrainCoverage, TerrainSurfaceReady,
+    requests,
 };
 use crate::{
     config::{EngineConfig, TerrainLodDistances},
     profiling::ProfilingState,
     swap_bridge::SwapWaiting,
+    terrain_lod_noise::{LandNoise, LandNoiseMaterials, NoisyTerrainLodMaterial},
     visual_profile::VisualProfile,
     world::{
         components::{CELL_SIZE, StreamingCamera},
@@ -14,17 +16,14 @@ use crate::{
 };
 use bevy::{
     asset::{AssetLoadError, LoadState, RecursiveDependencyLoadState, io::AssetReaderError},
-    gltf::GltfAssetLabel,
+    gltf::{GltfAssetLabel, GltfMaterialName},
     mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
     prelude::*,
     tasks::{IoTaskPool, Task, block_on},
     world_serialization::{WorldAsset, WorldAssetRoot, WorldInstanceReady},
 };
 use sha2::{Digest, Sha256};
-use shared::lod::{
-    ChunkKey, LodOrigin, LodTier, TERRAIN_QUADRANT_INDEX_COUNT, TERRAIN_QUADRANT_VERTEX_COUNT,
-    nodes,
-};
+use shared::lod::{ChunkKey, LodOrigin, LodTier, TERRAIN_QUADRANT_INDEX_COUNT, nodes};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
@@ -36,6 +35,9 @@ const LOD_RESPONSE_SCAN_LIMIT: usize = 32;
 const LOD_CHUNK_MAX_RETRIES: u8 = 3;
 const LOD_CHUNK_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const LOD_CHUNK_RETRY_MAX_DELAY: Duration = Duration::from_secs(4);
+const MAX_IN_FLIGHT_TERRAIN_BATCH_TASKS: usize = 32;
+const TERRAIN_BATCH_FRAME_BUDGET_MICROS: u64 = 4_000;
+const TERRAIN_BATCH_FINALIZE_MAX_PATCHES_PER_FRAME: usize = 4_096;
 
 #[path = "terrain_batching.rs"]
 pub(crate) mod terrain_batching;
@@ -81,6 +83,33 @@ pub(super) struct LodStreaming {
 }
 
 impl LodStreaming {
+    pub(super) fn near_terrain_overlay<'a>(
+        &self,
+        overlays: &'a Query<&TerrainLodOverlay>,
+        worldspace: u32,
+        centre: IVec2,
+        cell: IVec2,
+        distances: &TerrainLodDistances,
+    ) -> Option<(&'a Handle<Image>, IVec2, f32)> {
+        // stand-in(#939): The seam pairing is inferred. Query the loaded LOD tree at the
+        // land cell centre using Mudcrab's tier selector before full-detail visibility hides it.
+        let wanted = distances.terrain_tier(centre, cell, self.grid_origin)?;
+        let origin = LodOrigin::new(self.grid_origin.x, self.grid_origin.y);
+        for tier in LodTier::ALL.into_iter().filter(|tier| *tier >= wanted) {
+            let anchor = origin.chunk_for_cell(tier, cell.x, cell.y);
+            let key = ChunkKey::new(worldspace, tier, anchor);
+            if let Some(LodChunkStatus::Ready { root, .. }) = self.chunks.get(&key) {
+                let Ok(atlas) = overlays.get(*root) else {
+                    continue;
+                };
+                let relative = anchor.min_cell(tier);
+                let base = self.grid_origin + IVec2::new(relative.0, relative.1);
+                return Some((&atlas.0, base, tier.side_cells() as f32));
+            }
+        }
+        None
+    }
+
     fn query_ready(&self, tier: LodTier, now: Instant) -> bool {
         !self.requested_queries.contains(&tier)
             && self
@@ -192,6 +221,10 @@ pub(super) struct LodChunkGridOrigin {
     pub(super) grid_x: i64,
     pub(super) grid_y: i64,
 }
+
+/// The converted block's diffuse atlas, retained when batching replaces the source scene.
+#[derive(Component)]
+pub(super) struct TerrainLodOverlay(Handle<Image>);
 
 #[derive(Component)]
 pub(super) struct PendingLodChunk {
@@ -307,6 +340,7 @@ pub(super) fn plan_lod_chunks(
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
     runtime: Option<Res<super::runtime::StreamingRuntime>>,
+    loading_phase: Option<Res<super::LoadingPhase>>,
     mut previous_distances: Local<Option<crate::config::TerrainLodDistances>>,
 ) {
     let started = Instant::now();
@@ -411,12 +445,19 @@ pub(super) fn plan_lod_chunks(
     enqueue_due_lod_retries(&mut streaming, Instant::now());
     budget.reserve_for_lod(
         streaming.has_queued_chunks(),
-        runtime
-            .as_ref()
-            .and_then(|runtime| runtime.decision)
-            .map_or(config.max_cell_commits_per_frame, |decision| {
-                decision.budgets.max_cell_commits
-            }),
+        if loading_phase
+            .as_deref()
+            .is_some_and(super::LoadingPhase::is_active)
+        {
+            usize::MAX
+        } else {
+            runtime
+                .as_ref()
+                .and_then(|runtime| runtime.decision)
+                .map_or(config.max_cell_commits_per_frame, |decision| {
+                    decision.budgets.max_cell_commits
+                })
+        },
     );
     update_counts(&streaming, &mut metrics, &mut profiler);
     profiler.record_elapsed("lod/plan", started);
@@ -514,7 +555,7 @@ pub(super) fn collect_lod_chunks(
             });
     }
     while budget.remaining > 0 {
-        if budget.elapsed_limit_reached(runtime.as_deref()) {
+        if budget.elapsed_limit_reached(runtime.as_deref(), &config) {
             break;
         }
         let Some((generation, metadata, retry_attempt)) = streaming.pending_chunks.pop_front()
@@ -712,18 +753,44 @@ pub(super) fn track_lod_readiness(
     world_assets: Res<Assets<WorldAsset>>,
     meshes: Res<Assets<Mesh>>,
     children: Query<&Children>,
-    names: Query<&Name>,
+    names: (Query<&Name>, Query<&GltfMaterialName>),
     mesh_handles: Query<&Mesh3d>,
     materials: Query<&MeshMaterial3d<StandardMaterial>>,
-    material_assets: Res<Assets<StandardMaterial>>,
+    mut material_assets: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    mut noise: LandNoiseMaterials,
     profile: Res<VisualProfile>,
     mut pending_chunks: Query<(Entity, &LodChunkRoot, &mut PendingLodChunk)>,
     mut streaming: ResMut<LodStreaming>,
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
 ) {
+    let (names, material_names) = names;
     let started = Instant::now();
+    if noise.loading(&asset_server) {
+        return;
+    }
+    // A failed or dimension-mismatched noise load leaves the chunks on their original materials.
+    let noise_image = noise.loaded(&asset_server).filter(|handle| {
+        let Some(image) = images.get(handle) else {
+            return true;
+        };
+        match crate::texture_binding::check_image(
+            image,
+            crate::texture_binding::TextureSlotExpectation::FLAT_2D_LINEAR,
+        ) {
+            Ok(()) => true,
+            Err(mismatch) => {
+                crate::texture_binding::report_mismatch(
+                    "terrain_lod",
+                    "terrain_lod.land_noise",
+                    &crate::texture_binding::texture_path_label(handle),
+                    &mismatch,
+                );
+                false
+            }
+        }
+    });
     for (entity, root, mut pending) in &mut pending_chunks {
         let Some(asset) = pending.asset.clone() else {
             continue;
@@ -820,10 +887,50 @@ pub(super) fn track_lod_readiness(
                 pending.metadata.payload_path
             );
         }
+        if !profile.decodes_colour_srgb() {
+            mark_retail_lod_materials(&patches, &children, &materials, &mut material_assets);
+        }
+        let mut chunk_materials = HashMap::new();
+        let mut overlay = None;
         for (patch, coverage) in &patches {
+            if let (Some(image), Some(noisy_materials), Ok(primitives)) = (
+                noise_image.as_ref(),
+                noise.materials.as_deref_mut(),
+                children.get(*patch),
+            ) {
+                for primitive in primitives.iter() {
+                    if let Ok(material) = materials.get(primitive)
+                        && let Some(base) = material_assets.get(&material.0)
+                        && let Some(diffuse) = &base.base_color_texture
+                    {
+                        if overlay.is_none()
+                            && material_names.get(primitive).is_ok_and(|name| {
+                                name.0 == shared::lod::RETAIL_TERRAIN_MATERIAL_NAME
+                            })
+                        {
+                            overlay = Some(TerrainLodOverlay(diffuse.clone()));
+                        }
+                        let handle = chunk_materials.entry(material.0.id()).or_insert_with(|| {
+                            noisy_materials.add(NoisyTerrainLodMaterial {
+                                base: base.clone(),
+                                extension: LandNoise {
+                                    image: Some(image.clone()),
+                                },
+                            })
+                        });
+                        commands
+                            .entity(primitive)
+                            .remove::<MeshMaterial3d<StandardMaterial>>()
+                            .insert(MeshMaterial3d(handle.clone()));
+                    }
+                }
+            }
             commands
                 .entity(*patch)
                 .insert((*coverage, TerrainSurfaceReady, Visibility::Hidden));
+        }
+        if let Some(overlay) = overlay {
+            commands.entity(entity).insert(overlay);
         }
         commands.entity(entity).insert(Visibility::Inherited);
         commands.entity(entity).remove::<PendingLodChunk>();
@@ -869,9 +976,8 @@ type DrawnMergedTerrain = (
     Without<SwapWaiting>,
 );
 
-/// Batching shares the streaming commit budget. Until its turn, a ready chunk keeps drawing its
-/// original quadrant meshes. One chunk is the smallest atomic conversion and can exceed the time
-/// allowance; its actual work is charged and reported before the frame's budget is finalized.
+/// Batching shares the streaming commit time budget and offloads `Mesh::merge` onto
+/// `AsyncComputeTaskPool`. Multiple prepared chunks can install per frame within the time budget.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn batch_ready_lod_chunks(
     mut commands: Commands,
@@ -888,11 +994,18 @@ pub(super) fn batch_ready_lod_chunks(
         &LodChunkRoot,
         &terrain_batching::PendingLodTerrainBatching,
     )>,
+    mut in_flight: Query<(
+        Entity,
+        &LodChunkRoot,
+        &mut terrain_batching::LodTerrainBatchTask,
+    )>,
     mut streaming: ResMut<LodStreaming>,
     mut profiler: ResMut<ProfilingState>,
 ) {
     streaming.terrain_batch_commit_used = false;
-    let pending_cpu = pending.iter().len();
+    let pending_dispatch = pending.iter().len();
+    let mut in_flight_count = in_flight.iter().len();
+    let pending_cpu = pending_dispatch + in_flight_count;
     let pending_gpu = activation.pending_count();
     // Derived batches retain source scene assets and allocate additional meshes outside the
     // scene-admission ledger. While request controls are enabled, the original hierarchy stays
@@ -909,6 +1022,11 @@ pub(super) fn batch_ready_lod_chunks(
                 .entity(entity)
                 .remove::<terrain_batching::PendingLodTerrainBatching>();
         }
+        for (entity, _, _) in &in_flight {
+            commands
+                .entity(entity)
+                .remove::<terrain_batching::LodTerrainBatchTask>();
+        }
         record_terrain_batch_progress(&mut streaming, &mut profiler, 0, pending_gpu);
         return;
     }
@@ -919,56 +1037,142 @@ pub(super) fn batch_ready_lod_chunks(
                 .entity(entity)
                 .remove::<terrain_batching::PendingLodTerrainBatching>();
         }
+        for (entity, _, _) in &in_flight {
+            commands
+                .entity(entity)
+                .remove::<terrain_batching::LodTerrainBatchTask>();
+        }
         return;
     }
-    if !terrain_batch_budget_available(&budget, config.max_commit_micros_per_frame) {
+    if !terrain_batch_time_available(&budget, config.max_commit_micros_per_frame) {
         return;
     }
-    // The generation and key ordering gives a stable oldest-first cadence for arrived chunks.
-    let Some((entity, root, queued)) = pending
-        .iter()
-        .min_by_key(|(_, root, _)| (root.generation, root.key))
-    else {
-        return;
-    };
+
     let started = Instant::now();
-    match preparation.prepare(
-        entity,
-        &queued.patches,
-        &children,
-        &names,
-        &mesh_handles,
-        &meshes,
-    ) {
-        Ok(batches) => {
-            streaming.terrain_batch_prepared_chunks += 1;
-            profiler.increment("lod/terrain_batch_chunks_prepared", 1);
-            profiler.increment("lod/terrain_batches_created", batches.len() as u64);
-            terrain_batching::install(
-                entity,
-                queued.source.clone(),
-                batches,
-                &children,
-                &mut commands,
-                &mut meshes,
-                preparation.upload_readiness(),
-            );
-            streaming.submission_dirty = true;
+    let batch_budget_micros = config
+        .max_commit_micros_per_frame
+        .min(TERRAIN_BATCH_FRAME_BUDGET_MICROS);
+
+    let mut finished: Vec<_> = in_flight
+        .iter()
+        .filter_map(|(entity, root, task)| {
+            task.task
+                .as_ref()
+                .is_some_and(Task::is_finished)
+                .then_some((root.generation, root.key, entity))
+        })
+        .collect();
+    finished.sort_unstable();
+
+    let mut installed_or_failed = 0usize;
+    let mut committed = 0u64;
+    for (_, key, entity) in finished {
+        if installed_or_failed > 0
+            && (started.elapsed().as_micros() >= u128::from(batch_budget_micros)
+                || !terrain_batch_time_available(&budget, config.max_commit_micros_per_frame))
+        {
+            break;
         }
-        Err(reason) => {
-            streaming.terrain_batch_fallback_chunks += 1;
-            debug!(?root.key, %reason, "terrain LOD keeps its original scene hierarchy");
-            profiler.increment("lod/terrain_batch_fallback_chunks", 1);
+        let Ok((_, _, mut task)) = in_flight.get_mut(entity) else {
+            continue;
+        };
+        let source = task.source.clone();
+        let prepared_visibility_revision = task.visibility_revision;
+        let Some(completed) = task.task.take() else {
+            continue;
+        };
+        match block_on(completed) {
+            Ok(batches) => {
+                streaming.terrain_batch_prepared_chunks += 1;
+                profiler.increment("lod/terrain_batch_chunks_prepared", 1);
+                profiler.increment("lod/terrain_batches_created", batches.len() as u64);
+                terrain_batching::install(
+                    entity,
+                    source,
+                    batches,
+                    &children,
+                    &mut commands,
+                    &mut meshes,
+                    preparation.upload_readiness(),
+                );
+                streaming.submission_dirty = true;
+                if prepared_visibility_revision != streaming.visibility_revision {
+                    streaming.visibility_dirty = true;
+                }
+                budget.commits = budget.commits.saturating_add(1);
+                committed += 1;
+            }
+            Err(reason) => {
+                streaming.terrain_batch_fallback_chunks += 1;
+                debug!(?key, %reason, "terrain LOD keeps its original scene hierarchy");
+                profiler.increment("lod/terrain_batch_fallback_chunks", 1);
+            }
         }
+        commands
+            .entity(entity)
+            .remove::<terrain_batching::LodTerrainBatchTask>();
+        in_flight_count = in_flight_count.saturating_sub(1);
+        installed_or_failed += 1;
     }
-    commands
-        .entity(entity)
-        .remove::<terrain_batching::PendingLodTerrainBatching>();
-    budget.remaining -= 1;
-    budget.commits = budget.commits.saturating_add(1);
-    streaming.terrain_batch_commit_used = true;
-    profiler.increment("lod/terrain_batch_chunks_committed", 1);
-    profiler.record_elapsed("lod/terrain_batch_commit", started);
+
+    let mut queued: Vec<_> = pending
+        .iter()
+        .map(|(entity, root, _)| (root.generation, root.key, entity))
+        .collect();
+    queued.sort_unstable();
+
+    let mut dispatched_or_failed = 0usize;
+    for (_, key, entity) in queued {
+        if in_flight_count >= MAX_IN_FLIGHT_TERRAIN_BATCH_TASKS {
+            break;
+        }
+        if (installed_or_failed > 0 || dispatched_or_failed > 0)
+            && (started.elapsed().as_micros() >= u128::from(batch_budget_micros)
+                || !terrain_batch_time_available(&budget, config.max_commit_micros_per_frame))
+        {
+            break;
+        }
+        let Ok((_, _, item)) = pending.get(entity) else {
+            continue;
+        };
+        match preparation.start_task(
+            entity,
+            item.source.clone(),
+            streaming.visibility_revision,
+            &item.patches,
+            &children,
+            &names,
+            &mesh_handles,
+            &meshes,
+        ) {
+            Ok(task) => {
+                commands
+                    .entity(entity)
+                    .remove::<terrain_batching::PendingLodTerrainBatching>()
+                    .insert(task);
+                in_flight_count += 1;
+            }
+            Err(reason) => {
+                streaming.terrain_batch_fallback_chunks += 1;
+                debug!(?key, %reason, "terrain LOD keeps its original scene hierarchy");
+                profiler.increment("lod/terrain_batch_fallback_chunks", 1);
+                commands
+                    .entity(entity)
+                    .remove::<terrain_batching::PendingLodTerrainBatching>();
+            }
+        }
+        dispatched_or_failed += 1;
+    }
+
+    let remaining_cpu = pending_dispatch.saturating_sub(dispatched_or_failed) + in_flight_count;
+    record_terrain_batch_progress(&mut streaming, &mut profiler, remaining_cpu, pending_gpu);
+    if committed > 0 {
+        streaming.terrain_batch_commit_used = true;
+        profiler.increment("lod/terrain_batch_chunks_committed", committed);
+    }
+    if installed_or_failed > 0 || dispatched_or_failed > 0 {
+        profiler.record_elapsed("lod/terrain_batch_commit", started);
+    }
 }
 
 fn record_terrain_batch_progress(
@@ -1008,8 +1212,8 @@ fn record_terrain_batch_progress(
     }
 }
 
-fn terrain_batch_budget_available(budget: &StreamingCommitBudget, max_micros: u64) -> bool {
-    budget.remaining != 0 && budget.frame_started.elapsed().as_micros() < u128::from(max_micros)
+fn terrain_batch_time_available(budget: &StreamingCommitBudget, max_micros: u64) -> bool {
+    budget.frame_started.elapsed().as_micros() < u128::from(max_micros)
 }
 
 /// One terrain patch that is ready to draw, as the index remembers it.
@@ -1177,15 +1381,28 @@ fn apply_quadrant_selection(
     !quadrant.is_empty()
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct LodVisibilityRemovals<'w, 's> {
+    coverage: RemovedComponents<'w, 's, TerrainCoverage>,
+    readiness: RemovedComponents<'w, 's, TerrainSurfaceReady>,
+    merged: RemovedComponents<'w, 's, MergedTerrainCoverage>,
+    drawn_swaps: RemovedComponents<'w, 's, SwapWaiting>,
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct HiddenTerrainState<'w, 's> {
+    removed: RemovedComponents<'w, 's, HiddenTerrainQuadrants>,
+    added: Query<'w, 's, (), Added<HiddenTerrainQuadrants>>,
+    quadrants: Query<'w, 's, &'static HiddenTerrainQuadrants>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update_terrain_lod_visibility(
     config: Res<EngineConfig>,
     origin: Res<RenderOrigin>,
     camera: Query<&Transform, With<StreamingCamera>>,
-    mut removed_coverage: RemovedComponents<TerrainCoverage>,
-    mut removed_readiness: RemovedComponents<TerrainSurfaceReady>,
-    mut removed_merged: RemovedComponents<MergedTerrainCoverage>,
-    mut drawn_swaps: RemovedComponents<SwapWaiting>,
+    mut removals: LodVisibilityRemovals,
+    mut hidden_terrain: HiddenTerrainState,
     mut streaming: ParamSet<(Res<LodStreaming>, ResMut<LodStreaming>)>,
     ready_patches: Query<
         (Entity, &TerrainCoverage, Has<super::TerrainPatch>),
@@ -1209,7 +1426,7 @@ pub(super) fn update_terrain_lod_visibility(
     // vouches for leave the index quietly; any other coverage/readiness removal is a real
     // semantic invalidation, and absent events cannot leak tracking.
     let mut real_removals = false;
-    for entity in removed_coverage.read().chain(removed_readiness.read()) {
+    for entity in removals.coverage.read().chain(removals.readiness.read()) {
         let expected = replaced_sources.contains(&entity);
         if !expected {
             real_removals = true;
@@ -1241,23 +1458,26 @@ pub(super) fn update_terrain_lod_visibility(
         );
     }
     let batches_removed = batches.removed();
+    let merged_removed = removals.merged.read().count() != 0;
+    let hidden_changed =
+        !hidden_terrain.added.is_empty() || hidden_terrain.removed.read().count() != 0;
+    // Every surface the bridge confirms drawn leaves the waiting set; only a merged cell's
+    // completion changes what this pass decides. Read in full, so no event is left for next frame.
+    let merged_drawn = removals
+        .drawn_swaps
+        .read()
+        .filter(|entity| merged_full_detail.contains(*entity))
+        .count()
+        != 0;
+    let merged_changed = merged_removed || merged_drawn || hidden_changed;
     let Ok(camera) = camera.single() else {
-        if real_removals || batches_removed {
+        if real_removals || batches_removed || merged_changed {
             streaming.p1().visibility_dirty = true;
         }
         return;
     };
     let camera_grid = streaming_center(config.acceptance_screenshot.is_some(), origin.0, camera);
     let upload_completed = batches.upload_completed();
-    let merged_removed = removed_merged.read().count() != 0;
-    // Every surface the bridge confirms drawn leaves the waiting set; only a merged cell's
-    // completion changes what this pass decides. Read in full, so no event is left for next frame.
-    let merged_drawn = drawn_swaps
-        .read()
-        .filter(|entity| merged_full_detail.contains(*entity))
-        .count()
-        != 0;
-    let merged_changed = merged_removed || merged_drawn;
     let grid_origin = streaming.p0().grid_origin;
     let (force_apply, camera_moved, radius_changed) = {
         let state = streaming.p0();
@@ -1306,10 +1526,16 @@ pub(super) fn update_terrain_lod_visibility(
         }
 
         // Every quadrant a drawn merged cell covers is full detail, whether or not it holds LOD
-        // patches of its own.
+        // patches of its own. Quadrants hidden by `XCLC` land-hide flags without a `TerrainPatch`
+        // or `MergedTerrainCoverage` are covered as well so LOD tiles do not show near the player.
         let merged_full: HashSet<(IVec2, u8)> = merged_full_detail
             .iter()
             .flat_map(|coverage| (0..4u8).map(move |quadrant| (coverage.grid, quadrant)))
+            .chain(hidden_terrain.quadrants.iter().flat_map(|coverage| {
+                (0..4u8)
+                    .filter(move |&quadrant| (coverage.mask & (1 << quadrant)) != 0)
+                    .map(move |quadrant| (coverage.grid, quadrant))
+            }))
             .collect();
         let index = &mut *index;
         let changed = std::mem::take(&mut index.changed);
@@ -1403,21 +1629,29 @@ pub(super) fn update_terrain_lod_visibility(
         profiler.record_elapsed("lod/terrain_batch_upload_activation", upload_started);
     }
 
-    // Initial hierarchy transfer is a shared-budget commit AFTER current semantic masks have
-    // superseded any stale immutable IDs. CPU preparation and transfer share one slot per frame.
+    // Initial hierarchy transfer is a budgeted commit AFTER current semantic masks have
+    // superseded any stale immutable IDs. Multiple uploaded chunks can finalize per frame
+    // within the commit time and despawn budget.
     let mut activated = false;
     if let Some(budget) = budget.as_deref_mut() {
         let mut state = streaming.p1();
-        if !state.terrain_batch_commit_used
-            && terrain_batch_budget_available(budget, config.max_commit_micros_per_frame)
-        {
+        if terrain_batch_time_available(budget, config.max_commit_micros_per_frame) {
             let activation_started = Instant::now();
-            if batches.finalize_one(&mut state.replaced_source_quadrants) {
+            let finalize_budget_micros = config
+                .max_commit_micros_per_frame
+                .min(TERRAIN_BATCH_FRAME_BUDGET_MICROS);
+            let finalized = batches.finalize_within_budget(
+                &mut state.replaced_source_quadrants,
+                budget.frame_started,
+                config.max_commit_micros_per_frame,
+                finalize_budget_micros,
+                TERRAIN_BATCH_FINALIZE_MAX_PATCHES_PER_FRAME,
+            );
+            if finalized > 0 {
                 state.terrain_batch_commit_used = true;
-                state.terrain_batch_activated_chunks += 1;
-                budget.remaining -= 1;
-                budget.commits = budget.commits.saturating_add(1);
-                profiler.increment("lod/terrain_batch_chunks_activated", 1);
+                state.terrain_batch_activated_chunks += finalized as u64;
+                budget.commits = budget.commits.saturating_add(finalized);
+                profiler.increment("lod/terrain_batch_chunks_activated", finalized as u64);
                 profiler.record_elapsed("lod/terrain_batch_activation", activation_started);
                 activated = true;
             } else {
@@ -1439,6 +1673,8 @@ pub(super) fn update_terrain_lod_visibility(
             "lod/pending_terrain_selection_uploads",
             batches.pending_selection_uploads() as f64,
         );
+        // An estimate from the self-built quadrant's fixed fan: quadrants cut from a `.btr` block
+        // have their own triangle counts, so for them this is a quadrant count in disguise.
         profiler.set_gauge(
             "lod/batched_selected_triangles",
             (batched_quadrants * TERRAIN_QUADRANT_INDEX_COUNT / 3) as f64,
@@ -1487,6 +1723,35 @@ fn fail_chunk(
         );
     }
     commands.entity(entity).try_despawn();
+}
+
+/// Marks a chunk's terrain materials as retail surfaces under the `skyrim` profile, so distant
+/// land takes the same unitless light sum as near land.
+///
+/// STAND-IN(#946): the specification excludes the LOD techniques. Distant land takes the plain
+/// near sum with no specular.
+fn mark_retail_lod_materials(
+    patches: &[(Entity, TerrainCoverage)],
+    children: &Query<&Children>,
+    materials: &Query<&MeshMaterial3d<StandardMaterial>>,
+    material_assets: &mut Assets<StandardMaterial>,
+) {
+    for (patch, _) in patches {
+        let Ok(primitives) = children.get(*patch) else {
+            continue;
+        };
+        for primitive in primitives.iter() {
+            let Ok(material) = materials.get(primitive) else {
+                continue;
+            };
+            let unmarked = material_assets
+                .get(&material.0)
+                .is_some_and(|asset| asset.retail_surface.is_none());
+            if unmarked && let Some(mut asset) = material_assets.get_mut(&material.0) {
+                asset.retail_surface = Some(bevy::pbr::RetailSurface::MATTE);
+            }
+        }
+    }
 }
 
 /// Retags any albedo of a spawned chunk that is still sRGB, returning how many it changed.
@@ -1616,27 +1881,32 @@ fn validate_lod_scene(
         }
     }
 
-    if seen.len() != source_cells.len() * 4 {
+    // The self-built chunk has four quadrants per source cell. A chunk cut from a `.btr` block has
+    // one to four: the retail mesh does not reach every quadrant at the edge of a worldspace. Every
+    // source cell still needs at least one, and none may be missing.
+    let covered: HashSet<IVec2> = seen.iter().map(|(grid, _)| *grid).collect();
+    if covered != source_cells || seen.len() > source_cells.len() * 4 {
         return Err(format!(
-            "{key:?} contains {} terrain quadrants for {} source cells; expected {}",
+            "{key:?} contains {} terrain quadrants over {} of {} source cells; every source cell needs one to four",
             seen.len(),
-            source_cells.len(),
-            source_cells.len() * 4
+            covered.len(),
+            source_cells.len()
         ));
     }
     Ok(patches)
 }
 
+/// Checks one terrain quadrant mesh. Two chunk kinds reach this: the converter's self-built
+/// quadrant (a fixed 65-vertex fan with vertex colours) and a quadrant cut from a `.btr` block
+/// (any vertex count, no vertex colours, with the tangent frame its normal map is stored in).
+/// Both need finite positions, UVs in 0..1, normals that match the positions, and whole
+/// triangles that index inside the mesh. Colours and tangents are optional but checked when present.
 fn validate_lod_quadrant_mesh(mesh: &Mesh) -> Result<(), String> {
     if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
         return Err("mesh is not a triangle list".to_owned());
     }
     let positions = match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
-        Some(VertexAttributeValues::Float32x3(values))
-            if values.len() == TERRAIN_QUADRANT_VERTEX_COUNT =>
-        {
-            values
-        }
+        Some(VertexAttributeValues::Float32x3(values)) if values.len() >= 3 => values,
         _ => return Err("mesh has an invalid Float32x3 position count".to_owned()),
     };
     if !positions.iter().flatten().all(|value| value.is_finite()) {
@@ -1658,39 +1928,46 @@ fn validate_lod_quadrant_mesh(mesh: &Mesh) -> Result<(), String> {
         _ => return Err("mesh UVs are missing, non-finite, or outside 0..1".to_owned()),
     }
     match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+        None => {}
         Some(VertexAttributeValues::Float32x4(values))
             if values.len() == positions.len()
                 && values
                     .iter()
                     .flatten()
                     .all(|value| value.is_finite() && (0.0..=1.0).contains(value)) => {}
-        _ => return Err("mesh colors are missing, non-finite, or outside 0..1".to_owned()),
+        Some(_) => return Err("mesh colors are non-finite, outside 0..1, or mismatched".to_owned()),
     }
-    let index_count = match mesh.indices() {
-        Some(Indices::U16(indices)) if indices.len() == TERRAIN_QUADRANT_INDEX_COUNT => {
-            if indices
-                .iter()
-                .any(|index| usize::from(*index) >= positions.len())
-            {
-                return Err("mesh has an out-of-range index".to_owned());
-            }
-            indices.len()
+    match mesh.attribute(Mesh::ATTRIBUTE_TANGENT) {
+        None => {}
+        Some(VertexAttributeValues::Float32x4(values))
+            if values.len() == positions.len()
+                && values.iter().flatten().all(|value| value.is_finite()) => {}
+        Some(_) => return Err("mesh tangents are non-finite or mismatched".to_owned()),
+    }
+    let in_range = |count: usize, any_out: bool| -> Result<(), String> {
+        if count < 3 || !count.is_multiple_of(3) {
+            return Err("mesh indices do not form complete triangles".to_owned());
         }
-        Some(Indices::U32(indices)) if indices.len() == TERRAIN_QUADRANT_INDEX_COUNT => {
-            if indices
-                .iter()
-                .any(|index| *index as usize >= positions.len())
-            {
-                return Err("mesh has an out-of-range index".to_owned());
-            }
-            indices.len()
+        if any_out {
+            return Err("mesh has an out-of-range index".to_owned());
         }
-        _ => return Err("mesh has an invalid triangle index count".to_owned()),
+        Ok(())
     };
-    if index_count % 3 != 0 {
-        return Err("mesh indices do not form complete triangles".to_owned());
+    match mesh.indices() {
+        Some(Indices::U16(indices)) => in_range(
+            indices.len(),
+            indices
+                .iter()
+                .any(|index| usize::from(*index) >= positions.len()),
+        ),
+        Some(Indices::U32(indices)) => in_range(
+            indices.len(),
+            indices
+                .iter()
+                .any(|index| *index as usize >= positions.len()),
+        ),
+        None => Err("mesh has an invalid triangle index count".to_owned()),
     }
-    Ok(())
 }
 
 /// The finest ready tier at least as coarse as the tier retail's terrain rule draws for `cell`
@@ -1941,6 +2218,104 @@ mod tests {
     use crate::world::database::LodChunkBounds;
 
     #[test]
+    fn near_terrain_overlay_skips_a_ready_tier_without_an_atlas() {
+        use bevy::ecs::system::SystemState;
+
+        let mut world = World::new();
+        let mut images = Assets::<Image>::default();
+        let fine_atlas = images.add(Image::default());
+        let coarse_atlas = images.add(Image::default());
+        let fine_root = world.spawn_empty().id();
+        let coarse_root = world.spawn(TerrainLodOverlay(coarse_atlas.clone())).id();
+        let origin = LodOrigin::new(1, -3);
+        let centre = IVec2::new(origin.grid_x, origin.grid_y);
+        let cell = centre + IVec2::splat(4);
+        let worldspace = 1;
+        let distances = TerrainLodDistances::default();
+        let mut streaming = LodStreaming {
+            grid_origin: centre,
+            ..default()
+        };
+        for (tier, root) in [(LodTier::Tier4, fine_root), (LodTier::Tier8, coarse_root)] {
+            let anchor = origin.chunk_for_cell(tier, cell.x, cell.y);
+            streaming.chunks.insert(
+                ChunkKey::new(worldspace, tier, anchor),
+                LodChunkStatus::Ready { root, origin },
+            );
+        }
+        let mut state = SystemState::<Query<&TerrainLodOverlay>>::new(&mut world);
+        let overlays = state.get(&world).expect("the overlay query is valid");
+        assert_eq!(
+            streaming.near_terrain_overlay(&overlays, worldspace, centre, cell, &distances),
+            Some((&coarse_atlas, centre, 8.0))
+        );
+
+        world
+            .entity_mut(fine_root)
+            .insert(TerrainLodOverlay(fine_atlas.clone()));
+        let overlays = state.get(&world).expect("the overlay query is valid");
+        assert_eq!(
+            streaming.near_terrain_overlay(&overlays, worldspace, centre, cell, &distances),
+            Some((&fine_atlas, cell, 4.0))
+        );
+    }
+
+    /// A quadrant mesh the way the `.btr` importer writes it: any vertex count, a reference
+    /// normal and tangent for the normal map, and no vertex colours.
+    fn retail_quadrant_mesh(vertices: usize, indices: Vec<u32>) -> Mesh {
+        Mesh::new(
+            PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            (0..vertices)
+                .map(|i| [i as f32, 0.0, 1.0])
+                .collect::<Vec<_>>(),
+        )
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 0.0, 1.0]; vertices])
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.5, 0.5]; vertices])
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_TANGENT,
+            vec![[1.0, 0.0, 0.0, 1.0]; vertices],
+        )
+        .with_inserted_indices(Indices::U32(indices))
+    }
+
+    #[test]
+    fn a_quadrant_cut_from_a_retail_block_validates_with_any_vertex_count() {
+        assert_eq!(
+            validate_lod_quadrant_mesh(&retail_quadrant_mesh(5, vec![0, 1, 2, 2, 3, 4])),
+            Ok(())
+        );
+        assert_eq!(
+            validate_lod_quadrant_mesh(&retail_quadrant_mesh(3, vec![0, 1, 2])),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_malformed_quadrant_mesh_is_refused_with_its_reason() {
+        let reason = |mesh: Mesh| validate_lod_quadrant_mesh(&mesh).unwrap_err();
+        assert!(reason(retail_quadrant_mesh(5, vec![0, 1, 5])).contains("out-of-range"));
+        assert!(reason(retail_quadrant_mesh(5, vec![0, 1, 2, 3])).contains("complete triangles"));
+        assert!(reason(retail_quadrant_mesh(5, vec![])).contains("complete triangles"));
+        assert!(reason(retail_quadrant_mesh(2, vec![0, 1, 1])).contains("position count"));
+        let mut no_uv = retail_quadrant_mesh(3, vec![0, 1, 2]);
+        no_uv.remove_attribute(Mesh::ATTRIBUTE_UV_0);
+        assert!(reason(no_uv).contains("UVs"));
+        let outside = retail_quadrant_mesh(3, vec![0, 1, 2])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[1.5, 0.5]; 3]);
+        assert!(reason(outside).contains("UVs"));
+        let bad_tangent = retail_quadrant_mesh(3, vec![0, 1, 2])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, vec![[f32::NAN, 0.0, 0.0, 1.0]; 3]);
+        assert!(reason(bad_tangent).contains("tangents"));
+        let bad_colour = retail_quadrant_mesh(3, vec![0, 1, 2])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![[2.0, 0.0, 0.0, 1.0]; 3]);
+        assert!(reason(bad_colour).contains("colors"));
+    }
+
+    #[test]
     fn a_spawned_lod_chunks_srgb_albedo_is_retagged_once_and_counted() {
         use bevy::ecs::system::RunSystemOnce;
 
@@ -2015,6 +2390,7 @@ mod tests {
             block_level1_distance: 8.0 * CELL_SIZE,
             block_maximum_distance: 16.0 * CELL_SIZE,
             split_distance_mult: 1.0,
+            ..TerrainLodDistances::default()
         }
     }
 
@@ -2055,6 +2431,7 @@ mod tests {
                 block_level1_distance: 5.0 * CELL_SIZE,
                 block_maximum_distance: 10.0 * CELL_SIZE,
                 split_distance_mult: 1.0,
+                ..TerrainLodDistances::default()
             },
         ];
         for subset in 0u8..8 {
@@ -2744,7 +3121,7 @@ mod tests {
         enqueue_due_lod_retries(&mut streaming, second_retry_at);
         assert_eq!(
             streaming.pending_chunks.front(),
-            Some(&(7, metadata.clone(), Some(2)))
+            Some(&(7, metadata, Some(2)))
         );
 
         assert_eq!(
@@ -2900,6 +3277,7 @@ mod tests {
             block_level1_distance: 8.0 * CELL_SIZE,
             block_maximum_distance: 16.0 * CELL_SIZE,
             split_distance_mult: 1.0,
+            ..TerrainLodDistances::default()
         };
         let mut app = App::new();
         app.insert_resource(config)
@@ -3667,5 +4045,65 @@ mod tests {
                 "an unloaded cell falls back to its LOD land"
             );
         }
+    }
+
+    #[test]
+    fn hidden_terrain_quadrants_suppress_near_lod_tiles_without_a_terrain_patch() {
+        let mut seam = SeamWorld::new();
+        let lod: Vec<_> = (0..4)
+            .map(|quadrant| seam.lod_quadrant(IVec2::ZERO, quadrant))
+            .collect();
+        seam.world.spawn(HiddenTerrainQuadrants {
+            grid: IVec2::ZERO,
+            mask: 0x04,
+        });
+        seam.run();
+        assert_eq!(seam.visibility(lod[2]), Visibility::Hidden);
+        for quadrant in [0usize, 1, 3] {
+            assert_eq!(seam.visibility(lod[quadrant]), Visibility::Inherited);
+        }
+
+        let all_hidden_grid = IVec2::new(1, 0);
+        let lod_all: Vec<_> = (0..4)
+            .map(|quadrant| seam.lod_quadrant(all_hidden_grid, quadrant))
+            .collect();
+        let root = seam
+            .world
+            .spawn(HiddenTerrainQuadrants {
+                grid: all_hidden_grid,
+                mask: 0x0F,
+            })
+            .id();
+        seam.run();
+        for entity in &lod_all {
+            assert_eq!(seam.visibility(*entity), Visibility::Hidden);
+        }
+        seam.world.entity_mut(root).despawn();
+        seam.run();
+        for entity in &lod_all {
+            assert_eq!(seam.visibility(*entity), Visibility::Inherited);
+        }
+
+        let camera = seam
+            .world
+            .query_filtered::<Entity, With<StreamingCamera>>()
+            .single(&seam.world)
+            .unwrap();
+        seam.world.entity_mut(camera).despawn();
+        seam.world.spawn(HiddenTerrainQuadrants {
+            grid: IVec2::ZERO,
+            mask: 0x01,
+        });
+        seam.run();
+        assert!(
+            seam.world.resource::<LodStreaming>().visibility_dirty,
+            "hidden-quadrant changes while camera is absent must mark visibility dirty"
+        );
+        seam.world.spawn((
+            StreamingCamera,
+            Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
+        ));
+        seam.run();
+        assert_eq!(seam.visibility(lod[0]), Visibility::Hidden);
     }
 }

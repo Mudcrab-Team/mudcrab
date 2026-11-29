@@ -27,6 +27,7 @@ all worktrees and lifecycle hooks must use the same override.
 | `builds/slot-0`, `builds/slot-1` | Two reusable Cargo output directories | `incremental` trimmed above a cap; idle pruning |
 | `pins/` | `--keep` pins for isolated builds | Expire by themselves |
 | `builds/isolated-*` | Validation builds owned by a checkout and task | Retired after a successful check or test, when superseded, or by `prune` |
+| `sccache/` | Compiled crates shared by isolated builds (see below) | sccache evicts the oldest entries above `MUDCRAB_SCCACHE_SIZE` (default 30G) |
 | `packs/` | Named converted packs and adjacent conversion caches | Explicit owner review |
 | `scratch/` | Temporary task-owned experiments | Owner checks consumers and removes finished work |
 | `evidence/` | Reports, checksums, receipts, selected binaries | Retain what supports current claims |
@@ -36,6 +37,15 @@ The wrapper holds a process lease for the entire Cargo command, including `cargo
 tests. Matching compiler/dependency/configuration keys get first choice of a free slot;
 other builds reuse either idle slot. There are two slots total, not two per branch or key.
 Cargo decides which artifacts need rebuilding. Leases are released by the OS after exit.
+
+Cargo gives a path package (a workspace member or a `vendor/` crate) the same fingerprint in
+every checkout, and judges freshness by mtime. It can therefore report another checkout's
+output as `Fresh`. When a slot last served a different checkout, the wrapper removes the
+slot's fingerprints for all packages that do not come from a registry or git, before the
+command starts. Cargo then rebuilds those packages and the packages that depend on them.
+The wrapper prefers the slot that last served your checkout. `cargo fmt` removes nothing.
+An older copy of `workspace.py` does not do this, so use `--isolated` from a branch that
+carries one. If the wrapper does not recognize Cargo's output layout, it stops the command.
 When both slots are busy, the command fails without allocating another directory. Retry
 when a slot becomes free. Do not run slot binaries directly; another build can replace them.
 
@@ -54,10 +64,32 @@ from a leased command; keep the parent alive until every child using its build d
 
 The wrapper overrides inherited `CARGO_TARGET_DIR` and refuses Cargo output/config/manifest
 overrides. It runs from the selected checkout and defaults development debug information
-to level 1; an explicit `CARGO_PROFILE_DEV_DEBUG` remains respected. It does not install or
-enable a compiler cache. An existing `sccache`/`kache` wrapper remains supported, but its
-separate cache needs its own size limit. Rust binaries and incremental state still consume
-space when using a compiler cache.
+to level 1; an explicit `CARGO_PROFILE_DEV_DEBUG` remains respected. It does not install a
+compiler cache, and it does not enable one for shared slots. Isolated builds use `sccache`
+when it is installed (see the next section). A `RUSTC_WRAPPER` that you set yourself, such
+as your own `sccache` or `kache`, is kept, and its separate cache needs its own size limit.
+Rust binaries and incremental state still consume space when using a compiler cache.
+
+## Shared compile cache for isolated builds
+
+Isolated builds have their own target directory, so without help each one compiles every
+dependency again. When `sccache` is installed (`brew install sccache`; the wrapper looks in
+`/opt/homebrew/bin`, `/usr/local/bin` and `~/.cargo/bin`), `workspace.py cargo --isolated`
+sets `RUSTC_WRAPPER` to it with one cache in `<storage>/sccache`. Isolated builds already turn
+incremental compilation off, so every crate is cacheable. The checkout root is passed as
+`SCCACHE_BASEDIRS`, so the same source in another worktree gets the same cache key. A hit
+returns the output of the exact same compiler inputs, so build results do not change.
+
+Shared slots are not wrapped: they use incremental compilation, which sccache cannot cache.
+Set `MUDCRAB_NO_SCCACHE=1` to turn the cache off for one command. A `RUSTC_WRAPPER` that you
+set yourself is kept. `MUDCRAB_SCCACHE_SIZE` sets the cache limit (default `30G`).
+
+sccache runs one background server, and the first command that starts it fixes its cache
+directory and size limit. Before each wrapped build, the wrapper asks the server where it
+caches (this starts the server with the settings above when none runs). If another server
+already runs with a different directory, the build runs without the cache and prints a
+warning; the wrapper never stops that server. A server that another Mudcrab build started
+can have a different size limit; `sccache --stop-server` while no build runs resets it.
 
 ## Exact-head validation
 
@@ -229,8 +261,9 @@ a pending receipt, contains a symlink, contains a mount point or any entry on an
 or sits outside `<storage>/builds`. `prune --apply` and `settle --apply` run all of these checks.
 The trim and the crash recovery run only the lease, open-file, symlink and device checks. The trim
 touches only the regenerable `incremental` directory. Recovery treats a leftover as the tool's own
-only if it holds a `build.json` or a receipt in `evidence/` names it, because it only finishes a
-removal that the tool already approved. Whole slots are only removed by `prune` with an age
+only if it holds a `build.json` (for a retired build) or the receipt for that removal lists the
+exact leftover path under `builds/`. Older receipts omit those paths. Recovery holds older
+markerless leftovers for manual inspection. Whole slots are only removed by `prune` with an age
 (7 days by default), never by the automatic rules. The tool never deletes anything in `packs/` or
 `scratch/`. In `evidence/` it only adds receipts. It removes a receipt only when it wrote that
 receipt moments before and the removal then failed to start.

@@ -1,3 +1,4 @@
+use crate::streaming::near_terrain_blend::{NearTerrainBlend, NearTerrainBlendSettings};
 use crate::{
     color_pipeline::{DEFAULT_SCENE_EV100, SceneColorPipeline},
     profiling::ProfilingState,
@@ -43,6 +44,17 @@ use std::sync::{
 };
 
 pub type TerrainMaterial = ExtendedMaterial<StandardMaterial, TerrainExtension>;
+
+/// The retail surface of near landscape under the `skyrim` profile, whose colour textures decode
+/// raw (SPEC-1 sections 6.1 and 9.2).
+///
+/// STAND-IN(#547): retail's landscape specular is not drawn. The converter publishes no `LTEX`
+/// specular exponent and the specification gives no land specular colour.
+pub(crate) fn retail_terrain_surface(
+    decodes_colour_srgb: bool,
+) -> Option<bevy::pbr::RetailSurface> {
+    (!decodes_colour_srgb).then_some(bevy::pbr::RetailSurface::MATTE)
+}
 pub type WaterMaterial = ExtendedMaterial<StandardMaterial, WaterExtension>;
 
 /// The previous procedural waves' tilt, kept only as the neutral point of the user's "Water wave
@@ -433,10 +445,13 @@ impl Plugin for VercidiumRendererPlugin {
         embedded_asset!(app, "shaders/water.wgsl");
         app.add_plugins((
             MaterialPlugin::<TerrainMaterial>::default(),
+            crate::terrain_lod_noise::TerrainLodNoisePlugin,
             MaterialPlugin::<WaterMaterial>::default(),
             crate::prepass_vertex_alpha::PrepassVertexAlphaPlugin,
             crate::water_depth::WaterDepthPlugin,
             crate::underwater_pass::UnderwaterPassPlugin,
+            crate::retail_fog::RetailFogPlugin,
+            crate::retail_hdr::RetailHdrPlugin,
             ExtractComponentPlugin::<crate::world::components::StreamingCamera>::default(),
         ))
         .init_resource::<RendererMetrics>()
@@ -630,6 +645,14 @@ fn sync_renderer_metrics(bridge: Res<RendererProofBridge>, mut metrics: ResMut<R
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 pub struct TerrainExtension {
+    #[uniform(121)]
+    seam_settings: NearTerrainBlendSettings,
+    #[texture(122, visibility(fragment))]
+    #[sampler(123, visibility(fragment))]
+    seam_overlay: Option<Handle<Image>>,
+    #[texture(124, visibility(fragment))]
+    #[sampler(125, visibility(fragment))]
+    seam_noise: Option<Handle<Image>>,
     #[texture(100)]
     layer_0: Option<Handle<Image>>,
     #[texture(102)]
@@ -743,6 +766,17 @@ fn weight_field(overlay_weights: &[Vec<f32>]) -> [Vec4; WEIGHT_FIELD_WORDS] {
 impl TerrainSettings {
     /// Marks which layers have a normal map bound, for the shader to blend only those.
     fn set_normal_layers(&mut self, normals: &[Option<Handle<Image>>; 6]) {
+        self.set_normal_layers_ref([
+            &normals[0],
+            &normals[1],
+            &normals[2],
+            &normals[3],
+            &normals[4],
+            &normals[5],
+        ]);
+    }
+
+    fn set_normal_layers_ref(&mut self, normals: [&Option<Handle<Image>>; 6]) {
         let present = |index: usize| if normals[index].is_some() { 1.0 } else { 0.0 };
         self.normal_layers_0 = Vec4::new(present(0), present(1), present(2), present(3));
         self.normal_layers_1 = Vec4::new(present(4), present(5), 0.0, 0.0);
@@ -808,7 +842,30 @@ pub struct TerrainImages {
 }
 
 impl TerrainExtension {
-    /// The exact image resources retained by this quadrant's material.
+    pub(crate) fn blend_differs(&self, blend: Option<&NearTerrainBlend>) -> bool {
+        match blend {
+            Some((settings, overlay, noise)) => {
+                self.seam_settings != *settings
+                    || self.seam_overlay.as_ref() != Some(overlay)
+                    || self.seam_noise.as_ref() != Some(noise)
+            }
+            None => self.seam_overlay.is_some(),
+        }
+    }
+
+    pub(crate) fn set_blend(&mut self, blend: Option<NearTerrainBlend>) {
+        if let Some((settings, overlay, noise)) = blend {
+            self.seam_settings = settings;
+            self.seam_overlay = Some(overlay);
+            self.seam_noise = Some(noise);
+        } else {
+            self.seam_settings = NearTerrainBlendSettings::default();
+            self.seam_overlay = None;
+            self.seam_noise = None;
+        }
+    }
+
+    /// The layer and normal images, plus the atlas and noise while seam blending is bound.
     pub(crate) fn image_ids(&self) -> impl Iterator<Item = bevy::asset::AssetId<Image>> + '_ {
         [
             self.layer_0.as_ref(),
@@ -823,6 +880,8 @@ impl TerrainExtension {
             self.normal_3.as_ref(),
             self.normal_4.as_ref(),
             self.normal_5.as_ref(),
+            self.seam_overlay.as_ref(),
+            self.seam_noise.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -884,6 +943,9 @@ impl TerrainExtension {
         settings.set_normal_layers(&normals);
         Ok((
             Self {
+                seam_settings: NearTerrainBlendSettings::default(),
+                seam_overlay: None,
+                seam_noise: None,
                 layer_0: textures[0].clone(),
                 layer_1: textures[1].clone(),
                 layer_2: textures[2].clone(),
@@ -918,6 +980,9 @@ impl TerrainExtension {
         let layers = crate::streaming::quadrant_layers(terrain, quadrant)?;
         let overlay_weights = crate::streaming::quadrant_overlay_weights(terrain, quadrant)?;
         Ok(Self {
+            seam_settings: NearTerrainBlendSettings::default(),
+            seam_overlay: None,
+            seam_noise: None,
             layer_0: Some(textures[0].clone()),
             layer_1: Some(textures[1].clone()),
             layer_2: Some(textures[2].clone()),
@@ -942,12 +1007,15 @@ impl TerrainExtension {
         self.settings.weight_source.x > 0.5
     }
 
-    /// Unbinds every layer's normal map, so the quadrant is lit by its geometric normal as a
-    /// quadrant without normal maps is. Used when a normal map fails to load: a normal map is
-    /// optional detail, and losing one must not hide the terrain its diffuse layers can draw.
+    /// Unbinds every layer's normal map and marks the quadrant, so it is lit by its geometric
+    /// normal in both profiles. Used when a normal map fails to load: a normal map is optional
+    /// detail, and losing one must not hide the terrain its diffuse layers can draw. The mark
+    /// keeps `skyrim` from reading the layers as authored without a map, which is the black
+    /// texel (SPEC-1 section 5).
     pub(crate) fn drop_normal_maps(&mut self) {
         let none: [Option<Handle<Image>>; 6] = Default::default();
         self.settings.set_normal_layers(&none);
+        self.settings.normal_layers_1.z = 1.0;
         [
             self.normal_0,
             self.normal_1,
@@ -958,16 +1026,123 @@ impl TerrainExtension {
         ] = none;
     }
 
+    /// Whether a failed load unbound the normal maps ([`Self::drop_normal_maps`]).
+    #[cfg(test)]
+    pub(crate) fn normals_dropped(&self) -> bool {
+        self.settings.normal_layers_1.z > 0.5
+    }
+
     /// Whether any layer has a normal map bound.
     #[cfg(test)]
     pub(crate) fn has_normal_maps(&self) -> bool {
-        self.settings.normal_layers_0 != Vec4::ZERO || self.settings.normal_layers_1 != Vec4::ZERO
+        self.settings.normal_layers_0 != Vec4::ZERO
+            || self.settings.normal_layers_1.truncate().truncate() != Vec2::ZERO
+    }
+
+    /// Checks every terrain colour, normal, sampler-source, and seam-blend slot before binding.
+    /// Mismatched slots log once and clear to `None`, updating shader flags and sampler source.
+    pub(crate) fn sanitize_textures(&mut self, images: &Assets<Image>, model: &str) -> usize {
+        use crate::texture_binding::{TextureSlotExpectation, sanitize_slot};
+        let mut cleared = 0;
+        if !sanitize_slot(
+            &mut self.seam_overlay,
+            images,
+            model,
+            "terrain.seam_overlay",
+            TextureSlotExpectation::FLAT_2D_FLOAT,
+        ) {
+            self.seam_settings.atlas.w = 0.0;
+            cleared += 1;
+        }
+        if !sanitize_slot(
+            &mut self.seam_noise,
+            images,
+            model,
+            "terrain.seam_noise",
+            TextureSlotExpectation::FLAT_2D_LINEAR,
+        ) {
+            self.seam_settings.atlas.w = 0.0;
+            cleared += 1;
+        }
+        for (slot, handle) in [
+            ("terrain.layer_0", &mut self.layer_0),
+            ("terrain.layer_1", &mut self.layer_1),
+            ("terrain.layer_2", &mut self.layer_2),
+            ("terrain.layer_3", &mut self.layer_3),
+            ("terrain.layer_4", &mut self.layer_4),
+            ("terrain.layer_5", &mut self.layer_5),
+        ] {
+            if !sanitize_slot(
+                handle,
+                images,
+                model,
+                slot,
+                TextureSlotExpectation::FLAT_2D_FLOAT,
+            ) {
+                cleared += 1;
+            }
+        }
+        if !sanitize_slot(
+            &mut self.sampler_source,
+            images,
+            model,
+            "terrain.sampler_source",
+            TextureSlotExpectation::FLAT_2D_FLOAT,
+        ) {
+            self.sampler_source = [
+                &self.layer_0,
+                &self.layer_1,
+                &self.layer_2,
+                &self.layer_3,
+                &self.layer_4,
+                &self.layer_5,
+            ]
+            .into_iter()
+            .flatten()
+            .next()
+            .cloned();
+            cleared += 1;
+        }
+        let mut normals_cleared = false;
+        for (slot, handle) in [
+            ("terrain.normal_0", &mut self.normal_0),
+            ("terrain.normal_1", &mut self.normal_1),
+            ("terrain.normal_2", &mut self.normal_2),
+            ("terrain.normal_3", &mut self.normal_3),
+            ("terrain.normal_4", &mut self.normal_4),
+            ("terrain.normal_5", &mut self.normal_5),
+        ] {
+            if !sanitize_slot(
+                handle,
+                images,
+                model,
+                slot,
+                TextureSlotExpectation::FLAT_2D_LINEAR,
+            ) {
+                normals_cleared = true;
+                cleared += 1;
+            }
+        }
+        if normals_cleared {
+            self.settings.set_normal_layers_ref([
+                &self.normal_0,
+                &self.normal_1,
+                &self.normal_2,
+                &self.normal_3,
+                &self.normal_4,
+                &self.normal_5,
+            ]);
+        }
+        cleared
     }
 }
 
 impl Default for TerrainExtension {
     fn default() -> Self {
         Self {
+            seam_settings: NearTerrainBlendSettings::default(),
+            seam_overlay: None,
+            seam_noise: None,
             layer_0: None,
             layer_1: None,
             layer_2: None,
@@ -987,6 +1162,10 @@ impl Default for TerrainExtension {
 }
 
 impl MaterialExtension for TerrainExtension {
+    fn vertex_shader() -> ShaderRef {
+        "embedded://engine/shaders/terrain.wgsl".into()
+    }
+
     fn fragment_shader() -> ShaderRef {
         "embedded://engine/shaders/terrain.wgsl".into()
     }
@@ -1425,6 +1604,105 @@ impl WaterExtension {
         self.settings.body = water_body(opacity, fog);
         self
     }
+
+    /// Checks every water reflection, flow, noise, and depth slot before binding. Mismatched slots
+    /// log once, clear to `None`, and disable the matching shader terms so water keeps its fallback.
+    pub(crate) fn sanitize_textures(&mut self, images: &Assets<Image>, model: &str) -> usize {
+        use crate::texture_binding::{TextureSlotExpectation, sanitize_slot};
+        let mut cleared = 0;
+        if !sanitize_slot(
+            &mut self.reflection,
+            images,
+            model,
+            "water.reflection",
+            TextureSlotExpectation::FLAT_2D_FLOAT,
+        ) {
+            cleared += 1;
+        }
+        if !sanitize_slot(
+            &mut self.flow_normal,
+            images,
+            model,
+            "water.flow_normal",
+            TextureSlotExpectation::FLAT_2D_LINEAR,
+        ) {
+            self.settings.flow.z = 0.0;
+            cleared += 1;
+        }
+        if !sanitize_slot(
+            &mut self.bed_depth,
+            images,
+            model,
+            "water.bed_depth",
+            TextureSlotExpectation::FLAT_2D_UNFILTERABLE_FLOAT,
+        ) {
+            self.settings.depth_params.x = 0.0;
+            cleared += 1;
+        }
+        for (index, (slot, handle)) in [
+            ("water.noise_normal_0", &mut self.noise_normal_0),
+            ("water.noise_normal_1", &mut self.noise_normal_1),
+            ("water.noise_normal_2", &mut self.noise_normal_2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if !sanitize_slot(
+                handle,
+                images,
+                model,
+                slot,
+                TextureSlotExpectation::FLAT_2D_LINEAR,
+            ) {
+                self.settings.noise_amplitude[index] = 0.0;
+                cleared += 1;
+            }
+        }
+        if self.noise_normal_0.is_none()
+            && self.noise_normal_1.is_none()
+            && self.noise_normal_2.is_none()
+        {
+            self.settings.noise_uv_scale.w = 0.0;
+        }
+        if !sanitize_slot(
+            &mut self.flow_map,
+            images,
+            model,
+            "water.flow_map",
+            TextureSlotExpectation::FLAT_2D_UNFILTERABLE_FLOAT,
+        ) {
+            self.settings.flow.z = 0.0;
+            self.settings.flow.w = 0.0;
+            self.flow_map_east = None;
+            self.flow_map_south = None;
+            self.flow_map_south_east = None;
+            cleared += 1;
+        }
+        let mut neighbour_cleared = false;
+        for (slot, handle) in [
+            ("water.flow_map_east", &mut self.flow_map_east),
+            ("water.flow_map_south", &mut self.flow_map_south),
+            ("water.flow_map_south_east", &mut self.flow_map_south_east),
+        ] {
+            if !sanitize_slot(
+                handle,
+                images,
+                model,
+                slot,
+                TextureSlotExpectation::FLAT_2D_UNFILTERABLE_FLOAT,
+            ) {
+                neighbour_cleared = true;
+                cleared += 1;
+            }
+        }
+        if neighbour_cleared {
+            let mask = u8::from(self.flow_map_east.is_some())
+                | (u8::from(self.flow_map_south.is_some()) << 1)
+                | (u8::from(self.flow_map_south_east.is_some()) << 2);
+            self.settings.flow.w = f32::from(mask);
+        }
+        cleared
+    }
 }
 
 impl MaterialExtension for WaterExtension {
@@ -1735,10 +2013,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn terrain_reservation_observes_all_six_diffuse_and_normal_layers() {
+    fn terrain_reservation_observes_layers_and_bound_seam_images() {
         let mut images = Assets::<Image>::default();
         let handles: [Handle<Image>; 12] = std::array::from_fn(|_| images.add(Image::default()));
-        let extension = TerrainExtension {
+        let mut extension = TerrainExtension {
             layer_0: Some(handles[0].clone()),
             layer_1: Some(handles[1].clone()),
             layer_2: Some(handles[2].clone()),
@@ -1753,10 +2031,18 @@ mod tests {
             normal_5: Some(handles[11].clone()),
             ..default()
         };
-        assert_eq!(
-            extension.image_ids().collect::<Vec<_>>(),
-            handles.iter().map(Handle::id).collect::<Vec<_>>()
-        );
+        let layer_ids: Vec<_> = handles.iter().map(Handle::id).collect();
+        assert_eq!(extension.image_ids().collect::<Vec<_>>(), layer_ids);
+
+        let overlay = images.add(Image::default());
+        let noise = images.add(Image::default());
+        let mut blended_ids = layer_ids.clone();
+        blended_ids.extend([overlay.id(), noise.id()]);
+        extension.set_blend(Some((NearTerrainBlendSettings::default(), overlay, noise)));
+        assert_eq!(extension.image_ids().collect::<Vec<_>>(), blended_ids);
+
+        extension.set_blend(None);
+        assert_eq!(extension.image_ids().collect::<Vec<_>>(), layer_ids);
     }
     use crate::world::components::{StreamingCamera, WaterSurface};
 
@@ -2168,6 +2454,7 @@ mod tests {
             layers,
             water_height: None,
             water_type_form_id: None,
+            land_hide_flags: 0,
         }
     }
 
@@ -3461,7 +3748,7 @@ mod tests {
             wave_scale: defaults.wave_scale * 2.0,
             wave_speed: defaults.wave_speed * 2.0,
             wave_strength: defaults.wave_strength * 2.0,
-            ..defaults.clone()
+            ..defaults
         };
         let wanted = wanted_water_settings(&water, 0.0, Some(&doubled));
         assert_eq!(wanted.wave_scale_speed_strength.x, 2.0);
@@ -3553,7 +3840,7 @@ mod tests {
         assert!(
             !RendererMetrics {
                 hzb_views: 0,
-                ..complete.clone()
+                ..complete
             }
             .final_path_active()
         );
@@ -3627,21 +3914,21 @@ mod tests {
         assert!(
             !RendererMetrics {
                 direct_drawing_views: 0,
-                ..direct.clone()
+                ..direct
             }
             .final_path_active()
         );
         assert!(
             !RendererMetrics {
                 metal_backend: false,
-                ..direct.clone()
+                ..direct
             }
             .final_path_active()
         );
         assert!(
             !RendererMetrics {
                 proof_frames: 0,
-                ..direct.clone()
+                ..direct
             }
             .final_path_active()
         );
@@ -3664,6 +3951,8 @@ mod tests {
         extension.drop_normal_maps();
 
         assert!(!extension.has_normal_maps());
+        // The shader's mark of a failed load: the quadrant keeps its geometric normal.
+        assert_eq!(extension.settings.normal_layers_1.z, 1.0);
         assert!(
             [
                 &extension.normal_0,
@@ -4595,7 +4884,7 @@ mod water_body_tests {
         // A bound texture with a valid texel must not take the same branch.
         assert_ne!(shade(&extension, texel_for_bed(-110.0)), (1.0, anam));
 
-        let mut unbound = extension.clone();
+        let mut unbound = extension;
         unbound.set_bed_depth(None);
         assert_eq!(shade(&unbound, texel_for_bed(-300.0)), (1.0, anam));
     }

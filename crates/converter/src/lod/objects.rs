@@ -37,8 +37,8 @@ use shared::lod::{
 use std::path::Path;
 
 /// Explicit producer revision of the object chunk compiler. Terrain chunk reuse is unaffected.
-/// Version 4 uses stored segment ranges, requires UVs and uses back-face culling.
-pub const OBJECT_COMPILER_VERSION: u32 = 4;
+/// Version 6 keeps the authored basis for sampling the object normal atlas.
+pub const OBJECT_COMPILER_VERSION: u32 = 6;
 
 /// Alpha-test reference of the retail object LOD material: 128 of 255, discard strictly below.
 pub const ALPHA_CUTOFF: f64 = 128.0 / 255.0;
@@ -101,6 +101,8 @@ pub fn chunk_key_for_block(
 struct Streams {
     positions: Vec<f32>,
     normals: Vec<f32>,
+    atlas_red_axes: Vec<f32>,
+    atlas_green_axes: Vec<f32>,
     uvs: Vec<f32>,
     colors: Vec<f32>,
     indices: Vec<u32>,
@@ -141,6 +143,7 @@ struct Piece {
     vertex_start: usize,
     vertex_count: usize,
     normal_start: Option<usize>,
+    basis_start: Option<usize>,
     color_start: Option<usize>,
     /// Start in the chunk's index stream, and the index count.
     index_start: usize,
@@ -251,9 +254,8 @@ pub fn segment_cell_fit(block: &ObjectLodFile, block_cell: (i32, i32)) -> (usize
 /// world's object atlas, already encoded as a KTX2 container, embedded as the single base-colour
 /// texture.
 ///
-/// At level 4 each nonempty segment becomes a mesh tagged with its cell. Large-reference data (`BSDistantObjectLargeRefExtraData`,
-/// level 8 and 4) is kept undecoded and not applied: the engine hides a level-4 segment only for
-/// cells it has loaded, and does not implement the large-reference takeover of cells beyond them.
+/// At level 4 each nonempty segment becomes a mesh tagged with its cell and the shape's
+/// large-reference marker. See https://github.com/Mudcrab-Team/skyrim_decomp/pull/821 G04.
 ///
 /// Fails for a tier that is not 16, 8 or 4, for a block with no geometry, for a shape with several
 /// segments outside level 4 (never seen), for a level-4 shape with more than 16 segments, for
@@ -303,6 +305,24 @@ impl std::fmt::Display for MissingObjectUv {
 
 impl std::error::Error for MissingObjectUv {}
 
+#[derive(Debug)]
+pub(crate) struct NonfiniteObjectBasis {
+    block_index: usize,
+    vertex_count: usize,
+}
+
+impl std::fmt::Display for NonfiniteObjectBasis {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "shape block {} ({} vertices) has a non-finite atlas basis",
+            self.block_index, self.vertex_count
+        )
+    }
+}
+
+impl std::error::Error for NonfiniteObjectBasis {}
+
 fn compile_with_atlas(
     key: ChunkKey,
     origin: LodOrigin,
@@ -351,6 +371,12 @@ fn compile_with_atlas(
             |vertex| vertex.normal.is_some(),
             "NORMAL",
         )?;
+        let basis_start = optional_stream_start(
+            shape,
+            streams.atlas_red_axes.len(),
+            |vertex| vertex.atlas_basis.is_some(),
+            "atlas basis",
+        )?;
         let color_start = optional_stream_start(
             shape,
             streams.colors.len(),
@@ -377,6 +403,19 @@ fn compile_with_atlas(
             streams.uvs.extend(uv);
             if let Some(normal) = vertex.normal {
                 streams.normals.extend(transform(shape, normal, false));
+            }
+            if let Some([red, green]) = vertex.atlas_basis {
+                let red = transform(shape, red, false);
+                let green = transform(shape, green, false);
+                if !red.into_iter().chain(green).all(f32::is_finite) {
+                    return Err(NonfiniteObjectBasis {
+                        block_index: shape.block_index,
+                        vertex_count: shape.vertices.len(),
+                    }
+                    .into());
+                }
+                streams.atlas_red_axes.extend(red);
+                streams.atlas_green_axes.extend(green);
             }
             if let Some(color) = vertex.color {
                 streams
@@ -408,6 +447,7 @@ fn compile_with_atlas(
                 vertex_start,
                 vertex_count: shape.vertices.len(),
                 normal_start,
+                basis_start,
                 color_start,
                 index_start: index_start + range.start,
                 index_count: range.len(),
@@ -480,6 +520,10 @@ fn emit_object_glb(
     let uv_view = add_view(f32_slice_bytes(&streams.uvs), Some(34962));
     let normals_view = (!streams.normals.is_empty())
         .then(|| add_view(f32_slice_bytes(&streams.normals), Some(34962)));
+    let red_view = (!streams.atlas_red_axes.is_empty())
+        .then(|| add_view(f32_slice_bytes(&streams.atlas_red_axes), Some(34962)));
+    let green_view = (!streams.atlas_green_axes.is_empty())
+        .then(|| add_view(f32_slice_bytes(&streams.atlas_green_axes), Some(34962)));
     let colors_view = (!streams.colors.is_empty())
         .then(|| add_view(f32_slice_bytes(&streams.colors), Some(34962)));
     let index_bytes: Vec<_> = streams
@@ -509,7 +553,7 @@ fn emit_object_glb(
     let mut nodes_json = vec![
         serde_json::json!({
             "name": chunk_name,
-            "matrix": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            "matrix": OBJECT_ROOT_MATRIX,
             "children": [1],
         }),
         serde_json::json!({
@@ -527,7 +571,8 @@ fn emit_object_glb(
         let (shape_min, shape_max) = bounds(positions);
         nodes_json.push(match piece.cell {
             Some((cell_x, cell_y)) => serde_json::json!({
-                "name": format!("object_cell_{cell_x}_{cell_y}_{index}"),
+                "name": format!("object_cell_{cell_x}_{cell_y}_{index}{}",
+                    if shape.large_reference { "_large" } else { "" }),
                 "extras": { "source_block": shape.block_index, "cell": [cell_x, cell_y] },
                 "mesh": index,
             }),
@@ -546,6 +591,18 @@ fn emit_object_glb(
                 "VEC3",
             ),
             ("TEXCOORD_0", Some(uv_view), Some(vertex_start * 8), "VEC2"),
+            (
+                shared::lod::OBJECT_ATLAS_RED,
+                red_view,
+                piece.basis_start.map(|start| start * 4),
+                "VEC3",
+            ),
+            (
+                shared::lod::OBJECT_ATLAS_GREEN,
+                green_view,
+                piece.basis_start.map(|start| start * 4),
+                "VEC3",
+            ),
             (
                 "NORMAL",
                 normals_view,
@@ -691,9 +748,13 @@ fn le_u32(bytes: &[u8], offset: usize) -> Result<u32> {
     Ok(u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
 }
 
+const OBJECT_ROOT_MATRIX: [f64; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
 /// Checks a written object chunk GLB end to end, so a damaged file never passes for a chunk:
 /// the GLB container lengths, every buffer view and accessor range, the vertex formats, finite
-/// vertex data, every triangle index, the single material and the embedded KTX2 atlas (read back
+/// vertex data, every triangle index, the scene transform, the single material and the embedded KTX2 atlas (read back
 /// with the texture stage's own inspector). The `objects` group must list exactly the meshes.
 pub fn validate_object_glb(bytes: &[u8]) -> Result<()> {
     let document = crate::mesh::glb_json_from_bytes(bytes)?;
@@ -787,9 +848,28 @@ pub fn validate_object_glb(bytes: &[u8]) -> Result<()> {
         .as_array()
         .ok_or_else(|| color_eyre::eyre::eyre!("no nodes"))?;
     let group = nodes_json
-        .iter()
-        .find(|node| node["name"] == nodes::objects_group())
+        .get(1)
+        .filter(|node| node["name"] == nodes::objects_group())
         .ok_or_else(|| color_eyre::eyre::eyre!("object chunk has no `objects` group"))?;
+    let root = &nodes_json[0];
+    ensure!(
+        document["scene"] == 0
+            && document["scenes"][0]["nodes"] == serde_json::json!([0])
+            && root["children"] == serde_json::json!([1])
+            && root["matrix"] == serde_json::json!(OBJECT_ROOT_MATRIX)
+            && ["translation", "rotation", "scale"]
+                .iter()
+                .all(|field| root.get(field).is_none()),
+        "object chunk scene root must apply the Creation-to-glTF axis conversion"
+    );
+    for node in &nodes_json[1..] {
+        ensure!(
+            ["matrix", "translation", "rotation", "scale"]
+                .iter()
+                .all(|field| node.get(field).is_none()),
+            "object chunk transforms below the scene root must be baked into vertices"
+        );
+    }
     let children = group["children"]
         .as_array()
         .filter(|children| !children.is_empty())
@@ -833,16 +913,30 @@ pub fn validate_object_glb(bytes: &[u8]) -> Result<()> {
                 attributes.keys().all(|key| {
                     matches!(
                         key.as_str(),
-                        "POSITION" | "TEXCOORD_0" | "NORMAL" | "COLOR_0"
+                        "POSITION"
+                            | "TEXCOORD_0"
+                            | "NORMAL"
+                            | "COLOR_0"
+                            | shared::lod::OBJECT_ATLAS_RED
+                            | shared::lod::OBJECT_ATLAS_GREEN
                     )
                 })
             })
             .ok_or_else(|| color_eyre::eyre::eyre!("an object batch has unexpected attributes"))?;
+        ensure!(
+            attributes.contains_key(shared::lod::OBJECT_ATLAS_RED)
+                == attributes.contains_key(shared::lod::OBJECT_ATLAS_GREEN)
+                && (!attributes.contains_key(shared::lod::OBJECT_ATLAS_RED)
+                    || attributes.contains_key("NORMAL")),
+            "an object batch has an incomplete atlas basis"
+        );
         let mut vertex_count = None;
         for (semantic, components, required) in [
             ("POSITION", 3, true),
             ("TEXCOORD_0", 2, true),
             ("NORMAL", 3, false),
+            (shared::lod::OBJECT_ATLAS_RED, 3, false),
+            (shared::lod::OBJECT_ATLAS_GREEN, 3, false),
             ("COLOR_0", 4, false),
         ] {
             if !required && !attributes.contains_key(semantic) {
@@ -944,15 +1038,37 @@ pub fn chunk_uses_shared_atlas(bytes: &[u8]) -> Result<bool> {
     Ok(document["images"][0].get("uri").is_some())
 }
 
-/// Checks a KTX2 atlas file: a valid sRGB 2D texture.
+/// Checks a KTX2 diffuse atlas file.
 pub fn validate_atlas_ktx2(bytes: &[u8]) -> Result<()> {
-    let metadata = crate::texture::inspect_ktx2(bytes, crate::texture::TextureEncoding::ColorSrgb)
-        .wrap_err("the object atlas is not a valid sRGB KTX2")?;
+    validate_atlas_encoding(bytes, crate::texture::TextureEncoding::ColorSrgb)
+}
+
+pub(crate) fn validate_normal_atlas_ktx2(bytes: &[u8]) -> Result<()> {
+    validate_atlas_encoding(bytes, crate::texture::TextureEncoding::NormalLinear)
+}
+
+fn validate_atlas_encoding(bytes: &[u8], encoding: crate::texture::TextureEncoding) -> Result<()> {
+    let metadata = crate::texture::inspect_ktx2(bytes, encoding)?;
     ensure!(
         metadata.layers <= 1 && metadata.faces == 1 && metadata.depth <= 1,
         "the object atlas is not a 2D texture"
     );
     Ok(())
+}
+
+/// Writes the optional linear normal atlas with its authored mip levels.
+pub fn publish_object_normal_atlas(
+    root: &Path,
+    worldspace_id: u32,
+    dds: &[u8],
+) -> Result<(String, String)> {
+    use crate::texture::{TextureConverter, TextureEncoding};
+    let ktx2 = TextureConverter::convert(dds, TextureEncoding::NormalLinear)?;
+    validate_normal_atlas_ktx2(&ktx2)?;
+    let relative = shared::lod::object_normal_atlas_path(worldspace_id);
+    let path = root.join(&relative);
+    std::fs::write(&path, &ktx2)?;
+    Ok((relative, crate::cache::hash_bytes(&ktx2)))
 }
 
 /// Writes the worldspace's shared atlas, validates what was written and records its row in
@@ -1041,6 +1157,9 @@ fn validate_no_object_table(manifest: Option<&serde_json::Value>, missing: &str)
                 && manifest["object_chunk_inputs"]
                     .as_object()
                     .is_none_or(serde_json::Map::is_empty)
+                && manifest["object_normal_atlases"]
+                    .as_object()
+                    .is_none_or(serde_json::Map::is_empty)
                 && manifest["object_atlases"]
                     .as_object()
                     .is_none_or(serde_json::Map::is_empty)
@@ -1074,7 +1193,7 @@ pub(crate) fn validate_object_generation(
         row.get(0)
     })?;
     if rows == 0 && listed == 0 && inputs.is_empty() {
-        return Ok(());
+        return validate_no_object_table(manifest, "object chunks");
     }
     ensure!(
         manifest.is_some(),
@@ -1146,7 +1265,28 @@ pub(crate) fn validate_object_generation(
             shared_atlas_worlds.insert(worldspace);
         }
     }
-    validate_object_atlases(payload, connection, manifest, &shared_atlas_worlds)
+    validate_object_atlases(payload, connection, manifest, &shared_atlas_worlds)?;
+    if let Some(atlases) = manifest.and_then(|m| m["object_normal_atlases"].as_object()) {
+        let paths: std::collections::BTreeSet<_> = shared_atlas_worlds
+            .into_iter()
+            .map(shared::lod::object_normal_atlas_path)
+            .collect();
+        for (path, hash) in atlases {
+            ensure!(
+                paths.contains(path),
+                "unexpected object normal atlas {path}"
+            );
+            let bytes = std::fs::read(payload(path))
+                .wrap_err_with(|| format!("cannot read object normal atlas {path}"))?;
+            ensure!(
+                hash.as_str() == Some(crate::cache::hash_bytes(&bytes).as_str()),
+                "object normal atlas {path} does not match its recorded SHA-256"
+            );
+            validate_normal_atlas_ktx2(&bytes)
+                .wrap_err_with(|| format!("invalid object normal atlas {path}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Checks the shared atlas files: every worldspace whose chunks reference the shared atlas has a
@@ -1322,6 +1462,7 @@ mod tests {
     fn vertex(position: [f32; 3]) -> ObjectLodVertex {
         ObjectLodVertex {
             position,
+            atlas_basis: None,
             normal: Some([0.0, 0.0, 1.0]),
             uv: Some([0.25, 0.75]),
             color: Some([255, 128, 0, 255]),
@@ -1332,6 +1473,7 @@ mod tests {
     /// `extra`, one segment holding every triangle.
     fn shape(block_index: usize, extra: [f32; 3]) -> ObjectLodShape {
         ObjectLodShape {
+            large_reference: false,
             block_index,
             flags: 0,
             translation: [0.0 + extra[0], -16.0 * 4096.0 + extra[1], extra[2]],
@@ -1447,7 +1589,7 @@ mod tests {
             compile_object_chunk(tier8, ORIGIN, &block(vec![two_segments]), &atlas()).is_err(),
             "only level 4 splits a shape into cells"
         );
-        let mut marked = good.clone();
+        let mut marked = good;
         marked.large_ref_blocks.push(OpaqueBlock {
             block_index: 0,
             block_type: "BSDistantObjectLargeRefExtraData".into(),
@@ -1460,7 +1602,7 @@ mod tests {
     }
 
     #[test]
-    fn level_8_compiles_like_level_16_and_keeps_large_reference_data_undecoded() {
+    fn level_8_compiles_like_level_16_and_counts_large_reference_data() {
         let tier8 = ChunkKey::new(60, LodTier::Tier8, ChunkAnchor::new(12, 10));
         let mut marked = block(vec![shape(1, [0.0; 3])]);
         marked.large_ref_blocks.push(OpaqueBlock {
@@ -1621,7 +1763,7 @@ mod tests {
         assert!(validate_object_glb(&chunk.glb[..20]).is_err());
         assert!(validate_object_glb(b"not a glb at all, really").is_err());
         // A terrain-shaped GLB has no `objects` group.
-        let mut renamed = chunk.glb.clone();
+        let mut renamed = chunk.glb;
         let needle = b"\"objects\"";
         let at = renamed
             .windows(needle.len())
@@ -1730,6 +1872,50 @@ mod tests {
     }
 
     #[test]
+    fn object_glb_requires_the_creation_to_gltf_axis_conversion() {
+        let chunk = compile_object_chunk(key(), ORIGIN, &block(vec![shape(1, [0.0; 3])]), &atlas())
+            .unwrap();
+        validate_object_glb(&chunk.glb).unwrap();
+
+        let expected: Vec<f64> = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            .into_iter()
+            .flat_map(|axis| {
+                let [x, y, z] = shared::coordinates::creation_to_runtime_vector(axis);
+                [f64::from(x), f64::from(y), f64::from(z), 0.0]
+            })
+            .chain([0.0, 0.0, 0.0, 1.0])
+            .collect();
+        let mut document = json_of(&chunk.glb);
+        assert_eq!(document["nodes"][0]["matrix"], serde_json::json!(expected));
+
+        document["nodes"][0]["matrix"] = serde_json::json!([
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ]);
+        let sideways = assemble_glb(&document, binary(&chunk.glb)).unwrap();
+        let error = validate_object_glb(&sideways).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Creation-to-glTF axis conversion")
+        );
+    }
+
+    #[test]
+    fn object_glb_rejects_a_transform_on_a_mesh_node() {
+        let chunk = compile_object_chunk(key(), ORIGIN, &block(vec![shape(1, [0.0; 3])]), &atlas())
+            .unwrap();
+        let mut document = json_of(&chunk.glb);
+        document["nodes"][2]["translation"] = serde_json::json!([10.0, 0.0, 0.0]);
+        let translated = assemble_glb(&document, binary(&chunk.glb)).unwrap();
+        let error = validate_object_glb(&translated).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("transforms below the scene root")
+        );
+    }
+
+    #[test]
     fn every_kind_of_damage_is_refused_with_a_valid_atlas_as_baseline() {
         let good = compile_object_chunk(key(), ORIGIN, &block(vec![shape(1, [0.0; 3])]), &atlas())
             .unwrap();
@@ -1835,6 +2021,22 @@ mod tests {
             base,
             object_chunk_input_hash(key(), LodOrigin::new(-95, -96), "a", "b").unwrap()
         );
+    }
+
+    #[test]
+    fn compiler_version_includes_the_object_atlas_basis() {
+        assert_eq!(OBJECT_COMPILER_VERSION, 6);
+        let mut shape = shape(1, [0.0; 3]);
+        for vertex in &mut shape.vertices {
+            vertex.atlas_basis = Some([[0.75, 0.0, 0.0], [0.0, 0.25, 0.0]]);
+        }
+        let chunk = compile_object_chunk_shared_atlas(key(), ORIGIN, &block(vec![shape])).unwrap();
+        validate_object_glb(&chunk.glb).unwrap();
+        let gltf = gltf::binary::Glb::from_slice(&chunk.glb).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&gltf.json).unwrap();
+        let attributes = &json["meshes"][0]["primitives"][0]["attributes"];
+        assert!(attributes[shared::lod::OBJECT_ATLAS_RED].is_u64());
+        assert!(attributes[shared::lod::OBJECT_ATLAS_GREEN].is_u64());
     }
 
     #[test]

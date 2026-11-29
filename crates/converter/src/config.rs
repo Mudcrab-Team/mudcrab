@@ -46,6 +46,20 @@ pub enum TerrainDefaultTexture {
     SkyrimIni,
 }
 
+/// Where terrain LOD chunks come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerrainLodSource {
+    /// Import the game's retail terrain LOD (`.btr`, colour map, normal map). The default.
+    /// Missing files are reported and counted; nothing is generated in their place.
+    #[default]
+    Retail,
+    /// Mudcrab's own terrain LOD, built from cell heights and baked land colours. It invents its
+    /// geometry, colour and normals, so it is never the default. It exists for fixtures and for
+    /// comparison, and its output carries `terrain_lod_source: self-built` in `lod-manifest.json`.
+    SelfBuilt,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineConfig {
     pub data_dir: PathBuf,
@@ -82,6 +96,10 @@ pub struct PipelineConfig {
     /// no LOD, never an assumed origin of zero (GEOM-02).
     #[serde(default)]
     pub lod_origins: BTreeMap<String, [i32; 2]>,
+    /// Where terrain LOD chunks come from. The default `retail` imports the game's own `.btr`
+    /// meshes, colour maps and normal maps; a world without them gets no terrain LOD.
+    #[serde(default)]
+    pub terrain_lod_source: TerrainLodSource,
     /// Skip generated terrain LOD in both conversion routes. Asset byte contracts
     /// are unchanged; generated database/LOD outputs are rebuilt on every run.
     #[serde(default)]
@@ -189,6 +207,7 @@ impl PipelineConfig {
             skyrim_ccc_file: None,
             skyrim_ini_file: None,
             lod_origins: BTreeMap::new(),
+            terrain_lod_source: TerrainLodSource::default(),
             no_lod: false,
             merged_terrain: false,
             terrain_default_texture: TerrainDefaultTexture::default(),
@@ -297,7 +316,7 @@ impl PipelineConfig {
         // on publish, staging is deleted after it, and the cache is pruned, so
         // none of them may be, hold, or sit inside the game data.
         let data = std::fs::canonicalize(&self.data_dir)?;
-        let mut sources = vec![data.clone()];
+        let mut sources = vec![data];
         if let Some(selection) = &self.mo2 {
             color_eyre::eyre::ensure!(
                 self.plugins_file.is_none(),
@@ -567,7 +586,7 @@ mod tests {
         config.terrain_default_texture = TerrainDefaultTexture::White;
 
         // An ini needs the skyrim-ini default; white with an ini is refused.
-        config.terrain_ini = Some(ini.clone());
+        config.terrain_ini = Some(ini);
         let error = config.validate().unwrap_err().to_string();
         assert!(error.contains("skyrim-ini default texture"), "{error}");
         config.merged_terrain = true;
@@ -796,7 +815,7 @@ mod tests {
             "{error}"
         );
         // The resume folder itself.
-        config.cache_dir = Some(staging.clone());
+        config.cache_dir = Some(staging);
         assert!(config.validate().is_err());
         // Beside it is fine.
         config.cache_dir = Some(directory.path().join("cache"));
@@ -912,7 +931,7 @@ mod tests {
         let mut inside = config.clone();
         inside.output_dir = data.join("modern");
         assert!(inside.validate().is_err());
-        let mut cache = config.clone();
+        let mut cache = config;
         cache.cache_dir = Some(data.join("cache"));
         assert!(cache.validate().is_err());
 

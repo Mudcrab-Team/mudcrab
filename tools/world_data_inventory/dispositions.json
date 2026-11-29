@@ -137,11 +137,11 @@
       ],
       "sink": [
         {
-          "anchor": "entity.insert(crate::emittance::ReferenceEmittance::from_srgb(rgb));",
+          "anchor": "entity.insert(crate::emittance::ReferenceEmittance::of(units, rgb));",
           "path": "crates/engine/src/streaming.rs"
         },
         {
-          "anchor": "emissive.red * colour.red",
+          "anchor": "tint.red *= colour.red;",
           "path": "crates/engine/src/emittance.rs"
         }
       ],
@@ -183,11 +183,11 @@
       ],
       "sink": [
         {
-          "anchor": "entity.insert(crate::emittance::ReferenceEmittance::from_srgb(rgb));",
+          "anchor": "entity.insert(crate::emittance::ReferenceEmittance::of(units, rgb));",
           "path": "crates/engine/src/streaming.rs"
         },
         {
-          "anchor": "emissive.red * colour.red",
+          "anchor": "tint.red *= colour.red;",
           "path": "crates/engine/src/emittance.rs"
         }
       ],
@@ -229,11 +229,11 @@
       ],
       "sink": [
         {
-          "anchor": "entity.insert(crate::emittance::ReferenceEmittance::from_srgb(rgb));",
+          "anchor": "entity.insert(crate::emittance::ReferenceEmittance::of(units, rgb));",
           "path": "crates/engine/src/streaming.rs"
         },
         {
-          "anchor": "emissive.red * colour.red",
+          "anchor": "tint.red *= colour.red;",
           "path": "crates/engine/src/emittance.rs"
         }
       ],
@@ -420,7 +420,7 @@
           "path": "crates/converter/src/esm/exporter.rs"
         },
         {
-          "anchor": "run_speed: run.profile.values[5]",
+          "anchor": "run_speed: run.profile.values[FORWARD_RUN]",
           "path": "crates/engine/src/physics.rs"
         }
       ],
@@ -466,7 +466,7 @@
           "path": "crates/converter/src/esm/exporter.rs"
         },
         {
-          "anchor": "load_race_movement_type(&conn, run_link",
+          "anchor": "load_race_movement_type(conn, run_link",
           "path": "crates/engine/src/physics.rs"
         }
       ],
@@ -482,7 +482,7 @@
       ],
       "sink": [
         {
-          "anchor": "load_race_movement_type(&conn, run_link",
+          "anchor": "load_race_movement_type(conn, run_link",
           "path": "crates/engine/src/physics.rs"
         }
       ],
@@ -508,7 +508,7 @@
           "path": "crates/converter/src/esm/exporter.rs"
         },
         {
-          "anchor": "load_race_movement_type(&conn, walk_link",
+          "anchor": "load_race_movement_type(conn, walk_link",
           "path": "crates/engine/src/physics.rs"
         }
       ],
@@ -524,7 +524,7 @@
       ],
       "sink": [
         {
-          "anchor": "load_race_movement_type(&conn, walk_link",
+          "anchor": "load_race_movement_type(conn, walk_link",
           "path": "crates/engine/src/physics.rs"
         }
       ],

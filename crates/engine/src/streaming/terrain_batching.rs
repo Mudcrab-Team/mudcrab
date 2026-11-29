@@ -5,6 +5,7 @@
 //! limit the loss of culling granularity; batches never cross a chunk, material, or render state.
 
 use super::{TerrainCoverage, TerrainSurfaceReady};
+use crate::terrain_lod_noise::NoisyTerrainLodMaterial;
 use crate::terrain_upload::TerrainMeshUploadReadiness;
 use crate::visibility_optimization::StructuralHierarchyNode;
 use bevy::{
@@ -29,6 +30,7 @@ use bevy::{
     picking::Pickable,
     prelude::*,
     render::batching::NoAutomaticBatching,
+    tasks::{AsyncComputeTaskPool, Task},
     world_serialization::{WorldAsset, WorldAssetRoot, WorldInstance},
 };
 use bevy_rapier3d::prelude::{Collider, RigidBody};
@@ -36,6 +38,8 @@ use shared::lod::{LodTier, nodes};
 use std::{
     any::TypeId,
     collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
 };
 
 const BATCH_SIDE_CELLS: i32 = 2;
@@ -44,10 +48,24 @@ const BATCH_SIDE_CELLS: i32 = 2;
 #[derive(Component)]
 pub(crate) struct LodTerrainBatch;
 
+/// A render mesh this module spawned for LOD terrain: a batch, or the fallback quadrant drawn
+/// while a batch uploads. The land shadow policy (`super::apply_land_shadow_policy`) finds terrain
+/// through it, since these meshes carry no coverage component.
+#[derive(Component)]
+pub(crate) struct LandMesh;
+
 #[derive(Component)]
 pub(crate) struct PendingLodTerrainBatching {
     pub(super) source: Handle<WorldAsset>,
     pub(super) patches: Vec<(Entity, TerrainCoverage)>,
+}
+
+/// Background terrain batch merge running on [`AsyncComputeTaskPool`].
+#[derive(Component)]
+pub(crate) struct LodTerrainBatchTask {
+    pub(super) source: Handle<WorldAsset>,
+    pub(super) visibility_revision: u64,
+    pub(super) task: Option<Task<Result<Vec<PreparedBatch>, String>>>,
 }
 
 #[derive(Component)]
@@ -110,8 +128,14 @@ struct BatchMember {
 }
 
 #[derive(Clone, PartialEq)]
+enum TerrainMaterialHandle {
+    Standard(Handle<StandardMaterial>),
+    Noisy(Handle<NoisyTerrainLodMaterial>),
+}
+
+#[derive(Clone, PartialEq)]
 struct RenderState {
-    material: Handle<StandardMaterial>,
+    material: TerrainMaterialHandle,
     transform: Transform,
     layers: Option<RenderLayers>,
     tag: Option<u32>,
@@ -129,8 +153,22 @@ pub(super) struct PreparedBatch {
     selected: u16,
 }
 
+struct PreparedMemberInput {
+    source_patch: Entity,
+    coverage: TerrainCoverage,
+    selected: bool,
+    state: RenderState,
+    mesh: Handle<Mesh>,
+}
+
+pub(super) struct PreparedChunkInputs {
+    members: Vec<PreparedMemberInput>,
+    source_meshes: HashMap<AssetId<Mesh>, Arc<Mesh>>,
+}
+
 type PrimitiveRenderState = (
-    &'static MeshMaterial3d<StandardMaterial>,
+    Option<&'static MeshMaterial3d<StandardMaterial>>,
+    Option<&'static MeshMaterial3d<NoisyTerrainLodMaterial>>,
     Option<&'static RenderLayers>,
     Option<&'static MeshTag>,
     Has<NotShadowCaster>,
@@ -182,6 +220,7 @@ pub(crate) struct LodBatchPreparation<'w, 's> {
     unsupported: Query<'w, 's, Entity, UnsupportedNode>,
     culling: Query<'w, 's, PrimitiveCullingState>,
     materials: Res<'w, Assets<StandardMaterial>>,
+    noisy_materials: Option<Res<'w, Assets<NoisyTerrainLodMaterial>>>,
     readiness: Option<Res<'w, TerrainMeshUploadReadiness>>,
 }
 
@@ -197,7 +236,7 @@ impl LodBatchPreparation<'_, '_> {
     }
     /// Refuse the whole conversion before changing anything when a scene has extra content or
     /// behavior that cannot be represented by the terrain-only submission contract.
-    pub(super) fn prepare(
+    pub(super) fn collect_inputs(
         &self,
         root: Entity,
         patches: &[(Entity, TerrainCoverage)],
@@ -205,7 +244,7 @@ impl LodBatchPreparation<'_, '_> {
         names: &Query<&Name>,
         mesh_handles: &Query<&Mesh3d>,
         meshes: &Assets<Mesh>,
-    ) -> Result<Vec<PreparedBatch>, String> {
+    ) -> Result<PreparedChunkInputs, String> {
         let mut primitives = HashMap::new();
         let patch_entities: HashSet<_> = patches.iter().map(|(entity, _)| *entity).collect();
         for &(patch, coverage) in patches {
@@ -318,11 +357,12 @@ impl LodBatchPreparation<'_, '_> {
         ordered.sort_by_key(|(_, (_, coverage, _))| {
             (coverage.grid.x, coverage.grid.y, coverage.quadrant)
         });
-        let mut batches: Vec<PreparedBatch> = Vec::new();
-        let mut tiles = HashMap::<IVec2, Vec<usize>>::new();
+        let mut members = Vec::with_capacity(ordered.len());
+        let mut source_meshes = HashMap::new();
         for (primitive, (source_patch, coverage, selected)) in ordered {
             let (
-                material,
+                standard,
+                noisy,
                 layers,
                 tag,
                 not_shadow_caster,
@@ -332,21 +372,31 @@ impl LodBatchPreparation<'_, '_> {
             ) = self
                 .render_states
                 .get(primitive)
-                .map_err(|_| "terrain primitive lacks a standard material")?;
-            if self
-                .materials
-                .get(&material.0)
-                .is_none_or(|material| material.alpha_mode != AlphaMode::Opaque)
-            {
+                .map_err(|_| "terrain primitive lacks render state")?;
+            let (material, base) = match (standard, noisy) {
+                (Some(handle), None) => (
+                    TerrainMaterialHandle::Standard(handle.0.clone()),
+                    self.materials.get(&handle.0),
+                ),
+                (None, Some(handle)) => (
+                    TerrainMaterialHandle::Noisy(handle.0.clone()),
+                    self.noisy_materials
+                        .as_ref()
+                        .and_then(|materials| materials.get(&handle.0))
+                        .map(|material| &material.base),
+                ),
+                _ => return Err("terrain primitive must have one material".into()),
+            };
+            if base.is_none_or(|material| material.alpha_mode != AlphaMode::Opaque) {
                 return Err("terrain material is missing or requires transparency ordering".into());
             }
+            let mesh_handle = mesh_handles
+                .get(primitive)
+                .map_err(|_| "terrain mesh disappeared")?
+                .0
+                .clone();
             let source = meshes
-                .get(
-                    &mesh_handles
-                        .get(primitive)
-                        .map_err(|_| "terrain mesh disappeared")?
-                        .0,
-                )
+                .get(mesh_handle.id())
                 .ok_or("terrain mesh asset disappeared")?;
             if source
                 .try_has_morph_targets()
@@ -357,8 +407,11 @@ impl LodBatchPreparation<'_, '_> {
             {
                 return Err("terrain mesh has morph or skin data".into());
             }
+            source_meshes
+                .entry(mesh_handle.id())
+                .or_insert_with(|| Arc::new(source.clone()));
             let state = RenderState {
-                material: material.0.clone(),
+                material,
                 transform: primitive_transforms[&primitive],
                 layers: layers.cloned(),
                 tag: tag.map(|tag| tag.0),
@@ -367,87 +420,141 @@ impl LodBatchPreparation<'_, '_> {
                 transmitted_shadow_receiver,
                 no_frustum_culling,
             };
-            let tile = batch_tile(coverage.grid);
-            let existing = tiles.get(&tile).and_then(|candidates| {
-                candidates.iter().copied().find(|&index| {
-                    batches[index].state == state
-                        && compatible_vertex_streams(&batches[index].mesh, source)
-                })
-            });
-            let index = match existing {
-                Some(index) => index,
-                None => {
-                    let mut mesh = source.clone();
-                    mesh.asset_usage =
-                        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD;
-                    mesh.insert_indices(Indices::U32(Vec::new()));
-                    let index = batches.len();
-                    batches.push(PreparedBatch {
-                        tile,
-                        state,
-                        mesh,
-                        members: Vec::new(),
-                        selected: 0,
-                    });
-                    tiles.entry(tile).or_default().push(index);
-                    index
-                }
-            };
-            let batch = &mut batches[index];
-            // The first source's vertices are already in the cloned mesh. Subsequent sources append
-            // every attribute through Mesh::merge; compatibility was checked in both directions.
-            let offset = if batch.members.is_empty() {
-                0
-            } else {
-                batch.mesh.count_vertices() as u32
-            };
-            let indices = source
-                .indices()
-                .ok_or("terrain source is not indexed")?
-                .iter()
-                .map(|index| index as u32 + offset)
-                .collect();
-            let bounds = match source.attribute(Mesh::ATTRIBUTE_POSITION) {
-                Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) => {
-                    Aabb::enclosing(positions.iter().copied().map(Vec3::from_array))
-                        .ok_or("terrain source has no positions")?
-                }
-                _ => return Err("terrain source has no Float32x3 positions".into()),
-            };
-            if !batch.members.is_empty() {
-                batch
-                    .mesh
-                    .merge(source)
-                    .map_err(|error| error.to_string())?;
-            }
-            if batch.members.len() == 16 {
-                return Err("terrain tile covers more than sixteen quadrants".into());
-            }
-            if selected {
-                batch.selected |= 1 << batch.members.len();
-            }
-            batch.members.push(BatchMember {
+            members.push(PreparedMemberInput {
                 source_patch,
                 coverage,
-                indices,
-                bounds,
-                source: mesh_handles
-                    .get(primitive)
-                    .map_err(|_| "terrain source disappeared")?
-                    .0
-                    .clone(),
+                selected,
+                state,
+                mesh: mesh_handle,
             });
         }
-        // Copy the selector's current source masks without rebuilding the tier map. Newly ready
-        // or concurrently changed coverage still takes the full selector path later in this frame,
-        // before initial activation is allowed to discard the original hierarchy.
-        for batch in &mut batches {
-            let (indices, bounds) = selected_geometry(&batch.members, batch.selected);
-            batch.mesh.insert_indices(Indices::U32(indices));
-            batch.mesh.final_aabb = bounds.map(Into::into);
-        }
-        Ok(batches)
+        Ok(PreparedChunkInputs {
+            members,
+            source_meshes,
+        })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_task(
+        &self,
+        root: Entity,
+        source: Handle<WorldAsset>,
+        visibility_revision: u64,
+        patches: &[(Entity, TerrainCoverage)],
+        children: &Query<&Children>,
+        names: &Query<&Name>,
+        mesh_handles: &Query<&Mesh3d>,
+        meshes: &Assets<Mesh>,
+    ) -> Result<LodTerrainBatchTask, String> {
+        let inputs = self.collect_inputs(root, patches, children, names, mesh_handles, meshes)?;
+        let task = AsyncComputeTaskPool::get_or_init(Default::default)
+            .spawn(async move { merge_inputs(inputs) });
+        Ok(LodTerrainBatchTask {
+            source,
+            visibility_revision,
+            task: Some(task),
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn prepare(
+        &self,
+        root: Entity,
+        patches: &[(Entity, TerrainCoverage)],
+        children: &Query<&Children>,
+        names: &Query<&Name>,
+        mesh_handles: &Query<&Mesh3d>,
+        meshes: &Assets<Mesh>,
+    ) -> Result<Vec<PreparedBatch>, String> {
+        let inputs = self.collect_inputs(root, patches, children, names, mesh_handles, meshes)?;
+        merge_inputs(inputs)
+    }
+}
+
+/// Concatenates validated quadrant meshes into two-by-two-cell batches on a worker thread.
+pub(super) fn merge_inputs(inputs: PreparedChunkInputs) -> Result<Vec<PreparedBatch>, String> {
+    let mut batches: Vec<PreparedBatch> = Vec::new();
+    let mut tiles = HashMap::<IVec2, Vec<usize>>::new();
+    for member in inputs.members {
+        let source = inputs
+            .source_meshes
+            .get(&member.mesh.id())
+            .ok_or("terrain mesh asset disappeared")?;
+        let tile = batch_tile(member.coverage.grid);
+        let existing = tiles.get(&tile).and_then(|candidates| {
+            candidates.iter().copied().find(|&index| {
+                batches[index].state == member.state
+                    && compatible_vertex_streams(&batches[index].mesh, source)
+            })
+        });
+        let index = match existing {
+            Some(index) => index,
+            None => {
+                let mut mesh = (**source).clone();
+                mesh.asset_usage = RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD;
+                mesh.insert_indices(Indices::U32(Vec::new()));
+                let index = batches.len();
+                batches.push(PreparedBatch {
+                    tile,
+                    state: member.state,
+                    mesh,
+                    members: Vec::new(),
+                    selected: 0,
+                });
+                tiles.entry(tile).or_default().push(index);
+                index
+            }
+        };
+        let batch = &mut batches[index];
+        // The first source's vertices are already in the cloned mesh. Subsequent sources append
+        // every attribute through Mesh::merge; compatibility was checked in both directions.
+        let offset = if batch.members.is_empty() {
+            0
+        } else {
+            batch.mesh.count_vertices() as u32
+        };
+        let indices = source
+            .indices()
+            .ok_or("terrain source is not indexed")?
+            .iter()
+            .map(|index| index as u32 + offset)
+            .collect();
+        let bounds = match source.attribute(Mesh::ATTRIBUTE_POSITION) {
+            Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) => {
+                Aabb::enclosing(positions.iter().copied().map(Vec3::from_array))
+                    .ok_or("terrain source has no positions")?
+            }
+            _ => return Err("terrain source has no Float32x3 positions".into()),
+        };
+        if !batch.members.is_empty() {
+            batch
+                .mesh
+                .merge(source)
+                .map_err(|error| error.to_string())?;
+        }
+        if batch.members.len() == 16 {
+            return Err("terrain tile covers more than sixteen quadrants".into());
+        }
+        if member.selected {
+            batch.selected |= 1 << batch.members.len();
+        }
+        batch.members.push(BatchMember {
+            source_patch: member.source_patch,
+            coverage: member.coverage,
+            indices,
+            bounds,
+            source: member.mesh,
+        });
+    }
+    // Copy the selector's current source masks without rebuilding the tier map. Newly ready
+    // or concurrently changed coverage still takes the full selector path later in this frame,
+    // before initial activation is allowed to discard the original hierarchy.
+    for batch in &mut batches {
+        let (indices, bounds) = selected_geometry(&batch.members, batch.selected);
+        batch.mesh.insert_indices(Indices::U32(indices));
+        batch.mesh.final_aabb = bounds.map(Into::into);
+    }
+    Ok(batches)
 }
 
 fn batch_tile(grid: IVec2) -> IVec2 {
@@ -543,13 +650,17 @@ fn spawn_render_mesh(
     bounds: Option<Aabb>,
 ) -> Entity {
     let mut entity = commands.spawn((
+        LandMesh,
         NoAutoAabb,
         Mesh3d(mesh),
-        MeshMaterial3d(state.material.clone()),
         state.transform,
         visibility,
         ChildOf(root),
     ));
+    match &state.material {
+        TerrainMaterialHandle::Standard(handle) => entity.insert(MeshMaterial3d(handle.clone())),
+        TerrainMaterialHandle::Noisy(handle) => entity.insert(MeshMaterial3d(handle.clone())),
+    };
     if let Some(bounds) = bounds {
         entity.insert(bounds);
     }
@@ -628,44 +739,84 @@ impl LodBatchVisibility<'_, '_> {
     /// Run after semantic selection has updated every inactive mask. A transfer changes the
     /// representation of the same ready coverage, so its exact source removal events can be
     /// ignored by the next selector pass rather than rebuilding the tier map again.
+    #[cfg(test)]
     pub(super) fn finalize_one(&mut self, replaced_sources: &mut HashSet<Entity>) -> bool {
-        let Some(readiness) = self.readiness.as_deref() else {
-            return false;
-        };
-        if !readiness.has_render_backend() {
-            return false;
-        }
-        let candidate = self.chunks.iter().find_map(|(entity, chunk, ready)| {
-            chunk.source_children.as_ref()?;
-            ready?;
-            // CPU source readiness does not prove GPU preparation. Keep the source scene until
-            // the immutable source buffers are prepared as well: later index-mask transitions
-            // use those retained buffers for their exact coverage fallback.
-            let mut sources_ready = true;
-            for member in chunk.batches.iter().flat_map(|batch| &batch.members) {
-                // An externally changed source keeps its hierarchy and readiness lifecycle.
-                // Virtual coverage may replace only the exact validated ready source set.
-                if !self
-                    .source_states
-                    .get(member.source_patch)
-                    .is_ok_and(|(coverage, ready)| ready && *coverage == member.coverage)
-                {
-                    return None;
+        self.finalize_within_budget(replaced_sources, Instant::now(), u64::MAX, u64::MAX, 1) > 0
+    }
+
+    /// Finalizes uploaded batches within the frame's time and entity-despawn budget.
+    pub(super) fn finalize_within_budget(
+        &mut self,
+        replaced_sources: &mut HashSet<Entity>,
+        frame_started: Instant,
+        max_commit_micros: u64,
+        batch_budget_micros: u64,
+        max_despawn_patches: usize,
+    ) -> usize {
+        let candidates: Vec<(Entity, usize)> =
+            {
+                let Some(readiness) = self.readiness.as_deref() else {
+                    return 0;
+                };
+                if !readiness.has_render_backend() {
+                    return 0;
                 }
-                if !readiness.is_ready(member.source.id()) {
-                    readiness.request(member.source.id());
-                    sources_ready = false;
+                if frame_started.elapsed().as_micros() >= u128::from(max_commit_micros) {
+                    return 0;
                 }
-            }
-            (sources_ready
-                && chunk
-                    .batches
+                self.chunks
                     .iter()
-                    .all(|batch| !batch.pending_upload || readiness.is_ready(batch.mesh.id())))
-            .then_some(entity)
-        });
-        let Some(entity) = candidate else {
-            return false;
+                    .filter_map(|(entity, chunk, ready)| {
+                        chunk.source_children.as_ref()?;
+                        ready?;
+                        // CPU source readiness does not prove GPU preparation. Keep the source scene until
+                        // the immutable source buffers are prepared as well: later index-mask transitions
+                        // use those retained buffers for their exact coverage fallback.
+                        let mut sources_ready = true;
+                        let mut patch_count = 0usize;
+                        for member in chunk.batches.iter().flat_map(|batch| &batch.members) {
+                            patch_count += 1;
+                            // An externally changed source keeps its hierarchy and readiness lifecycle.
+                            // Virtual coverage may replace only the exact validated ready source set.
+                            if !self.source_states.get(member.source_patch).is_ok_and(
+                                |(coverage, ready)| ready && *coverage == member.coverage,
+                            ) {
+                                return None;
+                            }
+                            if !readiness.is_ready(member.source.id()) {
+                                readiness.request(member.source.id());
+                                sources_ready = false;
+                            }
+                        }
+                        (sources_ready
+                            && chunk.batches.iter().all(|batch| {
+                                !batch.pending_upload || readiness.is_ready(batch.mesh.id())
+                            }))
+                        .then_some((entity, patch_count))
+                    })
+                    .collect()
+            };
+        let started = Instant::now();
+        let mut activated = 0usize;
+        let mut despawned_patches = 0usize;
+        for (entity, patch_count) in candidates {
+            if activated > 0
+                && (despawned_patches >= max_despawn_patches
+                    || started.elapsed().as_micros() >= u128::from(batch_budget_micros)
+                    || frame_started.elapsed().as_micros() >= u128::from(max_commit_micros))
+            {
+                break;
+            }
+            self.finalize_chunk(entity, replaced_sources);
+            activated += 1;
+            despawned_patches += patch_count;
+        }
+        activated
+    }
+
+    fn finalize_chunk(&mut self, entity: Entity, replaced_sources: &mut HashSet<Entity>) {
+        let Some(readiness) = self.readiness.as_deref() else {
+            return;
         };
         let (_, mut chunk, _) = self.chunks.get_mut(entity).expect("selected chunk exists");
         // Unregister before despawning so the retained immutable GLB cannot respawn duplicates.
@@ -685,7 +836,6 @@ impl LodBatchVisibility<'_, '_> {
             }
             activate_uploaded_batch(batch, readiness, &mut self.commands);
         }
-        true
     }
     pub(super) fn removed(&mut self) -> bool {
         self.removed.read().count() != 0
@@ -1244,6 +1394,24 @@ mod tests {
         ));
     }
 
+    fn drain_batching(app: &mut App, roots: &[Entity]) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            app.update();
+            if roots
+                .iter()
+                .all(|&root| app.world().get::<LodTerrainBatches>(root).is_some())
+            {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async terrain batching"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     fn full_quadrant(app: &mut App, grid: IVec2, quadrant: u8) -> Entity {
         app.world_mut()
             .spawn((
@@ -1295,9 +1463,8 @@ mod tests {
 
         ready_source(&mut app, &fixture);
         queue_source(&mut app, &fixture);
-        app.update();
-        // Preparation consumes this frame's commit slot; sample the retained initial queue
-        // on the next update while all mesh acknowledgments are still withheld.
+        drain_batching(&mut app, &[fixture.root]);
+        // Sample the retained initial queue while all mesh acknowledgments are still withheld.
         app.update();
         assert_gauges(&app, 1.0, 0.0);
         acknowledge_uploads(&app, fixture.root);
@@ -1345,12 +1512,12 @@ mod tests {
         );
 
         queue_source(&mut app, &fixture);
-        app.update();
+        drain_batching(&mut app, &[fixture.root]);
         assert_eq!(
             app.world().resource::<LodStreaming>().visibility_revision,
             revision
         );
-        assert_eq!(app.world().resource::<StreamingCommitBudget>().commits, 1);
+        assert!(app.world().resource::<StreamingCommitBudget>().commits >= 1);
         let (generated, mixed_entity, empty_entity) = {
             let chunk = app.world().get::<LodTerrainBatches>(fixture.root).unwrap();
             assert!(chunk.source_children.is_some());
@@ -1469,7 +1636,7 @@ mod tests {
             );
             ready_source(&mut app, &fixture);
             queue_source(&mut app, &fixture);
-            app.update();
+            drain_batching(&mut app, &[fixture.root]);
             {
                 let chunk = app.world().get::<LodTerrainBatches>(fixture.root).unwrap();
                 assert_eq!(chunk.batches[0].selected, 0b1111);
@@ -1527,7 +1694,7 @@ mod tests {
         let near = full_quadrant(&mut app, IVec2::ZERO, 0);
         ready_source(&mut app, &fixture);
         queue_source(&mut app, &fixture);
-        app.update();
+        drain_batching(&mut app, &[fixture.root]);
         let old = app
             .world()
             .get::<LodTerrainBatches>(fixture.root)
@@ -1578,7 +1745,7 @@ mod tests {
         let fixture = fixture(&mut app, &[IVec2::ZERO], LodTier::Tier4);
         ready_source(&mut app, &fixture);
         queue_source(&mut app, &fixture);
-        app.update();
+        drain_batching(&mut app, &[fixture.root]);
         acknowledge_uploads(&app, fixture.root);
         let source = fixture.patches[0].0;
         app.world_mut()
@@ -1706,7 +1873,7 @@ mod tests {
             .id();
         ready_source(&mut app, &fixture);
         queue_source(&mut app, &fixture);
-        app.update();
+        drain_batching(&mut app, &[fixture.root]);
         acknowledge_uploads(&app, fixture.root);
         app.update();
         assert!(
@@ -1919,6 +2086,36 @@ mod tests {
                 .iter()
                 .all(|member| batch_tile(member.coverage.grid) == batch.tile)
         }));
+    }
+
+    #[test]
+    fn land_noise_material_survives_terrain_batching() {
+        use crate::terrain_lod_noise::LandNoise;
+
+        let mut app = test_app();
+        let fixture = fixture(&mut app, &[IVec2::ZERO], LodTier::Tier4);
+        app.init_resource::<Assets<NoisyTerrainLodMaterial>>();
+        let noisy = app
+            .world_mut()
+            .resource_mut::<Assets<NoisyTerrainLodMaterial>>()
+            .add(NoisyTerrainLodMaterial {
+                base: StandardMaterial::default(),
+                extension: LandNoise {
+                    image: Some(Handle::default()),
+                },
+            });
+        for &primitive in &fixture.primitives {
+            app.world_mut()
+                .entity_mut(primitive)
+                .remove::<MeshMaterial3d<StandardMaterial>>()
+                .insert(MeshMaterial3d(noisy.clone()));
+        }
+        let batches = prepare(&mut app, &fixture).expect("noise material can be batched");
+        assert_eq!(batches.len(), 1);
+        assert!(matches!(
+            &batches[0].state.material,
+            TerrainMaterialHandle::Noisy(handle) if handle == &noisy
+        ));
     }
 
     #[test]
@@ -2146,6 +2343,19 @@ mod tests {
             assert!(batch.fallback_entities.iter().all(|&fallback| {
                 *app.world().get::<Visibility>(fallback).unwrap() == Visibility::Inherited
             }));
+            // `spawn_render_mesh` tags the batch and every fallback, so the land shadow policy
+            // finds them whichever order the source flags arrived in.
+            for entity in batch
+                .fallback_entities
+                .iter()
+                .copied()
+                .chain([batch.entity])
+            {
+                assert!(
+                    app.world().entity(entity).contains::<LandMesh>(),
+                    "a LOD terrain render mesh lacks LandMesh"
+                );
+            }
         }
         assert_eq!(
             *app.world().get::<Visibility>(entity).unwrap(),
@@ -2361,7 +2571,7 @@ mod tests {
     }
 
     #[test]
-    fn ready_chunk_conversion_obeys_the_shared_count_and_elapsed_budget() {
+    fn ready_chunk_conversion_drains_multiple_chunks_within_elapsed_budget() {
         use super::super::{LodChunkRoot, batch_ready_lod_chunks};
         use crate::streaming::StreamingCommitBudget;
         use shared::lod::{ChunkAnchor, ChunkKey, LodOrigin};
@@ -2398,7 +2608,7 @@ mod tests {
         }
         {
             let mut budget = app.world_mut().resource_mut::<StreamingCommitBudget>();
-            budget.remaining = 1;
+            budget.remaining = 0;
             budget.frame_started = std::time::Instant::now() - std::time::Duration::from_secs(2);
         }
         app.world_mut()
@@ -2406,42 +2616,37 @@ mod tests {
             .unwrap();
         assert!(app.world().get::<LodTerrainBatches>(first.root).is_none());
         assert!(app.world().get::<LodTerrainBatches>(second.root).is_none());
-        app.world_mut()
-            .resource_mut::<StreamingCommitBudget>()
-            .frame_started = std::time::Instant::now();
-        app.world_mut()
-            .run_system_once(batch_ready_lod_chunks)
-            .unwrap();
-        assert!(app.world().get::<LodTerrainBatches>(first.root).is_some());
-        assert!(app.world().get::<LodTerrainBatches>(second.root).is_none());
-        assert_eq!(app.world().resource::<StreamingCommitBudget>().remaining, 0);
-        assert_eq!(app.world().resource::<StreamingCommitBudget>().commits, 1);
+        assert!(app.world().get::<LodTerrainBatchTask>(first.root).is_none());
+        assert!(
+            app.world()
+                .get::<LodTerrainBatchTask>(second.root)
+                .is_none()
+        );
+
+        // Even with `budget.remaining == 0` (exhausted by cell/LOD commits), batching dispatches
+        // and installs multiple chunks within the elapsed time budget.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            app.world_mut()
+                .resource_mut::<StreamingCommitBudget>()
+                .frame_started = std::time::Instant::now();
+            app.world_mut()
+                .run_system_once(batch_ready_lod_chunks)
+                .unwrap();
+            if app.world().get::<LodTerrainBatches>(first.root).is_some()
+                && app.world().get::<LodTerrainBatches>(second.root).is_some()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert!(
             first
                 .primitives
                 .iter()
                 .all(|&entity| app.world().get_entity(entity).is_ok()),
             "upload waits preserve original drawable terrain"
-        );
-        app.world_mut()
-            .run_system_once(batch_ready_lod_chunks)
-            .unwrap();
-        assert!(
-            app.world().get::<LodTerrainBatches>(second.root).is_none(),
-            "exhausted count budget cannot convert another ready chunk"
-        );
-        {
-            let mut budget = app.world_mut().resource_mut::<StreamingCommitBudget>();
-            budget.remaining = 1;
-            budget.commits = 0;
-            budget.frame_started = std::time::Instant::now();
-        }
-        app.world_mut()
-            .run_system_once(batch_ready_lod_chunks)
-            .unwrap();
-        assert!(
-            app.world().get::<LodTerrainBatches>(second.root).is_some(),
-            "waiting source GPU buffers keep originals; the next preparation can use the available commit"
         );
         assert!(
             app.world()
@@ -2450,7 +2655,160 @@ mod tests {
                 .source_children
                 .is_some()
         );
-        assert_eq!(app.world().resource::<StreamingCommitBudget>().commits, 1);
+        assert!(
+            app.world()
+                .get::<LodTerrainBatches>(second.root)
+                .unwrap()
+                .source_children
+                .is_some()
+        );
+        assert!(app.world().resource::<StreamingCommitBudget>().commits >= 2);
+    }
+
+    #[test]
+    fn async_batch_preparation_produces_byte_identical_meshes() {
+        let mut app = test_app();
+        let fixture = fixture(
+            &mut app,
+            &[
+                IVec2::ZERO,
+                IVec2::X,
+                IVec2::Y,
+                IVec2::ONE,
+                IVec2::new(-2, -2),
+                IVec2::new(-1, -1),
+            ],
+            LodTier::Tier4,
+        );
+        let alt_material = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        app.world_mut()
+            .entity_mut(fixture.primitives[0])
+            .insert((MeshMaterial3d(alt_material), NotShadowCaster));
+        for &(patch, _) in fixture.patches.iter().step_by(2) {
+            app.world_mut()
+                .entity_mut(patch)
+                .insert(Visibility::Inherited);
+        }
+
+        let sync_batches = prepare(&mut app, &fixture).unwrap();
+        let root = fixture.root;
+        let source = fixture.source.clone();
+        let patches = fixture.patches.clone();
+        let task = app
+            .world_mut()
+            .run_system_once(
+                move |preparation: LodBatchPreparation,
+                      children: Query<&Children>,
+                      names: Query<&Name>,
+                      mesh_handles: Query<&Mesh3d>,
+                      meshes: Res<Assets<Mesh>>| {
+                    preparation
+                        .start_task(
+                            root,
+                            source.clone(),
+                            0,
+                            &patches,
+                            &children,
+                            &names,
+                            &mesh_handles,
+                            &meshes,
+                        )
+                        .unwrap()
+                },
+            )
+            .unwrap();
+        let async_batches = bevy::tasks::block_on(task.task.unwrap()).unwrap();
+        assert_eq!(sync_batches.len(), async_batches.len());
+        for (sync, async_batch) in sync_batches.iter().zip(&async_batches) {
+            assert_eq!(sync.tile, async_batch.tile);
+            assert!(sync.state == async_batch.state);
+            assert_eq!(sync.selected, async_batch.selected);
+            assert_eq!(sync.members.len(), async_batch.members.len());
+            assert_eq!(
+                sync.mesh.primitive_topology(),
+                async_batch.mesh.primitive_topology()
+            );
+            assert_eq!(
+                sync.mesh.enable_raytracing,
+                async_batch.mesh.enable_raytracing
+            );
+            assert_eq!(sync.mesh.asset_usage, async_batch.mesh.asset_usage);
+            assert_eq!(sync.mesh.final_aabb, async_batch.mesh.final_aabb);
+            assert_eq!(
+                sync.mesh
+                    .indices()
+                    .map(|indices| indices.iter().collect::<Vec<_>>()),
+                async_batch
+                    .mesh
+                    .indices()
+                    .map(|indices| indices.iter().collect::<Vec<_>>()),
+            );
+            let sync_attrs: Vec<_> = sync.mesh.attributes().collect();
+            let async_attrs: Vec<_> = async_batch.mesh.attributes().collect();
+            assert_eq!(sync_attrs.len(), async_attrs.len());
+            for ((left_desc, left_vals), (right_desc, right_vals)) in
+                sync_attrs.iter().zip(&async_attrs)
+            {
+                assert_eq!(left_desc.id, right_desc.id);
+                assert_eq!(left_desc.format, right_desc.format);
+                assert_eq!(left_vals.get_bytes(), right_vals.get_bytes());
+            }
+            for (left_member, right_member) in sync.members.iter().zip(&async_batch.members) {
+                assert_eq!(left_member.source_patch, right_member.source_patch);
+                assert_eq!(left_member.coverage, right_member.coverage);
+                assert_eq!(left_member.indices, right_member.indices);
+                assert_eq!(left_member.bounds, right_member.bounds);
+                assert_eq!(left_member.source.id(), right_member.source.id());
+            }
+        }
+    }
+
+    #[test]
+    fn finalize_within_budget_retires_multiple_uploaded_chunks_per_frame() {
+        let mut app = selection_app();
+        let first = fixture(&mut app, &[IVec2::ZERO], LodTier::Tier4);
+        let second = fixture(&mut app, &[IVec2::new(4, 0)], LodTier::Tier4);
+        for (anchor, item) in [(0, &first), (1, &second)] {
+            ready_source(&mut app, item);
+            app.world_mut().entity_mut(item.root).insert((
+                super::super::LodChunkRoot {
+                    key: shared::lod::ChunkKey::new(
+                        1,
+                        LodTier::Tier4,
+                        shared::lod::ChunkAnchor::new(anchor, 0),
+                    ),
+                    generation: 1,
+                    origin: shared::lod::LodOrigin::new(0, 0),
+                    retry_count: 0,
+                },
+                PendingLodTerrainBatching {
+                    source: item.source.clone(),
+                    patches: item.patches.clone(),
+                },
+            ));
+        }
+        drain_batching(&mut app, &[first.root, second.root]);
+        acknowledge_uploads(&app, first.root);
+        acknowledge_uploads(&app, second.root);
+        app.update();
+        for item in [&first, &second] {
+            assert!(
+                app.world()
+                    .get::<LodTerrainBatches>(item.root)
+                    .unwrap()
+                    .source_children
+                    .is_none(),
+                "both ready chunks finalize within one frame's time budget"
+            );
+            assert!(
+                item.primitives
+                    .iter()
+                    .all(|&entity| app.world().get_entity(entity).is_err())
+            );
+        }
     }
 
     #[test]

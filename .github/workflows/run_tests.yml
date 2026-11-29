@@ -63,14 +63,19 @@ jobs:
             fi
           }
 
-          check_pattern "check_rust" '^(rust-toolchain\.toml|devenv\.nix|Cargo\.lock|(.*/)?Cargo\.toml|.*\.(rs|wgsl)|crates/converter/src/records/.*\.json|\.cargo/.*|\.github/workflows/.*|tools/skyrim-recorder/.*|docs/research/evidence/skyrim-physics-221/.*|scripts/[^/]*skyrim[^/]*\.py)$'
+          # Engine config tests scan every script under scripts/ for engine options
+          # (config::tests::the_scripts_only_pass_options_the_parser_accepts), so a
+          # script-only change must run the Rust tests too (#1024 broke main without them).
+          check_pattern "check_rust" '^(rust-toolchain\.toml|devenv\.nix|Cargo\.lock|(.*/)?Cargo\.toml|.*\.(rs|wgsl)|crates/shared/(converter|world-database)-schema-version\.txt|crates/converter/src/records/.*\.json|\.cargo/.*|\.github/workflows/.*|tools/skyrim-recorder/.*|docs/research/evidence/skyrim-physics-221/.*|scripts/.*\.(py|sh|ps1))$'
           # Anything under vendor/ is compiled into the engine, whatever its extension. GITHUB_OUTPUT
           # keeps the last value written for a name, so this only ever turns check_rust on.
           if LC_ALL=C grep -zqE '^vendor/' "$changed_paths"; then
             echo "check_rust=true" >> "$GITHUB_OUTPUT"
           fi
-          check_pattern "check_scripts" '(\.(ps1|py)$|^docs/.*\.md$|^crates/.*\.md$|^crates/.*\.(rs|wgsl)$|^scripts/[^/]*\.sh$|^scripts/lod-experiment/|^tools/record_comparison/|^tools/skyrim-recorder/|^docs/research/evidence/skyrim-physics-221/|^tools/world_data_inventory/|^docs/data-inventory/|^crates/(converter|shared)/|^crates/engine/src/|^docs/research/lod-acceptance-20261005/|^scripts/stand_in_baseline\.json$|^\.github/workflows/(run_tests|pr_size|milestone)\.yml$)'
+          check_pattern "check_scripts" '(\.(ps1|py)$|^docs/.*\.md$|^docs/specs/|^crates/.*\.md$|^crates/.*\.(rs|wgsl)$|^scripts/[^/]*\.sh$|^scripts/lod-experiment/|^tools/record_comparison/|^tools/skyrim-recorder/|^docs/research/evidence/skyrim-physics-221/|^tools/world_data_inventory/|^tools/flag_inventory/|^tools/field_inventory/|^tools/enum_audit/|^tools/colour_space/|^tools/defaults_ratchet/|^docs/data-inventory/|^crates/(converter|shared|retail-rules)/|^crates/engine/src/|^vendor/project-wormhole-nif/|^docs/research/lod-acceptance-20261005/|^scripts/stand_in_baseline\.json$|^\.github/workflows/(run_tests|pr_size|milestone)\.yml$)'
           check_pattern "check_world_data" '^(tools/world_data_inventory/|docs/data-inventory/|crates/(converter|shared)/|crates/engine/src/|\.github/workflows/run_tests\.yml$)'
+          check_pattern "check_flag_inventory" '^(tools/flag_inventory/|tools/inventory_common\.py$|crates/(converter|shared|retail-rules)/|crates/engine/src/|vendor/project-wormhole-nif/|docs/specs/|\.github/workflows/run_tests\.yml$)'
+          check_pattern "check_field_inventory" '^(tools/field_inventory/|tools/inventory_common\.py$|crates/(converter|shared|retail-rules)/|crates/engine/src/|vendor/project-wormhole-nif/|docs/specs/|\.github/workflows/run_tests\.yml$)'
           check_pattern "check_lod_experiment" '^(scripts/lod-experiment/|\.github/workflows/run_tests\.yml$)'
           check_pattern "check_native_profiling" '^(scripts/profiling/(analyze_native\.py|correlate_drawables\.py|metal_trace\.m|source-manifest\.json|fixtures/.*\.json)|scripts/tests/test_native_metal_profiling\.py|\.github/workflows/run_tests\.yml)$'
           check_pattern "check_z_fighting_audit" '^(scripts/audit-z-fighting\.py|scripts/tests/test_audit_z_fighting\.py|\.github/workflows/run_tests\.yml)$'
@@ -78,10 +83,14 @@ jobs:
           check_pattern "check_schema_validation" '^(tools/schema_validation/|\.github/workflows/run_tests\.yml$)'
           check_pattern "check_unwrap_ratchet" '^(crates/.*\.rs|tools/unwrap_ratchet/.*|\.github/workflows/run_tests\.yml)$'
           check_pattern "check_silent_failure_ratchet" '^(crates/.*\.rs|tools/silent_failure_ratchet/.*|tools/unwrap_ratchet/unwrap_ratchet\.py|\.github/workflows/run_tests\.yml)$'
+          check_pattern "check_enum_audit" '^(crates/.*\.rs|vendor/project-wormhole-nif/src/.*\.rs|tools/enum_audit/.*|tools/unwrap_ratchet/unwrap_ratchet\.py|\.github/workflows/run_tests\.yml)$'
+          check_pattern "check_defaults_ratchet" '^(crates/.*\.rs|vendor/project-wormhole-nif/src/.*\.rs|tools/defaults_ratchet/.*|tools/unwrap_ratchet/unwrap_ratchet\.py|tools/silent_failure_ratchet/silent_failure_ratchet\.py|scripts/check_retail_claims\.py|\.github/workflows/run_tests\.yml)$'
     outputs:
       check_rust: ${{ steps.filter.outputs.check_rust }}
       check_scripts: ${{ steps.filter.outputs.check_scripts }}
       check_world_data: ${{ steps.filter.outputs.check_world_data }}
+      check_flag_inventory: ${{ steps.filter.outputs.check_flag_inventory }}
+      check_field_inventory: ${{ steps.filter.outputs.check_field_inventory }}
       check_lod_experiment: ${{ steps.filter.outputs.check_lod_experiment }}
       check_native_profiling: ${{ steps.filter.outputs.check_native_profiling }}
       check_z_fighting_audit: ${{ steps.filter.outputs.check_z_fighting_audit }}
@@ -89,6 +98,8 @@ jobs:
       check_schema_validation: ${{ steps.filter.outputs.check_schema_validation }}
       check_unwrap_ratchet: ${{ steps.filter.outputs.check_unwrap_ratchet }}
       check_silent_failure_ratchet: ${{ steps.filter.outputs.check_silent_failure_ratchet }}
+      check_enum_audit: ${{ steps.filter.outputs.check_enum_audit }}
+      check_defaults_ratchet: ${{ steps.filter.outputs.check_defaults_ratchet }}
 
   format:
     needs: [orchestrate]
@@ -147,36 +158,22 @@ jobs:
             base="$(git merge-base FETCH_HEAD HEAD)"
           fi
           python3 -B scripts/check_retail_claims.py --base "$base"
+          echo "COMMENT_BASE=$base" >> "$GITHUB_ENV"
 
-      - name: Test retail claim source gate
-        run: python3 -B -m unittest discover -s scripts/tests -p test_check_retail_claims.py -v
+      - name: Test the comment name check
+        run: python3 -B -m unittest discover -s tools/comment_names -p 'test_*.py' -v
+
+      - name: Added comment lines name only symbols that the code has
+        run: |
+          set -euo pipefail
+          # COMMENT_BASE is the base that the retail claim check chose above.
+          python3 -B tools/comment_names/comment_names.py --base "$COMMENT_BASE"
 
       - name: Stand-in count does not rise above the baseline
         run: python3 -B scripts/check_retail_claims.py --audit --baseline scripts/stand_in_baseline.json
 
-      - name: Test model inspector launcher
-        run: python3 -B -m unittest discover -s scripts/tests -p test_inspect_model.py -v
-
-      - name: Test repeated terrain startup runner
-        run: python3 -m unittest discover -s scripts/tests -p test_repeat_terrain_startup.py -v
-
-      - name: Test Riverwood LOD capture gates
-        run: python3 -m unittest discover -s scripts/tests -p test_capture_riverwood_lod.py -v
-
-      - name: Test room culling count reader
-        run: python3 -m unittest discover -s scripts/tests -p test_room_culling_counts.py -v
-
-      - name: Test shared storage tool
-        run: python3 -I -B -m unittest discover -s scripts/tests -p 'test_workspace*.py' -v
-
-      - name: Test pull request size labeler
-        run: python3 -B -m unittest discover -s scripts/tests -p test_pr_size.py -v
-
-      - name: Test branch sync conflict rules
-        run: python3 -B -m unittest discover -s scripts/tests -p test_sync_branch.py -v
-
-      - name: Test milestone assignment
-        run: python3 -B -m unittest discover -s scripts/tests -p test_assign_milestones.py -v
+      - name: Discover script unit tests in isolated Python
+        run: python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py' -v
 
       - name: Test Skyrim capture, replay and comparison helpers
         run: python3 -B -m unittest discover -s scripts -p 'test_*.py' -v
@@ -195,24 +192,6 @@ jobs:
           python3 -B tools/actor_idle/test_actor_idle_cpu_qualification.py
           python3 -B tools/actor_idle/test_actor_idle_preparation.py
 
-      - name: Test Riverwood asset reuse audit
-        run: python3 -B -m unittest discover -s scripts/tests -p test_audit_riverwood_reuse.py -v
-
-      - name: Test phase 1 LOD capture
-        run: python3 -B -m unittest discover -s scripts/tests -p test_capture_lod_phase1.py -v
-
-      - name: Test tonemap tuning capture evidence
-        run: python3 -B -m unittest discover -s scripts/tests -p test_capture_tonemap_tuning.py -v
-
-      - name: Test streaming comparison analysis
-        run: python3 -B -m unittest discover -s scripts/tests -p test_streaming_comparison_analysis.py -v
-
-      - name: Test streaming comparison runner
-        run: python3 -B -m unittest discover -s scripts/tests -p test_streaming_comparison_runner.py -v
-
-      - name: Test perf harness
-        run: python3 -B -m unittest discover -s scripts/tests -p test_perf_harness.py -v
-
       - name: Test recorded comparison value matching
         run: python3 -B -m unittest discover -s tools/record_comparison -p 'test_*.py' -v
 
@@ -226,6 +205,18 @@ jobs:
           # Compares the committed reviewed surface (readers) with the tree. Regenerates the
           # hash-bearing inventory.json and report.md, which are gitignored and never committed.
           python3 -B tools/world_data_inventory/inventory.py --check
+
+      - name: Test flag inventory and anchor drift
+        if: needs.orchestrate.outputs.check_flag_inventory == 'true'
+        run: |
+          python3 -B -m unittest discover -s tools/flag_inventory -p 'test_*.py' -v
+          python3 -B tools/flag_inventory/inventory.py check ${COMMENT_BASE:+--base-ref "$COMMENT_BASE"}
+
+      - name: Test field inventory and anchor drift
+        if: needs.orchestrate.outputs.check_field_inventory == 'true'
+        run: |
+          python3 -B -m unittest discover -s tools/field_inventory -p 'test_*.py' -v
+          python3 -B tools/field_inventory/inventory.py check ${COMMENT_BASE:+--base-ref "$COMMENT_BASE"}
 
       - name: Upload the regenerated source-only inventory report
         if: always() && needs.orchestrate.outputs.check_world_data == 'true'
@@ -243,11 +234,23 @@ jobs:
       - name: Test the lossy-cast gate
         run: python3 -B -m unittest discover -s tools/cast_ratchet -p 'test_*.py' -v
 
+      - name: Test the retail enum audit gate
+        run: python3 -B -m unittest discover -s tools/enum_audit -p 'test_*.py' -v
+
+      - name: Test the retail defaults ratchet gate
+        run: python3 -B -m unittest discover -s tools/defaults_ratchet -p 'test_*.py' -v
+
+      - name: Test the colour-space gate
+        run: python3 -B -m unittest discover -s tools/colour_space -p 'test_*.py' -v
+
+      - name: Added lines in retail colour scope do not decode sRGB unmarked
+        run: |
+          set -euo pipefail
+          # COMMENT_BASE is the base that the retail claim check chose above.
+          python3 -B tools/colour_space/colour_space.py --base "$COMMENT_BASE" --ratchet
+
       - name: Test Windows installer checksum handling
         run: pwsh -NoProfile -File scripts/tests/test_install_checksum.ps1
-
-      - name: Test release payload binaries and notices
-        run: python3 -B -m unittest discover -s scripts/tests -p test_stage_release_payload.py -v
 
       - name: PowerShell scripts with non-ASCII text keep a UTF-8 BOM
         run: |
@@ -261,15 +264,6 @@ jobs:
             fi
           done < <(git ls-files '*.ps1')
           exit "$failed"
-
-      - name: Verify LOD acceptance summary checks
-        run: python3 -m unittest discover -s scripts/tests -p test_lod_acceptance_summary.py -v
-
-      - name: Verify stage receipt comparison
-        run: python3 -m unittest discover -s scripts/tests -p test_compare_stage_receipts.py -v
-
-      - name: Verify cluster timing receipt validation
-        run: python3 -B -m unittest discover -s scripts/tests -p test_cluster_timing_receipt.py -v
 
       - name: Verify terrain LOD helper commands
         run: python3 -m unittest discover -s scripts/lod-performance -p test_helpers.py -v
@@ -402,6 +396,12 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/unwrap-ratchet-base" "$base"
           python3 -B tools/unwrap_ratchet/unwrap_ratchet.py --base-root "$RUNNER_TEMP/unwrap-ratchet-base"
 
+      - name: Production unwrap count on main stays at or below the baseline
+        # The comparison above forgets a rise after one push, because the next push compares with
+        # it. This check stays red until the sites are handled or the baseline records them.
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B tools/unwrap_ratchet/unwrap_ratchet.py
+
   silent_failure_ratchet:
     needs: [orchestrate]
     if: needs.orchestrate.outputs.check_silent_failure_ratchet == 'true'
@@ -443,10 +443,99 @@ jobs:
           git worktree add --detach "$RUNNER_TEMP/silent-failure-base" "$base"
           python3 -B tools/silent_failure_ratchet/silent_failure_ratchet.py --base-root "$RUNNER_TEMP/silent-failure-base"
 
+      - name: Silent failure count on main stays at or below the baseline
+        # The comparison above forgets a rise after one push, because the next push compares with
+        # it. This check stays red until the sites are handled or the baseline records them.
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: python3 -B tools/silent_failure_ratchet/silent_failure_ratchet.py
+
+  enum_audit:
+    needs: [orchestrate]
+    if: needs.orchestrate.outputs.check_enum_audit == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Test the enum audit script
+        run: python3 -B -m unittest discover -s tools/enum_audit -p 'test_*.py' -v
+
+      - name: Verify retail enum site anchors, bug ratchet, and new catch-all lines
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base="$(git rev-parse HEAD^1)"
+          else
+            base="$PUSH_BEFORE"
+          fi
+          if [[ -z "$base" || "$base" =~ ^0+$ ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            # No usable push base (for example the first push of a branch): scan against
+            # the default branch so added catch-alls are still checked.
+            git fetch --no-tags --depth=350 origin main
+            python3 -B tools/enum_audit/enum_audit.py --check --base origin/main
+          else
+            python3 -B tools/enum_audit/enum_audit.py --check --base "$base"
+          fi
+
+  defaults_ratchet:
+    needs: [orchestrate]
+    if: needs.orchestrate.outputs.check_defaults_ratchet == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Test the defaults ratchet script
+        run: python3 -B -m unittest discover -s tools/defaults_ratchet -p 'test_*.py' -v
+
+      - name: Verify retail defaults baseline and added lines
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            base="$(git rev-parse HEAD^1)"
+          else
+            base="$PUSH_BEFORE"
+          fi
+          if [[ -z "$base" || "$base" =~ ^0+$ ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            # No usable push base (for example the first push of a branch): scan against
+            # the default branch so added invented defaults are still checked.
+            git fetch --no-tags origin main
+            python3 -B tools/defaults_ratchet/defaults_ratchet.py --check --base origin/main
+          else
+            python3 -B tools/defaults_ratchet/defaults_ratchet.py --check --base "$base"
+          fi
+
   clippy:
     needs: [orchestrate]
     if: needs.orchestrate.outputs.check_rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ vars.MUDCRAB_HOMELAB_RUNNER == 'true'
+          && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+              || (github.event_name == 'pull_request'
+                  && github.event.pull_request.head.repo.full_name == github.repository))
+          && 'mudcrab-homelab' || 'ubuntu-latest' }}
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -539,7 +628,12 @@ jobs:
     needs: [orchestrate]
     # A change that only touches the world-data inventory still needs the extraction-backed check.
     if: needs.orchestrate.outputs.check_rust == 'true' || needs.orchestrate.outputs.check_world_data == 'true'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ vars.MUDCRAB_HOMELAB_RUNNER == 'true'
+          && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+              || (github.event_name == 'pull_request'
+                  && github.event.pull_request.head.repo.full_name == github.repository))
+          && 'mudcrab-homelab' || 'ubuntu-latest' }}
     # Cold test builds can take 26 minutes; the partition jobs reuse this build.
     timeout-minutes: 45
     steps:
@@ -669,7 +763,12 @@ jobs:
     needs: [orchestrate, test_build]
     # Run only after the build job succeeded. A skipped build means this change needs no Rust tests.
     if: needs.test_build.result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ vars.MUDCRAB_HOMELAB_RUNNER == 'true'
+          && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
+              || (github.event_name == 'pull_request'
+                  && github.event.pull_request.head.repo.full_name == github.repository))
+          && 'mudcrab-homelab' || 'ubuntu-latest' }}
     # One test share, not a build.
     timeout-minutes: 20
     strategy:
@@ -733,7 +832,7 @@ jobs:
           NEXTEST_NO_TESTS: warn
 
       # The ignored GPU tests run from the same archive, so they do not rebuild the engine.
-      - name: Test textures and grass scene pipeline on software Vulkan
+      - name: Test textures and scene pipelines on software Vulkan
         if: matrix.partition == 1
         run: >-
           cargo nextest run
@@ -742,9 +841,10 @@ jobs:
           --extract-overwrite
           --workspace-remap "$GITHUB_WORKSPACE"
           --run-ignored only
-          -E 'test(v210_software_gpu_encodes_and_decodes_color_alpha_normals_and_mips) | test(gpu_authored_atlas_software_vulkan_preserves_mips_gutters_padding_and_slots) | test(production_scene_pipeline_shader_uses_real_mesh_bindings)'
+          -E 'test(v210_software_gpu_encodes_and_decodes_color_alpha_normals_and_mips) | test(gpu_authored_atlas_software_vulkan_preserves_mips_gutters_padding_and_slots) | test(production_scene_pipeline_shader_uses_real_mesh_bindings) | test(retail_pixel_spec2_)'
         env:
           WGPU_BACKEND: vulkan
+          MUDCRAB_RETAIL_PIXEL: "1"
 
   security:
     needs: [orchestrate]
@@ -818,6 +918,8 @@ jobs:
       - schema_validation
       - unwrap_ratchet
       - silent_failure_ratchet
+      - enum_audit
+      - defaults_ratchet
       - clippy
       - test_build
       - jump_replay
@@ -849,6 +951,8 @@ jobs:
           check_result "schema_validation" "$RESULT_SCHEMA_VALIDATION"
           check_result "unwrap_ratchet" "$RESULT_UNWRAP_RATCHET"
           check_result "silent_failure_ratchet" "$RESULT_SILENT_FAILURE_RATCHET"
+          check_result "enum_audit" "$RESULT_ENUM_AUDIT"
+          check_result "defaults_ratchet" "$RESULT_DEFAULTS_RATCHET"
           check_result "clippy" "$RESULT_CLIPPY"
           check_result "test_build" "$RESULT_TEST_BUILD"
           check_result "jump_replay" "$RESULT_JUMP_REPLAY"
@@ -880,6 +984,8 @@ jobs:
           RESULT_SCHEMA_VALIDATION: ${{ needs.schema_validation.result }}
           RESULT_UNWRAP_RATCHET: ${{ needs.unwrap_ratchet.result }}
           RESULT_SILENT_FAILURE_RATCHET: ${{ needs.silent_failure_ratchet.result }}
+          RESULT_ENUM_AUDIT: ${{ needs.enum_audit.result }}
+          RESULT_DEFAULTS_RATCHET: ${{ needs.defaults_ratchet.result }}
           RESULT_CLIPPY: ${{ needs.clippy.result }}
           RESULT_TEST_BUILD: ${{ needs.test_build.result }}
           RESULT_JUMP_REPLAY: ${{ needs.jump_replay.result }}

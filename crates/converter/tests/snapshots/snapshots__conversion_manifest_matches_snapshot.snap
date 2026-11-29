@@ -80,11 +80,11 @@ expression: manifest
   },
   "asset_configuration_hashes": {
     "dds": "1495cf3ec0f02a297c0bf31210e650b2c41df7f8b5e2bdda71f0a65f84b9db65",
-    "nif": "d633988d0da9b5aa09f33eb530d73558ba05e0d1cf39a0b2c3490dfd3ddb65fa",
-    "pex": "a9bb6648b0b0c8336196718a7f00773a39e6bd08fb94a3e6b1f4e1d76319e50d"
+    "nif": "33d8946c62c28124f7f820b91c3312c3eddd0df04060dfb8ff274a20905982d9",
+    "pex": "35dd4c67bbcbedf2d8307dbb1eb4db725ef8a9a5128afafe249aeaf361d19994"
   },
   "complete": true,
-  "configuration_hash": "f19ba84a7c0a5f2de94c62d7177b93221ec9fe746ba5fa05ffd36a585b5dcfdd",
+  "configuration_hash": "5ecb9f352d95684390cf85736493500cba5e5002435d7b61561ad484249bf5df",
   "entries": {
     "derived/grass-cache": {
       "output": "grass_cache.rkyv",
@@ -95,7 +95,7 @@ expression: manifest
     "meshes/generated.nif": {
       "output": "meshes/generated.glb",
       "output_hash": "[output_hash]",
-      "output_size": 2540,
+      "output_size": 2652,
       "source_hash": "[source_hash]"
     },
     "scripts/generated.pex": {

@@ -15,7 +15,10 @@ use crate::{
     },
     visual_profile::VisualProfile,
     world::{
-        actor_catalog::ActorCatalog,
+        actor_catalog::{ActorCatalog, ActorModel},
+        actor_scale::{
+            base_form_type, effective_base_record_type, guarded_placed_scale, reference_form_type,
+        },
         cache::{CellCache, TerrainLayerSnapshot, TerrainSnapshot},
         components::{
             CELL_SIZE, CellRef, ExpectedModelBounds, ExteriorCellGrid, FormId, InstanceBounds,
@@ -23,8 +26,8 @@ use crate::{
             WorldPosition, WorldTransform,
         },
         database::{
-            AssetCatalog, CellKey, CellPayload, DatabaseRequest, WaterColors, WaterNoise,
-            WorldDatabase,
+            AssetCatalog, CellKey, CellPayload, DatabaseRequest, ReferenceRow, WaterColors,
+            WaterNoise, WorldDatabase,
         },
         water::{FlatWater, FlatWaterBody},
     },
@@ -36,6 +39,7 @@ use bevy::{
     ecs::system::SystemParam,
     gltf::{GltfExtras, GltfMaterialName, GltfSceneExtras},
     image::{ImageAddressMode, ImageFilterMode, ImageLoaderSettings, ImageSampler},
+    light::NotShadowCaster,
     math::Affine3A,
     mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
     prelude::*,
@@ -44,6 +48,7 @@ use bevy::{
 use bevy_rapier3d::prelude::{
     Collider, ColliderDisabled, MassProperties, RigidBody, WriteRapierContext,
 };
+use retail_rules::placement::placed_reference_rotation;
 use serde::{Deserialize, Serialize};
 use shared::collision::{
     BodyKind, COLLISION_ASSET_VERSION, CollisionAsset, CollisionBody, CollisionShape,
@@ -57,12 +62,15 @@ use std::time::Instant;
 
 pub(crate) mod admission;
 pub(crate) mod control;
+mod large_references;
 #[cfg(test)]
 mod local_light_tests;
 pub(crate) mod lod;
+pub(crate) mod lod_object_material;
 pub mod lod_objects;
 #[cfg(test)]
 mod merged_tests;
+pub(crate) mod near_terrain_blend;
 mod priority;
 pub(crate) mod requests;
 mod reservations;
@@ -78,6 +86,13 @@ fn commit_budget_exceeded(elapsed_micros: u64, budget_micros: u64) -> bool {
 }
 
 pub struct StreamingPlugin;
+
+/// The `Update` chain of the streamer. It plans the cell window around the camera and checks the
+/// resident cells against the camera in the same frame. A system that moves the camera in
+/// `Update` must be ordered against the whole chain: between the plan and the check, one move of
+/// several cells reads as resident cells out of range (#217).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct StreamingSystems;
 
 /// Ready terrain collider attached to the same streamed quadrant as its mesh.
 #[derive(Component, Debug, Clone, Copy)]
@@ -100,6 +115,15 @@ struct TerrainSurfaceReady;
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MergedTerrainCoverage {
     pub(crate) grid: IVec2,
+}
+
+/// Quadrants of an exterior cell hidden by its `XCLC` land-hide flags (`bit q` hides quadrant
+/// `q`), spawned when no `TerrainPatch` or `MergedTerrainCoverage` already covers them so near
+/// terrain LOD tiles do not show through hidden quadrants.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HiddenTerrainQuadrants {
+    pub(crate) grid: IVec2,
+    pub(crate) mask: u8,
 }
 
 /// A merged terrain mesh that has been spawned and waits for the readiness pass.
@@ -140,11 +164,16 @@ pub enum StaticColliderSource {
 
 impl Plugin for StreamingPlugin {
     fn build(&self, app: &mut App) {
+        if app.world().contains_resource::<Assets<Shader>>() {
+            lod_object_material::build(app);
+        }
         app.init_resource::<StreamingWorld>()
             .init_resource::<StreamingMetrics>()
             .init_resource::<StreamingCommitBudget>()
+            .insert_resource(LoadingPhase::initial_startup())
             .init_resource::<lod::LodStreaming>()
             .init_resource::<lod_objects::LodObjects>()
+            .init_resource::<large_references::LargeReferences>()
             .init_resource::<DiagnosticFallbackAssets>()
             .init_resource::<TerrainContinuity>()
             .init_resource::<SceneSpawnBatch>()
@@ -161,12 +190,17 @@ impl Plugin for StreamingPlugin {
             .add_systems(
                 PostUpdate,
                 (
-                    lod_objects::tag_object_cells,
-                    lod_objects::hide_loaded_object_cells,
                     lod_objects::update_object_visibility,
+                    lod_objects::tag_object_cells,
+                    large_references::resolve_visibility,
+                    lod_objects::hide_loaded_object_cells,
                 )
                     .chain()
                     .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
+            )
+            .add_systems(
+                Update,
+                apply_land_shadow_policy.after(lod::update_terrain_lod_visibility),
             )
             .add_systems(
                 Update,
@@ -180,27 +214,35 @@ impl Plugin for StreamingPlugin {
             .add_systems(
                 Update,
                 (
-                    runtime::update_streaming_control,
-                    plan_cells,
-                    despawn_cells,
-                    lod::plan_lod_chunks,
-                    collect_cells,
-                    lod::collect_lod_chunks,
-                    requests::dispatch_scene_requests,
-                    arm_pending_models,
-                    track_asset_readiness,
-                    track_surface_readiness,
-                    track_merged_surface_readiness,
-                    lod::track_lod_readiness,
-                    lod::batch_ready_lod_chunks,
-                    lod::update_terrain_lod_visibility,
-                    finish_streaming_commit_budget,
-                    update_render_origin,
-                    validate_streaming_lifecycle,
-                    runtime::observe_streaming_ownership,
+                    begin_loading_phase
+                        .after(PlayerControlsSystems)
+                        .before(runtime::update_streaming_control),
+                    (
+                        runtime::update_streaming_control,
+                        plan_cells,
+                        despawn_cells,
+                        lod::plan_lod_chunks,
+                        (collect_cells, large_references::update).chain(),
+                        lod::collect_lod_chunks,
+                        requests::dispatch_scene_requests,
+                        arm_pending_models,
+                        (track_asset_readiness, large_references::set_deadlines).chain(),
+                        track_surface_readiness,
+                        track_merged_surface_readiness,
+                        lod::track_lod_readiness,
+                        lod::batch_ready_lod_chunks,
+                        lod::update_terrain_lod_visibility,
+                        near_terrain_blend::update_near_terrain_blend,
+                        finish_streaming_commit_budget,
+                        update_render_origin,
+                        validate_streaming_lifecycle,
+                        runtime::observe_streaming_ownership,
+                    )
+                        .chain()
+                        .after(PlayerControlsSystems),
+                    finish_loading_phase.after(runtime::observe_streaming_ownership),
                 )
-                    .chain()
-                    .after(PlayerControlsSystems),
+                    .in_set(StreamingSystems),
             )
             // Bevy instantiates every ready converted model in one unbudgeted pass inside
             // `SceneSpawnerSystems::WorldInstanceSpawn`; these two systems bracket that pass so the
@@ -221,7 +263,7 @@ impl Plugin for StreamingPlugin {
         {
             app.add_systems(
                 Update,
-                crate::pacing::track_world_ready.after(validate_streaming_lifecycle),
+                crate::pacing::track_world_ready.after(finish_loading_phase),
             );
         }
     }
@@ -366,6 +408,10 @@ impl StreamingWorld {
         false
     }
 
+    pub(super) fn has_loading_cells(&self) -> bool {
+        !self.outstanding_cells.is_empty() || !self.held_responses.is_empty()
+    }
+
     fn consume_cell_response(&mut self, key: CellKey, generation: u64) {
         if self.outstanding_cells.get(&key) == Some(&generation) {
             self.outstanding_cells.remove(&key);
@@ -415,15 +461,136 @@ impl StreamingCommitBudget {
             .saturating_sub(usize::from(self.reserved_for_lod))
     }
 
-    fn elapsed_limit_reached(&self, runtime: Option<&runtime::StreamingRuntime>) -> bool {
-        self.commits != 0
-            && runtime
-                .and_then(|runtime| runtime.decision)
-                .is_some_and(|decision| {
-                    self.frame_started.elapsed().as_micros()
-                        >= u128::from(decision.budgets.max_commit_micros)
-                })
+    fn elapsed_limit_reached(
+        &self,
+        runtime: Option<&runtime::StreamingRuntime>,
+        config: &EngineConfig,
+    ) -> bool {
+        let limit_micros = runtime
+            .and_then(|runtime| runtime.decision)
+            .map_or(config.max_commit_micros_per_frame, |decision| {
+                decision.budgets.max_commit_micros
+            });
+        self.commits != 0 && self.frame_started.elapsed().as_micros() >= u128::from(limit_micros)
     }
+}
+
+/// Tracks whether the engine is in a non-gameplay loading phase (initial `world_ready` hold or
+/// a door-crossing black screen) where per-frame spawn/commit/upload caps are lifted.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct LoadingPhase {
+    initial_hold: bool,
+    initial_ready_frames: u32,
+    active: bool,
+}
+
+impl LoadingPhase {
+    pub(crate) fn initial_startup() -> Self {
+        Self {
+            initial_hold: true,
+            initial_ready_frames: 0,
+            active: true,
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn set_active(
+        &mut self,
+        next: bool,
+        config: &EngineConfig,
+        upload: Option<&mut bevy::render::render_asset::RenderAssetBytesPerFrame>,
+    ) {
+        let was_active = self.active;
+        self.active = next;
+        if let Some(upload) = upload {
+            if next {
+                upload.max_bytes = None;
+            } else if was_active {
+                upload.max_bytes = config.max_upload_bytes_per_frame();
+            }
+        }
+    }
+}
+
+fn begin_loading_phase(
+    config: Res<EngineConfig>,
+    walk_hold: Option<Res<crate::physics::WalkSpawnHold>>,
+    crossing: Option<Res<crate::door_crossing::DoorCrossing>>,
+    mut phase: ResMut<LoadingPhase>,
+    mut upload: Option<ResMut<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
+) {
+    if phase.initial_hold
+        && phase.initial_ready_frames >= crate::pacing::READY_FRAMES_REQUIRED
+        && !walk_hold
+            .as_deref()
+            .is_some_and(crate::physics::WalkSpawnHold::is_active)
+    {
+        phase.initial_hold = false;
+    }
+    let door_black = crossing
+        .as_deref()
+        .is_some_and(crate::door_crossing::DoorCrossing::is_black_screen);
+    let active = phase.initial_hold || door_black;
+    phase.set_active(active, &config, upload.as_deref_mut());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_loading_phase(
+    config: Res<EngineConfig>,
+    space: Option<Res<ActiveSpace>>,
+    origin: Res<RenderOrigin>,
+    streaming: Res<StreamingWorld>,
+    metrics: Res<StreamingMetrics>,
+    walk_hold: Option<Res<crate::physics::WalkSpawnHold>>,
+    crossing: Option<Res<crate::door_crossing::DoorCrossing>>,
+    camera: Query<&Transform, With<StreamingCamera>>,
+    mut phase: ResMut<LoadingPhase>,
+    mut upload: Option<ResMut<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
+) {
+    if phase.initial_hold
+        && phase.initial_ready_frames < crate::pacing::READY_FRAMES_REQUIRED
+        && let Ok(camera) = camera.single()
+    {
+        let center = window_center(&config, camera.translation, origin.0);
+        let active_space = match space.as_deref() {
+            Some(space) => *space,
+            None => ActiveSpace::default(),
+        };
+        let (window_cells, resident, failed) = streaming.active_residency(
+            &active_space,
+            config.worldspace_id,
+            center,
+            config.stream_radius,
+        );
+        let ready = crate::pacing::WorldReadyInputs::from_streaming(
+            &metrics,
+            window_cells,
+            resident,
+            failed,
+        )
+        .is_ready();
+        if ready {
+            phase.initial_ready_frames += 1;
+        } else {
+            phase.initial_ready_frames = 0;
+        }
+    }
+    if phase.initial_hold
+        && phase.initial_ready_frames >= crate::pacing::READY_FRAMES_REQUIRED
+        && !walk_hold
+            .as_deref()
+            .is_some_and(crate::physics::WalkSpawnHold::is_active)
+    {
+        phase.initial_hold = false;
+    }
+    let door_black = crossing
+        .as_deref()
+        .is_some_and(crate::door_crossing::DoorCrossing::is_black_screen);
+    let active = phase.initial_hold || door_black;
+    phase.set_active(active, &config, upload.as_deref_mut());
 }
 
 #[derive(Resource, Debug, Clone, Default, Serialize)]
@@ -467,6 +634,7 @@ pub struct StreamingMetrics {
     pub retire_backlog_overflows: u64,
     pub resident_cells: usize,
     pub loading_cells: usize,
+    pub loading_large_reference_cells: usize,
     pub peak_resident_cells: usize,
     pub peak_loading_cells: usize,
     pub total_query_micros: u64,
@@ -494,6 +662,10 @@ pub struct StreamingMetrics {
     pub diagnostic_fallbacks: u64,
     pub canonical_fixture_validated: bool,
     pub terrain_patches_validated: u64,
+    /// Requested cell updates without a loaded near-terrain noise image.
+    pub near_terrain_blend_missing_noise: u64,
+    /// Requested cell updates without a ready near-terrain atlas.
+    pub near_terrain_blend_missing_atlas: u64,
     /// Exterior cells drawn as one merged mesh with the shared terrain material (#215).
     pub terrain_cells_merged: u64,
     /// Terrain cells drawn by the four-quadrant path: every cell when the merged path is absent
@@ -950,14 +1122,22 @@ fn plan_cells(
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
     mut runtime: Option<ResMut<runtime::StreamingRuntime>>,
+    loading_phase: Option<Res<LoadingPhase>>,
 ) {
     let plan_started = Instant::now();
-    commit_budget.remaining = runtime
-        .as_ref()
-        .and_then(|runtime| runtime.decision)
-        .map_or(config.max_cell_commits_per_frame, |decision| {
-            decision.budgets.max_cell_commits
-        });
+    commit_budget.remaining = if loading_phase
+        .as_deref()
+        .is_some_and(LoadingPhase::is_active)
+    {
+        usize::MAX
+    } else {
+        runtime
+            .as_ref()
+            .and_then(|runtime| runtime.decision)
+            .map_or(config.max_cell_commits_per_frame, |decision| {
+                decision.budgets.max_cell_commits
+            })
+    };
     commit_budget.commits = 0;
     commit_budget.lod_priority = !commit_budget.lod_priority;
     commit_budget.reserved_for_lod = false;
@@ -1136,10 +1316,13 @@ fn despawn_cells(world: &mut World) {
     retiring.sort_by_key(|(key, _)| cell_order_key(*key));
     let backlog = retiring.len();
     let overflow = backlog > backlog_bound;
+    if !overflow && let Some(large) = world.get_resource::<large_references::LargeReferences>() {
+        retiring.retain(|(key, _)| !large.holds_ordinary(*key));
+    }
     let budget = if overflow {
         backlog
     } else {
-        budget.min(backlog)
+        budget.min(retiring.len())
     };
     let started = Instant::now();
     let mut entities = 0usize;
@@ -1230,9 +1413,10 @@ fn collect_cells(
     mut streaming: ResMut<StreamingWorld>,
     mut commit_budget: ResMut<StreamingCommitBudget>,
     mut continuity: ResMut<TerrainContinuity>,
-    (mut metrics, mut runtime): (
+    (mut metrics, mut runtime, loading_phase): (
         ResMut<StreamingMetrics>,
         Option<ResMut<runtime::StreamingRuntime>>,
+        Option<Res<LoadingPhase>>,
     ),
     mut profiler: ResMut<ProfilingState>,
 ) {
@@ -1247,7 +1431,14 @@ fn collect_cells(
     let frame_commit_started = Instant::now();
     commit_budget.frame_started = frame_commit_started;
     release_stale_held_responses(&mut streaming, &mut metrics, &mut profiler);
-    let response_scan_limit = config.max_cell_commits_per_frame.saturating_mul(8).max(8);
+    let loading_phase = loading_phase
+        .as_deref()
+        .is_some_and(LoadingPhase::is_active);
+    let response_scan_limit = if loading_phase {
+        usize::MAX
+    } else {
+        config.max_cell_commits_per_frame.saturating_mul(8).max(8)
+    };
     // Retry each previously deferred response once. Responses refused during
     // this scan wait until the next frame, leaving room for other arrivals.
     let mut deferred_remaining = runtime
@@ -1257,7 +1448,7 @@ fn collect_cells(
         if commit_budget.remaining_for_cells() == 0 {
             break;
         }
-        if commit_budget.elapsed_limit_reached(runtime.as_deref()) {
+        if commit_budget.elapsed_limit_reached(runtime.as_deref(), &config) {
             break;
         }
         let mut take_deferred = || {
@@ -1355,7 +1546,12 @@ fn collect_cells(
         if let Some(runtime) = runtime.as_mut()
             && let Ok(payload) = &response.result
         {
-            let terrain = cache.terrain(payload.cell_id);
+            let mut terrain = cache.terrain(payload.cell_id);
+            // Reserve only the quadrants that spawn_cell draws. The cached snapshot does not
+            // carry the XCLC hide mask, so copy it from the payload as the commit below does.
+            if let Some(terrain) = &mut terrain {
+                terrain.land_hide_flags = payload.land_hide_flags;
+            }
             let paths = surface_costs::surface_resource_paths(terrain.as_ref(), true, &catalog);
             if !runtime.reserve_cell(response.key, config.interactive_world_physics())
                 || !runtime.reserve_cell_textures(response.key, paths)
@@ -1371,6 +1567,9 @@ fn collect_cells(
         match response.result {
             Ok(payload) => {
                 let mut terrain = cache.terrain(payload.cell_id);
+                if let Some(terrain) = &mut terrain {
+                    terrain.land_hide_flags = payload.land_hide_flags;
+                }
                 // A cell with a snapshot is drawn from merged data when the merged path is ready
                 // and the cell's own data passes every check; otherwise by quadrant, counted.
                 let mut merged = terrain.as_ref().and_then(|_| {
@@ -1425,7 +1624,12 @@ fn collect_cells(
                     }
                 }
                 let cell_id = payload.cell_id;
-                let drawn_merged = merged.is_some();
+                let terrain_hide_flags = if let Some(terrain) = &terrain {
+                    terrain.land_hide_flags & 0x0F
+                } else {
+                    payload.land_hide_flags & 0x0F
+                };
+                let drawn_merged = merged.is_some() && terrain_hide_flags != 0x0F;
                 // Publish the exact surface used below by terrain meshes/colliders. The
                 // immutable field is copied once per commit only when grass is enabled.
                 let grass_terrain =
@@ -1449,6 +1653,10 @@ fn collect_cells(
                     config.lights,
                     config.interactive_world_physics(),
                     requests::enabled(&config),
+                    large_references::window_enabled(
+                        config.stream_radius,
+                        config.large_ref_grid_radius(),
+                    ),
                     payload,
                     terrain,
                     merged,
@@ -1516,6 +1724,7 @@ fn finish_streaming_commit_budget(
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
     mut runtime: Option<ResMut<runtime::StreamingRuntime>>,
+    loading_phase: Option<Res<LoadingPhase>>,
 ) {
     if let Some(runtime) = runtime.as_mut() {
         runtime.previous_commit_ms = budget.frame_started.elapsed().as_secs_f64() * 1000.0;
@@ -1534,7 +1743,10 @@ fn finish_streaming_commit_budget(
         .saturating_add(frame_micros);
     metrics.max_frame_commit_micros = metrics.max_frame_commit_micros.max(frame_micros);
     metrics.commit_budget_micros = config.max_commit_micros_per_frame;
-    if commit_budget_exceeded(frame_micros, metrics.commit_budget_micros) {
+    let in_loading_phase = loading_phase
+        .as_deref()
+        .is_some_and(LoadingPhase::is_active);
+    if !in_loading_phase && commit_budget_exceeded(frame_micros, metrics.commit_budget_micros) {
         metrics.commit_budget_violations = metrics.commit_budget_violations.saturating_add(1);
         profiler.event(
             "streaming",
@@ -1607,6 +1819,58 @@ fn roots_outside_window<'a>(
         })
 }
 
+/// Resolve a full-detail reference transform in the owning root's coordinate system.
+fn reference_placement(
+    key: CellKey,
+    reference: &ReferenceRow,
+    actor_model: Option<&ActorModel>,
+) -> (
+    WorldPosition,
+    Transform,
+    Option<ExpectedModelBounds>,
+    Option<InstanceBounds>,
+) {
+    let creation_position = Vec3::from_array(reference.position);
+    let world_position = WorldPosition::from_creation_units(creation_position);
+    let translation = match key {
+        CellKey::Exterior { grid_x, grid_y, .. } => {
+            let cell_origin = IVec2::new(grid_x, grid_y);
+            creation_to_bevy(world_position.relative_to(cell_origin))
+        }
+        CellKey::Interior(_) => creation_to_bevy(creation_position),
+    };
+    // An actor reference keeps only its heading (Z) and is sized by its race and NPC height as
+    // well as its own scale (RF-REFR-001, RF-REFR-002). The `retail-rules` crate makes both
+    // choices from form types, and `world::actor_scale` maps record types to them.
+    let base_type =
+        effective_base_record_type(reference.base_record_type.as_deref(), actor_model.is_some());
+    let rotation = creation_rotation_to_bevy(placed_reference_rotation(
+        reference_form_type(base_type),
+        reference.rotation,
+    ));
+    let scale = guarded_placed_scale(
+        reference.form_id,
+        reference.base_form_id,
+        base_form_type(base_type),
+        reference.scale,
+        // silent-ok: no actor catalog row means the default height factors, which are 1.0
+        actor_model.map(|model| model.heights).unwrap_or_default(),
+    );
+    let transform = Transform::from_translation(translation)
+        .with_rotation(rotation)
+        .with_scale(Vec3::splat(scale));
+    let model_bounds = reference.bounds_valid.then(|| {
+        ExpectedModelBounds::new(
+            Vec3::from_array(reference.bounds_min),
+            Vec3::from_array(reference.bounds_max),
+        )
+    });
+    let model_bounds = model_bounds.flatten();
+    let bounds = model_bounds
+        .map(|bounds| InstanceBounds::transformed(bounds.min, bounds.max, transform.to_matrix()));
+    (world_position, transform, model_bounds, bounds)
+}
+
 /// Build a cell hierarchy and request its model scenes, recording their IDs for optional tracing.
 #[allow(clippy::too_many_arguments)]
 fn spawn_cell(
@@ -1622,6 +1886,7 @@ fn spawn_cell(
     lights: bool,
     terrain_physics: bool,
     schedule_scenes: bool,
+    manage_large_references: bool,
     payload: CellPayload,
     mut terrain: Option<TerrainSnapshot>,
     merged: Option<MergedSpawn>,
@@ -1647,23 +1912,42 @@ fn spawn_cell(
     if let (Some(terrain), Some(merged)) = (&mut terrain, &merged) {
         terrain.heights = crate::terrain_merge::mesh::cell_to_grid(&merged.cell)?.0;
     }
-    // The merged cell's one mesh and its one collider, built from the same buffers.
-    let merged_cell = merged
-        .map(|spawn| {
-            let mesh = crate::terrain_merge::mesh::build_merged_mesh(
-                &spawn.cell,
-                &spawn.classes.ids_by_form_id,
-            )?;
-            let collider = terrain_physics
-                .then(|| terrain_collider_from_mesh(&mesh))
-                .transpose()?;
-            Ok::<_, String>((mesh, collider, spawn.material, spawn.images))
-        })
-        .transpose()?;
+    let terrain_hide_flags = if let Some(terrain) = &terrain {
+        terrain.land_hide_flags & 0x0F
+    } else {
+        payload.land_hide_flags & 0x0F
+    };
+    // The merged cell's one mesh and its one collider, built from the same buffers. When all four
+    // quadrants are hidden (`0x0F`), omit the mesh and collider altogether rather than building an
+    // empty trimesh; `HiddenTerrainQuadrants` still suppresses near LOD tiles.
+    let merged_cell = if terrain_hide_flags == 0x0F {
+        None
+    } else {
+        merged
+            .map(|spawn| {
+                let mesh = crate::terrain_merge::mesh::build_merged_mesh(
+                    &spawn.cell,
+                    &spawn.classes.ids_by_form_id,
+                    terrain_hide_flags,
+                )?;
+                // Skip hidden quadrants for terrain colliders as well as render meshes: inferred
+                // from retail behaviour (in retail, the player walks on placed architecture/roads
+                // over hidden LAND; exact retail rule is unverified).
+                let collider = terrain_physics
+                    .then(|| terrain_collider_from_mesh(&mesh))
+                    .transpose()?;
+                Ok::<_, String>((mesh, collider, spawn.material, spawn.images))
+            })
+            .transpose()?
+    };
     let terrain_quadrants = if let (Some(terrain), None) = (&terrain, &merged_cell) {
-        (0..4)
+        (0..4u8)
+            .filter(|&quadrant| !terrain.is_quadrant_hidden(quadrant))
             .map(|quadrant| {
                 let mesh = build_terrain_quadrant_mesh(terrain, quadrant)?;
+                // Skip hidden quadrants for terrain colliders as well as render meshes: inferred
+                // from retail behaviour (in retail, the player walks on placed architecture/roads
+                // over hidden LAND; exact retail rule is unverified).
                 let collider = terrain_physics
                     .then(|| terrain_collider_from_mesh(&mesh))
                     .transpose()?;
@@ -1687,6 +1971,23 @@ fn spawn_cell(
     ));
     if let CellKey::Exterior { grid_x, grid_y, .. } = payload.key {
         root_commands.insert(ExteriorCellGrid(IVec2::new(grid_x, grid_y)));
+        if merged_cell.is_none() && terrain_hide_flags != 0 {
+            root_commands.insert(HiddenTerrainQuadrants {
+                grid: IVec2::new(grid_x, grid_y),
+                mask: terrain_hide_flags,
+            });
+        }
+    }
+    let large_members = manage_large_references
+        .then(|| catalog.large_references.members.get(&payload.key))
+        .flatten();
+    if let Some(members) = large_members {
+        root_commands.insert(large_references::ordinary_members(
+            payload.key,
+            members,
+            &payload.references,
+            actor_catalog,
+        ));
     }
     let root = root_commands.id();
     commands.entity(root).with_children(|parent| {
@@ -1695,7 +1996,9 @@ fn spawn_cell(
                 // Waiting for the render world from birth, like a quadrant: the grid's LOD tiles
                 // stay drawn until the bridge confirms the merged mesh drawn
                 // (`lod::update_terrain_lod_visibility`). The cell declares the shared material and
-                // every land texture array it binds.
+                // every land texture array it binds. The later seam material binds its atlas
+                // and noise after the swap. Merged surface accounting tracks the spawn resources
+                // only, so it omits these later bindings.
                 let surface = SwapSurface::new(material.id().untyped(), images.iter().copied());
                 let mut patch = parent.spawn((
                     Name::new("Terrain cell"),
@@ -1737,6 +2040,7 @@ fn spawn_cell(
                         perceptual_roughness: 0.92,
                         cull_mode: None,
                         double_sided: true,
+                        retail_surface: crate::render::retail_terrain_surface(colour_srgb),
                         ..default()
                     },
                     extension,
@@ -1902,35 +2206,21 @@ fn spawn_cell(
             if !reference.initially_enabled {
                 continue;
             }
-            let creation_position = Vec3::from_array(reference.position);
-            let world_position = WorldPosition::from_creation_units(creation_position);
-            let translation = match payload.key {
-                CellKey::Exterior { grid_x, grid_y, .. } => {
-                    let cell_origin = IVec2::new(grid_x, grid_y);
-                    creation_to_bevy(world_position.relative_to(cell_origin))
-                }
-                CellKey::Interior(_) => creation_to_bevy(creation_position),
-            };
-            let rotation = creation_rotation_to_bevy(reference.rotation);
-            let transform = Transform::from_translation(translation)
-                .with_rotation(rotation)
-                .with_scale(Vec3::splat(reference.scale));
-            let model_bounds = reference.bounds_valid.then(|| {
-                ExpectedModelBounds::new(
-                    Vec3::from_array(reference.bounds_min),
-                    Vec3::from_array(reference.bounds_max),
-                )
-            });
-            let model_bounds = model_bounds.flatten();
-            let bounds = model_bounds.map(|bounds| {
-                InstanceBounds::transformed(bounds.min, bounds.max, transform.to_matrix())
-            });
+            let large_member =
+                large_members.is_some_and(|members| members.contains(&reference.form_id));
+            if large_member
+                && let CellKey::Exterior { grid_x, grid_y, .. } = payload.key
+                && !crate::world::database::large_reference_in_bucket(&reference, grid_x, grid_y)
+            {
+                continue;
+            }
+            let actor_model = actor_catalog.get(reference.base_form_id);
+            let (world_position, transform, model_bounds, bounds) =
+                reference_placement(payload.key, &reference, actor_model);
             // A referenced `NPC_` with a catalog row becomes one actor entity. A row the catalog
             // could not resolve, or one with no body to draw, skips the reference entirely: no
             // placeholder, no static mesh, and exactly one diagnostic naming the base FormID.
-            let actor_plan = actor_catalog
-                .get(reference.base_form_id)
-                .map(|model| actor_catalog.spawn_plan(model));
+            let actor_plan = actor_model.map(|model| actor_catalog.spawn_plan(model));
             let actor_plan = match actor_plan {
                 Some(Ok(plan)) => Some(plan),
                 Some(Err(diagnostic)) => {
@@ -1956,6 +2246,12 @@ fn spawn_cell(
                 // instead of inserted here; see `render::add_placed_object_layer_propagation`.
                 Propagate(PLACED_OBJECT_RENDER_LAYERS),
             ));
+            if large_member {
+                entity.insert((
+                    large_references::LargeReferenceModel { ready: false },
+                    Visibility::Hidden,
+                ));
+            }
             if let Some(bounds) = bounds.zip(model_bounds) {
                 entity.insert(bounds);
             }
@@ -1988,6 +2284,9 @@ fn spawn_cell(
                     entity.insert(crate::actor_body_weight::ActorBodyWeight(
                         (1.0 - weight / 100.0).clamp(0.0, 1.0),
                     ));
+                }
+                if let Some(speeds) = plan.movement {
+                    entity.insert(speeds);
                 }
                 if plan.uses_composed_body() {
                     entity.insert((
@@ -2031,7 +2330,12 @@ fn spawn_cell(
             // The colour the reference's `XEMI` source lends its model's `External_Emittance`
             // surfaces once they are instantiated below it; see `crate::emittance`.
             if let Some(rgb) = reference.emittance {
-                entity.insert(crate::emittance::ReferenceEmittance::from_srgb(rgb));
+                let units = crate::retail_lighting::LightUnits::of_colour_space(colour_srgb);
+                entity.insert(crate::emittance::ReferenceEmittance::of(units, rgb));
+            }
+            // Under `skyrim` the source's colour follows the day parts.
+            if !colour_srgb && let Some(parts) = reference.emittance_day_parts {
+                entity.insert(crate::emittance::EmittanceDayParts(parts));
             }
             if let Some(swaps) = catalog.object_texture_swaps(reference.base_form_id) {
                 entity.insert(swaps);
@@ -2046,26 +2350,53 @@ fn spawn_cell(
             if let Some(evaluation) = &evaluated_light {
                 entity.insert(evaluation.clone());
             }
-            if let Some(light) = evaluated_light.and_then(|evaluation| evaluation.point_light()) {
+            let shadow_flagged = evaluated_light
+                .as_ref()
+                .is_some_and(crate::lights::LightEvaluation::shadow_flagged);
+            let units = crate::retail_lighting::LightUnits::of_colour_space(colour_srgb);
+            let dynamics = evaluated_light
+                .as_ref()
+                .map(|evaluation| evaluation.dynamics_in(units, reference.form_id));
+            if let Some(light) = evaluated_light.and_then(|evaluation| {
+                let source = reference
+                    .emittance
+                    .map(|bytes| Vec3::from_array(bytes.map(f32::from)) / 255.0);
+                evaluation.point_light_in(units, source)
+            }) {
                 let marker = crate::lights::SkyrimLight {
                     form_id: reference.form_id,
                     cell_id: reference.cell_id,
+                    shadow_flagged,
                 };
-                if !lights {
-                    entity.insert(crate::lights::DeferredPointLight { light, marker });
-                } else {
-                    // A reference without a model has no visibility components, so its light child
-                    // could never become visible: Bevy warned (B0004) and extract_lights dropped every
-                    // such light. The reference needs Visibility for the hierarchy to propagate.
-                    entity.insert(Visibility::default());
-                    entity.with_child((
-                        Name::new(format!("Light {:08X}", reference.form_id)),
-                        light,
-                        marker,
-                        // Not the reference's propagated placed-object layer: a light keeps
-                        // `LIGHT_LAYERS` so it reaches the world layer and both cameras.
-                        crate::render::light_render_layers(),
-                    ));
+                match dynamics {
+                    // `dynamics` is `Some` whenever the light row is, so this cannot happen today.
+                    None => error!(
+                        reference_form_id = format_args!("{:08X}", reference.form_id),
+                        "light not spawned: the evaluated light has no dynamics"
+                    ),
+                    Some(dynamics) if !lights => {
+                        entity.insert(crate::lights::DeferredPointLight {
+                            light,
+                            marker,
+                            dynamics,
+                        });
+                    }
+                    Some(dynamics) => {
+                        // A reference without a model has no visibility components, so its light
+                        // child could never become visible: Bevy warned (B0004) and extract_lights
+                        // dropped every such light. The reference needs Visibility for the
+                        // hierarchy to propagate.
+                        entity.insert(Visibility::default());
+                        entity.with_child((
+                            Name::new(format!("Light {:08X}", reference.form_id)),
+                            light,
+                            marker,
+                            dynamics,
+                            // Not the reference's propagated placed-object layer: a light keeps
+                            // `LIGHT_LAYERS` so it reaches the world layer and both cameras.
+                            crate::render::light_render_layers(),
+                        ));
+                    }
                 }
             }
             if let Some(door) = crate::doors::load_door(reference.form_id, reference.door.as_ref())
@@ -3103,6 +3434,7 @@ type PendingAssetQuery<'world, 'state> = Query<
         &'static GlobalTransform,
         &'static WorldTransform,
         Option<&'static ExpectedModelBounds>,
+        Option<&'static mut large_references::LargeReferenceModel>,
     ),
 >;
 
@@ -3172,6 +3504,7 @@ fn arm_pending_models(
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
     mut runtime: Option<ResMut<runtime::StreamingRuntime>>,
+    loading_phase: Option<Res<LoadingPhase>>,
 ) {
     use bevy::math::DVec3;
     let started = Instant::now();
@@ -3221,11 +3554,14 @@ fn arm_pending_models(
         })
         .collect();
     ready.sort_by_key(|(sequence, entity, _, _)| (*sequence, entity.to_bits()));
+    let loading_phase = loading_phase
+        .as_deref()
+        .is_some_and(LoadingPhase::is_active);
     let decision = runtime.as_ref().and_then(|runtime| runtime.decision);
     let budget = decision.map_or(config.max_model_spawns_per_frame, |decision| {
         decision.budgets.max_model_activations
     });
-    let armed = if budget == 0 && decision.is_none() {
+    let armed = if loading_phase || (budget == 0 && decision.is_none()) {
         ready.len()
     } else {
         budget.min(ready.len())
@@ -3253,7 +3589,8 @@ fn arm_pending_models(
     let mut actually_armed = 0usize;
     let activation_started = Instant::now();
     for (_, entity, handle, _) in selected {
-        if actually_armed != 0
+        if !loading_phase
+            && actually_armed != 0
             && decision.is_some_and(|decision| {
                 activation_started.elapsed().as_micros()
                     >= u128::from(decision.budgets.max_activation_micros)
@@ -3331,7 +3668,7 @@ fn track_asset_readiness(
     mut commands: Commands,
     config: Res<EngineConfig>,
     asset_server: Res<AssetServer>,
-    pending: PendingAssetQuery,
+    mut pending: PendingAssetQuery,
     unarmed: Query<(), (With<PendingAssetProfile>, Without<WorldAssetRoot>)>,
     children: Query<&Children>,
     scene_extras: Query<&GltfSceneExtras>,
@@ -3364,7 +3701,9 @@ fn track_asset_readiness(
     // Live dynamic clutter bodies, including the ones this scan spawns (their commands are
     // deferred, so the query cannot see them yet). The cap bounds what a cell arrival can create.
     let mut live_clutter = clutter.iter().count();
-    for (entity, root, pending, local, global, world_transform, expected_bounds) in &pending {
+    for (entity, root, pending, local, global, world_transform, expected_bounds, large_model) in
+        &mut pending
+    {
         if completed_this_scan != 0
             && runtime
                 .as_ref()
@@ -3684,6 +4023,9 @@ fn track_asset_readiness(
             metrics.max_asset_ready_micros = metrics.max_asset_ready_micros.max(micros);
             profiler.record_completed_latency_micros("assets/model_ready", micros);
             profiler.event(&pending.path, "asset_ready", Some(micros as f64 / 1000.0));
+            if let Some(mut model) = large_model {
+                model.ready = true;
+            }
             commands.entity(entity).remove::<PendingAssetProfile>();
             completed_this_scan += 1;
         }
@@ -3911,10 +4253,66 @@ fn weld_merged_cell(
         layers: Vec::new(),
         water_height: None,
         water_type_form_id: None,
+        land_hide_flags: 0,
     };
     validate_and_register_terrain_edges(key, &mut grid, continuity, metrics)?;
     crate::terrain_merge::mesh::write_grid(cell, &grid.heights, &grid.normals);
     Ok(())
+}
+
+/// A coverage node whose coverage or children changed: the only place a LOD source mesh can be
+/// found, since the mesh child carries no coverage of its own.
+type ChangedCoverageNode = (
+    With<TerrainCoverage>,
+    Or<(Added<TerrainCoverage>, Changed<Children>)>,
+);
+
+/// A terrain mesh that has not been given [`NotShadowCaster`] yet.
+type UncastingTerrain = (
+    With<Mesh3d>,
+    Or<(
+        With<TerrainPatch>,
+        With<TerrainCoverage>,
+        With<lod::terrain_batching::LandMesh>,
+    )>,
+    Without<NotShadowCaster>,
+);
+
+/// Apply the default land-shadow policy from Mudcrab #949 to terrain meshes.
+/// A mesh that already has `NotShadowCaster` keeps it, including with land shadows enabled.
+/// This marker applies to directional, point, and spot lights. Receiving is unchanged.
+///
+///
+/// Terrain is found through [`TerrainPatch`], [`TerrainCoverage`] and
+/// [`lod::terrain_batching::LandMesh`] on the mesh itself, and through the mesh children of a
+/// [`TerrainCoverage`] node: a LOD chunk's quadrant node carries the coverage and its single
+/// primitive child carries the mesh, and that child draws until the chunk is batched.
+///
+/// Cost: the `terrain` query has archetype filters only, so once a mesh has the marker it matches
+/// no archetype and costs nothing. `covered_nodes` visits only entities that carry a
+/// [`TerrainCoverage`] and whose coverage or `Children` changed. Both arrival orders are handled
+/// there: the node gaining coverage after its child exists (`Added<TerrainCoverage>`), and a child
+/// spawning under a covered node (`Changed<Children>`). No other mesh in the world is looked at.
+fn apply_land_shadow_policy(
+    config: Option<Res<crate::config::EngineConfig>>,
+    terrain: Query<Entity, UncastingTerrain>,
+    covered_nodes: Query<&Children, ChangedCoverageNode>,
+    uncasting_meshes: Query<(), (With<Mesh3d>, Without<NotShadowCaster>)>,
+    mut commands: Commands,
+) {
+    if config.is_some_and(|config| config.land_shadows) {
+        return;
+    }
+    for entity in &terrain {
+        commands.entity(entity).insert(NotShadowCaster);
+    }
+    for children in &covered_nodes {
+        for child in children.iter() {
+            if uncasting_meshes.contains(child) {
+                commands.entity(child).insert(NotShadowCaster);
+            }
+        }
+    }
 }
 
 /// Makes a spawned merged terrain mesh visible and its collider live. Its arrays were validated
@@ -3953,6 +4351,7 @@ fn track_surface_readiness(
     mut water_materials: ResMut<Assets<WaterMaterial>>,
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
+    mut failed_normals: Local<HashSet<String>>,
 ) {
     metrics.pending_surface_instances = terrain.iter().count() + water.iter().count();
     let mut completed = 0usize;
@@ -3976,12 +4375,29 @@ fn track_surface_readiness(
                     // A normal map is optional detail: without it the quadrant is lit by its
                     // geometric normal, as a quadrant whose layers have none is.
                     SurfaceDependencyState::Failed(reason) => {
-                        warn!(
-                            cell = format_args!("{:08X}", pending.cell_id),
-                            quadrant = pending.quadrant,
-                            %reason,
-                            "terrain normal map failed; drawing the quadrant without normal maps"
+                        let texture = failed_normal_texture(
+                            &asset_server,
+                            &images,
+                            &pending.normals,
+                            profile.decodes_colour_srgb(),
                         );
+                        // One warning per texture: many quadrants share a layer.
+                        if failed_normals.insert(texture.clone()) {
+                            warn!(
+                                %texture,
+                                cell = format_args!("{:08X}", pending.cell_id),
+                                quadrant = pending.quadrant,
+                                %reason,
+                                "terrain normal map failed; the quadrant keeps its geometric normal"
+                            );
+                        } else {
+                            debug!(
+                                %texture,
+                                cell = format_args!("{:08X}", pending.cell_id),
+                                quadrant = pending.quadrant,
+                                "terrain normal map failed"
+                            );
+                        }
                         if let Some(mut material) =
                             material.and_then(|material| terrain_materials.get_mut(&material.0))
                         {
@@ -4194,6 +4610,34 @@ fn terrain_sampler_repeats(sampler: &ImageSampler) -> bool {
             if descriptor.address_mode_u == ImageAddressMode::Repeat
                 && descriptor.address_mode_v == ImageAddressMode::Repeat
     )
+}
+
+/// The path of the first normal map in `handles` that fails its dependency check, for the log.
+fn failed_normal_texture(
+    asset_server: &AssetServer,
+    images: &Assets<Image>,
+    handles: &[Handle<Image>],
+    colour_srgb: bool,
+) -> String {
+    handles
+        .iter()
+        .find(|handle| {
+            matches!(
+                validate_surface_dependencies(
+                    asset_server,
+                    images,
+                    std::slice::from_ref(*handle),
+                    SurfaceImageKind::TerrainNormal,
+                    colour_srgb,
+                ),
+                SurfaceDependencyState::Failed(_)
+            )
+        })
+        .and_then(|handle| handle.path())
+        .map_or_else(
+            || "a texture without a path".to_owned(),
+            ToString::to_string,
+        )
 }
 
 fn validate_surface_dependencies(
@@ -4624,8 +5068,12 @@ pub(crate) fn validate_effect_palette_material(
     colour_srgb: bool,
 ) -> Result<usize, String> {
     let validated = validate_standard_material(&material.base, images, colour_srgb)?;
-    validate_material_image("palette", material.extension.palette(), true, images)?;
-    Ok(validated + 1)
+    if let Some(palette) = material.extension.palette() {
+        validate_material_image("palette", palette, true, images)?;
+        Ok(validated + 1)
+    } else {
+        Ok(validated)
+    }
 }
 
 fn validate_material_image(
@@ -5382,14 +5830,7 @@ fn update_render_origin(
     // Transform a second time and double the displacement. The teleport keeps its velocity.
     bodies.extend(clutter.iter());
     if let Ok(mut context) = physics.single_mut() {
-        for entity in bodies {
-            if let Some(handle) = context.entity2body().get(&entity).copied()
-                && let Some(body) = context.rigidbody_set.bodies.get_mut(handle)
-            {
-                body.set_translation(body.translation() - displacement, false);
-            }
-        }
-        context.propagate_modified_body_positions_to_colliders();
+        crate::physics::rebase_rapier_bodies(&mut context, bodies, displacement);
     }
     for (cell_grid, lod_grid, mut transform) in &mut roots {
         let Some(grid) = cell_grid
@@ -6445,8 +6886,16 @@ mod tests {
                 .abs()
                 < 0.01
         );
-        // Rebasing runs in Update, after the fixed physics step. The following fixed step
-        // refreshes Rapier's broad phase before spatial queries use the new collider bounds.
+        // Rebasing refreshes Rapier's broad-phase leaves immediately, so spatial queries see the
+        // shifted collider bounds before the next fixed physics step runs.
+        let (rebased_now, distance_now) =
+            hit(&mut app, 730.0 - CELL_SIZE).expect("rebased contact immediately after rebase");
+        assert_eq!(rebased_now, collider);
+        assert!((distance_now - 60.0).abs() < 0.01);
+        assert!(
+            hit(&mut app, 730.0).is_none(),
+            "stale collider at the old origin immediately after rebase"
+        );
         app.update();
         let (rebased, distance) = hit(&mut app, 730.0 - CELL_SIZE).expect("rebased contact");
         assert_eq!(rebased, collider);
@@ -7075,6 +7524,7 @@ mod tests {
                 .collect(),
             water_height: None,
             water_type_form_id: None,
+            land_hide_flags: 0,
         }
     }
 
@@ -7101,6 +7551,275 @@ mod tests {
             for (triangle, indices) in trimesh.indices().iter().zip(indices.as_chunks::<3>().0) {
                 assert_eq!(*triangle, [indices[0], indices[1], indices[2]]);
             }
+        }
+    }
+
+    #[test]
+    fn xclc_hide_flags_omit_quadrant_meshes_and_collider_triangles() {
+        let spawn_with_flags = |flags: u8| {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+                .init_asset::<Mesh>()
+                .init_asset::<Image>()
+                .init_asset::<TerrainMaterial>()
+                .init_asset::<WaterMaterial>()
+                .init_resource::<AssetCatalog>()
+                .init_resource::<ActorCatalog>()
+                .init_resource::<StreamingMetrics>()
+                .init_resource::<ProfilingState>()
+                .insert_resource(WaterReflectionTexture(Handle::default()));
+            let mut terrain = terrain_fixture(0x0001_A277, 120.0);
+            terrain.land_hide_flags = flags;
+            let key = CellKey::Exterior {
+                worldspace_id: 107_119,
+                grid_x: 6,
+                grid_y: -3,
+            };
+            let mut pending = Some(terrain);
+            app.add_systems(
+                Update,
+                move |mut commands: Commands,
+                      asset_server: Res<AssetServer>,
+                      catalog: Res<AssetCatalog>,
+                      actor_catalog: Res<ActorCatalog>,
+                      reflection: Res<WaterReflectionTexture>,
+                      mut meshes: ResMut<Assets<Mesh>>,
+                      mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
+                      mut water_materials: ResMut<Assets<WaterMaterial>>,
+                      mut profiler: ResMut<ProfilingState>| {
+                    let Some(terrain) = pending.take() else {
+                        return;
+                    };
+                    spawn_cell(
+                        &mut commands,
+                        &asset_server,
+                        &catalog,
+                        &actor_catalog,
+                        &reflection,
+                        &mut meshes,
+                        &mut terrain_materials,
+                        &mut water_materials,
+                        IVec2::new(6, -3),
+                        false,
+                        true,
+                        false,
+                        false,
+                        CellPayload {
+                            generation: 1,
+                            key,
+                            cell_id: 0x0001_A277,
+                            references: Vec::new(),
+                            land_hide_flags: flags,
+                        },
+                        Some(terrain),
+                        None,
+                        &mut 0,
+                        &mut profiler,
+                        true,
+                    )
+                    .expect("spawn cell");
+                },
+            );
+            app.update();
+            app
+        };
+
+        let mut app_04 = spawn_with_flags(0x04);
+        let world_04 = app_04.world_mut();
+        let mut quadrants_04: Vec<u8> = world_04
+            .query_filtered::<&TerrainCoverage, With<TerrainPatch>>()
+            .iter(world_04)
+            .map(|coverage| coverage.quadrant)
+            .collect();
+        quadrants_04.sort_unstable();
+        assert_eq!(quadrants_04, [0, 1, 3]);
+        let mut colliders_04 =
+            world_04.query_filtered::<(&TerrainCoverage, &Collider), With<TerrainCollider>>();
+        let mut collided_quadrants = Vec::new();
+        for (coverage, collider) in colliders_04.iter(world_04) {
+            let trimesh = collider.as_trimesh().expect("quadrant trimesh");
+            assert_eq!(trimesh.indices().len(), 16 * 16 * 2);
+            collided_quadrants.push(coverage.quadrant);
+        }
+        collided_quadrants.sort_unstable();
+        assert_eq!(collided_quadrants, [0, 1, 3]);
+        let hidden_04 = world_04
+            .query::<&HiddenTerrainQuadrants>()
+            .single(world_04)
+            .unwrap();
+        assert_eq!(hidden_04.mask, 0x04);
+
+        let mut app_0f = spawn_with_flags(0x0F);
+        let world_0f = app_0f.world_mut();
+        assert_eq!(
+            world_0f
+                .query_filtered::<Entity, With<TerrainPatch>>()
+                .iter(world_0f)
+                .count(),
+            0
+        );
+        assert_eq!(
+            world_0f
+                .query_filtered::<Entity, With<TerrainCollider>>()
+                .iter(world_0f)
+                .count(),
+            0
+        );
+        let hidden_0f = world_0f
+            .query::<&HiddenTerrainQuadrants>()
+            .single(world_0f)
+            .unwrap();
+        assert_eq!(hidden_0f.mask, 0x0F);
+    }
+
+    #[test]
+    fn fixture_cells_never_render_a_quadrant_with_its_hide_bit_set() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                r#"CREATE TABLE schema_info(version INTEGER NOT NULL);
+                INSERT INTO schema_info VALUES(6);
+                CREATE TABLE cells(id INTEGER PRIMARY KEY, worldspace_id INTEGER, grid_x INTEGER, grid_y INTEGER, data BLOB);
+                CREATE TABLE land(cell_id INTEGER PRIMARY KEY);
+                CREATE TABLE statics(id INTEGER PRIMARY KEY, model_path TEXT, bounds_min_x REAL, bounds_min_y REAL, bounds_min_z REAL, bounds_max_x REAL, bounds_max_y REAL, bounds_max_z REAL, bounds_valid INTEGER NOT NULL, flags INTEGER NOT NULL DEFAULT 0);
+                CREATE TABLE "references"(id INTEGER PRIMARY KEY, cell_id INTEGER, base_form_id INTEGER, pos_x REAL, pos_y REAL, pos_z REAL, rot_x REAL, rot_y REAL, rot_z REAL, scale REAL);
+                CREATE VIRTUAL TABLE exterior_spatial USING rtree(id,minX,maxX,minY,maxY,minZ,maxZ,+cell_id,+worldspace_id);"#,
+            )
+            .unwrap();
+
+        let cells = [
+            (0x0001_A270u32, 6i32, -4i32, 0x00u8),
+            (0x0001_A277u32, 6i32, -3i32, 0x04u8),
+            (0x0001_A278u32, 5i32, -3i32, 0x0Cu8),
+            (0x0001_A275u32, 6i32, -1i32, 0x0Fu8),
+        ];
+        let mut cached_cells = Vec::new();
+        for &(cell_id, grid_x, grid_y, flags) in &cells {
+            let mut xclc = vec![0u8; 12];
+            xclc[0..4].copy_from_slice(&grid_x.to_le_bytes());
+            xclc[4..8].copy_from_slice(&grid_y.to_le_bytes());
+            xclc[8] = flags;
+            let data =
+                rkyv::to_bytes::<rkyv::rancor::Error>(&shared::records::ArchivedRecordData {
+                    subrecords: vec![shared::records::ArchivedSubRecord {
+                        tag: *b"XCLC",
+                        data: xclc,
+                    }],
+                })
+                .unwrap()
+                .to_vec();
+            connection
+                .execute(
+                    "INSERT INTO cells(id, worldspace_id, grid_x, grid_y, data) VALUES (?1, 107119, ?2, ?3, ?4)",
+                    rusqlite::params![cell_id, grid_x, grid_y, data],
+                )
+                .unwrap();
+            connection
+                .execute("INSERT INTO land(cell_id) VALUES (?1)", [cell_id])
+                .unwrap();
+            cached_cells.push(shared::CachedLand {
+                cell_id,
+                width: 33,
+                height: 33,
+                heights: vec![0.0; 33 * 33],
+                normals: [0, 0, 127].repeat(33 * 33),
+                vertex_colors: vec![255; 33 * 33 * 3],
+                layers: Vec::new(),
+                water_height: None,
+                water_type_form_id: None,
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cache_path = dir.path().join("cell_cache.rkyv");
+        let cache_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&shared::CellCache {
+            version: shared::CELL_CACHE_VERSION,
+            cells: cached_cells,
+        })
+        .unwrap();
+        std::fs::write(&cache_path, cache_bytes).unwrap();
+        let cache = CellCache::open(&cache_path).unwrap();
+
+        for &(cell_id, grid_x, grid_y, expected_flags) in &cells {
+            let key = CellKey::Exterior {
+                worldspace_id: 107_119,
+                grid_x,
+                grid_y,
+            };
+            let payload = crate::world::database::tests::load_cell(&connection, 1, key).unwrap();
+            assert_eq!(payload.land_hide_flags, expected_flags);
+            let mut terrain = cache.terrain(payload.cell_id).unwrap();
+            terrain.land_hide_flags = payload.land_hide_flags;
+
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+                .init_asset::<Mesh>()
+                .init_asset::<Image>()
+                .init_asset::<TerrainMaterial>()
+                .init_asset::<WaterMaterial>()
+                .init_resource::<AssetCatalog>()
+                .init_resource::<ActorCatalog>()
+                .init_resource::<StreamingMetrics>()
+                .init_resource::<ProfilingState>()
+                .insert_resource(WaterReflectionTexture(Handle::default()));
+            let mut pending = Some((payload, terrain));
+            app.add_systems(
+                Update,
+                move |mut commands: Commands,
+                      asset_server: Res<AssetServer>,
+                      catalog: Res<AssetCatalog>,
+                      actor_catalog: Res<ActorCatalog>,
+                      reflection: Res<WaterReflectionTexture>,
+                      mut meshes: ResMut<Assets<Mesh>>,
+                      mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
+                      mut water_materials: ResMut<Assets<WaterMaterial>>,
+                      mut profiler: ResMut<ProfilingState>| {
+                    let Some((payload, terrain)) = pending.take() else {
+                        return;
+                    };
+                    spawn_cell(
+                        &mut commands,
+                        &asset_server,
+                        &catalog,
+                        &actor_catalog,
+                        &reflection,
+                        &mut meshes,
+                        &mut terrain_materials,
+                        &mut water_materials,
+                        IVec2::new(grid_x, grid_y),
+                        false,
+                        true,
+                        false,
+                        false,
+                        payload,
+                        Some(terrain),
+                        None,
+                        &mut 0,
+                        &mut profiler,
+                        true,
+                    )
+                    .expect("spawn fixture cell");
+                },
+            );
+            app.update();
+
+            let world = app.world_mut();
+            let mut rendered: Vec<u8> = world
+                .query_filtered::<&TerrainCoverage, With<TerrainPatch>>()
+                .iter(world)
+                .map(|coverage| coverage.quadrant)
+                .collect();
+            rendered.sort_unstable();
+            for &quadrant in &rendered {
+                assert_eq!(
+                    expected_flags & (1 << quadrant),
+                    0,
+                    "cell {cell_id:08X} rendered hidden quadrant {quadrant} (flags {expected_flags:#04x})"
+                );
+            }
+            let expected_rendered: Vec<u8> = (0..4u8)
+                .filter(|&quadrant| (expected_flags & (1 << quadrant)) == 0)
+                .collect();
+            assert_eq!(rendered, expected_rendered);
         }
     }
 
@@ -7226,7 +7945,7 @@ mod tests {
 
     /// An app with the cell plan, the unload pacer and the lifecycle validator chained as they run
     /// in `StreamingPlugin`. `collect_cells` is left out, so a requested cell stays `Loading` and
-    /// the test drives the resident cells itself through [`spawn_resident_cell`].
+    /// the test drives the resident cells itself through [`spawn_mock_cell`].
     fn streaming_test_app(config: EngineConfig) -> (App, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("world.db");
@@ -7446,6 +8165,63 @@ mod tests {
                     .before(validate_streaming_lifecycle),
             );
         (app, directory)
+    }
+
+    /// A land normal map that fails to load is not an empty slot: the quadrant is shown with the
+    /// mark that keeps its geometric normal under `skyrim`.
+    #[test]
+    fn a_failed_land_normal_map_keeps_the_geometric_normal() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_asset::<TerrainMaterial>()
+            .init_asset::<WaterMaterial>()
+            .insert_resource(VisualProfile::Skyrim)
+            .init_resource::<StreamingMetrics>()
+            .init_resource::<ProfilingState>()
+            .add_systems(Update, track_surface_readiness);
+        let normal: Handle<Image> = app
+            .world()
+            .resource::<AssetServer>()
+            .load("textures/mudcrab_missing_land_n.ktx2");
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<TerrainMaterial>>()
+            .add(TerrainMaterial {
+                base: StandardMaterial::default(),
+                extension: default(),
+            });
+        let quadrant = app
+            .world_mut()
+            .spawn((
+                MeshMaterial3d(material.clone()),
+                PendingTerrainProfile {
+                    cell_id: 1,
+                    quadrant: 0,
+                    images: Vec::new(),
+                    normals: vec![normal],
+                },
+            ))
+            .id();
+        for _ in 0..2_000 {
+            app.update();
+            if app.world().get::<TerrainSurfaceReady>(quadrant).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(
+            app.world().get::<TerrainSurfaceReady>(quadrant).is_some(),
+            "a failed normal map must not hide the quadrant"
+        );
+        let materials = app.world().resource::<Assets<TerrainMaterial>>();
+        assert!(
+            materials
+                .get(&material)
+                .unwrap()
+                .extension
+                .normals_dropped()
+        );
     }
 
     /// The radius-2 window around `center`, all resident.
@@ -8364,6 +9140,206 @@ mod tests {
         }
     }
 
+    /// Cause (d) check: committing an adjacent exterior cell (with seam welding) and despawning a
+    /// distant retiring cell must never remove, replace, or re-disable a resident cell's active
+    /// `TerrainCollider`, and a grounded player standing on that cell must keep ground contact
+    /// on every tick.
+    #[test]
+    fn resident_terrain_collider_stays_active_during_neighbor_commit_weld_and_far_unload() {
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("world.db");
+        let connection = rusqlite::Connection::open(&database_path).unwrap();
+        connection
+            .execute_batch(&format!(
+                "CREATE TABLE schema_info(version INTEGER); INSERT INTO schema_info VALUES({});
+                 CREATE TABLE cells(id INTEGER,worldspace_id INTEGER,grid_x INTEGER,grid_y INTEGER);
+                 INSERT INTO cells VALUES(41,3,0,0),(42,3,1,0);
+                 CREATE TABLE land(cell_id INTEGER); INSERT INTO land VALUES(41),(42);
+                 CREATE TABLE \"references\"(id INTEGER,cell_id INTEGER,base_form_id INTEGER,
+                   pos_x REAL,pos_y REAL,pos_z REAL,rot_x REAL,rot_y REAL,rot_z REAL,scale REAL);
+                 CREATE TABLE statics(id INTEGER,model_path TEXT,flags INTEGER,bounds_min_x REAL,bounds_min_y REAL,
+                   bounds_min_z REAL,bounds_max_x REAL,bounds_max_y REAL,bounds_max_z REAL,bounds_valid INTEGER);
+                 CREATE TABLE exterior_spatial(id INTEGER,worldspace_id INTEGER,minX REAL,minY REAL);",
+                shared::WORLD_DATABASE_SCHEMA_VERSION
+            ))
+            .unwrap();
+        drop(connection);
+
+        // Cell (0, 0) sits at y = 200 (above the fixture floor at y = 0); neighbor (1, 0) differs
+        // by 24 units along the shared seam so committing it exercises real seam welding.
+        let mut resident = terrain_fixture(41, 200.0);
+        resident.layers.clear();
+        let mut arriving = terrain_fixture(42, 224.0);
+        arriving.layers.clear();
+        let cells = [&resident, &arriving].map(|terrain| shared::CachedLand {
+            cell_id: terrain.cell_id,
+            width: terrain.width,
+            height: terrain.height,
+            heights: terrain.heights.clone(),
+            normals: terrain.normals.clone(),
+            vertex_colors: terrain.vertex_colors.clone(),
+            layers: vec![],
+            water_height: None,
+            water_type_form_id: None,
+        });
+        let terrain_path = directory.path().join("cell_cache.rkyv");
+        std::fs::write(
+            &terrain_path,
+            rkyv::to_bytes::<rkyv::rancor::Error>(&shared::CellCache {
+                version: shared::CELL_CACHE_VERSION,
+                cells: cells.into(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut app = crate::physics::headless::fixture_app();
+        app.init_asset::<Image>()
+            .init_asset::<TerrainMaterial>()
+            .init_asset::<WaterMaterial>()
+            .insert_resource(EngineConfig::default())
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .init_resource::<ActiveSpace>()
+            .insert_resource(CellCache::open(&terrain_path).unwrap())
+            .insert_resource(WorldDatabase::open(&database_path).unwrap())
+            .init_resource::<AssetCatalog>()
+            .init_resource::<ActorCatalog>()
+            .insert_resource(WaterReflectionTexture(Handle::default()))
+            .init_resource::<StreamingWorld>()
+            .init_resource::<StreamingCommitBudget>()
+            .init_resource::<TerrainContinuity>()
+            .init_resource::<VisualProfile>()
+            .init_resource::<lod::LodStreaming>()
+            .add_systems(
+                Update,
+                (
+                    reset_grass_commit_test_budget,
+                    collect_cells,
+                    track_merged_surface_readiness,
+                    despawn_cells,
+                )
+                    .chain(),
+            );
+        install_grass_test_merged_terrain(&mut app, directory.path(), &resident, &arriving, true);
+
+        // Commit cell (0, 0) and let `track_merged_surface_readiness` enable its terrain collider.
+        commit_grass_test_cell(&mut app, 41, 0);
+        app.update();
+        app.update();
+
+        let resident_collider = {
+            let mut query = app
+                .world_mut()
+                .query_filtered::<(Entity, Option<&ColliderDisabled>), With<TerrainCollider>>();
+            let (entity, disabled) = query
+                .single(app.world())
+                .expect("exactly one resident TerrainCollider");
+            assert!(
+                disabled.is_none(),
+                "resident TerrainCollider must be enabled after readiness"
+            );
+            entity
+        };
+        let initial_handle = app
+            .world_mut()
+            .run_system_once(move |context: ReadRapierContext| {
+                let context = context.single().unwrap();
+                let handle = context
+                    .colliders
+                    .entity2collider()
+                    .get(&resident_collider)
+                    .copied()
+                    .expect("resident TerrainCollider registered in Rapier");
+                assert!(
+                    context.colliders.colliders[handle].is_enabled(),
+                    "resident Rapier collider must be enabled"
+                );
+                handle
+            })
+            .unwrap();
+
+        // Settle the player on top of cell (0, 0)'s y = 200 terrain collider.
+        crate::physics::headless::place_player(&mut app, Vec3::new(2048.0, 260.0, -2048.0));
+        for _ in 0..90 {
+            app.update();
+        }
+        let (settled_pose, settled_grounded) = crate::physics::headless::player_pose(&mut app);
+        assert!(settled_grounded, "player must be grounded on cell (0, 0)");
+        assert!(
+            settled_pose.y > 235.0,
+            "player must stand on the y=200 terrain, got y={}",
+            settled_pose.y
+        );
+
+        // Queue a distant cell for unload, then commit and seam-weld neighbor cell (1, 0).
+        let far_root = app
+            .world_mut()
+            .spawn((StreamedCellRoot, ExteriorCellGrid(IVec2::new(0, 12))))
+            .id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(
+                CellKey::Exterior {
+                    worldspace_id: 3,
+                    grid_x: 0,
+                    grid_y: 12,
+                },
+                CellStatus::Retiring { root: far_root },
+            );
+        commit_grass_test_cell(&mut app, 42, 1);
+
+        // Verify across 30 post-commit frames that cell (0, 0)'s collider entity, Rapier handle,
+        // enabled state, and player ground contact remain completely uninterrupted.
+        for frame in 0..30 {
+            app.update();
+            assert!(
+                app.world().get_entity(resident_collider).is_ok(),
+                "frame {frame}: resident TerrainCollider entity was despawned"
+            );
+            assert!(
+                app.world()
+                    .entity(resident_collider)
+                    .get::<ColliderDisabled>()
+                    .is_none(),
+                "frame {frame}: resident TerrainCollider regained ColliderDisabled"
+            );
+            app.world_mut()
+                .run_system_once(move |context: ReadRapierContext| {
+                    let context = context.single().unwrap();
+                    let handle = context
+                        .colliders
+                        .entity2collider()
+                        .get(&resident_collider)
+                        .copied()
+                        .expect("resident collider still mapped in Rapier");
+                    assert_eq!(
+                        handle, initial_handle,
+                        "frame {frame}: resident Rapier collider handle was replaced"
+                    );
+                    assert!(
+                        context.colliders.colliders[handle].is_enabled(),
+                        "frame {frame}: resident Rapier collider was disabled"
+                    );
+                })
+                .unwrap();
+            let (pose, grounded) = crate::physics::headless::player_pose(&mut app);
+            assert!(
+                grounded && pose.y > 235.0,
+                "frame {frame}: player lost ground contact during neighbor commit/unload: pose={pose:?}, grounded={grounded}"
+            );
+        }
+        let metrics = app.world().resource::<StreamingMetrics>();
+        assert_eq!(
+            metrics.terrain_seam_points_welded, 33,
+            "neighbor commit must have welded the shared seam"
+        );
+        assert!(
+            metrics.unloaded_cells >= 1,
+            "distant retiring cell must have unloaded"
+        );
+    }
+
     /// The seam measured on real data - Tamriel (18,18) against (18,19), one point of the north
     /// edge 24 units off, across a sample step of 128 units - used to reject the whole cell and
     /// leave a hole where the player stands. It must weld, and nothing but that point may move.
@@ -8925,13 +9901,9 @@ mod tests {
             .contains("palette image color space mismatch")
         );
         assert!(
-            validate_effect_palette_material(
-                &material(linear.clone(), linear.clone()),
-                &images,
-                false
-            )
-            .unwrap_err()
-            .contains("palette image color space mismatch")
+            validate_effect_palette_material(&material(linear.clone(), linear), &images, false)
+                .unwrap_err()
+                .contains("palette image color space mismatch")
         );
         assert!(
             validate_effect_palette_material(&material(Handle::default(), srgb), &images, true)
@@ -9503,6 +10475,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             CellPayload {
                 generation: 1,
                 key: CellKey::Exterior {
@@ -9514,6 +10487,7 @@ mod tests {
                 references: vec![ReferenceRow {
                     form_id: 0x00F9907,
                     initially_enabled: true,
+                    enable_state_unresolved: false,
                     has_multibound_override: false,
                     named_room_target: false,
                     starts_dead: false,
@@ -9532,7 +10506,9 @@ mod tests {
                     light_radius_override: None,
                     door: None,
                     emittance: None,
+                    emittance_day_parts: None,
                 }],
+                land_hide_flags: 0,
             },
             Some(terrain),
             None,
@@ -10550,6 +11526,10 @@ mod tests {
             falloff: None,
             reference_data: None,
             radius_status: None,
+            flicker_period: None,
+            flicker_intensity_amplitude: None,
+            flicker_movement_amplitude: None,
+            reference_never_fades: false,
         }
     }
 
@@ -10564,6 +11544,7 @@ mod tests {
         ReferenceRow {
             form_id,
             initially_enabled: true,
+            enable_state_unresolved: false,
             has_multibound_override: false,
             named_room_target: false,
             starts_dead: false,
@@ -10582,6 +11563,7 @@ mod tests {
             light_radius_override: radius_override,
             door: None,
             emittance: None,
+            emittance_day_parts: None,
         }
     }
 
@@ -10624,11 +11606,13 @@ mod tests {
                 config.lights,
                 false,
                 false,
+                false,
                 CellPayload {
                     generation: 1,
                     key: CellKey::Interior(99),
                     cell_id: 99,
                     references: queued.0.clone(),
+                    land_hide_flags: 0,
                 },
                 None,
                 None,
@@ -10766,6 +11750,58 @@ mod tests {
             )
             .unwrap();
         connection
+    }
+
+    /// The `records` rows the height scale reads: one `RACE` with male/female heights at `DATA`
+    /// offsets 16 and 20, and one `NPC_` with `NAM6`.
+    fn insert_height_records(
+        connection: &rusqlite::Connection,
+        race_id: u32,
+        race_male_height: f32,
+        race_female_height: f32,
+        npc_id: u32,
+        npc_height: f32,
+    ) {
+        use shared::records::{ArchivedRecordData, ArchivedSubRecord};
+        connection
+            .execute_batch(
+                "CREATE TABLE records(form_id INTEGER PRIMARY KEY, record_type TEXT NOT NULL,
+                 data BLOB NOT NULL)",
+            )
+            .unwrap();
+        let mut race_data = vec![0u8; 36];
+        race_data[16..20].copy_from_slice(&race_male_height.to_le_bytes());
+        race_data[20..24].copy_from_slice(&race_female_height.to_le_bytes());
+        let records = [
+            (
+                race_id,
+                "RACE",
+                ArchivedSubRecord {
+                    tag: *b"DATA",
+                    data: race_data,
+                },
+            ),
+            (
+                npc_id,
+                "NPC_",
+                ArchivedSubRecord {
+                    tag: *b"NAM6",
+                    data: npc_height.to_le_bytes().to_vec(),
+                },
+            ),
+        ];
+        for (form_id, record_type, subrecord) in records {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&ArchivedRecordData {
+                subrecords: vec![subrecord],
+            })
+            .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO records(form_id, record_type, data) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![form_id, record_type, bytes.as_slice()],
+                )
+                .unwrap();
+        }
     }
 
     /// Alvor's catalog row and three authored parts, as the converter publishes them.
@@ -11728,6 +12764,8 @@ mod tests {
             destination_worldspace_id: None,
             arrival_position: [10.0, 20.0, 30.0],
             arrival_rotation: [0.0, 0.0, 1.0],
+            reference_flags: Some(0),
+            base_flags: Some(0),
         };
         let mut door = lit_reference(0x110, None, None);
         door.door = Some(link(Some(500)));
@@ -11758,6 +12796,62 @@ mod tests {
         }
     }
 
+    /// A reference flagged Inaccessible (header bit 0x100) is spawned but is no load door; the
+    /// same reference without the bit is one. Flags the database carries ride on `LoadDoor`.
+    #[test]
+    fn an_inaccessible_door_reference_carries_no_load_door() {
+        let link = |reference_flags, base_flags| crate::world::database::DoorLinkRow {
+            destination_ref_id: 0x700,
+            destination_cell_id: Some(500),
+            destination_worldspace_id: None,
+            arrival_position: [10.0, 20.0, 30.0],
+            arrival_rotation: [0.0, 0.0, 1.0],
+            reference_flags,
+            base_flags,
+        };
+        let mut inaccessible = lit_reference(0x130, None, None);
+        inaccessible.model_path = Some("Architecture/Riften/RiftenDoor01.nif".to_owned());
+        inaccessible.door = Some(link(Some(0x500), Some(0)));
+        let mut auto_hidden = lit_reference(0x131, None, None);
+        auto_hidden.door = Some(link(Some(0x400), Some(0x06)));
+        let mut hidden_only = lit_reference(0x132, None, None);
+        hidden_only.door = Some(link(Some(0x400), Some(0x04)));
+        let mut unknown = lit_reference(0x133, None, None);
+        unknown.door = Some(link(None, None));
+        let app =
+            spawn_reference_cell_app(vec![inaccessible, auto_hidden, hidden_only, unknown], false);
+
+        let door = |form_id| {
+            app.world()
+                .entity(reference_entity(&app, form_id))
+                .get::<crate::doors::LoadDoor>()
+                .cloned()
+        };
+        let inaccessible_entity = app.world().entity(reference_entity(&app, 0x130));
+        assert!(
+            inaccessible_entity
+                .get::<crate::doors::LoadDoor>()
+                .is_none()
+        );
+        assert_eq!(
+            inaccessible_entity
+                .get::<MeshHandle>()
+                .map(|handle| handle.0.as_str()),
+            Some("meshes/architecture/riften/riftendoor01.glb"),
+            "an inaccessible door still spawns its visual mesh"
+        );
+        assert!(inaccessible_entity.get::<PendingModel>().is_some());
+        let auto_hidden = door(0x131).expect("an accessible automatic hidden door loads");
+        assert_eq!(auto_hidden.flags, Some(crate::doors::DoorFlags(0x06)));
+        assert!(auto_hidden.is_automatic() && auto_hidden.is_hidden());
+        let hidden_only = door(0x132).expect("an accessible hidden door loads");
+        assert_eq!(hidden_only.flags, Some(crate::doors::DoorFlags(0x04)));
+        assert!(!hidden_only.is_automatic() && hidden_only.is_hidden());
+        let unknown = door(0x133).expect("unknown flags leave the door usable");
+        assert_eq!(unknown.flags, None);
+        assert!(!unknown.is_automatic() && !unknown.is_hidden());
+    }
+
     /// Two references to the same model, one whose base record carries `Is Marker`: only the
     /// other loads a model, though both are still spawned as references.
     #[test]
@@ -11781,8 +12875,9 @@ mod tests {
     }
 
     /// A referenced `NPC_` with a catalog row becomes one actor entity at the reference's authored
-    /// transform. Its visual root is the composed body, and its hands/feet are components rather
-    /// than scenes.
+    /// position. Its heading is kept and its tilt is dropped, and its scale is the reference scale
+    /// times the race and NPC heights. Its visual root is the composed body, and its hands/feet
+    /// are components rather than scenes.
     #[test]
     fn a_referenced_npc_spawns_one_actor_at_its_authored_transform() {
         let directory = tempfile::tempdir().unwrap();
@@ -11793,6 +12888,7 @@ mod tests {
         std::fs::write(&composed, b"glTF").unwrap();
         let connection = actor_catalog_connection();
         insert_alvor(&connection);
+        insert_height_records(&connection, 79686, 1.03, 0.85, 0x13475, 1.5);
         let catalog = ActorCatalog::from_connection_with_assets_root(&connection, directory.path());
 
         let mut reference = lit_reference(0x13475, None, None);
@@ -11800,7 +12896,8 @@ mod tests {
         reference.base_record_type = Some("NPC_".to_owned());
         reference.model_path = Some(r"Actors\Character\Character Assets\MaleBody_1.NIF".to_owned());
         reference.position = [128.0, 64.0, -256.0];
-        reference.rotation = [0.0, 1.5, 0.0];
+        reference.rotation = [0.6, -0.3, 1.5];
+        reference.scale = 2.0;
         let mut app =
             spawn_reference_cell_app_with_catalog(vec![reference.clone()], false, catalog);
 
@@ -11825,11 +12922,15 @@ mod tests {
             transform.translation,
             creation_to_bevy(Vec3::from_array(reference.position))
         );
+        // Retail drops X and Y for an actor reference and keeps Z (RF-REFR-001).
         assert_eq!(
             transform.rotation,
-            creation_rotation_to_bevy(reference.rotation)
+            creation_rotation_to_bevy([0.0, 0.0, 1.5])
         );
-        assert_eq!(transform.scale, Vec3::ONE);
+        // Reference scale 2.0 x race height 1.03 x NPC height 1.5 (RF-REFR-002, RF-NPC-004).
+        assert!((transform.scale.x - 2.0 * 1.03 * 1.5).abs() < 1.0e-5);
+        assert_eq!(transform.scale.x, transform.scale.y);
+        assert_eq!(transform.scale.x, transform.scale.z);
 
         let parts = entity.get::<ActorParts>().expect("the catalog parts");
         assert_eq!(parts.len(), 3);
@@ -11856,6 +12957,165 @@ mod tests {
         );
         assert!(entity.get::<PendingModel>().is_some());
         assert_eq!(entity.get::<FormId>(), Some(&FormId(0x13475)));
+    }
+
+    #[test]
+    fn scaled_actor_visible_mesh_and_collider_share_the_same_scale() {
+        use bevy_rapier3d::prelude::{QueryFilter, ReadRapierContext};
+
+        let directory = tempfile::tempdir().unwrap();
+        let cat_path = directory.path().join("catalogue.db");
+        write_empty_catalogue(&cat_path);
+        let composed = directory
+            .path()
+            .join("meshes/actors/character/composed/default/female/body.glb");
+        std::fs::create_dir_all(composed.parent().unwrap()).unwrap();
+        std::fs::write(&composed, b"glTF").unwrap();
+
+        let connection = actor_catalog_connection();
+        connection
+            .execute(
+                "INSERT INTO actor_models(id,race_id,sex,skin_armo_id,head_model,head_source,resolution)
+                 VALUES(0x3000,0x13743,'female',NULL,NULL,NULL,'body')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO actor_model_parts(npc_id,slot,model_path)
+                 VALUES(0x3000,'body','Meshes\\Actors\\Character\\Character Assets\\FemaleBody_1.NIF')",
+                [],
+            )
+            .unwrap();
+        // Altmer female height 1.08 (distinct from male 0.90), NPC NAM6 1.1, reference scale 1.5 -> 1.782.
+        insert_height_records(&connection, 0x13743, 0.90, 1.08, 0x3000, 1.1);
+        let actor_catalog =
+            ActorCatalog::from_connection_with_assets_root(&connection, directory.path());
+
+        let mut reference = lit_reference(0x3000, None, None);
+        reference.base_form_id = 0x3000;
+        reference.base_record_type = Some("NPC_".to_owned());
+        // Creation Z=100 maps to Bevy Y=100, keeping the collider clear of the arena floor at Y=0.
+        reference.position = [0.0, 0.0, 100.0];
+        reference.rotation = [0.4, -0.2, 0.0];
+        reference.scale = 1.5;
+
+        let expected_scale = 1.5 * (1.08 * 1.1);
+        let mut app = crate::physics::headless::fixture_app_with(|app| {
+            app.init_asset::<TerrainMaterial>()
+                .init_asset::<WaterMaterial>()
+                .init_asset::<WorldAsset>()
+                .init_asset::<bevy::gltf::Gltf>()
+                .insert_resource(EngineConfig::default())
+                .insert_resource(RenderOrigin(IVec2::ZERO))
+                .init_resource::<ActiveSpace>()
+                .insert_resource(AssetCatalog::open(&cat_path).unwrap())
+                .insert_resource(actor_catalog)
+                .insert_resource(WaterReflectionTexture(Handle::default()))
+                .insert_resource(QueuedReferences(vec![reference.clone()]))
+                .init_resource::<SpawnedCellRoot>()
+                .add_systems(Update, spawn_queued_references);
+        });
+
+        let actor_entity = {
+            let mut query = app.world_mut().query_filtered::<Entity, With<Actor>>();
+            query
+                .single(app.world())
+                .expect("production spawn_cell should spawn one actor entity")
+        };
+        let box_mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::new(20.0, 20.0, 20.0));
+        let mesh_child = app
+            .world_mut()
+            .spawn((Mesh3d(box_mesh), Transform::IDENTITY, ChildOf(actor_entity)))
+            .id();
+        app.world_mut()
+            .run_system_once(move |mut commands: Commands| {
+                attach_authored_collision(
+                    &mut commands,
+                    actor_entity,
+                    &[AuthoredColliderPart {
+                        translation: Vec3::ZERO,
+                        collider: Collider::cuboid(10.0, 10.0, 10.0),
+                    }],
+                );
+            })
+            .unwrap();
+        for _ in 0..3 {
+            app.update();
+        }
+
+        let mesh_scale = app
+            .world()
+            .get::<GlobalTransform>(mesh_child)
+            .unwrap()
+            .to_scale_rotation_translation()
+            .0;
+        let collider_scale = app
+            .world()
+            .get::<GlobalTransform>(actor_entity)
+            .unwrap()
+            .to_scale_rotation_translation()
+            .0;
+        assert!(
+            (mesh_scale - Vec3::splat(expected_scale)).length() < 1.0e-4,
+            "mesh scale {mesh_scale:?} != {expected_scale}"
+        );
+        assert!(
+            (collider_scale - mesh_scale).length() < 1.0e-5,
+            "collider scale {collider_scale:?} != mesh scale {mesh_scale:?}"
+        );
+
+        let mut hit = |x: f32| {
+            app.world_mut()
+                .run_system_once(move |context: ReadRapierContext| {
+                    context.single().unwrap().cast_ray(
+                        Vec3::new(x, 150.0, 0.0),
+                        Vec3::NEG_Y,
+                        49.0,
+                        true,
+                        QueryFilter::default().groups(crate::physics::player_collision_groups()),
+                    )
+                })
+                .unwrap()
+        };
+        let half_extent = 10.0 * expected_scale;
+        let (hit_entity, distance) =
+            hit(half_extent - 1.0).expect("scaled collider must cover within half-extent");
+        assert_eq!(hit_entity, actor_entity);
+        assert!((distance - (50.0 - half_extent)).abs() < 0.01);
+        assert!(
+            hit(half_extent + 1.0).is_none(),
+            "scaled collider must stop at {half_extent}"
+        );
+    }
+
+    #[test]
+    fn legacy_database_actor_without_base_record_type_keeps_only_heading() {
+        let directory = tempfile::tempdir().unwrap();
+        let connection = actor_catalog_connection();
+        insert_alvor(&connection);
+        insert_height_records(&connection, 79686, 1.03, 0.85, 0x13475, 1.5);
+        let catalog = ActorCatalog::from_connection_with_assets_root(&connection, directory.path());
+
+        let mut reference = lit_reference(0x13475, None, None);
+        reference.base_form_id = 0x13475;
+        reference.base_record_type = None;
+        reference.rotation = [0.6, -0.3, 1.5];
+        reference.scale = 2.0;
+
+        let actor_model = catalog
+            .get(reference.base_form_id)
+            .expect("legacy DB actor row");
+        let (_, transform, _, _) =
+            reference_placement(CellKey::Interior(1), &reference, Some(actor_model));
+        assert_eq!(
+            transform.rotation,
+            creation_rotation_to_bevy([0.0, 0.0, 1.5])
+        );
+        assert!((transform.scale.x - 2.0 * 1.03 * 1.5).abs() < 1.0e-5);
     }
 
     /// The worn outfit travels with the spawned actor as one component, so the attachment system
@@ -11901,6 +13161,133 @@ mod tests {
             .expect("the worn outfit component");
         assert_eq!(worn.0.len(), 1);
         assert_eq!(worn.0[0].scene, "meshes/clothes/blacksmith/m/torso_1.glb");
+    }
+
+    #[test]
+    fn spawn_cell_attaches_record_movement_speeds_to_composed_and_custom_body_actors() {
+        use shared::records::{ArchivedRecordData, ArchivedSubRecord};
+        let directory = tempfile::tempdir().unwrap();
+        let composed = directory
+            .path()
+            .join("meshes/actors/character/composed/default/male/body.glb");
+        std::fs::create_dir_all(composed.parent().unwrap()).unwrap();
+        std::fs::write(&composed, b"glTF").unwrap();
+
+        let connection = actor_catalog_connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE records (form_id INTEGER PRIMARY KEY, record_type TEXT NOT NULL,
+                    cell_id INTEGER, worldspace_id INTEGER, load_order INTEGER NOT NULL DEFAULT 0, data BLOB NOT NULL);
+                 CREATE TABLE plugins (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                    priority INTEGER NOT NULL, checksum BLOB NOT NULL);
+                 CREATE TABLE movement_types (id INTEGER PRIMARY KEY, editor_id TEXT NOT NULL,
+                    left_walk REAL NOT NULL, left_run REAL NOT NULL, right_walk REAL NOT NULL,
+                    right_run REAL NOT NULL, forward_walk REAL NOT NULL, forward_run REAL NOT NULL,
+                    back_walk REAL NOT NULL, back_run REAL NOT NULL, load_order INTEGER NOT NULL);
+                 CREATE TABLE race_movement_links (id INTEGER PRIMARY KEY, walk_movt_id INTEGER,
+                    run_movt_id INTEGER, load_order INTEGER NOT NULL);
+                 CREATE TABLE default_objects (key TEXT PRIMARY KEY, form_id INTEGER NOT NULL);
+                 INSERT INTO movement_types VALUES (500,'NPC_Default_MT',80,370,80,370,80,370,70,200,0);
+                 INSERT INTO movement_types VALUES (501,'Horse_Default_MT',120,450,120,450,120,450,100,200,0);
+                 INSERT INTO default_objects VALUES ('DMWL', 500), ('DMRN', 500);
+                 INSERT INTO race_movement_links VALUES (79686, NULL, NULL, 0);
+                 INSERT INTO race_movement_links VALUES (0x131FD, 501, 501, 0);",
+            )
+            .unwrap();
+        let write_npc = |id: u32, percent: u16| {
+            let mut acbs = vec![0_u8; 24];
+            acbs[14..16].copy_from_slice(&percent.to_le_bytes());
+            let record = ArchivedRecordData {
+                subrecords: vec![ArchivedSubRecord {
+                    tag: *b"ACBS",
+                    data: acbs,
+                }],
+            };
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&record).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO records(form_id,record_type,data) VALUES (?1,'NPC_',?2)",
+                    rusqlite::params![id, bytes.as_slice()],
+                )
+                .unwrap();
+        };
+        // 0x13475: composed humanoid body (Alvor) with 150% ACBS multiplier.
+        insert_alvor(&connection);
+        write_npc(0x13475, 150);
+        // 0x20001: custom-body creature (Horse) with 100% ACBS multiplier.
+        connection
+            .execute(
+                "INSERT INTO actor_models(id,race_id,sex,skin_armo_id,head_model,head_source,resolution)
+                 VALUES(0x20001,0x131FD,'male',NULL,NULL,NULL,'body')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO actor_model_parts(npc_id,slot,model_path)
+                 VALUES(0x20001,'body','Actors\\Horse\\Character Assets\\Horse.nif')",
+                [],
+            )
+            .unwrap();
+        write_npc(0x20001, 100);
+        // 0x20002: composed humanoid body with no NPC_ record -> no movement speeds.
+        connection
+            .execute(
+                "INSERT INTO actor_models(id,race_id,sex,skin_armo_id,head_model,head_source,resolution)
+                 VALUES(0x20002,79686,'male',NULL,NULL,NULL,'body')",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO actor_model_parts(npc_id,slot,model_path)
+                 VALUES(0x20002,'body','Meshes\\Actors\\Character\\Character Assets\\MaleBody_1.NIF')",
+                [],
+            )
+            .unwrap();
+
+        let catalog = ActorCatalog::from_connection_with_assets_root(&connection, directory.path());
+        let mut refs = Vec::new();
+        for id in [0x13475_u32, 0x20001, 0x20002] {
+            let mut r = lit_reference(id, None, None);
+            r.base_form_id = id;
+            refs.push(r);
+        }
+        let app = spawn_reference_cell_app_with_catalog(refs, false, catalog);
+
+        let composed_entity = app.world().entity(reference_entity(&app, 0x13475));
+        assert!(
+            composed_entity
+                .get::<crate::actor_drive::ActorDrive>()
+                .is_some()
+        );
+        let composed_speeds = composed_entity
+            .get::<crate::movement_speeds::ActorMovementSpeeds>()
+            .expect("composed actor receives record movement speeds");
+        assert_eq!((composed_speeds.walk, composed_speeds.run), (120.0, 555.0));
+
+        let creature_entity = app.world().entity(reference_entity(&app, 0x20001));
+        assert!(
+            creature_entity
+                .get::<crate::actor_drive::ActorDrive>()
+                .is_none()
+        );
+        let creature_speeds = creature_entity
+            .get::<crate::movement_speeds::ActorMovementSpeeds>()
+            .expect("custom-body actor receives record movement speeds");
+        assert_eq!((creature_speeds.walk, creature_speeds.run), (120.0, 450.0));
+
+        let unresolved_entity = app.world().entity(reference_entity(&app, 0x20002));
+        assert!(
+            unresolved_entity
+                .get::<crate::actor_drive::ActorDrive>()
+                .is_some()
+        );
+        assert!(
+            unresolved_entity
+                .get::<crate::movement_speeds::ActorMovementSpeeds>()
+                .is_none()
+        );
     }
 
     /// Before a composed body is published, the same spawn draws the catalog's authored body part.
@@ -12296,7 +13683,7 @@ mod tests {
         assert_eq!(light.range, 1106.8, "signed XRDS adds to the record radius");
         assert_eq!(light.color, Color::srgb_u8(255, 200, 120));
         assert!(
-            (light.intensity - crate::lights::intensity_for_radius(1106.8)).abs() < 1.0e3,
+            (light.intensity - crate::lights::retail_intensity(1.0)).abs() < 1.0e3,
             "{}",
             light.intensity
         );
@@ -12354,10 +13741,10 @@ mod tests {
         );
     }
 
-    /// The flag is the whole switch: the same cell places no light at all without `--lights`, and
-    /// the references themselves are spawned exactly as before.
+    /// The setting is the whole switch: the same cell places no light at all with lights off
+    /// (`--no-lights`), and the references themselves are spawned exactly as before.
     #[test]
-    fn places_no_light_without_the_lights_flag() {
+    fn places_no_light_with_lights_off() {
         let mut app = spawn_reference_cell_app(
             vec![lit_reference(
                 0x100,
@@ -12389,7 +13776,1211 @@ mod tests {
             "and the reference is still spawned"
         );
     }
+
+    #[test]
+    fn loading_phase_lifts_cell_model_and_upload_budgets_then_restores_gameplay_budgets() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::render::render_asset::RenderAssetBytesPerFrame;
+
+        let mut app = model_app();
+        let config = EngineConfig {
+            stream_radius: 0,
+            max_model_spawns_per_frame: 2,
+            max_cell_commits_per_frame: 1,
+            max_upload_mib_per_frame: 16,
+            ..default()
+        };
+        let expected_upload = config.max_upload_bytes_per_frame();
+        app.insert_resource(config)
+            .insert_resource(LoadingPhase::initial_startup())
+            .insert_resource(RenderAssetBytesPerFrame {
+                max_bytes: expected_upload,
+            })
+            .insert_resource(RenderOrigin(IVec2::ZERO));
+        app.world_mut()
+            .spawn((StreamingCamera, Transform::default()));
+        let handle = add_converted_model(&mut app, empty_converted_scene());
+        for sequence in 0..5 {
+            spawn_pending_reference(&mut app, handle.clone(), sequence);
+        }
+
+        // During initial loading phase, upload budget is lifted and all 5 models arm in one frame.
+        app.world_mut()
+            .run_system_once(begin_loading_phase)
+            .unwrap();
+        assert!(app.world().resource::<LoadingPhase>().is_active());
+        assert_eq!(
+            app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
+            None
+        );
+        app.world_mut().run_system_once(arm_pending_models).unwrap();
+        assert_eq!(armed_and_pending(&mut app), (5, 0));
+
+        // Mark the single window cell resident and satisfy the 2-frame ready latch.
+        let cell_root = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .set_resident_for_test(exterior_key(0, 0), cell_root);
+        app.world_mut()
+            .run_system_once(finish_loading_phase)
+            .unwrap();
+        assert!(
+            app.world().resource::<LoadingPhase>().is_active(),
+            "one ready frame is not enough"
+        );
+        app.world_mut()
+            .run_system_once(finish_loading_phase)
+            .unwrap();
+        assert!(!app.world().resource::<LoadingPhase>().is_active());
+        assert_eq!(
+            app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
+            expected_upload,
+            "gameplay upload cap returns immediately after initial ready"
+        );
+
+        // Once gameplay begins, `arm_pending_models` enforces `max_model_spawns_per_frame = 2`.
+        for sequence in 5..10 {
+            spawn_pending_reference(&mut app, handle.clone(), sequence);
+        }
+        app.world_mut().run_system_once(arm_pending_models).unwrap();
+        assert_eq!(armed_and_pending(&mut app), (7, 3));
+    }
+
+    #[test]
+    fn door_crossing_black_screen_activates_loading_phase_and_restores_after_landing() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::render::render_asset::RenderAssetBytesPerFrame;
+
+        let mut app = App::new();
+        let config = EngineConfig {
+            max_upload_mib_per_frame: 16,
+            ..default()
+        };
+        let expected_upload = config.max_upload_bytes_per_frame();
+        app.insert_resource(config)
+            .insert_resource(LoadingPhase::default())
+            .insert_resource(RenderAssetBytesPerFrame {
+                max_bytes: expected_upload,
+            })
+            .insert_resource(crate::door_crossing::DoorCrossing::holding_for_test());
+
+        app.world_mut()
+            .run_system_once(begin_loading_phase)
+            .unwrap();
+        assert!(app.world().resource::<LoadingPhase>().is_active());
+        assert_eq!(
+            app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
+            None
+        );
+
+        app.insert_resource(crate::door_crossing::DoorCrossing::recovery_for_test());
+        app.world_mut()
+            .run_system_once(begin_loading_phase)
+            .unwrap();
+        assert!(!app.world().resource::<LoadingPhase>().is_active());
+        assert_eq!(
+            app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
+            expected_upload
+        );
+    }
+
+    #[test]
+    fn plan_cells_lifts_commit_count_in_loading_phase_and_time_budget_bounds_it() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut app = App::new();
+        let config = EngineConfig {
+            max_cell_commits_per_frame: 1,
+            max_commit_micros_per_frame: 16_670,
+            ..default()
+        };
+        let (database, _requests, _responses) = WorldDatabase::channel_fixture(4);
+        app.insert_resource(config.clone())
+            .insert_resource(database)
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(ActiveSpace::default())
+            .init_resource::<StreamingWorld>()
+            .init_resource::<StreamingCommitBudget>()
+            .init_resource::<TerrainContinuity>()
+            .init_resource::<StreamingMetrics>()
+            .init_resource::<ProfilingState>()
+            .insert_resource(LoadingPhase::initial_startup());
+
+        app.world_mut().run_system_once(plan_cells).unwrap();
+        assert_eq!(
+            app.world().resource::<StreamingCommitBudget>().remaining,
+            usize::MAX
+        );
+
+        let budget = StreamingCommitBudget {
+            frame_started: Instant::now() - std::time::Duration::from_millis(20),
+            remaining: usize::MAX,
+            commits: 1,
+            ..default()
+        };
+        assert!(budget.elapsed_limit_reached(None, &config));
+
+        app.insert_resource(LoadingPhase::default());
+        app.world_mut().run_system_once(plan_cells).unwrap();
+        assert_eq!(app.world().resource::<StreamingCommitBudget>().remaining, 1);
+    }
+}
+
+#[cfg(test)]
+mod land_shadow_tests {
+    use super::*;
+    use bevy::light::NotShadowReceiver;
+
+    fn coverage() -> TerrainCoverage {
+        TerrainCoverage {
+            grid: IVec2::ZERO,
+            quadrant: 0,
+            tier: None,
+        }
+    }
+
+    /// Every terrain path, plus a mesh that is not terrain, and a receiver that must stay one.
+    struct Entities {
+        merged_or_patch: Entity,
+        lod_source: Entity,
+        lod_batch: Entity,
+        building: Entity,
+        receiver_free: Entity,
+    }
+
+    fn app(config: crate::config::EngineConfig) -> (App, Entities) {
+        let mut app = App::new();
+        app.insert_resource(config)
+            .add_systems(Update, apply_land_shadow_policy);
+        let world = app.world_mut();
+        let ids = Entities {
+            merged_or_patch: world.spawn((Mesh3d(Handle::default()), TerrainPatch)).id(),
+            lod_source: world.spawn((Mesh3d(Handle::default()), coverage())).id(),
+            lod_batch: world
+                .spawn((Mesh3d(Handle::default()), lod::terrain_batching::LandMesh))
+                .id(),
+            building: world.spawn(Mesh3d(Handle::default())).id(),
+            receiver_free: world
+                .spawn((Mesh3d(Handle::default()), TerrainPatch, NotShadowReceiver))
+                .id(),
+        };
+        app.update();
+        (app, ids)
+    }
+
+    fn casts(app: &App, entity: Entity) -> bool {
+        !app.world().entity(entity).contains::<NotShadowCaster>()
+    }
+
+    /// Retail: land casts no sun shadow by default (`bDrawLandShadows` = 0), on
+    /// every terrain path; other meshes keep casting.
+    #[test]
+    fn terrain_does_not_cast_sun_shadows_by_default() {
+        let config = crate::config::EngineConfig::default();
+        assert_eq!(config.land_shadows, crate::config::RETAIL_DRAW_LAND_SHADOWS);
+        assert!(!config.land_shadows, "retail bDrawLandShadows = 0");
+        let (app, world) = app(config);
+        for entity in [
+            world.merged_or_patch,
+            world.lod_source,
+            world.lod_batch,
+            world.receiver_free,
+        ] {
+            assert!(!casts(&app, entity), "{entity:?}");
+        }
+        assert!(
+            casts(&app, world.building),
+            "buildings and trees still cast"
+        );
+    }
+
+    /// `[Display] bDrawLandShadows=1` (`land_shadows`) leaves terrain casting.
+    #[test]
+    fn the_ini_setting_turns_land_shadow_casting_on() {
+        let config = crate::config::EngineConfig {
+            land_shadows: true,
+            ..default()
+        };
+        let (app, world) = app(config);
+        for entity in [
+            world.merged_or_patch,
+            world.lod_source,
+            world.lod_batch,
+            world.building,
+        ] {
+            assert!(casts(&app, entity), "{entity:?}");
+        }
+    }
+
+    /// Receiving is unchanged: the policy adds no `NotShadowReceiver` and keeps an existing one.
+    #[test]
+    fn receiving_is_unchanged() {
+        let (app, world) = app(crate::config::EngineConfig::default());
+        for entity in [world.merged_or_patch, world.lod_source, world.lod_batch] {
+            assert!(
+                !app.world().entity(entity).contains::<NotShadowReceiver>(),
+                "{entity:?} still receives"
+            );
+        }
+        assert!(
+            app.world()
+                .entity(world.receiver_free)
+                .contains::<NotShadowReceiver>(),
+            "a marker that was there stays"
+        );
+    }
+
+    /// A LOD chunk's quadrant node carries the coverage and its primitive child carries the mesh,
+    /// and that child draws until the chunk is batched. It must not cast, whichever of the two
+    /// appears first.
+    #[test]
+    fn the_mesh_child_of_a_lod_quadrant_node_does_not_cast() {
+        let (mut app, _) = app(crate::config::EngineConfig::default());
+        // The mesh first, the coverage later.
+        let node = app.world_mut().spawn_empty().id();
+        let child = app
+            .world_mut()
+            .spawn((Mesh3d(Handle::default()), ChildOf(node)))
+            .id();
+        app.update();
+        assert!(
+            casts(&app, child),
+            "no terrain node yet, so it is not terrain"
+        );
+        app.world_mut().entity_mut(node).insert(coverage());
+        app.update();
+        assert!(!casts(&app, child), "coverage arrived after the mesh");
+        // The coverage first, the mesh later.
+        let node = app.world_mut().spawn(coverage()).id();
+        app.update();
+        let child = app
+            .world_mut()
+            .spawn((Mesh3d(Handle::default()), ChildOf(node)))
+            .id();
+        app.update();
+        assert!(!casts(&app, child), "mesh arrived under a covered node");
+        // A building under an ordinary node still casts.
+        let building_node = app.world_mut().spawn_empty().id();
+        let building = app
+            .world_mut()
+            .spawn((Mesh3d(Handle::default()), ChildOf(building_node)))
+            .id();
+        app.update();
+        assert!(casts(&app, building));
+    }
+
+    /// Terrain that arrives later is handled in the frame it appears.
+    #[test]
+    fn later_terrain_is_handled_too() {
+        let (mut app, _) = app(crate::config::EngineConfig::default());
+        let late = app
+            .world_mut()
+            .spawn((Mesh3d(Handle::default()), coverage()))
+            .id();
+        app.update();
+        assert!(!casts(&app, late));
+    }
 }
 
 #[cfg(test)]
 mod collision_placement_probe;
+
+#[cfg(test)]
+mod rebase_collision_tests {
+    use super::*;
+    use crate::physics::{MoveMode, PlayerBody, WalkIntent, WalkState, headless};
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::time::TimeUpdateStrategy;
+    use bevy_rapier3d::prelude::{QueryFilter, ReadRapierContext, Sensor, ShapeCastOptions};
+    use std::time::Duration;
+
+    /// Regression / invariant guard for cause (c): immediately after `update_render_origin` runs
+    /// (with no intervening `FixedUpdate` or `StepSimulation`), Rapier's broad phase must be
+    /// coherent for every rebased collider kind:
+    /// - `TerrainCollider` (zero-thickness trimesh child of `ExteriorCellGrid`),
+    /// - single-part `StaticColliderSource::NifAuthored` trimesh,
+    /// - multi-part `StaticColliderSource::NifAuthored` with `ChildOf` collider,
+    /// - `StaticColliderSource::RenderProxy`,
+    /// - `Sensor` attached to a rebased static body,
+    /// - `DynamicClutter` dynamic body under a cell root,
+    /// - `DebugTankard` top-level dynamic participant, and
+    /// - `PlayerBody` kinematic capsule.
+    ///
+    /// Fails immediately if `broad_phase.set_aabb` is removed or if any rebased class is omitted.
+    #[test]
+    fn render_origin_rebase_immediately_refreshes_broad_phase_for_all_collider_kinds() {
+        let mut app = headless::fixture_app();
+        app.insert_resource(EngineConfig::default())
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .init_resource::<ActiveSpace>()
+            .add_systems(Update, update_render_origin);
+
+        let cell_root = app
+            .world_mut()
+            .spawn((ExteriorCellGrid(IVec2::ZERO), Transform::IDENTITY))
+            .id();
+
+        let flat_trimesh = |y: f32| {
+            Collider::trimesh(
+                vec![
+                    Vec3::new(-40.0, y, -40.0),
+                    Vec3::new(40.0, y, -40.0),
+                    Vec3::new(40.0, y, 40.0),
+                    Vec3::new(-40.0, y, 40.0),
+                ],
+                vec![[0, 1, 2], [0, 2, 3]],
+            )
+            .expect("valid flat trimesh")
+        };
+
+        // Place each collider kind at its own X lane (well above the fixture floor at y = 0).
+        let terrain = app
+            .world_mut()
+            .spawn((
+                TerrainCollider,
+                RigidBody::Fixed,
+                flat_trimesh(0.0),
+                crate::physics::world_collision_groups(),
+                Transform::from_xyz(200.0, 300.0, -500.0),
+                ChildOf(cell_root),
+            ))
+            .id();
+        let nif_single = app
+            .world_mut()
+            .spawn((
+                StaticColliderSource::NifAuthored,
+                RigidBody::Fixed,
+                flat_trimesh(0.0),
+                crate::physics::world_collision_groups(),
+                Transform::from_xyz(400.0, 300.0, -500.0),
+                ChildOf(cell_root),
+            ))
+            .id();
+        let nif_multi_parent = app
+            .world_mut()
+            .spawn((
+                StaticColliderSource::NifAuthored,
+                RigidBody::Fixed,
+                Transform::from_xyz(600.0, 300.0, -500.0),
+                ChildOf(cell_root),
+            ))
+            .id();
+        let nif_multi_child = app
+            .world_mut()
+            .spawn((
+                Collider::cuboid(30.0, 10.0, 30.0),
+                crate::physics::world_collision_groups(),
+                Transform::from_xyz(0.0, 15.0, 0.0),
+                ChildOf(nif_multi_parent),
+            ))
+            .id();
+        let render_proxy = app
+            .world_mut()
+            .spawn((
+                StaticColliderSource::RenderProxy,
+                RigidBody::Fixed,
+                Collider::cuboid(30.0, 10.0, 30.0),
+                crate::physics::world_collision_groups(),
+                Transform::from_xyz(800.0, 300.0, -500.0),
+                ChildOf(cell_root),
+            ))
+            .id();
+        let sensor = app
+            .world_mut()
+            .spawn((
+                StaticColliderSource::NifAuthored,
+                RigidBody::Fixed,
+                Collider::cuboid(30.0, 10.0, 30.0),
+                Sensor,
+                crate::physics::world_collision_groups(),
+                Transform::from_xyz(1000.0, 300.0, -500.0),
+                ChildOf(cell_root),
+            ))
+            .id();
+        let clutter = app
+            .world_mut()
+            .spawn((
+                crate::physics::DynamicClutter {
+                    max_linear_velocity: 7308.0,
+                    max_angular_velocity: 31.57,
+                },
+                RigidBody::Dynamic,
+                bevy_rapier3d::prelude::GravityScale(0.0),
+                Collider::cuboid(30.0, 10.0, 30.0),
+                crate::physics::world_collision_groups(),
+                Transform::from_xyz(1200.0, 300.0, -500.0),
+                ChildOf(cell_root),
+            ))
+            .id();
+        let tankard = app
+            .world_mut()
+            .spawn((
+                crate::physics::DebugTankard,
+                RigidBody::Dynamic,
+                bevy_rapier3d::prelude::GravityScale(0.0),
+                Collider::cuboid(30.0, 10.0, 30.0),
+                crate::physics::world_collision_groups(),
+                Transform::from_xyz(1400.0, 300.0, -500.0),
+            ))
+            .id();
+
+        let player = app
+            .world_mut()
+            .query_filtered::<Entity, With<PlayerBody>>()
+            .single(app.world())
+            .expect("fixture player");
+        headless::place_player(&mut app, Vec3::new(1600.0, 300.0, -500.0));
+        // Keep the player capsule stationary in Noclip while still enabled in Rapier.
+        app.insert_resource(MoveMode::Noclip);
+        app.update();
+        app.update();
+
+        let cases = [
+            ("terrain", terrain, 200.0_f32),
+            ("nif_single", nif_single, 400.0),
+            ("nif_multi_child", nif_multi_child, 600.0),
+            ("render_proxy", render_proxy, 800.0),
+            ("sensor", sensor, 1000.0),
+            ("dynamic_clutter", clutter, 1200.0),
+            ("debug_tankard", tankard, 1400.0),
+            ("player_capsule", player, 1600.0),
+        ];
+
+        // Sanity-check every collider hits at its pre-rebase Z = -500 pose.
+        for (label, expected, x) in cases {
+            let hit = app
+                .world_mut()
+                .run_system_once(move |context: ReadRapierContext| {
+                    context
+                        .single()
+                        .unwrap()
+                        .cast_ray(
+                            Vec3::new(x, 450.0, -500.0),
+                            Vec3::NEG_Y,
+                            250.0,
+                            true,
+                            QueryFilter::default(),
+                        )
+                        .map(|(entity, _)| entity)
+                })
+                .unwrap();
+            assert_eq!(hit, Some(expected), "{label}: pre-rebase raycast missed");
+        }
+
+        // Cross into cell (0, 1) and run ONLY the `Update` schedule (triggering
+        // `update_render_origin`) with no `FixedUpdate` / `StepSimulation` afterwards.
+        {
+            let mut cam_q = app
+                .world_mut()
+                .query_filtered::<&mut Transform, With<StreamingCamera>>();
+            cam_q.single_mut(app.world_mut()).unwrap().translation =
+                Vec3::new(200.0, 350.0, -(CELL_SIZE + 50.0));
+        }
+        app.world_mut().run_schedule(Update);
+        assert_eq!(
+            app.world().resource::<RenderOrigin>().0,
+            IVec2::new(0, 1),
+            "camera crossing -CELL_SIZE must trigger a render-origin rebase"
+        );
+
+        let rebased_z = -500.0 + CELL_SIZE;
+        let probe = Collider::ball(8.0);
+        for (label, expected, x) in cases {
+            let probe_clone = probe.clone();
+            app.world_mut()
+                .run_system_once(move |context: ReadRapierContext| {
+                    let context = context.single().unwrap();
+                    let new_ray = context
+                        .cast_ray(
+                            Vec3::new(x, 450.0, rebased_z),
+                            Vec3::NEG_Y,
+                            250.0,
+                            true,
+                            QueryFilter::default(),
+                        )
+                        .map(|(entity, _)| entity);
+                    assert_eq!(
+                        new_ray,
+                        Some(expected),
+                        "{label}: cast_ray missed at rebased pose immediately after update_render_origin"
+                    );
+                    let old_ray = context
+                        .cast_ray(
+                            Vec3::new(x, 450.0, -500.0),
+                            Vec3::NEG_Y,
+                            250.0,
+                            true,
+                            QueryFilter::default(),
+                        )
+                        .map(|(entity, _)| entity);
+                    assert_ne!(
+                        old_ray,
+                        Some(expected),
+                        "{label}: stale broad-phase leaf still present at old pose after rebase"
+                    );
+                    let new_shape = context
+                        .cast_shape(
+                            Vec3::new(x, 450.0, rebased_z),
+                            Quat::IDENTITY,
+                            Vec3::NEG_Y,
+                            &*probe_clone.raw,
+                            ShapeCastOptions::with_max_time_of_impact(250.0),
+                            QueryFilter::default(),
+                        )
+                        .map(|(entity, _)| entity);
+                    assert_eq!(
+                        new_shape,
+                        Some(expected),
+                        "{label}: cast_shape missed at rebased pose immediately after update_render_origin"
+                    );
+                })
+                .unwrap();
+        }
+    }
+
+    /// Build a zero-thickness `TerrainCollider` trimesh for one exterior cell `(0, grid_y)` whose
+    /// height slopes down continuously toward north (`-Z` in Bevy, `+Y` in Creation) at
+    /// `slope_degrees`. This reproduces the terrain geometry of Tamriel cell `(0, 2)` at the
+    /// 2026-11-27 fall-through site.
+    fn spawn_sloped_terrain_cell(
+        app: &mut App,
+        grid_y: i32,
+        slope_degrees: f32,
+        origin_y: f32,
+    ) -> Entity {
+        let tan = slope_degrees.to_radians().tan();
+        let steps: u16 = 32;
+        let step_size = CELL_SIZE / f32::from(steps);
+        let cell_base_north = grid_y as f32 * CELL_SIZE;
+        let mut vertices = Vec::with_capacity(usize::from(steps + 1) * 2);
+        let mut triangles = Vec::with_capacity(usize::from(steps) * 2);
+        for i in 0..=steps {
+            let local_north = f32::from(i) * step_size;
+            let world_north = cell_base_north + local_north;
+            let height = origin_y - world_north * tan;
+            let local_z = -local_north;
+            vertices.push(Vec3::new(0.0, height, local_z));
+            vertices.push(Vec3::new(CELL_SIZE, height, local_z));
+        }
+        for i in 0..steps {
+            let base = u32::from(i) * 2;
+            triangles.push([base, base + 2, base + 1]);
+            triangles.push([base + 1, base + 2, base + 3]);
+        }
+        let collider = Collider::trimesh(vertices, triangles).expect("valid terrain trimesh");
+        let root = app
+            .world_mut()
+            .spawn((
+                ExteriorCellGrid(IVec2::new(0, grid_y)),
+                Transform::from_xyz(0.0, 0.0, -(grid_y as f32) * CELL_SIZE),
+            ))
+            .id();
+        app.world_mut().spawn((
+            TerrainCollider,
+            RigidBody::Fixed,
+            collider,
+            crate::physics::world_collision_groups(),
+            Transform::IDENTITY,
+            ChildOf(root),
+        ));
+        root
+    }
+
+    #[derive(Default, Resource)]
+    struct RebaseTickLog {
+        samples: Vec<(f32, f32, bool, f32)>,
+    }
+
+    fn record_rebase_tick(
+        origin: Res<RenderOrigin>,
+        mut log: ResMut<RebaseTickLog>,
+        player: Query<(&Transform, &WalkState), With<PlayerBody>>,
+    ) {
+        if let Ok((body, state)) = player.single() {
+            let world_north = origin.0.y as f32 * CELL_SIZE - body.translation.z;
+            log.samples.push((
+                world_north,
+                body.translation.y,
+                state.airborne,
+                state.vertical_velocity(),
+            ));
+        }
+    }
+
+    /// Regression for cause (c): running across multiple render-origin rebases over zero-thickness
+    /// downhill terrain trimeshes (at both 60 Hz and 155..193 ms frame times) must keep immediate
+    /// post-rebase broad-phase support on every rebase frame and never drop the player through the
+    /// terrain or lose ground contact.
+    ///
+    /// With cause (a) fixed, one stale post-rebase tick barely moves the player, so the final
+    /// `airborne` flag alone caught only the `193.6 ms / 555` setup when the BVH refresh was
+    /// removed. The test therefore also asserts ground contact in the broad phase right after
+    /// `update_render_origin`, which fails on the first rebase without the refresh.
+    #[test]
+    fn render_origin_rebase_over_downhill_trimesh_terrain_keeps_ground_contact_and_never_falls_through()
+     {
+        #[derive(Default, Resource)]
+        struct ImmediateRebaseCheck {
+            seen_rebases: u64,
+            verified_rebases: u64,
+        }
+
+        fn verify_ground_immediately_after_rebase(
+            metrics: Res<StreamingMetrics>,
+            mut check: ResMut<ImmediateRebaseCheck>,
+            player: Query<(Entity, &Transform), With<PlayerBody>>,
+            context: ReadRapierContext,
+        ) {
+            if metrics.origin_rebases == check.seen_rebases {
+                return;
+            }
+            check.seen_rebases = metrics.origin_rebases;
+            let (player_entity, body) = player.single().expect("player");
+            let context = context.single().expect("rapier context");
+            let hit = context.cast_ray(
+                body.translation,
+                Vec3::NEG_Y,
+                140.0,
+                true,
+                QueryFilter::default().exclude_rigid_body(player_entity),
+            );
+            assert!(
+                hit.is_some(),
+                "rebase #{}: terrain missing from Rapier broad phase immediately after update_render_origin at {:?}",
+                metrics.origin_rebases,
+                body.translation
+            );
+            check.verified_rebases += 1;
+        }
+
+        let slope_degrees = 26.6_f32;
+        let tan = slope_degrees.to_radians().tan();
+        let origin_y = 12_000.0_f32;
+
+        for (frame_ms, speed) in [
+            (16.667_f32, 370.0_f32),
+            (16.667, 555.0),
+            (154.7, 370.0),
+            (193.6, 555.0),
+        ] {
+            let mut app = headless::fixture_app();
+            app.insert_resource(EngineConfig::default())
+                .insert_resource(RenderOrigin(IVec2::ZERO))
+                .init_resource::<ActiveSpace>()
+                .init_resource::<RebaseTickLog>()
+                .init_resource::<ImmediateRebaseCheck>()
+                .add_systems(
+                    Update,
+                    (
+                        update_render_origin.after(crate::physics::PlayerControlsSystems),
+                        verify_ground_immediately_after_rebase.after(update_render_origin),
+                    ),
+                )
+                .add_systems(
+                    FixedUpdate,
+                    record_rebase_tick.after(bevy_rapier3d::prelude::PhysicsSet::Writeback),
+                );
+            for grid_y in -1..=4 {
+                spawn_sloped_terrain_cell(&mut app, grid_y, slope_degrees, origin_y);
+            }
+            app.update();
+            let start_north = 2048.0_f32;
+            let start_ground = origin_y - start_north * tan;
+            headless::place_player(
+                &mut app,
+                Vec3::new(1531.3, start_ground + 60.0, -start_north),
+            );
+            for _ in 0..120 {
+                app.update();
+            }
+            assert!(
+                headless::player_pose(&mut app).1,
+                "player failed to settle before rebase walk"
+            );
+            app.world_mut()
+                .resource_mut::<RebaseTickLog>()
+                .samples
+                .clear();
+
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+                frame_ms / 1000.0,
+            )));
+            app.insert_resource(WalkIntent {
+                wish_dir: Vec3::NEG_Z,
+                target_speed: speed,
+                jump_pressed: false,
+            });
+            let target_north = 3.0 * CELL_SIZE + 500.0;
+            let mut reached = false;
+            for _ in 0..3500 {
+                app.update();
+                let origin = app.world().resource::<RenderOrigin>().0;
+                let (pose, _) = headless::player_pose(&mut app);
+                let world_north = origin.y as f32 * CELL_SIZE - pose.z;
+                if world_north >= target_north {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(reached, "frame_ms={frame_ms}, speed={speed}: walk stalled");
+            let rebases = app.world().resource::<StreamingMetrics>().origin_rebases;
+            assert!(
+                rebases >= 3,
+                "frame_ms={frame_ms}, speed={speed}: expected >= 3 rebases, got {rebases}"
+            );
+            assert_eq!(
+                app.world()
+                    .resource::<ImmediateRebaseCheck>()
+                    .verified_rebases,
+                rebases,
+                "frame_ms={frame_ms}, speed={speed}: every rebase must verify immediate BVH support"
+            );
+            let samples = &app.world().resource::<RebaseTickLog>().samples;
+            assert!(!samples.is_empty());
+            for &(world_north, y, airborne, vz) in samples {
+                let ground = origin_y - world_north * tan;
+                assert!(
+                    y >= ground + 35.0,
+                    "frame_ms={frame_ms}, speed={speed}: fell through terrain at north={world_north:.1}: y={y:.1}, ground={ground:.1}"
+                );
+                assert!(
+                    !airborne,
+                    "frame_ms={frame_ms}, speed={speed}: lost ground contact at north={world_north:.1} (y={y:.1}, ground={ground:.1})"
+                );
+                assert!(
+                    vz >= -300.0,
+                    "frame_ms={frame_ms}, speed={speed}: unexpected downward velocity {vz:.1} at north={world_north:.1}"
+                );
+            }
+        }
+    }
+
+    /// Regression for cause (c) while airborne: a render-origin rebase immediately before the
+    /// impact tick of a fall (~1000 u/s, ~17 u per 1/60 s tick) must not let the capsule sink into
+    /// the zero-thickness terrain trimesh.
+    ///
+    /// The test forces the rebase on a chosen frame by moving the camera across the border, so it
+    /// does not depend on horizontal travel or camera lag. It sweeps every frame around the impact
+    /// and drop heights that differ by less than one tick of travel.
+    #[test]
+    fn render_origin_rebase_while_airborne_over_thin_trimesh_never_tunnels() {
+        #[derive(Resource)]
+        struct ForceRebase {
+            frame: u32,
+            at: Option<u32>,
+        }
+
+        fn force_rebase(
+            mut force: ResMut<ForceRebase>,
+            mut camera: Query<&mut Transform, With<StreamingCamera>>,
+        ) {
+            force.frame += 1;
+            if force.at == Some(force.frame) {
+                camera.single_mut().expect("camera").translation.z = -(CELL_SIZE + 1.0);
+            }
+        }
+
+        let ground_y = 200.0_f32;
+
+        // Returns the first frame with ground contact. Panics if the capsule sinks into the ground.
+        let fall = |drop_height: f32, rebase_at: Option<u32>| -> u32 {
+            let mut app = headless::fixture_app();
+            app.insert_resource(EngineConfig::default())
+                .insert_resource(RenderOrigin(IVec2::ZERO))
+                .init_resource::<ActiveSpace>()
+                .insert_resource(ForceRebase {
+                    frame: 0,
+                    at: rebase_at,
+                })
+                .add_systems(
+                    Update,
+                    (force_rebase, update_render_origin)
+                        .chain()
+                        .after(crate::physics::PlayerControlsSystems),
+                );
+            // The rebase moves the world one cell south, so cell (0, -1) must exist too.
+            for grid_y in -1..=1 {
+                spawn_sloped_terrain_cell(&mut app, grid_y, 0.0, ground_y);
+            }
+            app.update();
+            headless::place_player(&mut app, Vec3::new(1531.3, ground_y + drop_height, -1500.0));
+            let mut landed_frame = None;
+            for _ in 0..240 {
+                app.update();
+                let (pose, grounded) = headless::player_pose(&mut app);
+                assert!(
+                    pose.y >= ground_y + 45.0,
+                    "drop_height={drop_height}, rebase_at={rebase_at:?}: sank into rebased thin \
+                     terrain at y={}",
+                    pose.y
+                );
+                if grounded && pose.y < ground_y + 70.0 {
+                    let frame = app.world().resource::<ForceRebase>().frame;
+                    let first = *landed_frame.get_or_insert(frame);
+                    // Run a few frames past the landing and past a late forced rebase.
+                    if frame >= first + 5 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(
+                app.world().resource::<StreamingMetrics>().origin_rebases,
+                u64::from(rebase_at.is_some()),
+                "drop_height={drop_height}, rebase_at={rebase_at:?}: wrong rebase count"
+            );
+            landed_frame.expect("the fall must land")
+        };
+
+        for drop_height in [600.0_f32, 604.0, 608.0, 612.0, 616.0] {
+            let impact = fall(drop_height, None);
+            for rebase_at in impact - 4..=impact + 1 {
+                fall(drop_height, Some(rebase_at));
+            }
+        }
+    }
+
+    /// Real-pack location audit for Tamriel cells `(0, 1)` and `(0, 2)` around the `Y = 8192`
+    /// border and `TundraPond01` (both 2026-11-27 fall-through reports):
+    /// 1. `cell_cache.rkyv` matches `skyrim_world.db` LAND VHGT to `< 1e-3` units across all
+    ///    `33 x 33` vertices of both cells, with `0.0` seam gap along `Y = 8192`.
+    /// 2. Every quadrant `TerrainCollider` has vertices and indices identical to its drawn mesh
+    ///    and hits vertical rays across the border with zero holes.
+    /// 3. Walking north from `(0, 1)` across the `Y = 8192` rebase border and over `TundraPond01`
+    ///    at both report X coordinates (`1531.3` and `2391.5`) at 60 Hz and 154.7 ms frames never
+    ///    falls through the world.
+    #[test]
+    #[ignore = "requires a converted Skyrim SE pack in MUDCRAB_FALL_BUG_ASSETS"]
+    fn real_tamriel_cell_0_1_and_0_2_border_colliders_match_land_and_support_rebase_walk() {
+        let Some(pack_dir) = std::env::var_os("MUDCRAB_FALL_BUG_ASSETS") else {
+            panic!("set MUDCRAB_FALL_BUG_ASSETS to a converted pack directory");
+        };
+        let pack = std::path::PathBuf::from(pack_dir);
+        let db = rusqlite::Connection::open_with_flags(
+            pack.join("skyrim_world.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .expect("open skyrim_world.db read-only");
+        let cache = CellCache::open(&pack.join("cell_cache.rkyv")).expect("open cell_cache.rkyv");
+
+        let decode_vhgt = |blob: &[u8]| -> Vec<f32> {
+            assert!(blob.len() >= 4 + 33 * 33, "truncated VHGT blob");
+            let offset = f32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+            let mut heights = Vec::with_capacity(33 * 33);
+            let mut row_base = offset;
+            let mut idx = 4usize;
+            for _row in 0..33 {
+                let mut val = row_base;
+                for col in 0..33 {
+                    let delta = i8::from_le_bytes([blob[idx]]);
+                    idx += 1;
+                    val += f32::from(delta);
+                    if col == 0 {
+                        row_base = val;
+                    }
+                    heights.push(val * 8.0);
+                }
+            }
+            heights
+        };
+
+        let mut snapshots = Vec::new();
+        for grid_y in [1_i32, 2_i32] {
+            let (cell_id, vhgt): (u32, Vec<u8>) = db
+                .query_row(
+                    "SELECT c.id, l.heightmap FROM cells c JOIN land l ON l.cell_id = c.id \
+                     WHERE c.worldspace_id = 60 AND c.grid_x = 0 AND c.grid_y = ?1",
+                    [grid_y],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .expect("query Tamriel LAND row");
+            let db_heights = decode_vhgt(&vhgt);
+            let terrain = cache
+                .terrain(cell_id)
+                .expect("cell_cache.rkyv must contain cell");
+            assert_eq!(terrain.heights.len(), 33 * 33);
+            for (i, (&cached, &raw)) in terrain.heights.iter().zip(&db_heights).enumerate() {
+                assert!(
+                    (cached - raw).abs() < 1e-3,
+                    "cell (0, {grid_y}) vertex {i}: cell_cache={cached} vs LAND VHGT={raw}"
+                );
+            }
+            snapshots.push((grid_y, terrain));
+        }
+
+        // Verify 0.0 seam gap between cell (0, 1) north edge (row 32) and cell (0, 2) south edge (row 0).
+        for col in 0..33usize {
+            let north_01 = snapshots[0].1.heights[32 * 33 + col];
+            let south_02 = snapshots[1].1.heights[col];
+            assert!(
+                (north_01 - south_02).abs() < 1e-3,
+                "Y=8192 seam mismatch at col {col}: (0,1)={north_01} vs (0,2)={south_02}"
+            );
+        }
+
+        // Load TundraPond01 authored collision from its converted GLB and DB reference pose.
+        let (pond_x, pond_y, pond_z, pond_rx, pond_ry, pond_rz, pond_scale): (
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+            f32,
+        ) = db
+            .query_row(
+                "SELECT r.pos_x, r.pos_y, r.pos_z, r.rot_x, r.rot_y, r.rot_z, r.scale \
+                 FROM \"references\" r JOIN statics s ON s.id = r.base_form_id \
+                 WHERE r.worldspace_id = 60 AND s.editor_id = 'TundraPond01Tundra01' \
+                 AND r.pos_y BETWEEN 8000 AND 10500",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .expect("TundraPond01 reference in cell (0, 2)");
+        let glb_bytes = std::fs::read(pack.join("meshes/landscape/tundra/tundrapond01.glb"))
+            .expect("read tundrapond01.glb");
+        let json_len = usize::try_from(u32::from_le_bytes([
+            glb_bytes[12],
+            glb_bytes[13],
+            glb_bytes[14],
+            glb_bytes[15],
+        ]))
+        .expect("glb json length");
+        let glb_json: serde_json::Value =
+            serde_json::from_slice(&glb_bytes[20..20 + json_len]).expect("parse glb json");
+        let collision_val = glb_json["scenes"][0]["extras"]["mudcrabCollision"].clone();
+        let pond_asset: CollisionAsset =
+            serde_json::from_value(collision_val).expect("parse TundraPond01 CollisionAsset");
+        let StaticCollisionDecision::Authored(pond_parts, _) = static_decision_from_asset(
+            fixed_collision_tier(Some("STAT"), "meshes/landscape/tundra/tundrapond01.glb")
+                .expect("STAT eligible"),
+            &pond_asset,
+        ) else {
+            panic!("TundraPond01 must produce authored collision");
+        };
+
+        // Exact barycentric triangle height matching `build_terrain_quadrant_mesh`'s triangulation
+        // `[a, b, c]` (`fx + fy <= 1`) and `[b, d, c]` (`fx + fy > 1`).
+        let triangle_land = |creation_x: f32, creation_y: f32| -> f32 {
+            let (grid_y, terrain) = if creation_y < 2.0 * CELL_SIZE {
+                (&snapshots[0].0, &snapshots[0].1)
+            } else {
+                (&snapshots[1].0, &snapshots[1].1)
+            };
+            let lx = (creation_x / 128.0).clamp(0.0, 31.999);
+            let ly = ((creation_y - (*grid_y as f32) * CELL_SIZE) / 128.0).clamp(0.0, 31.999);
+            let grid_index = |coord: f32| -> usize {
+                (0u8..32)
+                    .find(|&cell| f32::from(cell + 1) > coord)
+                    .map_or(31, usize::from)
+            };
+            let cx = grid_index(lx);
+            let cy = grid_index(ly);
+            let fx = lx - f32::from(u8::try_from(cx).unwrap());
+            let fy = ly - f32::from(u8::try_from(cy).unwrap());
+            let h00 = terrain.heights[cy * 33 + cx];
+            let h10 = terrain.heights[cy * 33 + cx + 1];
+            let h01 = terrain.heights[(cy + 1) * 33 + cx];
+            let h11 = terrain.heights[(cy + 1) * 33 + cx + 1];
+            if fx + fy <= 1.0 {
+                h00 + fx * (h10 - h00) + fy * (h01 - h00)
+            } else {
+                h11 + (1.0 - fx) * (h01 - h11) + (1.0 - fy) * (h10 - h11)
+            }
+        };
+
+        // 1. Verify terrain collider vertex/index identity with drawn mesh and zero raycast holes
+        //    across the entire Y = 8192 border.
+        {
+            let mut app = headless::fixture_app();
+            for (grid_y, terrain) in &snapshots {
+                let root = app
+                    .world_mut()
+                    .spawn((
+                        ExteriorCellGrid(IVec2::new(0, *grid_y)),
+                        Transform::from_xyz(0.0, 0.0, -(*grid_y as f32) * CELL_SIZE),
+                    ))
+                    .id();
+                for quadrant in 0..4u8 {
+                    let mesh =
+                        build_terrain_quadrant_mesh(terrain, quadrant).expect("quadrant mesh");
+                    let collider = terrain_collider_from_mesh(&mesh).expect("quadrant collider");
+                    let trimesh = collider.as_trimesh().expect("terrain trimesh");
+                    let VertexAttributeValues::Float32x3(positions) =
+                        mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
+                    else {
+                        panic!("positions");
+                    };
+                    let Indices::U32(indices) = mesh.indices().unwrap() else {
+                        panic!("indices");
+                    };
+                    assert_eq!(trimesh.vertices().len(), positions.len());
+                    assert_eq!(trimesh.indices().len() * 3, indices.len());
+                    app.world_mut().spawn((
+                        TerrainCollider,
+                        RigidBody::Fixed,
+                        collider,
+                        crate::physics::world_collision_groups(),
+                        Transform::IDENTITY,
+                        ChildOf(root),
+                    ));
+                }
+            }
+            app.update();
+            app.update();
+
+            let mut probes: Vec<(f32, f32)> = Vec::new();
+            for xi in 0..32u16 {
+                let x = 64.0 + f32::from(xi) * 128.0;
+                for yi in 0..17u16 {
+                    let y = 8000.0 + f32::from(yi) * 64.0;
+                    probes.push((x, y));
+                }
+                probes.push((x, 8192.0));
+            }
+            probes.push((1531.3, 8557.7));
+            probes.push((2391.5, 8720.7));
+            for (cx, cy) in probes {
+                let expected = triangle_land(cx, cy);
+                let hit_y = app
+                    .world_mut()
+                    .run_system_once(move |context: ReadRapierContext| {
+                        let context = context.single().unwrap();
+                        let ray_origin = Vec3::new(cx, -4000.0, -cy);
+                        context
+                            .cast_ray(
+                                ray_origin,
+                                Vec3::NEG_Y,
+                                5000.0,
+                                true,
+                                QueryFilter::default(),
+                            )
+                            .map(|(_, toi)| ray_origin.y - toi)
+                    })
+                    .unwrap();
+                let hit_y = hit_y.unwrap_or_else(|| {
+                    panic!("terrain raycast hole at Creation ({cx:.1}, {cy:.1})")
+                });
+                assert!(
+                    (hit_y - expected).abs() <= 0.1,
+                    "terrain collider height mismatch at ({cx:.1}, {cy:.1}): hit={hit_y:.2}, land={expected:.2}"
+                );
+            }
+        }
+
+        // 2. Walk north across the Y = 8192 rebase border along both report X lines with both
+        //    real terrain colliders and TundraPond01's authored collider present.
+        for (x_line, frame_ms) in [
+            (1531.3_f32, 16.667_f32),
+            (1531.3, 154.7),
+            (2391.5, 16.667),
+            (2391.5, 154.7),
+        ] {
+            let mut app = headless::fixture_app();
+            app.insert_resource(EngineConfig::default())
+                .insert_resource(RenderOrigin(IVec2::new(0, 1)))
+                .init_resource::<ActiveSpace>()
+                .add_systems(
+                    Update,
+                    update_render_origin.after(crate::physics::PlayerControlsSystems),
+                );
+            let mut cell_02_root = Entity::PLACEHOLDER;
+            for (grid_y, terrain) in &snapshots {
+                let root = app
+                    .world_mut()
+                    .spawn((
+                        ExteriorCellGrid(IVec2::new(0, *grid_y)),
+                        Transform::from_xyz(0.0, 0.0, -((*grid_y - 1) as f32) * CELL_SIZE),
+                    ))
+                    .id();
+                if *grid_y == 2 {
+                    cell_02_root = root;
+                }
+                for quadrant in 0..4u8 {
+                    let mesh =
+                        build_terrain_quadrant_mesh(terrain, quadrant).expect("quadrant mesh");
+                    let collider = terrain_collider_from_mesh(&mesh).expect("quadrant collider");
+                    app.world_mut().spawn((
+                        TerrainCollider,
+                        RigidBody::Fixed,
+                        collider,
+                        crate::physics::world_collision_groups(),
+                        Transform::IDENTITY,
+                        ChildOf(root),
+                    ));
+                }
+            }
+            let pond_local = creation_to_bevy(Vec3::new(pond_x, pond_y - 2.0 * CELL_SIZE, pond_z));
+            let pond_entity = app
+                .world_mut()
+                .spawn((
+                    Transform::from_translation(pond_local)
+                        .with_rotation(creation_rotation_to_bevy([pond_rx, pond_ry, pond_rz]))
+                        .with_scale(Vec3::splat(pond_scale)),
+                    ChildOf(cell_02_root),
+                ))
+                .id();
+            let parts = pond_parts.clone();
+            app.world_mut()
+                .run_system_once(move |mut commands: Commands| {
+                    attach_authored_collision(&mut commands, pond_entity, &parts);
+                })
+                .unwrap();
+            app.update();
+            app.update();
+
+            let start_y = 7600.0_f32;
+            let start_ground = triangle_land(x_line, start_y);
+            headless::place_player(
+                &mut app,
+                Vec3::new(x_line, start_ground + 80.0, -(start_y - CELL_SIZE)),
+            );
+            for _ in 0..120 {
+                app.update();
+            }
+            assert!(
+                headless::player_pose(&mut app).1,
+                "failed to settle on cell (0, 1) at X={x_line}"
+            );
+            app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+                frame_ms / 1000.0,
+            )));
+            app.insert_resource(WalkIntent {
+                wish_dir: Vec3::NEG_Z,
+                target_speed: 370.0,
+                jump_pressed: false,
+            });
+            let mut reached = false;
+            for _ in 0..1200 {
+                app.update();
+                let origin = app.world().resource::<RenderOrigin>().0;
+                let (pose, _) = headless::player_pose(&mut app);
+                let world_north = origin.y as f32 * CELL_SIZE - pose.z;
+                let ground = triangle_land(pose.x, world_north);
+                assert!(
+                    pose.y >= ground + 20.0,
+                    "fell through real Tamriel (0,1)/(0,2) terrain at X={x_line}, frame_ms={frame_ms}, north={world_north:.1}: y={:.1}, land={ground:.1}",
+                    pose.y
+                );
+                if world_north >= 9200.0 {
+                    reached = true;
+                    break;
+                }
+            }
+            assert!(reached, "walk stalled at X={x_line}, frame_ms={frame_ms}");
+            assert!(
+                app.world().resource::<StreamingMetrics>().origin_rebases >= 1,
+                "walk across Y=8192 must trigger a render-origin rebase"
+            );
+        }
+    }
+}

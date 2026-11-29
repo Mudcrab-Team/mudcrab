@@ -60,6 +60,9 @@ pub(super) const CONVERSION_NOTES_FILE: &str = "conversion-notes.json";
 pub(super) struct ConversionNotes {
     pub warnings: Vec<String>,
     pub notices: Vec<String>,
+    /// Intended omissions of the fresh read. Absent in notes written before #811 was fixed.
+    #[serde(default)]
+    pub omissions: Vec<crate::cache::IntendedOmission>,
 }
 
 /// Persist what the fresh reader reported, so a restore cannot mark incomplete data complete.
@@ -1160,7 +1163,7 @@ mod tests {
         let second = fixture.config.data_dir.join("Other.esm");
         fs::copy(&fixture.plugins[0], &second).unwrap();
         let ordered = [fixture.plugins[0].clone(), second.clone()];
-        let reversed = [second.clone(), fixture.plugins[0].clone()];
+        let reversed = [second, fixture.plugins[0].clone()];
         assert_ne!(
             key(&fixture.config, &ordered),
             key(&fixture.config, &reversed)

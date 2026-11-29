@@ -324,6 +324,7 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::animation::authoring::RACE_ANIMATION_SOURCES_SQL)?;
     // Optional projection omission counters (db-schema.md section 18, #297).
     conn.execute_batch(crate::esm::projection_omissions::PROJECTION_OMISSION_TABLES_SQL)?;
+    conn.execute_batch(super::large_references::TABLE_SQL)?;
     // `CREATE TABLE IF NOT EXISTS` leaves a reused older table as it was; give it the optional
     // display-name columns (#269), so a subset export can still insert into it.
     for table in ["worldspaces", "cells", "statics"] {
@@ -441,6 +442,7 @@ pub(crate) type RejectedLightFields = HashMap<u32, RejectedLightInputs>;
 
 /// Select runtime projections and script storage independently of snapshot ownership.
 struct ExportOptions<'a> {
+    large_references: Option<&'a super::large_references::LargeReferences>,
     /// Emit runtime views as well as the canonical record archive.
     runtime_views: bool,
     /// Replace in-house script snapshots using their normalized scalar layout.
@@ -470,6 +472,7 @@ pub fn export_to_db(conn: &Connection, master: &HashMap<u32, RawRecord>) -> Resu
         None,
         None,
         ExportOptions {
+            large_references: None,
             runtime_views: true,
             scalar_scripts: false,
             perk_rejections: None,
@@ -544,6 +547,7 @@ pub fn export_placed_subset_with_sources(
         None,
         None,
         ExportOptions {
+            large_references: None,
             runtime_views: true,
             scalar_scripts: false,
             perk_rejections: None,
@@ -577,6 +581,7 @@ pub fn export_to_db_with_load_order(
         None,
         None,
         ExportOptions {
+            large_references: None,
             runtime_views: true,
             scalar_scripts: false,
             perk_rejections: None,
@@ -608,6 +613,7 @@ pub(super) fn export_plugins_to_db(
         Some(unresolved_fields),
         None,
         ExportOptions {
+            large_references: Some(&merged.large_references),
             runtime_views: true,
             scalar_scripts: false,
             perk_rejections: Some(&merged.perk_rejections),
@@ -647,6 +653,7 @@ pub(crate) fn export_inhouse_to_db(
         Some(context.unresolved_fields),
         Some(context.terrain_offsets),
         ExportOptions {
+            large_references: Some(&context.decoded.large_references),
             runtime_views: true,
             scalar_scripts: true,
             perk_rejections: Some(context.perk_rejections),
@@ -677,6 +684,7 @@ pub(crate) fn export_inhouse_record_archive_to_db(
         None,
         None,
         ExportOptions {
+            large_references: None,
             runtime_views: false,
             scalar_scripts: true,
             perk_rejections: None,
@@ -692,6 +700,11 @@ pub(crate) fn export_inhouse_record_archive_to_db(
 
 /// Recreate reader-owned outputs while preserving caller tables and asset-cache proofs.
 /// DDL participates in the export transaction, so an export error restores the old snapshot.
+/// True when the record has a `VHGT` subrecord, even an empty one.
+fn land_vhgt_present(subrecords: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    subrecords.iter().any(|(tag, _)| tag.as_slice() == b"VHGT")
+}
+
 fn replace_complete_snapshot(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         r#"DROP TABLE IF EXISTS record_diagnostics;
@@ -731,6 +744,8 @@ fn replace_complete_snapshot(tx: &Transaction<'_>) -> Result<()> {
         DROP TABLE IF EXISTS worldspaces;
         DROP TABLE IF EXISTS records;
         DROP TABLE IF EXISTS formid_map;
+        DROP TABLE IF EXISTS large_reference_omissions;
+        DROP TABLE IF EXISTS large_references;
         DROP TABLE IF EXISTS lod_object_atlases;
         DROP TABLE IF EXISTS lod_object_chunks_spatial;
         DROP TABLE IF EXISTS lod_object_chunks;
@@ -828,6 +843,7 @@ fn export_records(
     options: ExportOptions<'_>,
 ) -> Result<()> {
     let ExportOptions {
+        large_references,
         runtime_views,
         scalar_scripts,
         perk_rejections,
@@ -1093,7 +1109,7 @@ fn export_records(
         let projection = runtime_projection(record, unresolved_fields);
         let record = projection.as_ref().unwrap_or(record);
         let view = SubrecordView::new(&record.subrecords);
-        if record.record_type == *b"STAT" {
+        if super::object_materials::is_model_base(&record.record_type) {
             super::object_materials::insert(&tx, master, record, &view)?;
         }
         if order.is_none()
@@ -1246,14 +1262,24 @@ fn export_records(
                 let land = extract_land_data(&record.subrecords);
                 // `land.heightmap` is NOT NULL. Without a VHGT there is no row: no empty blob,
                 // no zero heights (#811 F7). A subset update also drops the stale row.
+                // Only an absent VHGT is an intended omission. A present but empty one is an
+                // authored, unusable field and stays data loss.
                 let Some(heightmap) = land.vhgt.filter(|bytes| !bytes.is_empty()) else {
                     tx.prepare_cached("DELETE FROM land WHERE cell_id=?1")?
                         .execute([cell_id])?;
-                    omissions.record(
-                        OmissionCategory::LandMissingHeights,
-                        form_id,
-                        "LAND has no VHGT height field; no land row".to_owned(),
-                    );
+                    if land_vhgt_present(&record.subrecords) {
+                        omissions.record(
+                            OmissionCategory::LandUnusableHeights,
+                            form_id,
+                            "LAND VHGT is present but empty; no land row".to_owned(),
+                        );
+                    } else {
+                        omissions.record(
+                            OmissionCategory::LandMissingHeights,
+                            form_id,
+                            "LAND has no VHGT height field; no land row".to_owned(),
+                        );
+                    }
                     continue;
                 };
                 // VTEX, VCLR and VNML are nullable. An absent field is NULL.
@@ -1475,6 +1501,9 @@ fn export_records(
     // diagnostic archives defer them. The emittance pass holds every reference and the records
     // their XEMI names, and may run on a database older than `emittance_id`.
     if runtime_views && let Some(order) = order {
+        if let Some(large_references) = large_references {
+            large_references.write(&tx)?;
+        }
         insert_actor_models_and_race_authoring(&tx, master, &mut omissions)?;
         crate::esm::rooms::export_room_graph_with_sources(
             &tx,
@@ -3388,6 +3417,7 @@ mod tests {
             None,
             None,
             ExportOptions {
+                large_references: None,
                 runtime_views: true,
                 scalar_scripts: false,
                 perk_rejections: None,
@@ -3646,9 +3676,22 @@ mod tests {
             rows,
             [(0x100, heights, None, None, Some(vec![9; 33 * 33 * 3]))]
         );
+        // Only the absent VHGT is an intended omission. The empty one is authored and unusable.
         assert_eq!(
             omission_ids(&conn),
-            [("land_missing_heights".to_owned(), 2, vec![0x2001, 0x2002])]
+            [
+                ("land_missing_heights".to_owned(), 1, vec![0x2001]),
+                ("land_unusable_heights".to_owned(), 1, vec![0x2002]),
+            ]
+        );
+        let stored = ProjectionOmissions::read(&conn).unwrap();
+        assert_eq!(
+            stored.categories["land_missing_heights"].severity,
+            crate::esm::projection_omissions::Severity::Omitted
+        );
+        assert_eq!(
+            stored.categories["land_unusable_heights"].severity,
+            crate::esm::projection_omissions::Severity::DataLoss
         );
     }
 
