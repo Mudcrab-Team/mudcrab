@@ -31,14 +31,14 @@ use std::{
 };
 
 /// What one MODS entry asks for. `shape_name` is not kept: retail never reads it (RF-TEX-002).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TextureSwap {
     index: i32,
     texture_set: u32,
     kind: SwapKind,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum SwapKind {
     /// A live TXST. Paths are converted texture paths; `None` is an empty slot (RF-TEX-004).
     Textures {
@@ -60,7 +60,7 @@ pub(crate) struct ReferenceTextureSwaps {
     swaps: Arc<Vec<TextureSwap>>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ObjectTextureCatalog(HashMap<u32, Arc<Vec<TextureSwap>>>);
 
 impl ObjectTextureCatalog {
@@ -76,50 +76,59 @@ impl ObjectTextureCatalog {
             return Ok(Self::default());
         }
         let has_sets = has_table("texture_sets")?;
-        let mut statement = connection.prepare(
-            "SELECT base_id,shape_index,texture_set_id,disposition
-             FROM base_texture_swaps ORDER BY base_id,position",
-        )?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, u32>(0)?,
-                    row.get::<_, i32>(1)?,
-                    row.get::<_, u32>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // Join `texture_sets` in one scan instead of issuing one lookup per swap row.
         // An older or reduced `texture_sets` table (a column missing) must not stop the catalog
-        // from loading: its entries then report that no texture-set row is available.
-        let mut sets = if has_sets {
+        // from loading: its entries fall back to the swap-only query and report no usable table.
+        let joined = if has_sets {
+            // silent-ok: a reduced or older texture_sets schema falls back to the swap-only query.
             connection
                 .prepare(
-                    "SELECT diffuse_path,normal_path,glow_path,height_path,environment_path,
-                            mask_path,specular_path,detail_path FROM texture_sets WHERE id=?1",
+                    "SELECT b.base_id, b.shape_index, b.texture_set_id, b.disposition,
+                            t.id, t.diffuse_path, t.normal_path, t.glow_path, t.height_path,
+                            t.environment_path, t.mask_path, t.specular_path, t.detail_path
+                     FROM base_texture_swaps b
+                     LEFT JOIN texture_sets t ON t.id = b.texture_set_id
+                     ORDER BY b.base_id, b.position",
                 )
                 .ok()
         } else {
             None
         };
+        let (mut statement, joined_sets) = match joined {
+            Some(statement) => (statement, true),
+            None => (
+                connection.prepare(
+                    "SELECT base_id,shape_index,texture_set_id,disposition
+                     FROM base_texture_swaps ORDER BY base_id,position",
+                )?,
+                false,
+            ),
+        };
         let mut bases: HashMap<u32, Vec<TextureSwap>> = HashMap::new();
-        for (base, index, texture_set, disposition) in rows {
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let base = row.get::<_, u32>(0)?;
+            let index = row.get::<_, i32>(1)?;
+            let texture_set = row.get::<_, u32>(2)?;
+            let disposition = row.get::<_, String>(3)?;
             let kind = match disposition.as_str() {
                 "null_texture_set" => SwapKind::Hide,
-                "texture_set" => match sets.as_mut() {
-                    Some(sets) => sets
-                        .query_row([texture_set], |row| {
-                            (0..8)
-                                .map(|column| row.get::<_, Option<String>>(column))
-                                .collect::<rusqlite::Result<Vec<_>>>()
-                        })
-                        .ok()
-                        .map_or_else(
-                            || SwapKind::Missing("texture set row absent".into()),
-                            |slots| set_kind(&slots),
-                        ),
-                    None => SwapKind::Missing("no usable texture_sets table".into()),
-                },
+                "texture_set" if !joined_sets => {
+                    SwapKind::Missing("no usable texture_sets table".into())
+                }
+                "texture_set" => {
+                    if row.get::<_, Option<u32>>(4)?.is_some() {
+                        match (5..13)
+                            .map(|column| row.get::<_, Option<String>>(column))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                        {
+                            Ok(slots) => set_kind(&slots),
+                            Err(_) => SwapKind::Missing("texture set row absent".into()),
+                        }
+                    } else {
+                        SwapKind::Missing("texture set row absent".into())
+                    }
+                }
                 other => SwapKind::Missing(other.to_owned()),
             };
             bases.entry(base).or_default().push(TextureSwap {

@@ -36,26 +36,20 @@ impl GrassCache {
         shared::grass::validate_archived_cache(archive).map_err(|reason| {
             color_eyre::eyre::eyre!("invalid grass cache {}: {reason}", path.display())
         })?;
-        let cells = archive
-            .cells
-            .iter()
-            .enumerate()
-            .map(|(index, cell)| (cell.cell_id.into(), index))
-            .collect();
-        let grids = archive
-            .cells
-            .iter()
-            .map(|cell| {
+        let mut cells = HashMap::with_capacity(archive.cells.len());
+        let mut grids = HashMap::with_capacity(archive.cells.len());
+        for (index, cell) in archive.cells.iter().enumerate() {
+            let cell_id = cell.cell_id.into();
+            cells.insert(cell_id, index);
+            grids.insert(
                 (
-                    (
-                        cell.worldspace_id.into(),
-                        cell.grid_x.into(),
-                        cell.grid_y.into(),
-                    ),
-                    cell.cell_id.into(),
-                )
-            })
-            .collect();
+                    cell.worldspace_id.into(),
+                    cell.grid_x.into(),
+                    cell.grid_y.into(),
+                ),
+                cell_id,
+            );
+        }
         let types = archive
             .types
             .iter()
@@ -90,6 +84,14 @@ impl GrassCache {
     /// Borrow the winning converted GRAS definition.
     pub fn species(&self, id: u32) -> Option<&ArchivedGrassType> {
         self.archive().types.get(*self.0.types.get(&id)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn assert_equivalent(&self, other: &Self) {
+        assert_eq!(self.0.cells, other.0.cells);
+        assert_eq!(self.0.grids, other.0.grids);
+        assert_eq!(self.0.types, other.0.types);
+        assert_eq!(&*self.0.mmap, &*other.0.mmap);
     }
 }
 

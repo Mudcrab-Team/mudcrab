@@ -178,18 +178,32 @@ impl NpcSpeedSource {
 /// Batch-loaded `NPC_` speed-multiplier inputs from `records`, supporting `Use Stats` (`0x0002`)
 /// template resolution across `NPC_` chains (`docs/research/retail/q10-npc-templates.md`).
 #[derive(Debug, Default)]
-struct NpcSpeedTable {
+pub(crate) struct NpcSpeedTable {
     entries: HashMap<u32, std::result::Result<NpcSpeedSource, String>>,
 }
 
 impl NpcSpeedTable {
+    pub(crate) fn insert_record(
+        &mut self,
+        form_id: u32,
+        record: std::result::Result<&ArchivedRecordData, &rkyv::rancor::Error>,
+    ) {
+        let parsed = match record {
+            Ok(record) => Ok(NpcSpeedSource::from_record(form_id, record)),
+            Err(error) => Err(format!(
+                "invalid canonical archive for NPC_ {form_id:08X}: {error}"
+            )),
+        };
+        self.entries.insert(form_id, parsed);
+    }
+
     fn read(connection: &Connection) -> Result<Self> {
         let mut statement =
             connection.prepare("SELECT form_id, data FROM records WHERE record_type='NPC_'")?;
         let rows = statement.query_map([], |row| {
             Ok((row.get::<_, u32>(0)?, row.get::<_, Vec<u8>>(1)?))
         })?;
-        let mut entries = HashMap::new();
+        let mut table = Self::default();
         let mut aligned = rkyv::util::AlignedVec::<16>::new();
         for row in rows {
             let (form_id, bytes) = match row {
@@ -203,16 +217,10 @@ impl NpcSpeedTable {
             };
             aligned.clear();
             aligned.extend_from_slice(&bytes);
-            let parsed = match rkyv::from_bytes::<ArchivedRecordData, rkyv::rancor::Error>(&aligned)
-            {
-                Ok(record) => Ok(NpcSpeedSource::from_record(form_id, &record)),
-                Err(error) => Err(format!(
-                    "invalid canonical archive for NPC_ {form_id:08X}: {error}"
-                )),
-            };
-            entries.insert(form_id, parsed);
+            let parsed = rkyv::from_bytes::<ArchivedRecordData, rkyv::rancor::Error>(&aligned);
+            table.insert_record(form_id, parsed.as_ref());
         }
-        Ok(Self { entries })
+        Ok(table)
     }
 
     /// Resolves one `NPC_`'s speed multiplier, following `Use Stats` (`TPLT`) chains across `NPC_`
@@ -261,8 +269,38 @@ struct ResolvedRaceSpeeds {
     warnings: Vec<String>,
 }
 
+/// Checks movement-speed table prerequisites and loads `default_objects`.
+pub(crate) fn check_movement_prerequisites(connection: &Connection) -> Option<DefaultObjects> {
+    let has = |table: &str| -> bool {
+        match connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        ) {
+            Ok(exists) => exists,
+            Err(error) => {
+                warn!("actors: cannot check `{table}` table ({error}); treating as absent");
+                false
+            }
+        }
+    };
+    if !(has("movement_types") && has("race_movement_links") && has("records")) {
+        info!(
+            "actors: the world database has no movement tables; actors keep the stand-in gait thresholds"
+        );
+        return None;
+    }
+    match DefaultObjects::read(connection) {
+        Ok(defaults) => Some(defaults),
+        Err(error) => {
+            info!("actors: default objects are unreadable ({error:#}); no record speeds");
+            None
+        }
+    }
+}
+
 /// The record speeds of every actor base the world database lists, keyed by `NPC_` FormID.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ActorMovementCatalog {
     speeds: HashMap<u32, ActorMovementSpeeds>,
     /// Count of actor bases that no record resolved, by reason.
@@ -278,35 +316,11 @@ impl ActorMovementCatalog {
     /// unresolved and count in the one warning that this call logs.
     pub fn read(connection: &Connection, actors: impl IntoIterator<Item = (u32, u32)>) -> Self {
         let actors: Vec<(u32, u32)> = actors.into_iter().collect();
-        let mut catalog = Self::default();
         if actors.is_empty() {
-            return catalog;
+            return Self::default();
         }
-        let has = |table: &str| -> bool {
-            match connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                [table],
-                |row| row.get(0),
-            ) {
-                Ok(exists) => exists,
-                Err(error) => {
-                    warn!("actors: cannot check `{table}` table ({error}); treating as absent");
-                    false
-                }
-            }
-        };
-        if !(has("movement_types") && has("race_movement_links") && has("records")) {
-            info!(
-                "actors: the world database has no movement tables; actors keep the stand-in gait thresholds"
-            );
-            return catalog;
-        }
-        let defaults = match DefaultObjects::read(connection) {
-            Ok(defaults) => defaults,
-            Err(error) => {
-                info!("actors: default objects are unreadable ({error:#}); no record speeds");
-                return catalog;
-            }
+        let Some(defaults) = check_movement_prerequisites(connection) else {
+            return Self::default();
         };
         let npcs = match NpcSpeedTable::read(connection) {
             Ok(npcs) => npcs,
@@ -314,18 +328,32 @@ impl ActorMovementCatalog {
                 warn!(
                     "actors: cannot read NPC_ records for movement speeds ({error:#}); no record speeds"
                 );
-                return catalog;
+                return Self::default();
             }
         };
+        Self::resolve_with_table(connection, &actors, &defaults, &npcs)
+    }
+
+    /// Resolves actor movement speeds using a pre-scanned [`NpcSpeedTable`].
+    pub(crate) fn resolve_with_table(
+        connection: &Connection,
+        actors: &[(u32, u32)],
+        defaults: &DefaultObjects,
+        npcs: &NpcSpeedTable,
+    ) -> Self {
+        let mut catalog = Self::default();
+        if actors.is_empty() {
+            return catalog;
+        }
         let mut races: HashMap<u32, std::result::Result<ResolvedRaceSpeeds, String>> =
             HashMap::new();
         let mut default_objects_absent = false;
-        for (base, race) in &actors {
+        for (base, race) in actors {
             let race_speeds = races
                 .entry(*race)
                 .or_insert_with(|| {
                     let result =
-                        race_walk_run(connection, *race, &defaults).map_err(|e| format!("{e:#}"));
+                        race_walk_run(connection, *race, defaults).map_err(|e| format!("{e:#}"));
                     if let Ok(resolved) = &result {
                         if resolved.default_objects_absent {
                             default_objects_absent = true;

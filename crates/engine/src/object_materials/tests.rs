@@ -1194,3 +1194,57 @@ fn swap_images_are_requested_with_their_slot_colour_space_and_the_glb_sampler() 
         assert_eq!(image.sampler, ImageSampler::Descriptor(sampler.clone()));
     }
 }
+
+#[test]
+fn joined_read_handles_missing_and_reduced_texture_sets_tables() {
+    let (conn, mut records) = database();
+    conn.execute_batch(
+        "INSERT INTO base_texture_swaps VALUES
+            (901, 0, 'Rock:0', 0, 9999, 'texture_set'),
+            (902, 0, 'Hide:0', 0, 0, 'null_texture_set');",
+    )
+    .unwrap();
+    let catalog = ObjectTextureCatalog::read(&conn).unwrap();
+    assert!(matches!(
+        &catalog.get(1).unwrap().swaps[0].kind,
+        SwapKind::Textures {
+            diffuse: Some(diffuse),
+            normal: Some(normal),
+            ..
+        } if diffuse == "textures/red.ktx2" && normal == "textures/red_n.ktx2"
+    ));
+    assert!(matches!(
+        &catalog.get(901).unwrap().swaps[0].kind,
+        SwapKind::Missing(reason) if reason == "texture set row absent"
+    ));
+    assert!(matches!(
+        &catalog.get(902).unwrap().swaps[0].kind,
+        SwapKind::Hide
+    ));
+
+    // A reduced `texture_sets` table missing a column falls back to reporting no usable table.
+    conn.execute_batch(
+        "DROP TABLE texture_sets;
+         CREATE TABLE texture_sets(id INTEGER PRIMARY KEY, diffuse_path TEXT);",
+    )
+    .unwrap();
+    let reduced = ObjectTextureCatalog::read(&conn).unwrap();
+    assert!(matches!(
+        &reduced.get(1).unwrap().swaps[0].kind,
+        SwapKind::Missing(reason) if reason == "no usable texture_sets table"
+    ));
+    assert!(matches!(
+        &reduced.get(901).unwrap().swaps[0].kind,
+        SwapKind::Missing(reason) if reason == "no usable texture_sets table"
+    ));
+    assert!(matches!(
+        &reduced.get(902).unwrap().swaps[0].kind,
+        SwapKind::Hide
+    ));
+
+    // Missing `texture_sets` table altogether behaves identically.
+    conn.execute_batch("DROP TABLE texture_sets;").unwrap();
+    let missing_table = ObjectTextureCatalog::read(&conn).unwrap();
+    assert_eq!(missing_table, reduced);
+    let _ = &mut records;
+}
