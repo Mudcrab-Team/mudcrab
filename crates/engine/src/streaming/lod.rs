@@ -443,20 +443,21 @@ pub(super) fn plan_lod_chunks(
         .queued_retry_chunks
         .retain(|key| resident_keys.contains(key));
     enqueue_due_lod_retries(&mut streaming, Instant::now());
+    let base_commits = runtime
+        .as_ref()
+        .and_then(|runtime| runtime.decision)
+        .map_or(config.max_cell_commits_per_frame, |decision| {
+            decision.budgets.max_cell_commits
+        });
     budget.reserve_for_lod(
         streaming.has_queued_chunks(),
         if loading_phase
             .as_deref()
             .is_some_and(super::LoadingPhase::is_active)
         {
-            usize::MAX
+            super::LoadingPhase::cell_commit_limit(base_commits)
         } else {
-            runtime
-                .as_ref()
-                .and_then(|runtime| runtime.decision)
-                .map_or(config.max_cell_commits_per_frame, |decision| {
-                    decision.budgets.max_cell_commits
-                })
+            base_commits
         },
     );
     update_counts(&streaming, &mut metrics, &mut profiler);

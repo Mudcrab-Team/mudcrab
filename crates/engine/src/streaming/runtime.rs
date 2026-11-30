@@ -832,11 +832,16 @@ pub(super) fn update_streaming_control(world: &mut World) {
         .is_some_and(super::LoadingPhase::is_active);
     let mut hard_limits = configured_budgets(&config);
     if loading_phase {
-        hard_limits.max_model_activations = usize::MAX;
-        hard_limits.max_cell_commits = usize::MAX;
-        hard_limits.max_upload_bytes_per_frame = u64::MAX;
-        hard_limits.max_activation_micros = u64::MAX;
-        hard_limits.max_collision_micros = config.max_commit_micros_per_frame;
+        hard_limits.max_model_activations =
+            super::LoadingPhase::model_activation_limit(hard_limits.max_model_activations);
+        hard_limits.max_cell_commits =
+            super::LoadingPhase::cell_commit_limit(hard_limits.max_cell_commits);
+        hard_limits.max_upload_bytes_per_frame = hard_limits
+            .max_upload_bytes_per_frame
+            .saturating_mul(super::LOADING_PHASE_UPLOAD_BYTES_MULTIPLIER as u64);
+        hard_limits.max_activation_micros = super::LOADING_PHASE_ACTIVATION_MICROS;
+        hard_limits.max_collision_micros =
+            super::LOADING_PHASE_READINESS_MICROS.min(config.max_commit_micros_per_frame.max(1));
         hard_limits.max_admission_micros = config.max_commit_micros_per_frame;
     }
     let decision = runtime.controller.tick(
@@ -876,12 +881,7 @@ pub(super) fn update_streaming_control(world: &mut World) {
         },
     );
     if let Some(mut upload) = world.get_resource_mut::<RenderAssetBytesPerFrame>() {
-        upload.max_bytes =
-            if loading_phase && decision.mode != super::control::ControllerMode::Recovery {
-                None
-            } else {
-                Some(decision.budgets.max_upload_bytes_per_frame as usize)
-            };
+        upload.max_bytes = Some(decision.budgets.max_upload_bytes_per_frame as usize);
     }
     let totals = runtime.ledger.totals();
     let denied = totals

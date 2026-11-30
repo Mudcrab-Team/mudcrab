@@ -475,8 +475,23 @@ impl StreamingCommitBudget {
     }
 }
 
+/// Multiplier applied to cell commit counts during a non-gameplay `LoadingPhase`.
+pub(crate) const LOADING_PHASE_CELL_COMMIT_MULTIPLIER: usize = 4;
+/// Multiplier applied to model activation counts during a non-gameplay `LoadingPhase`.
+pub(crate) const LOADING_PHASE_MODEL_ACTIVATION_MULTIPLIER: usize = 2;
+/// Multiplier applied to per-frame GPU upload bytes during a non-gameplay `LoadingPhase`.
+pub(crate) const LOADING_PHASE_UPLOAD_BYTES_MULTIPLIER: usize = 2;
+/// Per-frame wall-clock slice for model arming during `LoadingPhase` in fixed mode.
+pub(crate) const LOADING_PHASE_ACTIVATION_MICROS: u64 = 4_000;
+/// Per-frame wall-clock slice for model arming during gameplay in fixed mode.
+pub(crate) const FIXED_ACTIVATION_MICROS: u64 = 2_000;
+/// Per-frame wall-clock slice for asset validation and collider creation during `LoadingPhase` in fixed mode.
+pub(crate) const LOADING_PHASE_READINESS_MICROS: u64 = 4_000;
+/// Per-frame wall-clock slice for asset validation and collider creation during gameplay in fixed mode.
+pub(crate) const FIXED_READINESS_MICROS: u64 = 2_000;
+
 /// Tracks whether the engine is in a non-gameplay loading phase (initial `world_ready` hold or
-/// a door-crossing black screen) where per-frame spawn/commit/upload caps are lifted.
+/// a door-crossing black screen) where per-frame spawn/commit/upload caps use bounded startup budgets.
 #[derive(Resource, Debug, Default)]
 pub(crate) struct LoadingPhase {
     initial_hold: bool,
@@ -497,6 +512,24 @@ impl LoadingPhase {
         self.active
     }
 
+    pub(crate) fn cell_commit_limit(base_commits: usize) -> usize {
+        base_commits
+            .saturating_mul(LOADING_PHASE_CELL_COMMIT_MULTIPLIER)
+            .max(LOADING_PHASE_CELL_COMMIT_MULTIPLIER)
+    }
+
+    pub(crate) fn model_activation_limit(base_activations: usize) -> usize {
+        base_activations
+            .saturating_mul(LOADING_PHASE_MODEL_ACTIVATION_MULTIPLIER)
+            .max(1)
+    }
+
+    pub(crate) fn upload_bytes_limit(config: &EngineConfig) -> Option<usize> {
+        config
+            .max_upload_bytes_per_frame()
+            .map(|bytes| bytes.saturating_mul(LOADING_PHASE_UPLOAD_BYTES_MULTIPLIER))
+    }
+
     fn set_active(
         &mut self,
         next: bool,
@@ -507,7 +540,7 @@ impl LoadingPhase {
         self.active = next;
         if let Some(upload) = upload {
             if next {
-                upload.max_bytes = None;
+                upload.max_bytes = Self::upload_bytes_limit(config);
             } else if was_active {
                 upload.max_bytes = config.max_upload_bytes_per_frame();
             }
@@ -1125,18 +1158,19 @@ fn plan_cells(
     loading_phase: Option<Res<LoadingPhase>>,
 ) {
     let plan_started = Instant::now();
+    let base_commits = runtime
+        .as_ref()
+        .and_then(|runtime| runtime.decision)
+        .map_or(config.max_cell_commits_per_frame, |decision| {
+            decision.budgets.max_cell_commits
+        });
     commit_budget.remaining = if loading_phase
         .as_deref()
         .is_some_and(LoadingPhase::is_active)
     {
-        usize::MAX
+        LoadingPhase::cell_commit_limit(base_commits)
     } else {
-        runtime
-            .as_ref()
-            .and_then(|runtime| runtime.decision)
-            .map_or(config.max_cell_commits_per_frame, |decision| {
-                decision.budgets.max_cell_commits
-            })
+        base_commits
     };
     commit_budget.commits = 0;
     commit_budget.lod_priority = !commit_budget.lod_priority;
@@ -1435,7 +1469,9 @@ fn collect_cells(
         .as_deref()
         .is_some_and(LoadingPhase::is_active);
     let response_scan_limit = if loading_phase {
-        usize::MAX
+        LoadingPhase::cell_commit_limit(config.max_cell_commits_per_frame)
+            .saturating_mul(8)
+            .max(8)
     } else {
         config.max_cell_commits_per_frame.saturating_mul(8).max(8)
     };
@@ -3561,10 +3597,22 @@ fn arm_pending_models(
     let budget = decision.map_or(config.max_model_spawns_per_frame, |decision| {
         decision.budgets.max_model_activations
     });
-    let armed = if loading_phase || (budget == 0 && decision.is_none()) {
+    let unbounded_fixed = budget == 0 && decision.is_none();
+    let armed = if unbounded_fixed {
         ready.len()
+    } else if loading_phase {
+        LoadingPhase::model_activation_limit(budget).min(ready.len())
     } else {
         budget.min(ready.len())
+    };
+    let activation_limit_micros = if unbounded_fixed {
+        None
+    } else if let Some(decision) = decision {
+        Some(decision.budgets.max_activation_micros)
+    } else if loading_phase {
+        Some(LOADING_PHASE_ACTIVATION_MICROS)
+    } else {
+        Some(FIXED_ACTIVATION_MICROS)
     };
     let mut choices = scheduling
         .as_ref()
@@ -3589,12 +3637,9 @@ fn arm_pending_models(
     let mut actually_armed = 0usize;
     let activation_started = Instant::now();
     for (_, entity, handle, _) in selected {
-        if !loading_phase
-            && actually_armed != 0
-            && decision.is_some_and(|decision| {
-                activation_started.elapsed().as_micros()
-                    >= u128::from(decision.budgets.max_activation_micros)
-            })
+        if actually_armed != 0
+            && activation_limit_micros
+                .is_some_and(|limit| activation_started.elapsed().as_micros() >= u128::from(limit))
         {
             break;
         }
@@ -3679,13 +3724,29 @@ fn track_asset_readiness(
     mut fallback_assets: ResMut<DiagnosticFallbackAssets>,
     mut static_cache: ResMut<StaticCollisionCache>,
     (mut meshes, mut materials, camera, mut pacing, clutter, palettes, profile): ReadinessExtras,
-    (mut metrics, mut runtime): (
+    (mut metrics, mut runtime, loading_phase): (
         ResMut<StreamingMetrics>,
         Option<ResMut<runtime::StreamingRuntime>>,
+        Option<Res<LoadingPhase>>,
     ),
     mut profiler: ResMut<ProfilingState>,
 ) {
     let started = Instant::now();
+    let readiness_limit_micros = runtime
+        .as_ref()
+        .and_then(|runtime| runtime.decision)
+        .map(|decision| decision.budgets.max_collision_micros)
+        .unwrap_or_else(|| {
+            let fixed_limit = if loading_phase
+                .as_deref()
+                .is_some_and(LoadingPhase::is_active)
+            {
+                LOADING_PHASE_READINESS_MICROS
+            } else {
+                FIXED_READINESS_MICROS
+            };
+            fixed_limit.min(config.max_commit_micros_per_frame.max(1))
+        });
     // While flying, how far from the camera each model is when it finishes loading: the number
     // that says how far behind loading falls at speed. The camera is a root entity, so its
     // `Transform` is its world position; `GlobalTransform` only updates in PostUpdate, after
@@ -3705,13 +3766,7 @@ fn track_asset_readiness(
         &mut pending
     {
         if completed_this_scan != 0
-            && runtime
-                .as_ref()
-                .and_then(|runtime| runtime.decision)
-                .is_some_and(|decision| {
-                    started.elapsed().as_micros()
-                        >= u128::from(decision.budgets.max_collision_micros)
-                })
+            && started.elapsed().as_micros() >= u128::from(readiness_limit_micros)
         {
             break;
         }
@@ -13791,6 +13846,7 @@ mod tests {
             ..default()
         };
         let expected_upload = config.max_upload_bytes_per_frame();
+        let expected_loading_upload = LoadingPhase::upload_bytes_limit(&config);
         app.insert_resource(config)
             .insert_resource(LoadingPhase::initial_startup())
             .insert_resource(RenderAssetBytesPerFrame {
@@ -13804,15 +13860,18 @@ mod tests {
             spawn_pending_reference(&mut app, handle.clone(), sequence);
         }
 
-        // During initial loading phase, upload budget is lifted and all 5 models arm in one frame.
+        // During initial loading phase, budgets scale to bounded startup caps rather than
+        // disabling limits entirely: 2x upload cap and 2x model spawns (2 * 2 = 4 of 5 models).
         app.world_mut()
             .run_system_once(begin_loading_phase)
             .unwrap();
         assert!(app.world().resource::<LoadingPhase>().is_active());
         assert_eq!(
             app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
-            None
+            expected_loading_upload
         );
+        app.world_mut().run_system_once(arm_pending_models).unwrap();
+        assert_eq!(armed_and_pending(&mut app), (4, 1));
         app.world_mut().run_system_once(arm_pending_models).unwrap();
         assert_eq!(armed_and_pending(&mut app), (5, 0));
 
@@ -13857,6 +13916,7 @@ mod tests {
             ..default()
         };
         let expected_upload = config.max_upload_bytes_per_frame();
+        let expected_loading_upload = LoadingPhase::upload_bytes_limit(&config);
         app.insert_resource(config)
             .insert_resource(LoadingPhase::default())
             .insert_resource(RenderAssetBytesPerFrame {
@@ -13870,7 +13930,7 @@ mod tests {
         assert!(app.world().resource::<LoadingPhase>().is_active());
         assert_eq!(
             app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
-            None
+            expected_loading_upload
         );
 
         app.insert_resource(crate::door_crossing::DoorCrossing::recovery_for_test());
@@ -13909,7 +13969,7 @@ mod tests {
         app.world_mut().run_system_once(plan_cells).unwrap();
         assert_eq!(
             app.world().resource::<StreamingCommitBudget>().remaining,
-            usize::MAX
+            LoadingPhase::cell_commit_limit(1)
         );
 
         let budget = StreamingCommitBudget {
