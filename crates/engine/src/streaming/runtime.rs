@@ -834,9 +834,11 @@ pub(super) fn update_streaming_control(world: &mut World) {
     if loading_phase {
         hard_limits.max_model_activations = usize::MAX;
         hard_limits.max_cell_commits = usize::MAX;
-        hard_limits.max_upload_bytes_per_frame = u64::MAX;
-        hard_limits.max_activation_micros = u64::MAX;
-        hard_limits.max_collision_micros = config.max_commit_micros_per_frame;
+        hard_limits.max_activation_micros = super::LOADING_PHASE_COMMIT_SLICE_MICROS;
+        hard_limits.max_collision_micros =
+            super::LOADING_PHASE_COMMIT_SLICE_MICROS.min(config.max_commit_micros_per_frame.max(1));
+        hard_limits.max_commit_micros =
+            super::LOADING_PHASE_COMMIT_SLICE_MICROS.min(config.max_commit_micros_per_frame.max(1));
         hard_limits.max_admission_micros = config.max_commit_micros_per_frame;
     }
     let decision = runtime.controller.tick(
@@ -876,12 +878,9 @@ pub(super) fn update_streaming_control(world: &mut World) {
         },
     );
     if let Some(mut upload) = world.get_resource_mut::<RenderAssetBytesPerFrame>() {
-        upload.max_bytes =
-            if loading_phase && decision.mode != super::control::ControllerMode::Recovery {
-                None
-            } else {
-                Some(decision.budgets.max_upload_bytes_per_frame as usize)
-            };
+        upload.max_bytes = config
+            .max_upload_bytes_per_frame()
+            .map(|_| decision.budgets.max_upload_bytes_per_frame as usize);
     }
     let totals = runtime.ledger.totals();
     let denied = totals
@@ -1036,6 +1035,22 @@ fn watch_prepared(
             .is_some_and(|presence| presence.all_absent())
 }
 
+fn has_pending_terrain_geometry(world: &World, root: Entity) -> bool {
+    let mut stack = vec![root];
+    while let Some(entity) = stack.pop() {
+        let Ok(entity) = world.get_entity(entity) else {
+            return true;
+        };
+        if entity.contains::<super::PendingTerrainGeometry>() {
+            return true;
+        }
+        if let Some(children) = entity.get::<Children>() {
+            stack.extend(children.iter());
+        }
+    }
+    false
+}
+
 fn surface_validated(world: &World, root: Entity) -> bool {
     let mut stack = vec![root];
     while let Some(entity) = stack.pop() {
@@ -1044,6 +1059,7 @@ fn surface_validated(world: &World, root: Entity) -> bool {
         };
         if entity.contains::<super::PendingTerrainProfile>()
             || entity.contains::<super::PendingWaterProfile>()
+            || entity.contains::<super::PendingTerrainGeometry>()
         {
             return false;
         }
@@ -1275,7 +1291,10 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
             continue;
         }
         if let Some(root) = cell.root {
-            if !cell.dependencies_cached && world.get_entity(root).is_ok() {
+            if !cell.dependencies_cached
+                && world.get_entity(root).is_ok()
+                && !has_pending_terrain_geometry(world, root)
+            {
                 let demand = super::surface_costs::collect_surface_demand(world, root);
                 let watch = runtime.watches.get_mut(&cell.resource).unwrap();
                 watch.demand.meshes = demand.meshes;
