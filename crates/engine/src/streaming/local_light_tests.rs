@@ -27,6 +27,7 @@ fn stored_light_reference(update: impl FnOnce(&rusqlite::Connection)) -> Referen
             generation: 1,
             key: CellKey::Interior(99),
             queued_at: Instant::now(),
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
         .unwrap();
     let deadline = Instant::now() + std::time::Duration::from_secs(5);

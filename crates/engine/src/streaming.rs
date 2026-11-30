@@ -76,6 +76,7 @@ pub(crate) mod requests;
 mod reservations;
 pub(crate) mod runtime;
 mod surface_costs;
+mod upload_priority;
 
 // Wall-clock spans can include a short OS scheduler preemption. Keep the raw maximum in metrics,
 // but require a material overrun before classifying the frame as a commit-budget violation.
@@ -181,6 +182,7 @@ impl Plugin for StreamingPlugin {
             .init_resource::<StaticCollisionCache>()
             .init_resource::<admission::SceneAdmission>()
             .init_resource::<requests::SceneSchedulingState>()
+            .init_resource::<requests::CameraMotionState>()
             .init_resource::<runtime::StreamingRuntime>()
             .add_plugins(crate::streaming_preparation::StreamingPreparationPlugin)
             .init_resource::<crate::pacing::PacingTracker>()
@@ -218,6 +220,7 @@ impl Plugin for StreamingPlugin {
                         .after(PlayerControlsSystems)
                         .before(runtime::update_streaming_control),
                     (
+                        requests::update_camera_motion,
                         runtime::update_streaming_control,
                         plan_cells,
                         despawn_cells,
@@ -254,6 +257,7 @@ impl Plugin for StreamingPlugin {
                     end_scene_spawn_batch.after(SceneSpawnerSystems::WorldInstanceSpawn),
                 ),
             );
+        upload_priority::build(app);
         // The world-ready scan walks the whole stream window every frame and only feeds the pacing
         // report, so an ordinary play session installs none of it.
         if app
@@ -287,6 +291,10 @@ pub struct StreamingWorld {
     /// still loading, in arrival order. They are replayed, ahead of new responses, once the merged
     /// path is ready or refused; every other cell is committed without waiting.
     held_responses: std::collections::VecDeque<crate::world::database::DatabaseResponse>,
+    /// Database responses already drained from the channel, ordered nearest-first when committed.
+    buffered_responses: Vec<crate::world::database::DatabaseResponse>,
+    /// Cancellation tokens for queued cell loads so cells leaving the window abort before SQLite.
+    loading_cancellations: HashMap<CellKey, (u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
 }
 
 impl StreamingWorld {
@@ -390,11 +398,13 @@ impl StreamingWorld {
         }
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         if database
             .try_request(DatabaseRequest::Load {
                 generation,
                 key,
                 queued_at: Instant::now(),
+                cancelled: cancelled.clone(),
             })
             .is_ok()
         {
@@ -403,18 +413,35 @@ impl StreamingWorld {
             profiler.event(format!("{key:?}"), "requested", None);
             self.cells.insert(key, CellStatus::Loading { generation });
             self.outstanding_cells.insert(key, generation);
+            self.loading_cancellations
+                .insert(key, (generation, cancelled));
             return true;
         }
         false
     }
 
     pub(super) fn has_loading_cells(&self) -> bool {
-        !self.outstanding_cells.is_empty() || !self.held_responses.is_empty()
+        !self.outstanding_cells.is_empty()
+            || !self.held_responses.is_empty()
+            || !self.buffered_responses.is_empty()
     }
 
     fn consume_cell_response(&mut self, key: CellKey, generation: u64) {
         if self.outstanding_cells.get(&key) == Some(&generation) {
             self.outstanding_cells.remove(&key);
+        }
+        if self
+            .loading_cancellations
+            .get(&key)
+            .is_some_and(|(current, _)| *current == generation)
+        {
+            self.loading_cancellations.remove(&key);
+        }
+    }
+
+    fn cancel_loading_cell(&mut self, key: CellKey) {
+        if let Some((_, cancelled)) = self.loading_cancellations.remove(&key) {
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -654,6 +681,10 @@ pub struct StreamingMetrics {
     pub asset_load_failures: u64,
     pub max_asset_ready_micros: u64,
     pub pending_asset_instances: usize,
+    pub pending_models_within_1_cell: usize,
+    pub pending_models_within_2_cells: usize,
+    pub pending_cells_within_1_cell: usize,
+    pub pending_cells_within_2_cells: usize,
     pub pending_surface_instances: usize,
     pub meshes_validated: u64,
     pub materials_validated: u64,
@@ -1081,11 +1112,22 @@ fn cell_in_active_space(key: CellKey, space: &ActiveSpace, configured_worldspace
 /// for another frame. Entries still loading are dropped, so their responses turn stale.
 pub(crate) fn unload_all_cells_now(world: &mut World) -> usize {
     let started = Instant::now();
-    let cells: Vec<(CellKey, CellStatus)> = world
-        .resource_mut::<StreamingWorld>()
-        .cells
-        .drain()
-        .collect();
+    let (cells, buffered, held) = {
+        let mut streaming = world.resource_mut::<StreamingWorld>();
+        let cells: Vec<(CellKey, CellStatus)> = streaming.cells.drain().collect();
+        for (key, status) in &cells {
+            if matches!(status, CellStatus::Loading { .. }) {
+                streaming.cancel_loading_cell(*key);
+            }
+        }
+        let buffered = std::mem::take(&mut streaming.buffered_responses);
+        let held = std::mem::take(&mut streaming.held_responses);
+        for response in buffered.iter().chain(held.iter()) {
+            streaming.consume_cell_response(response.key, response.generation);
+        }
+        (cells, buffered.len(), held.len())
+    };
+    let stale_dropped = (buffered + held) as u64;
     let mut entities = 0usize;
     let mut unloaded = 0u64;
     for (key, status) in &cells {
@@ -1099,6 +1141,7 @@ pub(crate) fn unload_all_cells_now(world: &mut World) -> usize {
         let mut metrics = world.resource_mut::<StreamingMetrics>();
         metrics.unloaded_cells = metrics.unloaded_cells.saturating_add(unloaded);
         metrics.despawned_entities = metrics.despawned_entities.saturating_add(entities as u64);
+        metrics.stale_responses = metrics.stale_responses.saturating_add(stale_dropped);
         metrics.resident_cells = 0;
         metrics.loading_cells = 0;
         metrics.retiring_cells = 0;
@@ -1109,6 +1152,58 @@ pub(crate) fn unload_all_cells_now(world: &mut World) -> usize {
     cells.len()
 }
 
+fn anchor_grid_position(
+    config: &EngineConfig,
+    translation: Vec3,
+    origin: IVec2,
+    motion: Option<&requests::CameraMotionState>,
+) -> bevy::math::DVec2 {
+    if config.acceptance_screenshot.is_some() {
+        return bevy::math::DVec2::new(f64::from(origin.x) + 0.5, f64::from(origin.y) + 0.5);
+    }
+    let camera_world = bevy::math::DVec3::new(
+        f64::from(translation.x) + f64::from(origin.x) * f64::from(CELL_SIZE),
+        f64::from(translation.y),
+        f64::from(translation.z) - f64::from(origin.y) * f64::from(CELL_SIZE),
+    );
+    let anchor = priority::PriorityView::predicted_anchor(
+        camera_world,
+        motion.map_or(bevy::math::DVec3::ZERO, |m| m.velocity),
+    );
+    bevy::math::DVec2::new(
+        anchor.x / f64::from(CELL_SIZE),
+        -anchor.z / f64::from(CELL_SIZE),
+    )
+}
+
+fn cell_anchor_sort_key(key: CellKey, anchor_grid: bevy::math::DVec2) -> (bool, f64, i32) {
+    match key {
+        CellKey::Exterior { grid_x, grid_y, .. } => {
+            let anchor_cell =
+                IVec2::new(anchor_grid.x.floor() as i32, anchor_grid.y.floor() as i32);
+            let not_anchor_cell = IVec2::new(grid_x, grid_y) != anchor_cell;
+            let dx = (f64::from(grid_x) + 0.5) - anchor_grid.x;
+            let dy = (f64::from(grid_y) + 0.5) - anchor_grid.y;
+            let manhattan = (grid_x - anchor_cell.x).abs() + (grid_y - anchor_cell.y).abs();
+            (not_anchor_cell, dx * dx + dy * dy, manhattan)
+        }
+        CellKey::Interior(_) => (false, 0.0, 0),
+    }
+}
+
+fn compare_cell_anchor(
+    left: CellKey,
+    right: CellKey,
+    anchor_grid: bevy::math::DVec2,
+) -> std::cmp::Ordering {
+    let (left_outside, left_dist, left_manhattan) = cell_anchor_sort_key(left, anchor_grid);
+    let (right_outside, right_dist, right_manhattan) = cell_anchor_sort_key(right, anchor_grid);
+    left_outside
+        .cmp(&right_outside)
+        .then_with(|| left_dist.total_cmp(&right_dist))
+        .then_with(|| left_manhattan.cmp(&right_manhattan))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plan_cells(
     config: Res<EngineConfig>,
@@ -1116,6 +1211,7 @@ fn plan_cells(
     origin: Res<RenderOrigin>,
     space: Res<ActiveSpace>,
     camera: Query<&Transform, With<StreamingCamera>>,
+    motion: Option<Res<requests::CameraMotionState>>,
     mut streaming: ResMut<StreamingWorld>,
     mut commit_budget: ResMut<StreamingCommitBudget>,
     mut continuity: ResMut<TerrainContinuity>,
@@ -1155,16 +1251,12 @@ fn plan_cells(
     let wanted = wanted_cells(&space, config.worldspace_id, center, config.stream_radius);
     let mut ordered: Vec<_> = wanted.iter().copied().collect();
     let controlled = config.streaming_controls_enabled();
-    if config.prioritize_streaming || controlled {
-        ordered.sort_by_key(|key| match *key {
-            CellKey::Exterior { grid_x, grid_y, .. } => {
-                let dx = i64::from(grid_x) - i64::from(center.x);
-                let dy = i64::from(grid_y) - i64::from(center.y);
-                (dx * dx + dy * dy, cell_order_key(*key))
-            }
-            _ => (0, cell_order_key(*key)),
-        });
-    }
+    let anchor_grid =
+        anchor_grid_position(&config, camera.translation, origin.0, motion.as_deref());
+    ordered.sort_by(|left, right| {
+        compare_cell_anchor(*left, *right, anchor_grid)
+            .then_with(|| cell_order_key(*left).cmp(&cell_order_key(*right)))
+    });
     let request_limit = if controlled {
         commit_budget.remaining
     } else {
@@ -1201,6 +1293,7 @@ fn plan_cells(
         }
     }
     let mut revived = 0u64;
+    let mut dropped_loading = Vec::new();
     streaming.cells.retain(|key, status| {
         if cell_in_active_space(*key, &space, config.worldspace_id)
             && cell_within_unload_radius(*key, center, config.unload_radius)
@@ -1218,15 +1311,24 @@ fn plan_cells(
             }
             // Already waiting for its turn in the budget.
             CellStatus::Retiring { .. } => true,
-            // Nothing was spawned, so there is no subtree to pace: drop the entry now and let the
-            // in-flight response turn into a stale one.
-            CellStatus::Loading { .. } | CellStatus::Failed => {
+            // Nothing was spawned, so there is no subtree to pace: drop the entry now, cancel any
+            // queued DB request before SQLite runs, and let an already-running reply turn stale.
+            CellStatus::Loading { .. } => {
+                dropped_loading.push(*key);
+                continuity.edges.remove(key);
+                profiler.event(format!("{key:?}"), "unload_dropped", None);
+                false
+            }
+            CellStatus::Failed => {
                 continuity.edges.remove(key);
                 profiler.event(format!("{key:?}"), "unload_dropped", None);
                 false
             }
         }
     });
+    for key in dropped_loading {
+        streaming.cancel_loading_cell(key);
+    }
     metrics.resident_cells = streaming
         .cells
         .values()
@@ -1396,6 +1498,58 @@ fn despawn_subtree(world: &mut World, root: Entity) -> usize {
     entities
 }
 
+fn nearest_response_index<'a>(
+    responses: impl IntoIterator<Item = &'a crate::world::database::DatabaseResponse>,
+    anchor_grid: Option<bevy::math::DVec2>,
+) -> usize {
+    match anchor_grid {
+        Some(anchor) => responses
+            .into_iter()
+            .enumerate()
+            .min_by(|(li, left), (ri, right)| {
+                compare_cell_anchor(left.key, right.key, anchor).then_with(|| li.cmp(ri))
+            })
+            .map(|(index, _)| index)
+            .unwrap_or(0),
+        None => 0,
+    }
+}
+
+fn take_nearest_response(
+    responses: &mut Vec<crate::world::database::DatabaseResponse>,
+    anchor_grid: Option<bevy::math::DVec2>,
+) -> Option<crate::world::database::DatabaseResponse> {
+    if responses.is_empty() {
+        return None;
+    }
+    let best = nearest_response_index(responses.iter(), anchor_grid);
+    Some(responses.remove(best))
+}
+
+fn take_nearest_deferred(
+    responses: &mut std::collections::VecDeque<crate::world::database::DatabaseResponse>,
+    anchor_grid: Option<bevy::math::DVec2>,
+    limit: usize,
+) -> Option<crate::world::database::DatabaseResponse> {
+    if limit == 0 || responses.is_empty() {
+        return None;
+    }
+    let best = nearest_response_index(
+        responses.iter().take(limit.min(responses.len())),
+        anchor_grid,
+    );
+    responses.remove(best)
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct CollectCellContext<'w, 's> {
+    metrics: ResMut<'w, StreamingMetrics>,
+    runtime: Option<ResMut<'w, runtime::StreamingRuntime>>,
+    loading_phase: Option<Res<'w, LoadingPhase>>,
+    camera: Query<'w, 's, &'static Transform, With<StreamingCamera>>,
+    motion: Option<Res<'w, requests::CameraMotionState>>,
+}
+
 /// Collect database responses, reject stale generations and commit cells within the shared budget.
 #[allow(clippy::too_many_arguments)]
 fn collect_cells(
@@ -1413,13 +1567,16 @@ fn collect_cells(
     mut streaming: ResMut<StreamingWorld>,
     mut commit_budget: ResMut<StreamingCommitBudget>,
     mut continuity: ResMut<TerrainContinuity>,
-    (mut metrics, mut runtime, loading_phase): (
-        ResMut<StreamingMetrics>,
-        Option<ResMut<runtime::StreamingRuntime>>,
-        Option<Res<LoadingPhase>>,
-    ),
+    context: CollectCellContext,
     mut profiler: ResMut<ProfilingState>,
 ) {
+    let CollectCellContext {
+        mut metrics,
+        mut runtime,
+        loading_phase,
+        camera,
+        motion,
+    } = context;
     // Merged terrain decides cell by cell between its own mesh and the quadrant path, so an
     // exterior cell with terrain is not committed until the arrays it depends on are ready or
     // refused (the setup is bounded by `terrain_merge::SETUP_TIMEOUT`). Interiors and cells with
@@ -1430,7 +1587,25 @@ fn collect_cells(
         .is_some_and(TerrainMerge::holds_cells);
     let frame_commit_started = Instant::now();
     commit_budget.frame_started = frame_commit_started;
+    let anchor_grid = camera
+        .single()
+        .ok()
+        .map(|cam| anchor_grid_position(&config, cam.translation, origin.0, motion.as_deref()));
     release_stale_held_responses(&mut streaming, &mut metrics, &mut profiler);
+    release_stale_buffered_responses(&mut streaming, &mut metrics, &mut profiler);
+    if let Some(runtime) = runtime.as_deref_mut() {
+        let mut kept = std::collections::VecDeque::with_capacity(runtime.deferred_responses.len());
+        while let Some(response) = runtime.deferred_responses.pop_front() {
+            if streaming.awaits(response.key, response.generation) {
+                kept.push_back(response);
+            } else {
+                streaming.consume_cell_response(response.key, response.generation);
+                metrics.stale_responses += 1;
+                profiler.event(format!("{:?}", response.key), "stale_discarded", None);
+            }
+        }
+        runtime.deferred_responses = kept;
+    }
     let loading_phase = loading_phase
         .as_deref()
         .is_some_and(LoadingPhase::is_active);
@@ -1439,6 +1614,58 @@ fn collect_cells(
     } else {
         config.max_cell_commits_per_frame.saturating_mul(8).max(8)
     };
+    let drain_limit = if loading_phase { 4096 } else { 256 };
+    for _ in 0..drain_limit {
+        let Some(response) = database.try_response() else {
+            break;
+        };
+        metrics.responses_received += 1;
+        metrics.total_query_micros = metrics
+            .total_query_micros
+            .saturating_add(response.query_micros);
+        metrics.max_query_micros = metrics.max_query_micros.max(response.query_micros);
+        metrics.total_queue_wait_micros = metrics
+            .total_queue_wait_micros
+            .saturating_add(response.queue_wait_micros);
+        metrics.max_queue_wait_micros = metrics
+            .max_queue_wait_micros
+            .max(response.queue_wait_micros);
+        metrics.total_request_micros = metrics
+            .total_request_micros
+            .saturating_add(response.total_request_micros);
+        metrics.max_request_micros = metrics
+            .max_request_micros
+            .max(response.total_request_micros);
+        metrics.total_rows_loaded = metrics
+            .total_rows_loaded
+            .saturating_add(response.row_count as u64);
+        profiler
+            .record_completed_latency_micros("streaming/db_queue_wait", response.queue_wait_micros);
+        profiler.record_completed_latency_micros("streaming/db_query", response.query_micros);
+        profiler.record_completed_latency_micros(
+            "streaming/db_request_total",
+            response.total_request_micros,
+        );
+        if !streaming.awaits(response.key, response.generation) {
+            streaming.consume_cell_response(response.key, response.generation);
+            metrics.stale_responses += 1;
+            profiler.event(format!("{:?}", response.key), "stale_discarded", None);
+            continue;
+        }
+        if holding
+            && let Some(merge) = assets.merge.as_deref_mut()
+            && should_hold_response(merge, &response.result, |id| cache.has_terrain(id))
+        {
+            profiler.increment("terrain/cells_held", 1);
+            streaming.held_responses.push_back(response);
+            continue;
+        }
+        streaming.buffered_responses.push(response);
+    }
+    if !holding && !streaming.held_responses.is_empty() {
+        let held = std::mem::take(&mut streaming.held_responses);
+        streaming.buffered_responses.extend(held);
+    }
     // Retry each previously deferred response once. Responses refused during
     // this scan wait until the next frame, leaving room for other arrivals.
     let mut deferred_remaining = runtime
@@ -1452,31 +1679,26 @@ fn collect_cells(
             break;
         }
         let mut take_deferred = || {
-            if deferred_remaining == 0 {
-                return None;
+            let taken = runtime.as_mut().and_then(|runtime| {
+                take_nearest_deferred(
+                    &mut runtime.deferred_responses,
+                    anchor_grid,
+                    deferred_remaining,
+                )
+            });
+            if taken.is_some() {
+                deferred_remaining -= 1;
             }
-            deferred_remaining -= 1;
-            runtime
-                .as_mut()
-                .and_then(|runtime| runtime.deferred_responses.pop_front())
-                .map(|response| (response, true))
+            taken.map(|response| (response, true))
         };
-        // Held responses were counted when they first arrived, and replay ahead of new
-        // responses once the merged path is no longer holding cells.
-        let replayed = if holding {
-            None
-        } else {
-            streaming.held_responses.pop_front()
-        };
-        let response = if let Some(response) = replayed {
-            Some((response, true))
-        } else if commit_budget.prefer_deferred_response {
-            take_deferred().or_else(|| database.try_response().map(|response| (response, false)))
-        } else {
-            database
-                .try_response()
+        let mut take_buffered = || {
+            take_nearest_response(&mut streaming.buffered_responses, anchor_grid)
                 .map(|response| (response, false))
-                .or_else(take_deferred)
+        };
+        let response = if commit_budget.prefer_deferred_response {
+            take_deferred().or_else(&mut take_buffered)
+        } else {
+            take_buffered().or_else(take_deferred)
         };
         let Some((response, was_deferred)) = response else {
             break;
@@ -1484,52 +1706,6 @@ fn collect_cells(
         // Persist the opposite source preference even when this frame can
         // commit only one cell. Empty sources fall back to the other queue.
         commit_budget.prefer_deferred_response = !was_deferred;
-        if !was_deferred {
-            metrics.responses_received += 1;
-            metrics.total_query_micros = metrics
-                .total_query_micros
-                .saturating_add(response.query_micros);
-            metrics.max_query_micros = metrics.max_query_micros.max(response.query_micros);
-            metrics.total_queue_wait_micros = metrics
-                .total_queue_wait_micros
-                .saturating_add(response.queue_wait_micros);
-            metrics.max_queue_wait_micros = metrics
-                .max_queue_wait_micros
-                .max(response.queue_wait_micros);
-            metrics.total_request_micros = metrics
-                .total_request_micros
-                .saturating_add(response.total_request_micros);
-            metrics.max_request_micros = metrics
-                .max_request_micros
-                .max(response.total_request_micros);
-            metrics.total_rows_loaded = metrics
-                .total_rows_loaded
-                .saturating_add(response.row_count as u64);
-            profiler.record_completed_latency_micros(
-                "streaming/db_queue_wait",
-                response.queue_wait_micros,
-            );
-            profiler.record_completed_latency_micros("streaming/db_query", response.query_micros);
-            profiler.record_completed_latency_micros(
-                "streaming/db_request_total",
-                response.total_request_micros,
-            );
-            // A response for a load no longer wanted is stale; it must not wait for setup.
-            if !streaming.awaits(response.key, response.generation) {
-                streaming.consume_cell_response(response.key, response.generation);
-                metrics.stale_responses += 1;
-                profiler.event(format!("{:?}", response.key), "stale_discarded", None);
-                continue;
-            }
-            if holding
-                && let Some(merge) = assets.merge.as_deref_mut()
-                && should_hold_response(merge, &response.result, |id| cache.has_terrain(id))
-            {
-                profiler.increment("terrain/cells_held", 1);
-                streaming.held_responses.push_back(response);
-                continue;
-            }
-        }
         let Some(CellStatus::Loading { generation }) = streaming.cells.get(&response.key) else {
             streaming.consume_cell_response(response.key, response.generation);
             metrics.stale_responses += 1;
@@ -2438,7 +2614,11 @@ fn spawn_cell(
                     let handle =
                         asset_server.load(GltfAssetLabel::Scene(0).from_asset(path.clone()));
                     profiler.observe_scene(handle.id(), asset_server);
-                    entity.insert(PendingModel { handle, sequence });
+                    entity.insert(PendingModel {
+                        handle,
+                        sequence,
+                        cell: Some(payload.key),
+                    });
                 }
                 entity.insert((
                     MeshHandle(path.clone()),
@@ -3267,6 +3447,8 @@ struct PendingModel {
     handle: Handle<WorldAsset>,
     /// Where the reference was in spawn order, so a backlog is armed oldest first.
     sequence: u64,
+    /// Owning cell key when spawned by [`spawn_cell`], so retiring/unloaded cells never arm.
+    cell: Option<CellKey>,
 }
 
 #[derive(Component)]
@@ -3435,6 +3617,7 @@ type PendingAssetQuery<'world, 'state> = Query<
         &'static WorldTransform,
         Option<&'static ExpectedModelBounds>,
         Option<&'static mut large_references::LargeReferenceModel>,
+        Option<&'static WorldPosition>,
     ),
 >;
 
@@ -3496,7 +3679,8 @@ fn arm_pending_models(
     asset_server: Res<AssetServer>,
     world_assets: Res<Assets<WorldAsset>>,
     pending: Query<(Entity, &PendingModel, Option<&requests::SceneRequest>)>,
-    cameras: Query<&Transform, With<StreamingCamera>>,
+    cameras: Query<(&Transform, Option<&Projection>), With<StreamingCamera>>,
+    motion: Option<Res<requests::CameraMotionState>>,
     origin: Option<Res<RenderOrigin>>,
     mut scheduling: Option<ResMut<requests::SceneSchedulingState>>,
     streaming: Option<Res<StreamingWorld>>,
@@ -3510,30 +3694,35 @@ fn arm_pending_models(
     let started = Instant::now();
     let backlog = pending.iter().count();
     let origin = origin.map_or(IVec2::ZERO, |origin| origin.0);
-    let view = cameras
-        .single()
-        .ok()
-        .map(|camera| priority::PriorityView {
-            position: camera.translation.as_dvec3()
-                + DVec3::new(
-                    f64::from(origin.x) * f64::from(CELL_SIZE),
-                    0.0,
-                    -f64::from(origin.y) * f64::from(CELL_SIZE),
-                ),
-            forward: (camera.rotation * Vec3::NEG_Z).as_dvec3(),
-        })
-        .unwrap_or(priority::PriorityView {
-            position: DVec3::NAN,
-            forward: DVec3::NAN,
-        });
+    let velocity = motion.map_or(DVec3::ZERO, |motion| motion.velocity);
+    let view = match cameras.single() {
+        Ok((camera, projection)) => requests::priority_view_from_parts(
+            camera,
+            projection,
+            origin,
+            velocity,
+            config.camera_fov_degrees(),
+        ),
+        Err(_) => priority::PriorityView::invalid(),
+    };
     let mut ready: Vec<_> = pending
         .iter()
         .filter(|(_, model, request)| {
-            request.is_none_or(|request| {
-                streaming
-                    .as_ref()
-                    .is_none_or(|streaming| requests::relevant(request, streaming))
-            }) && model_can_spawn(&world_assets, &asset_server, &model.handle)
+            let cell_resident = model.cell.is_none_or(|cell| {
+                streaming.as_ref().is_none_or(|streaming| {
+                    matches!(
+                        streaming.cells.get(&cell),
+                        Some(CellStatus::Resident { .. })
+                    )
+                })
+            });
+            cell_resident
+                && request.is_none_or(|request| {
+                    streaming
+                        .as_ref()
+                        .is_none_or(|streaming| requests::relevant(request, streaming))
+                })
+                && model_can_spawn(&world_assets, &asset_server, &model.handle)
         })
         .map(|(entity, model, request)| {
             let rank = request
@@ -3662,6 +3851,27 @@ fn mark_world_instance_ready(
     }
 }
 
+fn pending_cell_ring(
+    center: Option<IVec2>,
+    camera_translation: Option<Vec3>,
+    world_pos: Option<&WorldPosition>,
+    local: &Transform,
+) -> Option<i32> {
+    if let (Some(center), Some(wp)) = (center, world_pos) {
+        return Some(
+            (wp.grid.x - center.x)
+                .abs()
+                .max((wp.grid.y - center.y).abs()),
+        );
+    }
+    if let Some(cam) = camera_translation {
+        let dx = (local.translation.x - cam.x).abs();
+        let dz = (local.translation.z - cam.z).abs();
+        return Some((dx.max(dz) / CELL_SIZE).floor() as i32);
+    }
+    None
+}
+
 /// Validate spawned model instances, account for failures and record completed readiness latency.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn track_asset_readiness(
@@ -3669,7 +3879,10 @@ fn track_asset_readiness(
     config: Res<EngineConfig>,
     asset_server: Res<AssetServer>,
     mut pending: PendingAssetQuery,
-    unarmed: Query<(), (With<PendingAssetProfile>, Without<WorldAssetRoot>)>,
+    unarmed: Query<
+        (Option<&WorldPosition>, &Transform),
+        (With<PendingAssetProfile>, Without<WorldAssetRoot>),
+    >,
     children: Query<&Children>,
     scene_extras: Query<&GltfSceneExtras>,
     primitives: RenderPrimitiveQuery,
@@ -3679,9 +3892,12 @@ fn track_asset_readiness(
     mut fallback_assets: ResMut<DiagnosticFallbackAssets>,
     mut static_cache: ResMut<StaticCollisionCache>,
     (mut meshes, mut materials, camera, mut pacing, clutter, palettes, profile): ReadinessExtras,
-    (mut metrics, mut runtime): (
+    (mut metrics, mut runtime, origin, space, streaming_world): (
         ResMut<StreamingMetrics>,
         Option<ResMut<runtime::StreamingRuntime>>,
+        Option<Res<RenderOrigin>>,
+        Option<Res<ActiveSpace>>,
+        Option<Res<StreamingWorld>>,
     ),
     mut profiler: ResMut<ProfilingState>,
 ) {
@@ -3690,19 +3906,58 @@ fn track_asset_readiness(
     // that says how far behind loading falls at speed. The camera is a root entity, so its
     // `Transform` is its world position; `GlobalTransform` only updates in PostUpdate, after
     // `fly_camera` moved the camera in Update, and would lag a frame.
+    let camera_translation = match camera.single() {
+        Ok(camera) => Some(camera.translation),
+        Err(_) => None,
+    };
     let fly_camera = config
         .records_fly_lag()
-        .then(|| camera.single().ok().map(|camera| camera.translation))
+        .then_some(camera_translation)
         .flatten();
+    let origin_grid = origin.as_deref().map_or(IVec2::ZERO, |origin| origin.0);
+    let center = camera_translation.map(|pos| window_center(&config, pos, origin_grid));
     // A model still waiting in the arming queue has no scene yet, so the scan below cannot see it;
     // count it here so the readiness gates keep waiting for every queued model.
+    let mut pending_within_1 = 0usize;
+    let mut pending_within_2 = 0usize;
+    for (world_pos, local) in &unarmed {
+        if let Some(ring) = pending_cell_ring(center, camera_translation, world_pos, local) {
+            if ring <= 1 {
+                pending_within_1 += 1;
+            }
+            if ring <= 2 {
+                pending_within_2 += 1;
+            }
+        }
+    }
+    for (_, _, _, local, _, _, _, _, world_pos) in &pending {
+        if let Some(ring) = pending_cell_ring(center, camera_translation, world_pos, local) {
+            if ring <= 1 {
+                pending_within_1 += 1;
+            }
+            if ring <= 2 {
+                pending_within_2 += 1;
+            }
+        }
+    }
     metrics.pending_asset_instances = pending.iter().count() + unarmed.iter().count();
     let mut completed_this_scan = 0usize;
+    let mut completed_within_1 = 0usize;
+    let mut completed_within_2 = 0usize;
     // Live dynamic clutter bodies, including the ones this scan spawns (their commands are
     // deferred, so the query cannot see them yet). The cap bounds what a cell arrival can create.
     let mut live_clutter = clutter.iter().count();
-    for (entity, root, pending, local, global, world_transform, expected_bounds, large_model) in
-        &mut pending
+    for (
+        entity,
+        root,
+        pending,
+        local,
+        global,
+        world_transform,
+        expected_bounds,
+        large_model,
+        world_pos,
+    ) in &mut pending
     {
         if completed_this_scan != 0
             && runtime
@@ -3715,6 +3970,7 @@ fn track_asset_readiness(
         {
             break;
         }
+        let ring = pending_cell_ring(center, camera_translation, world_pos, local);
         let static_candidate = pending.static_physics
             && fixed_collision_record_eligible(pending.base_record_type.as_deref(), &pending.path);
         let load_failure =
@@ -3744,6 +4000,12 @@ fn track_asset_readiness(
             }
             commands.entity(entity).remove::<PendingAssetProfile>();
             completed_this_scan += 1;
+            if ring.is_some_and(|r| r <= 1) {
+                completed_within_1 += 1;
+            }
+            if ring.is_some_and(|r| r <= 2) {
+                completed_within_2 += 1;
+            }
         } else if pending.scene_spawned && asset_server.is_loaded_with_dependencies(root.0.id()) {
             let transform_validation = validate_spawned_transforms_and_bounds(
                 entity,
@@ -3783,6 +4045,12 @@ fn track_asset_readiness(
                     }
                     commands.entity(entity).remove::<PendingAssetProfile>();
                     completed_this_scan += 1;
+                    if ring.is_some_and(|r| r <= 1) {
+                        completed_within_1 += 1;
+                    }
+                    if ring.is_some_and(|r| r <= 2) {
+                        completed_within_2 += 1;
+                    }
                     continue;
                 }
             };
@@ -3799,6 +4067,12 @@ fn track_asset_readiness(
                 profiler.event(&pending.path, "asset_empty", None);
                 commands.entity(entity).remove::<PendingAssetProfile>();
                 completed_this_scan += 1;
+                if ring.is_some_and(|r| r <= 1) {
+                    completed_within_1 += 1;
+                }
+                if ring.is_some_and(|r| r <= 2) {
+                    completed_within_2 += 1;
+                }
                 continue;
             }
             let validation = validate_spawned_asset(
@@ -3832,6 +4106,12 @@ fn track_asset_readiness(
                     }
                     commands.entity(entity).remove::<PendingAssetProfile>();
                     completed_this_scan += 1;
+                    if ring.is_some_and(|r| r <= 1) {
+                        completed_within_1 += 1;
+                    }
+                    if ring.is_some_and(|r| r <= 2) {
+                        completed_within_2 += 1;
+                    }
                     continue;
                 }
             };
@@ -4028,11 +4308,43 @@ fn track_asset_readiness(
             }
             commands.entity(entity).remove::<PendingAssetProfile>();
             completed_this_scan += 1;
+            if ring.is_some_and(|r| r <= 1) {
+                completed_within_1 += 1;
+            }
+            if ring.is_some_and(|r| r <= 2) {
+                completed_within_2 += 1;
+            }
         }
     }
     metrics.pending_asset_instances = metrics
         .pending_asset_instances
         .saturating_sub(completed_this_scan);
+    metrics.pending_models_within_1_cell = pending_within_1.saturating_sub(completed_within_1);
+    metrics.pending_models_within_2_cells = pending_within_2.saturating_sub(completed_within_2);
+    if let (Some(center), Some(streaming_world)) = (center, streaming_world.as_deref()) {
+        let default_space = ActiveSpace {
+            worldspace_id: None,
+            interior: None,
+        };
+        let active_space = space.as_deref().unwrap_or(&default_space);
+        let (total1, res1, fail1) = streaming_world.active_residency(
+            active_space,
+            config.worldspace_id,
+            center,
+            config.stream_radius.min(1),
+        );
+        let (total2, res2, fail2) = streaming_world.active_residency(
+            active_space,
+            config.worldspace_id,
+            center,
+            config.stream_radius.min(2),
+        );
+        metrics.pending_cells_within_1_cell = total1.saturating_sub(res1.saturating_add(fail1));
+        metrics.pending_cells_within_2_cells = total2.saturating_sub(res2.saturating_add(fail2));
+    } else {
+        metrics.pending_cells_within_1_cell = 0;
+        metrics.pending_cells_within_2_cells = 0;
+    }
     metrics.instances_completed_this_scan = completed_this_scan as u64;
     metrics.max_instances_completed_per_scan = metrics
         .max_instances_completed_per_scan
@@ -4040,6 +4352,22 @@ fn track_asset_readiness(
     profiler.set_gauge(
         "assets/pending_instances",
         metrics.pending_asset_instances as f64,
+    );
+    profiler.set_gauge(
+        "assets/pending_within_1_cell",
+        metrics.pending_models_within_1_cell as f64,
+    );
+    profiler.set_gauge(
+        "assets/pending_within_2_cells",
+        metrics.pending_models_within_2_cells as f64,
+    );
+    profiler.set_gauge(
+        "streaming/pending_cells_within_1_cell",
+        metrics.pending_cells_within_1_cell as f64,
+    );
+    profiler.set_gauge(
+        "streaming/pending_cells_within_2_cells",
+        metrics.pending_cells_within_2_cells as f64,
     );
     profiler.set_gauge(
         "assets/instances_completed_this_scan",
@@ -4156,6 +4484,23 @@ fn release_stale_held_responses(
     for response in held {
         if streaming.awaits(response.key, response.generation) {
             streaming.held_responses.push_back(response);
+        } else {
+            streaming.consume_cell_response(response.key, response.generation);
+            metrics.stale_responses += 1;
+            profiler.event(format!("{:?}", response.key), "stale_discarded", None);
+        }
+    }
+}
+
+fn release_stale_buffered_responses(
+    streaming: &mut StreamingWorld,
+    metrics: &mut StreamingMetrics,
+    profiler: &mut ProfilingState,
+) {
+    let buffered = std::mem::take(&mut streaming.buffered_responses);
+    for response in buffered {
+        if streaming.awaits(response.key, response.generation) {
+            streaming.buffered_responses.push(response);
         } else {
             streaming.consume_cell_response(response.key, response.generation);
             metrics.stale_responses += 1;
@@ -5899,7 +6244,10 @@ fn validate_streaming_lifecycle(
     let orphaned_roots = root_entities.difference(&resident_entities).count() as u64;
     let missing_roots = resident_entities.difference(&root_entities).count() as u64;
     let unload_radius = config.unload_radius;
-    let camera_translation = camera.single().ok().map(|camera| camera.translation);
+    let camera_translation = match camera.single() {
+        Ok(camera) => Some(camera.translation),
+        Err(_) => None,
+    };
     // Must match plan_cells: screenshot runs anchor streaming on the start cell, not the camera.
     let current_center =
         camera_translation.map(|translation| window_center(&config, translation, origin.0));
@@ -8738,6 +9086,7 @@ mod tests {
                 generation: u64::from(id),
                 key,
                 queued_at: Instant::now(),
+                cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             })
             .unwrap();
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
@@ -10225,7 +10574,14 @@ mod tests {
     /// cell.
     fn spawn_pending_reference(app: &mut App, handle: Handle<WorldAsset>, sequence: u64) -> Entity {
         app.world_mut()
-            .spawn((reference_root(), PendingModel { handle, sequence }))
+            .spawn((
+                reference_root(),
+                PendingModel {
+                    handle,
+                    sequence,
+                    cell: None,
+                },
+            ))
             .id()
     }
 
@@ -10622,7 +10978,10 @@ mod tests {
     #[test]
     fn the_arming_budget_arms_the_oldest_reference_first() {
         let mut app = model_app();
-        app.insert_resource(paced_config(1));
+        app.insert_resource(EngineConfig {
+            prioritize_streaming: false,
+            ..paced_config(1)
+        });
         let handles: Vec<_> = (0..4)
             .map(|_| add_converted_model(&mut app, empty_converted_scene()))
             .collect();
@@ -10641,6 +11000,46 @@ mod tests {
             );
             assert_eq!(armed_and_pending(&mut app), (frame + 1, 3 - frame));
         }
+    }
+
+    #[test]
+    fn near_pending_model_queued_after_far_one_is_armed_first() {
+        use bevy::math::DVec3;
+        let mut app = model_app();
+        let handle = add_converted_model(&mut app, empty_converted_scene());
+        app.insert_resource(paced_config(1))
+            .init_resource::<requests::SceneSchedulingState>()
+            .insert_resource(RenderOrigin(IVec2::ZERO));
+        app.world_mut()
+            .spawn((StreamingCamera, Transform::default()));
+        let far = spawn_pending_reference(&mut app, handle.clone(), 0);
+        add_priority_request(
+            &mut app,
+            far,
+            DVec3::new(0.0, 0.0, -30_000.0),
+            Some(10.0),
+            false,
+            false,
+            None,
+        );
+        let near = spawn_pending_reference(&mut app, handle, 1);
+        add_priority_request(
+            &mut app,
+            near,
+            DVec3::new(0.0, 0.0, -500.0),
+            Some(10.0),
+            false,
+            false,
+            None,
+        );
+
+        app.update();
+        assert!(
+            app.world().get::<WorldAssetRoot>(near).is_some(),
+            "near model queued after far model must be armed first"
+        );
+        assert!(app.world().get::<WorldAssetRoot>(far).is_none());
+        assert_eq!(armed_and_pending(&mut app), (1, 1));
     }
 
     fn add_priority_request(

@@ -5551,6 +5551,7 @@ mod tests {
                 generation: 1,
                 key: CellKey::Interior(7),
                 queued_at: std::time::Instant::now(),
+                cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             })
             .unwrap();
         let response = loop {

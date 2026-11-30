@@ -535,9 +535,35 @@ pub(super) fn collect_lod_chunks(
         }
     }
 
-    if config.prioritize_streaming
-        && let Some(center) = streaming.center
-    {
+    let current_generation = streaming.generation;
+    let current_center = streaming.center;
+    let retained = std::mem::take(&mut streaming.pending_chunks);
+    for (generation, metadata, retry_attempt) in retained {
+        if generation != current_generation || current_center.is_none() {
+            if retry_attempt.is_some() {
+                streaming.queued_retry_chunks.remove(&metadata.key);
+            }
+            metrics.stale_lod_query_responses = metrics.stale_lod_query_responses.saturating_add(1);
+            continue;
+        }
+        let center = current_center.unwrap();
+        if !chunk_within_radius(
+            metadata.key,
+            metadata.origin,
+            (i64::from(center.x), i64::from(center.y)),
+            query_unload_radius(config.terrain_lod.reach_cells(metadata.key.tier)),
+        ) {
+            if retry_attempt.is_some() {
+                streaming.queued_retry_chunks.remove(&metadata.key);
+            }
+            continue;
+        }
+        streaming
+            .pending_chunks
+            .push_back((generation, metadata, retry_attempt));
+    }
+
+    if let Some(center) = streaming.center {
         streaming
             .pending_chunks
             .make_contiguous()
@@ -1008,9 +1034,9 @@ pub(super) fn batch_ready_lod_chunks(
     let pending_cpu = pending_dispatch + in_flight_count;
     let pending_gpu = activation.pending_count();
     // Derived batches retain source scene assets and allocate additional meshes outside the
-    // scene-admission ledger. While request controls are enabled, the original hierarchy stays
-    // active and no batch is activated; default-mode batching is unchanged.
-    if requests::enabled(&config) {
+    // scene-admission ledger. While streaming memory/backlog controls are enabled, the original
+    // hierarchy stays active and no batch is activated; fixed-mode batching remains active.
+    if config.streaming_controls_enabled() {
         if pending_cpu != 0 && !streaming.terrain_batch_controls_warned {
             warn!(
                 "terrain LOD batching disabled with streaming admission/control limits; original meshes remain active until generated retained-byte reservations are supported"

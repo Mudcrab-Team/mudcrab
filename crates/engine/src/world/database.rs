@@ -167,6 +167,7 @@ pub enum DatabaseRequest {
         generation: u64,
         key: CellKey,
         queued_at: Instant,
+        cancelled: Arc<AtomicBool>,
     },
     LoadLargeReferences {
         key: CellKey,
@@ -1240,8 +1241,26 @@ fn worker(
                 generation,
                 key,
                 queued_at,
+                cancelled,
             } => {
                 let queue_wait_micros = elapsed_micros(queued_at);
+                if cancelled.load(Ordering::Acquire) {
+                    if responses
+                        .send(DatabaseResponse {
+                            generation,
+                            key,
+                            result: Err("cancelled before load".to_owned()),
+                            query_micros: 0,
+                            queue_wait_micros,
+                            total_request_micros: elapsed_micros(queued_at),
+                            row_count: 0,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
                 let started = Instant::now();
                 let result = match &mut setup {
                     Ok((connection, query)) => load_cell(connection, query, generation, key)
@@ -3880,6 +3899,7 @@ pub(crate) mod tests {
             generation: 1,
             key: CellKey::Interior(1),
             queued_at: Instant::now(),
+            cancelled: Arc::new(AtomicBool::new(false)),
         };
         database.try_request(request()).unwrap();
         let error = database.try_request(request()).unwrap_err().to_string();
@@ -4745,6 +4765,7 @@ pub(crate) mod tests {
                     generation,
                     key,
                     queued_at: Instant::now(),
+                    cancelled: Arc::new(AtomicBool::new(false)),
                 })
                 .unwrap();
         }
@@ -4869,6 +4890,7 @@ pub(crate) mod tests {
                         grid_y: -3,
                     },
                     queued_at: Instant::now(),
+                    cancelled: Arc::new(AtomicBool::new(false)),
                 })
                 .unwrap();
         }
@@ -5708,6 +5730,7 @@ pub(crate) mod tests {
                 generation: 2,
                 key: CellKey::Interior(99),
                 queued_at: Instant::now(),
+                cancelled: Arc::new(AtomicBool::new(false)),
             })
             .unwrap();
 
@@ -5775,6 +5798,7 @@ pub(crate) mod tests {
                 generation: 3,
                 key: CellKey::Interior(99),
                 queued_at: Instant::now(),
+                cancelled: Arc::new(AtomicBool::new(false)),
             })
             .unwrap();
         let reply_deadline = Instant::now() + std::time::Duration::from_secs(2);

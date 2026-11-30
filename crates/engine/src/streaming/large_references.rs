@@ -544,7 +544,11 @@ fn spawn_cell(
             } else {
                 let handle = asset_server.load(GltfAssetLabel::Scene(0).from_asset(path.clone()));
                 profiler.observe_scene(handle.id(), asset_server);
-                entity.insert(PendingModel { handle, sequence });
+                entity.insert(PendingModel {
+                    handle,
+                    sequence,
+                    cell: None,
+                });
             }
             entity.insert((
                 MeshHandle(path.clone()),

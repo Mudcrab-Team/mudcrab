@@ -1,7 +1,7 @@
 //! Opt-in admission for full-detail and LOD scenes in one immutable asset pack.
 
 use super::{
-    CellStatus, PendingModel, RenderOrigin, StreamingWorld,
+    ActiveSpace, CellStatus, PendingModel, RenderOrigin, StreamingWorld,
     admission::{SceneAdmission, SceneDemand, SceneJobStatus, SceneKey},
     priority::{self, DemandPriority, PriorityView},
     runtime::StreamingRuntime,
@@ -172,21 +172,112 @@ pub(super) fn reference_geometry(
     }
 }
 
+#[derive(Resource, Default, Debug, Clone, Copy)]
+pub(super) struct CameraMotionState {
+    previous_position: Option<(DVec3, u32)>,
+    pub velocity: DVec3,
+}
+
+pub(super) fn update_camera_motion(
+    time: Res<Time<Real>>,
+    config: Res<EngineConfig>,
+    origin: Option<Res<RenderOrigin>>,
+    space: Option<Res<ActiveSpace>>,
+    cameras: Query<&Transform, With<StreamingCamera>>,
+    mut motion: ResMut<CameraMotionState>,
+) {
+    let Ok(camera) = cameras.single() else {
+        motion.previous_position = None;
+        motion.velocity = DVec3::ZERO;
+        return;
+    };
+    let origin = origin.map_or(IVec2::ZERO, |origin| origin.0);
+    let worldspace = space.as_deref().map_or(config.worldspace_id, |s| {
+        s.exterior_worldspace(config.worldspace_id)
+    });
+    let world_pos = camera.translation.as_dvec3()
+        + DVec3::new(
+            f64::from(origin.x) * f64::from(CELL_SIZE),
+            0.0,
+            -f64::from(origin.y) * f64::from(CELL_SIZE),
+        );
+    let dt = time.delta_secs_f64();
+    motion.velocity = match motion.previous_position {
+        Some((prev_pos, prev_space))
+            if prev_space == worldspace
+                && dt.is_finite()
+                && dt > 0.0
+                && world_pos.distance(prev_pos) <= f64::from(CELL_SIZE) * 2.0 =>
+        {
+            (world_pos - prev_pos) / dt
+        }
+        _ => DVec3::ZERO,
+    };
+    motion.previous_position = Some((world_pos, worldspace));
+}
+
+pub(super) fn priority_view_from_parts(
+    camera: &Transform,
+    projection: Option<&Projection>,
+    origin: IVec2,
+    velocity: DVec3,
+    fallback_fov_degrees: f32,
+) -> PriorityView {
+    let position = camera.translation.as_dvec3()
+        + DVec3::new(
+            f64::from(origin.x) * f64::from(CELL_SIZE),
+            0.0,
+            -f64::from(origin.y) * f64::from(CELL_SIZE),
+        );
+    let (fov_rad, aspect, near, far) = match projection {
+        Some(Projection::Perspective(p)) => (
+            f64::from(p.fov),
+            f64::from(p.aspect_ratio),
+            f64::from(p.near),
+            f64::from(p.far),
+        ),
+        _ => (
+            f64::from(crate::settings::retail_vertical_fov_radians(
+                fallback_fov_degrees,
+            )),
+            16.0 / 9.0,
+            1.0,
+            1_000_000.0,
+        ),
+    };
+    PriorityView::from_camera(
+        position,
+        camera.rotation,
+        velocity,
+        fov_rad,
+        aspect,
+        near,
+        far,
+    )
+}
+
 pub(super) fn priority_view(world: &mut World) -> Option<PriorityView> {
     let origin = world
         .get_resource::<RenderOrigin>()
         .map_or(IVec2::ZERO, |origin| origin.0);
-    let mut query = world.query_filtered::<&Transform, With<StreamingCamera>>();
-    let camera = query.single(world).ok()?;
-    Some(PriorityView {
-        position: camera.translation.as_dvec3()
-            + DVec3::new(
-                f64::from(origin.x) * f64::from(CELL_SIZE),
-                0.0,
-                -f64::from(origin.y) * f64::from(CELL_SIZE),
-            ),
-        forward: (camera.rotation * Vec3::NEG_Z).as_dvec3(),
-    })
+    let velocity = world
+        .get_resource::<CameraMotionState>()
+        .map_or(DVec3::ZERO, |motion| motion.velocity);
+    let fov_degrees = world
+        .get_resource::<EngineConfig>()
+        .map_or(75.0, EngineConfig::camera_fov_degrees);
+    let mut query =
+        world.query_filtered::<(&Transform, Option<&Projection>), With<StreamingCamera>>();
+    let Ok((camera, projection)) = query.single(world) else {
+        return None;
+    };
+    Some(priority_view_from_parts(
+        camera,
+        projection,
+        origin,
+        velocity,
+        fov_degrees,
+    ))
 }
 
 pub(super) fn relevant(request: &SceneRequest, streaming: &StreamingWorld) -> bool {
@@ -302,10 +393,7 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
     } else {
         None
     }
-    .unwrap_or(PriorityView {
-        position: DVec3::NAN,
-        forward: DVec3::NAN,
-    });
+    .unwrap_or_else(PriorityView::invalid);
     let mut requests = world.query::<(Entity, &SceneRequestKey, &SceneRequest)>();
     let demands: Vec<_> = requests
         .iter(world)
@@ -542,15 +630,44 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
         scheduling.reservation_attempts = retry_sequence;
     }
     // Fan out the same strong handle, including failure, without a new AssetServer::load.
-    for demand in demands {
-        if world
-            .get::<SceneRequest>(demand.subscriber)
-            .unwrap()
-            .handle
-            .is_some()
-        {
-            continue;
-        }
+    // Order unassigned subscribers by DemandPriority so near placements claim shared handles
+    // and memory reservations ahead of distant subscribers.
+    let mut fanout_demands: Vec<_> = demands
+        .into_iter()
+        .filter(|demand| {
+            world
+                .get::<SceneRequest>(demand.subscriber)
+                .is_some_and(|request| request.handle.is_none())
+        })
+        .map(|demand| {
+            let rank = if prioritize {
+                let request = world.get::<SceneRequest>(demand.subscriber).unwrap();
+                DemandPriority::new(
+                    view,
+                    request.center,
+                    request.radius,
+                    request.collision_candidate,
+                    request.sequence,
+                )
+                .with_coarse_terrain(request.coarse_terrain)
+            } else {
+                DemandPriority::new(
+                    PriorityView::invalid(),
+                    DVec3::ZERO,
+                    None,
+                    false,
+                    demand.priority,
+                )
+            };
+            (demand, rank)
+        })
+        .collect();
+    fanout_demands.sort_unstable_by(|(left_demand, left_rank), (right_demand, right_rank)| {
+        left_rank
+            .compare(right_rank)
+            .then_with(|| left_demand.subscriber.cmp(&right_demand.subscriber))
+    });
+    for (demand, _) in fanout_demands {
         let Some(handle) = world.resource::<SceneAdmission>().handle(&demand.key) else {
             continue;
         };
@@ -570,10 +687,12 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
         let mut request = world.get_mut::<SceneRequest>(demand.subscriber).unwrap();
         request.handle = Some(handle.clone());
         let sequence = request.sequence;
+        let cell = request.cell;
         let queued_at = request.started;
         world.entity_mut(demand.subscriber).insert(PendingModel {
             handle: handle.clone(),
             sequence,
+            cell,
         });
         super::lod::start_admitted_chunk(world, demand.subscriber, handle);
         world
@@ -631,27 +750,33 @@ mod tests {
     fn every_admission_or_pressure_switch_selects_the_request_path() {
         // Generated terrain batches allocate outside the scene ledger, so each switch that
         // selects this path must also keep those batches disabled.
-        assert!(!enabled(&EngineConfig::default()));
+        let disabled = EngineConfig {
+            prioritize_streaming: false,
+            max_scene_loads: 0,
+            ..default()
+        };
+        assert!(!enabled(&disabled));
+        assert!(enabled(&EngineConfig::default()));
         for config in [
             EngineConfig {
                 prioritize_streaming: true,
-                ..default()
+                ..disabled.clone()
             },
             EngineConfig {
                 max_scene_loads: 1,
-                ..default()
+                ..disabled.clone()
             },
             EngineConfig {
                 adaptive_streaming: true,
-                ..default()
+                ..disabled.clone()
             },
             EngineConfig {
                 max_streaming_backlog: 1,
-                ..default()
+                ..disabled.clone()
             },
             EngineConfig {
                 streaming_memory_mib: 1,
-                ..default()
+                ..disabled
             },
         ] {
             assert!(enabled(&config));
@@ -1537,5 +1662,144 @@ mod tests {
         };
         assert_eq!(bound(IVec2::ZERO), bound(IVec2::new(-2, -5)));
         assert_eq!(bound(IVec2::ZERO).0, DVec3::new(-8100.0, 50.0, 20500.0));
+    }
+
+    #[test]
+    fn near_model_queued_after_far_one_is_dispatched_first() {
+        let (mut app, dir, gate, _) = fixture(true, false);
+        std::fs::write(dir.path().join("c.glb"), []).unwrap();
+        app.world_mut()
+            .spawn((StreamingCamera, Transform::default()));
+        // Hold the sole scene loader slot with an in-flight request.
+        let blocker = spawn_request(&mut app, "a.glb", 0);
+        app.update();
+        assert_eq!(app.world().resource::<SceneAdmission>().active_jobs(), 1);
+
+        // Queue a far model first, then a near model after it while the slot is busy.
+        let far = app
+            .world_mut()
+            .spawn(SceneRequest {
+                path: "b.glb".into(),
+                cell: None,
+                coarse_terrain: false,
+                retry_cleanup: None,
+                content_identity: None,
+                sequence: 1,
+                center: DVec3::new(0.0, 0.0, -30_000.0),
+                radius: Some(10.0),
+                collision_candidate: false,
+                handle: None,
+                started: Instant::now(),
+                allow_retry: false,
+            })
+            .id();
+        let near = app
+            .world_mut()
+            .spawn(SceneRequest {
+                path: "c.glb".into(),
+                cell: None,
+                coarse_terrain: false,
+                retry_cleanup: None,
+                content_identity: None,
+                sequence: 2,
+                center: DVec3::new(0.0, 0.0, -500.0),
+                radius: Some(10.0),
+                collision_candidate: false,
+                handle: None,
+                started: Instant::now(),
+                allow_retry: false,
+            })
+            .id();
+        app.update();
+        assert!(
+            app.world()
+                .get::<SceneRequest>(far)
+                .unwrap()
+                .handle
+                .is_none()
+        );
+        assert!(
+            app.world()
+                .get::<SceneRequest>(near)
+                .unwrap()
+                .handle
+                .is_none()
+        );
+
+        gate.store(true, Ordering::Release);
+        app.world_mut().despawn(blocker);
+        pump_until(&mut app, |world| {
+            world.get::<SceneRequest>(near).unwrap().handle.is_some()
+                || world.get::<SceneRequest>(far).unwrap().handle.is_some()
+        });
+        assert!(
+            app.world()
+                .get::<SceneRequest>(near)
+                .unwrap()
+                .handle
+                .is_some(),
+            "near model queued after far model must be dispatched first"
+        );
+        assert!(
+            app.world()
+                .get::<SceneRequest>(far)
+                .unwrap()
+                .handle
+                .is_none(),
+            "far model must remain queued while the freed slot serves the near model"
+        );
+    }
+
+    #[test]
+    fn queued_scene_load_dropped_before_dispatch_never_starts_loading() {
+        let (mut app, _dir, gate, _) = fixture(true, false);
+        let blocker = spawn_request(&mut app, "a.glb", 0);
+        app.update();
+        assert_eq!(app.world().resource::<SceneAdmission>().active_jobs(), 1);
+
+        let dropped = spawn_request(&mut app, "b.glb", 1);
+        app.update();
+        assert!(
+            app.world()
+                .get::<SceneRequest>(dropped)
+                .unwrap()
+                .handle
+                .is_none()
+        );
+        assert_eq!(
+            app.world().resource::<SceneAdmission>().stats().queued_jobs,
+            1
+        );
+
+        // Unload drops the queued owner before dispatch.
+        app.world_mut().despawn(dropped);
+        app.update();
+        gate.store(true, Ordering::Release);
+        pump_until(&mut app, |world| {
+            world
+                .get::<SceneRequest>(blocker)
+                .unwrap()
+                .handle
+                .as_ref()
+                .is_some_and(|handle| {
+                    world
+                        .resource::<AssetServer>()
+                        .is_loaded_with_dependencies(handle.id())
+                })
+        });
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<SceneAdmission>()
+                .stats()
+                .dispatched_total,
+            1
+        );
+        assert!(
+            app.world()
+                .resource::<AssetServer>()
+                .get_path_ids("b.glb")
+                .is_empty()
+        );
     }
 }

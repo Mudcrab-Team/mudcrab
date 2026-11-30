@@ -371,10 +371,13 @@ pub struct EngineConfig {
     /// Converted models a frame may hand to Bevy's scene spawner. `0` arms every model whose asset
     /// is loaded, which is the unbudgeted behaviour a single spawn batch used to have.
     pub max_model_spawns_per_frame: usize,
-    /// Camera and bounds based queue ordering. Off preserves fixed FIFO activation.
+    /// Camera and bounds based queue ordering. Defaults on; `--no-prioritize-streaming` disables it.
     pub prioritize_streaming: bool,
     /// Outstanding unique Scene(0) jobs, including recursive CPU dependencies.
-    /// Zero retains unlimited admission; this count does not bound memory bytes.
+    /// Zero retains unlimited admission. Mudcrab tuning (not retail): defaults to `256` so
+    /// nearest-first admission orders scenes ahead of Bevy's FIFO IO pool (`--stream-radius 8`:
+    /// 2296 ms ready vs 6924 ms unlimited and 3135 ms baseline; `--stream-radius 16`: 4986 ms vs
+    /// 8034 ms unlimited and 6500 ms baseline, reaching 0 pending within 2 cells by ~2 s).
     pub max_scene_loads: usize,
     /// Opt-in startup, walking and recovery budgets. Also enables spatial priority.
     pub adaptive_streaming: bool,
@@ -704,8 +707,8 @@ impl Default for EngineConfig {
             // still spreads a burst over frames; `0` arms the whole batch at once, the behaviour
             // before this budget existed (docs/roadmap/02-profiling.md, "Load speed defaults").
             max_model_spawns_per_frame: 32,
-            prioritize_streaming: false,
-            max_scene_loads: 0,
+            prioritize_streaming: true,
+            max_scene_loads: 256,
             adaptive_streaming: false,
             max_streaming_backlog: 0,
             streaming_memory_mib: 0,
@@ -852,8 +855,9 @@ Streaming:
   --max-commit-ms <ms>                  cell commit time allowed per frame (default: 16.67)
   --max-unloads-per-frame <count>       cells despawned per frame; 0 despawns all at once (default: 2)
   --max-model-spawns-per-frame <count>  models spawned per frame; 0 spawns all at once (default: 32)
-  --prioritize-streaming               prioritize nearby collision and view-facing bounds
-  --max-scene-loads <count>             outstanding unique scene jobs; 0 is unlimited (default: 0)
+  --prioritize-streaming               prioritize nearby collision and view-facing bounds (default)
+  --no-prioritize-streaming            disable spatial queue prioritization
+  --max-scene-loads <count>             outstanding unique scene jobs; 0 is unlimited (default: 256)
   --adaptive-streaming                 adapt startup/walking budgets; enables spatial priority
   --max-streaming-backlog <count>      downstream queue limit; 0 disables it, adaptive uses 256
   --streaming-memory-mib <mib>         estimated allowance; 0 disables it unless adaptive
@@ -1528,6 +1532,7 @@ impl EngineConfig {
                     )?;
                 }
                 "--prioritize-streaming" => config.prioritize_streaming = true,
+                "--no-prioritize-streaming" => config.prioritize_streaming = false,
                 "--max-scene-loads" => {
                     config.max_scene_loads = take_value(
                         "--max-scene-loads",
@@ -2986,8 +2991,11 @@ mod tests {
     #[test]
     fn demand_scheduling_is_opt_in_and_keeps_zero_unlimited() {
         let defaults = EngineConfig::default();
-        assert!(!defaults.prioritize_streaming);
-        assert_eq!(defaults.max_scene_loads, 0);
+        assert!(defaults.prioritize_streaming);
+        assert_eq!(defaults.max_scene_loads, 256);
+        let opted_out = run_config(&["--no-prioritize-streaming", "--max-scene-loads", "0"]);
+        assert!(!opted_out.prioritize_streaming);
+        assert_eq!(opted_out.max_scene_loads, 0);
         let candidate = run_config(&["--prioritize-streaming", "--max-scene-loads", "32"]);
         assert!(candidate.prioritize_streaming);
         assert_eq!(candidate.max_scene_loads, 32);
@@ -3008,7 +3016,7 @@ mod tests {
         assert_eq!(config.streaming_headroom_bytes(), 2_048 * 1024 * 1024);
         assert_eq!(config.streaming_frame_ms, 16.67);
         assert!(config.streaming_costs.is_none());
-        assert_eq!(config.max_scene_loads, 0);
+        assert_eq!(config.max_scene_loads, 256);
         assert_eq!(config.max_model_spawns_per_frame, 32);
         assert_eq!(config.max_upload_bytes_per_frame(), Some(16 * 1024 * 1024));
     }
@@ -3140,7 +3148,7 @@ mod tests {
         assert_eq!(config.memory_budget_bytes(), Some(8_192 * 1024 * 1024));
         // Legacy fields keep their meaning; the runtime translates unlimited
         // values into finite controller ceilings only for adaptive mode.
-        assert_eq!(config.max_scene_loads, 0);
+        assert_eq!(config.max_scene_loads, 256);
         assert_eq!(config.max_model_spawns_per_frame, 32);
     }
 
@@ -3178,7 +3186,7 @@ mod tests {
             let config = run_config(&args);
             assert!(config.streaming_controls_enabled());
             assert!(!config.adaptive_streaming);
-            assert!(!config.prioritize_streaming);
+            assert!(config.prioritize_streaming);
         }
         for args in [
             vec!["--max-streaming-backlog", "0"],
