@@ -502,16 +502,16 @@ impl StreamingWorld {
 pub(super) const LOADING_PHASE_COMMIT_SLICE_MICROS: u64 = 10_000;
 
 /// Mudcrab tuning (non-retail): target wall-clock `SpawnScene` slice per frame during
-/// `LoadingPhase`, used by [`LoadingSpawnPacer`] to pace model and LOD-chunk arming by measured
-/// instantiation cost rather than item-count caps (`origin/main` spiked to 265-298 ms; 12 ms
-/// overshot up to 50 ms on dense scenes and triggered 282 ms `extract_commands_and_assets`).
+/// `LoadingPhase` to keep `SpawnScene` and downstream `extract_commands_and_assets` bounded
+/// without item-count caps, because `origin/main` spiked to 265-298 ms and a 12 ms target still
+/// overshot to 50 ms on dense scenes (triggering 282 ms `extract_commands_and_assets`).
 pub(super) const LOADING_PHASE_SPAWN_SLICE_MS: f64 = 8.0;
 
 /// Mudcrab tuning (non-retail): target per-frame `PreUpdate + extract` arrival wall-clock slice
-/// during `LoadingPhase` for asynchronous LOD chunk GLB loads. Chosen from hidden macOS M4 Pro
-/// profiling where launching all 354 LOD chunk GLBs together added up to 21,319 meshes in one
-/// frame (`PreUpdate` 90 ms, `extract_commands_and_assets` 187 ms; 6 ms allowed 9 chunks to finish
-/// together for 106 ms total frame time at r16).
+/// during `LoadingPhase` for asynchronous LOD chunk GLB loads to keep worst frames bounded,
+/// because launching all 354 LOD chunk GLBs together added up to 21,319 meshes in one frame
+/// (`PreUpdate` 90 ms, `extract_commands_and_assets` 187 ms; 6 ms allowed 9 chunks to finish
+/// together for a 106 ms frame at r16).
 pub(super) const LOADING_PHASE_LOD_ARRIVAL_SLICE_MS: f64 = 4.0;
 
 /// Mudcrab tuning (non-retail): maximum predicted arrival work in milliseconds allowed in flight
@@ -638,9 +638,10 @@ impl LoadingPhase {
     }
 
     /// Mudcrab tuning (non-retail): keeps GPU asset uploads bounded by bytes per frame during
-    /// `LoadingPhase` (capped at 4 MiB/frame during startup bursts instead of `None` / 16 MiB)
-    /// to bound `render/prepare` and `extract_commands_and_assets` (`87 ms` at 8 MiB on `r8`
-    /// `f=51` -> `133 ms` frame) below 100 ms, then restores `config.max_upload_bytes_per_frame()`.
+    /// `LoadingPhase` (capped at 4 MiB/frame during startup bursts instead of `None` or 16 MiB)
+    /// to keep `render/prepare` and `extract_commands_and_assets` (`87 ms` at 8 MiB on `r8`
+    /// `f=51` -> `133 ms` frame) bounded, because `None` dumped all uploads at once (`590 ms`),
+    /// then restores `config.max_upload_bytes_per_frame()` when `LoadingPhase` exits.
     pub(crate) fn upload_bytes_limit(config: &EngineConfig) -> Option<usize> {
         config
             .max_upload_bytes_per_frame()
