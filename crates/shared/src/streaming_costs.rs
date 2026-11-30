@@ -634,31 +634,20 @@ fn vulkan_texture_layout(raw_format: u32) -> TexelLayout {
             known_format: true,
         },
         // ASTC LDR/HDR 16 B per block.
-        157..=184 => {
-            let (block_width, block_height) = match raw_format {
-                157 | 158 => (4, 4),
-                159 | 160 => (5, 4),
-                161 | 162 => (5, 5),
-                163 | 164 => (6, 5),
-                165 | 166 => (6, 6),
-                167 | 168 => (8, 5),
-                169 | 170 => (8, 6),
-                171 | 172 => (8, 8),
-                173 | 174 => (10, 5),
-                175 | 176 => (10, 6),
-                177 | 178 => (10, 8),
-                179 | 180 => (10, 10),
-                181 | 182 => (12, 10),
-                _ => (12, 12),
-            };
-            TexelLayout {
-                block_width,
-                block_height,
-                block_bytes: 16,
-                expanded_rgba_texel_bytes: 4,
-                known_format: true,
-            }
-        }
+        157 | 158 => astc_layout(4, 4),
+        159 | 160 => astc_layout(5, 4),
+        161 | 162 => astc_layout(5, 5),
+        163 | 164 => astc_layout(6, 5),
+        165 | 166 => astc_layout(6, 6),
+        167 | 168 => astc_layout(8, 5),
+        169 | 170 => astc_layout(8, 6),
+        171 | 172 => astc_layout(8, 8),
+        173 | 174 => astc_layout(10, 5),
+        175 | 176 => astc_layout(10, 6),
+        177 | 178 => astc_layout(10, 8),
+        179 | 180 => astc_layout(10, 10),
+        181 | 182 => astc_layout(12, 10),
+        183 | 184 => astc_layout(12, 12),
         // Uncompressed formats: preserve conservative 4/8/16/32 B/texel tiers.
         1..=70 | 122..=127 => TexelLayout {
             block_width: 1,
@@ -688,6 +677,7 @@ fn vulkan_texture_layout(raw_format: u32) -> TexelLayout {
             expanded_rgba_texel_bytes: 32,
             known_format: true,
         },
+        // retail-enum: vkFormat unrecognized/future format IDs explicitly fall back to EstimateQuality::Unknown at 32 B/texel.
         _ => TexelLayout {
             block_width: 1,
             block_height: 1,
@@ -695,6 +685,16 @@ fn vulkan_texture_layout(raw_format: u32) -> TexelLayout {
             expanded_rgba_texel_bytes: 32,
             known_format: false,
         },
+    }
+}
+
+fn astc_layout(block_width: u32, block_height: u32) -> TexelLayout {
+    TexelLayout {
+        block_width,
+        block_height,
+        block_bytes: 16,
+        expanded_rgba_texel_bytes: 4,
+        known_format: true,
     }
 }
 

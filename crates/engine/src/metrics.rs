@@ -699,6 +699,7 @@ fn collect_and_finish(
     };
     let resident_estimate_comparison = runtime
         .as_deref_mut()
+        .filter(|runtime| runtime.is_enabled())
         .zip(measurements.server.as_deref())
         .map(|(runtime, server)| {
             let comparison = runtime.compare_resident_estimates(
