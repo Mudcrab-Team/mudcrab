@@ -935,9 +935,10 @@ pub(super) fn arm_ready_lod_chunks(
     if !loading_phase && let Some(pacer) = pacer.as_deref_mut() {
         pacer.clear_model_spawn_expectation();
     }
-    let allowance = pacer
-        .as_deref_mut()
-        .map_or(usize::MAX, super::LoadingSpawnPacer::next_lod_allowance);
+    let allowance = match pacer.as_deref_mut() {
+        Some(pacer) => pacer.next_lod_allowance(),
+        None => usize::MAX,
+    };
     if allowance == 0 {
         return;
     }
