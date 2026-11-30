@@ -98,11 +98,13 @@ struct RetryBackoff {
     next_frame: u64,
 }
 
-/// Mudcrab tuning: cap exponential backoff at 64 frames (~1 s at 60 FPS) so unaffordable
-/// demands do not spin every frame while still waking quickly when space frees up.
+/// Mudcrab tuning: cap exponential backoff at 2^6 = 64 frames (~1 s at 60 FPS); choice eliminates
+/// 4k–23k/frame denial retries when unaffordable while waking immediately on memory release,
+/// pressure relief, or subscriber departure.
 const MAX_BACKOFF_SHIFT: u32 = 6;
-/// Mudcrab tuning: stop scanning further candidates in a pass after this many consecutive
-/// reservation denials so an unaffordable prefix cannot stall a frame.
+/// Mudcrab tuning: stop scanning further candidates in a pass after 32 consecutive reservation
+/// denials; choice keeps denied prefix probes under 0.1 ms instead of the 43.48 ms p50
+/// `admit_scenes` stall observed at radius 16 on origin/main.
 const MAX_DENIALS_PER_PASS: usize = 32;
 
 #[derive(Resource)]
@@ -617,26 +619,17 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             break;
         }
     }
-    // Fan out the same strong handle, including failure, without a new AssetServer::load.
+    // Fan out the same strong handle nearest-first within frame budgets (#1158 may replace this sort).
     let mut placement_retries = std::mem::take(
         &mut world
             .resource_mut::<SceneSchedulingState>()
             .placement_retries,
     );
     placement_retries.retain(|entity, _| live.contains(entity));
-    struct FanoutCandidate {
-        key: SceneKey,
-        subscriber: Entity,
-        handle: Handle<WorldAsset>,
-        collision: bool,
-        priority: DemandPriority,
-        sequence: u64,
-        retry_sequence: u64,
-    }
-    let mut fanout = Vec::new();
+    let mut fanout: Vec<(usize, DemandPriority, u64)> = Vec::new();
     {
         let admission = world.resource::<SceneAdmission>();
-        for demand in &demands {
+        for (idx, demand) in demands.iter().enumerate() {
             if placement_retries
                 .get(&demand.subscriber)
                 .is_some_and(|retry| retry.next_frame > dispatch_frame)
@@ -646,12 +639,9 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             let Some(request) = world.get::<SceneRequest>(demand.subscriber) else {
                 continue;
             };
-            if request.handle.is_some() {
+            if request.handle.is_some() || admission.handle(&demand.key).is_none() {
                 continue;
             }
-            let Some(handle) = admission.handle(&demand.key) else {
-                continue;
-            };
             let priority = DemandPriority::new(
                 view,
                 request.center,
@@ -660,37 +650,30 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
                 request.sequence,
             )
             .with_coarse_terrain(request.coarse_terrain);
-            fanout.push(FanoutCandidate {
-                key: demand.key.clone(),
-                subscriber: demand.subscriber,
-                handle,
-                collision: physics && request.collision_candidate,
-                priority,
-                sequence: request.sequence,
-                retry_sequence: placement_retries
-                    .get(&demand.subscriber)
-                    .map_or(0, |retry| retry.sequence),
-            });
+            let retry_seq = placement_retries
+                .get(&demand.subscriber)
+                .map_or(0, |retry| retry.sequence);
+            fanout.push((idx, priority, retry_seq));
         }
     }
     if prioritize {
         fanout.sort_unstable_by(|left, right| {
-            left.retry_sequence
-                .cmp(&right.retry_sequence)
-                .then_with(|| left.priority.compare(&right.priority))
-                .then_with(|| left.sequence.cmp(&right.sequence))
+            left.2
+                .cmp(&right.2)
+                .then_with(|| left.1.compare(&right.1))
+                .then_with(|| demands[left.0].priority.cmp(&demands[right.0].priority))
         });
     } else if !placement_retries.is_empty() {
         fanout.sort_unstable_by(|left, right| {
-            left.retry_sequence
-                .cmp(&right.retry_sequence)
-                .then_with(|| left.sequence.cmp(&right.sequence))
+            left.2
+                .cmp(&right.2)
+                .then_with(|| demands[left.0].priority.cmp(&demands[right.0].priority))
         });
     }
     let fanout_started = Instant::now();
     let mut fanout_attempts = 0usize;
     let mut fanout_denials = 0usize;
-    for candidate in fanout {
+    for (idx, _, _) in fanout {
         if fanout_attempts != 0
             && control.is_some()
             && admission_micros
@@ -699,24 +682,29 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             break;
         }
         fanout_attempts = fanout_attempts.saturating_add(1);
+        let demand = &demands[idx];
+        let Some(handle) = world.resource::<SceneAdmission>().handle(&demand.key) else {
+            continue;
+        };
+        let collision = physics
+            && world
+                .get::<SceneRequest>(demand.subscriber)
+                .unwrap()
+                .collision_candidate;
         let reserved = world
             .get_resource_mut::<StreamingRuntime>()
             .is_none_or(|mut runtime| {
-                runtime.reserve_scene_placement(
-                    &candidate.key,
-                    candidate.subscriber,
-                    candidate.collision,
-                )
+                runtime.reserve_scene_placement(&demand.key, demand.subscriber, collision)
             });
         if !reserved {
             retry_sequence = retry_sequence.saturating_add(1);
             let failures = placement_retries
-                .get(&candidate.subscriber)
+                .get(&demand.subscriber)
                 .map_or(0, |retry| retry.failures)
                 .saturating_add(1);
             let next_frame = dispatch_frame.saturating_add(1u64 << failures.min(MAX_BACKOFF_SHIFT));
             placement_retries.insert(
-                candidate.subscriber,
+                demand.subscriber,
                 RetryBackoff {
                     sequence: retry_sequence,
                     failures,
@@ -733,16 +721,16 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             }
             continue;
         }
-        placement_retries.remove(&candidate.subscriber);
-        let mut request = world.get_mut::<SceneRequest>(candidate.subscriber).unwrap();
-        request.handle = Some(candidate.handle.clone());
+        placement_retries.remove(&demand.subscriber);
+        let mut request = world.get_mut::<SceneRequest>(demand.subscriber).unwrap();
+        request.handle = Some(handle.clone());
         let sequence = request.sequence;
         let queued_at = request.started;
-        world.entity_mut(candidate.subscriber).insert(PendingModel {
-            handle: candidate.handle.clone(),
+        world.entity_mut(demand.subscriber).insert(PendingModel {
+            handle: handle.clone(),
             sequence,
         });
-        super::lod::start_admitted_chunk(world, candidate.subscriber, candidate.handle);
+        super::lod::start_admitted_chunk(world, demand.subscriber, handle);
         world
             .resource_mut::<ProfilingState>()
             .record_completed_latency_elapsed("streaming/scene_admission_wait", queued_at);

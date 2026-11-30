@@ -2681,3 +2681,125 @@ fn unknown_collision_catalog_scene_bounded_by_geometry_instead_of_64_mib() {
         256_000 + 256_000 + 2 * (SHARED_COLLISION_INSTANCE_BYTES + 1024)
     );
 }
+
+#[test]
+fn background_cost_inspection_adjusts_ledger_and_reports_failures() {
+    use sha2::{Digest, Sha256};
+
+    let (mut app, dir) = fixture(true);
+    std::fs::create_dir_all(dir.path().join("textures")).unwrap();
+    let manifest = b"{}";
+    std::fs::write(dir.path().join("conversion-manifest.json"), manifest).unwrap();
+    let fingerprint = format!("{:x}", Sha256::digest(manifest));
+
+    // Write a valid 1024x1024 BC1 KTX2 (0.5 B/texel => 512 KiB * 2 + 4096 = 1,052,672 B)
+    let mut bc1 = ktx2::Header {
+        format: Some(ktx2::Format::BC1_RGBA_SRGB_BLOCK),
+        type_size: 1,
+        pixel_width: 1024,
+        pixel_height: 1024,
+        pixel_depth: 0,
+        layer_count: 0,
+        face_count: 1,
+        level_count: 1,
+        supercompression_scheme: None,
+        index: ktx2::Index {
+            dfd_byte_offset: 0,
+            dfd_byte_length: 0,
+            kvd_byte_offset: 0,
+            kvd_byte_length: 0,
+            sgd_byte_offset: 0,
+            sgd_byte_length: 0,
+        },
+    }
+    .as_bytes()
+    .to_vec();
+    bc1.extend_from_slice(
+        &ktx2::LevelIndex {
+            byte_offset: 104,
+            byte_length: 16,
+            uncompressed_byte_length: 16,
+        }
+        .as_bytes(),
+    );
+    bc1.resize(120, 0);
+    std::fs::write(dir.path().join("textures/valid_bc1.ktx2"), bc1).unwrap();
+    std::fs::write(dir.path().join("textures/corrupt.ktx2"), b"bad-ktx2").unwrap();
+
+    let expanded_4bpt = 1024 * 1024 * 4 * 2 + 4096;
+    let expanded_note = "Dimensions, arrays/faces/depth and all mip levels expanded to at least RGBA8 (test fixture)";
+    let mut catalog = StreamingCostCatalog::empty(fingerprint);
+    for tex in ["textures/valid_bc1.ktx2", "textures/corrupt.ktx2"] {
+        catalog.resources.insert(
+            tex.into(),
+            ResourceCost::new(
+                ResourceKind::Texture,
+                ByteEstimate::conservative(expanded_4bpt, expanded_4bpt, expanded_note),
+            ),
+        );
+    }
+    catalog.resources.insert(
+        "meshes/prop.glb".into(),
+        ResourceCost::new(
+            ResourceKind::SceneGeometry,
+            ByteEstimate::conservative(100_000, 100_000, "fixture mesh"),
+        ),
+    );
+    catalog.scenes.insert(
+        "meshes/prop.glb".into(),
+        SceneCost {
+            resource_keys: vec!["meshes/prop.glb".into(), "textures/valid_bc1.ktx2".into()],
+            per_placement_collision: ByteEstimate::conservative(0, 0, "none"),
+            per_placement_ecs: ByteEstimate::conservative(1024, 1024, "ecs"),
+        },
+    );
+    std::fs::write(
+        dir.path().join("streaming-costs.json"),
+        serde_json::to_vec(&catalog).unwrap(),
+    )
+    .unwrap();
+
+    let runtime = StreamingRuntime::from_world(app.world_mut());
+    app.insert_resource(runtime);
+    let key = scene_key("meshes/prop.glb");
+    // Reserve immediately before background inspection finishes, using catalog's initial value.
+    assert!(
+        app.world_mut()
+            .resource_mut::<StreamingRuntime>()
+            .reserve_scene(&key)
+    );
+    let initial_resident = app
+        .world()
+        .resource::<StreamingRuntime>()
+        .ledger
+        .totals()
+        .resident_bytes;
+
+    for _ in 0..200 {
+        app.world_mut()
+            .resource_mut::<StreamingRuntime>()
+            .poll_cost_corrections();
+        if app
+            .world()
+            .resource::<StreamingRuntime>()
+            .cost_inspection_rx
+            .is_none()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    let runtime = app.world().resource::<StreamingRuntime>();
+    assert_eq!(runtime.cost_inspection_failures, 1);
+    assert_eq!(
+        runtime.adjusted_resources["textures/valid_bc1.ktx2"].resident_bytes,
+        512 * 1024 * 2 + 4096
+    );
+    // Live ledger reservation shrunk in place from 4 B/texel to 0.5 B/texel.
+    assert!(initial_resident > runtime.ledger.totals().resident_bytes);
+    assert_eq!(
+        runtime.ledger.totals().resident_bytes,
+        100_000 + (512 * 1024 * 2 + 4096)
+    );
+}
