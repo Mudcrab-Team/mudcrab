@@ -62,6 +62,7 @@ use std::time::Instant;
 
 pub(crate) mod admission;
 pub(crate) mod control;
+mod cost_inspection;
 mod large_references;
 #[cfg(test)]
 mod local_light_tests;
@@ -237,10 +238,11 @@ impl Plugin for StreamingPlugin {
                         update_render_origin,
                         validate_streaming_lifecycle,
                         runtime::observe_streaming_ownership,
+                        update_pending_ring_counts,
                     )
                         .chain()
                         .after(PlayerControlsSystems),
-                    finish_loading_phase.after(runtime::observe_streaming_ownership),
+                    finish_loading_phase.after(update_pending_ring_counts),
                 )
                     .in_set(StreamingSystems),
             )
@@ -537,6 +539,49 @@ fn begin_loading_phase(
     phase.set_active(active, &config, upload.as_deref_mut());
 }
 
+fn update_pending_ring_counts(
+    config: Res<EngineConfig>,
+    origin: Res<RenderOrigin>,
+    camera: Query<&Transform, With<StreamingCamera>>,
+    pending: Query<
+        (
+            Option<&crate::world::components::WorldPosition>,
+            Option<&requests::SceneRequest>,
+        ),
+        With<PendingAssetProfile>,
+    >,
+    mut metrics: ResMut<StreamingMetrics>,
+) {
+    let center = match camera.single() {
+        Ok(transform) => Some(window_center(&config, transform.translation, origin.0)),
+        Err(_) => None,
+    };
+    let mut within_1 = 0usize;
+    let mut within_2 = 0usize;
+    if let Some(center) = center {
+        for (pos, request) in &pending {
+            let distance = match (pos, request.and_then(|req| req.cell)) {
+                (Some(pos), _) => (pos.grid.x - center.x)
+                    .abs()
+                    .max((pos.grid.y - center.y).abs()),
+                (None, Some(CellKey::Exterior { grid_x, grid_y, .. })) => {
+                    (grid_x - center.x).abs().max((grid_y - center.y).abs())
+                }
+                (None, Some(CellKey::Interior { .. })) => 0,
+                (None, None) => continue,
+            };
+            if distance <= 1 {
+                within_1 = within_1.saturating_add(1);
+            }
+            if distance <= 2 {
+                within_2 = within_2.saturating_add(1);
+            }
+        }
+    }
+    metrics.pending_models_within_1_cell = within_1;
+    metrics.pending_models_within_2_cells = within_2;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_loading_phase(
     config: Res<EngineConfig>,
@@ -654,6 +699,8 @@ pub struct StreamingMetrics {
     pub asset_load_failures: u64,
     pub max_asset_ready_micros: u64,
     pub pending_asset_instances: usize,
+    pub pending_models_within_1_cell: usize,
+    pub pending_models_within_2_cells: usize,
     pub pending_surface_instances: usize,
     pub meshes_validated: u64,
     pub materials_validated: u64,

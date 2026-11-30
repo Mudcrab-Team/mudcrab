@@ -604,6 +604,7 @@ fn orphan_watch_accounts_for_depth_and_skin_material_lifetimes() {
         root_scene: None,
         root_entity: None,
         texture_path: None,
+        collision_path: None,
         orphaned_frame: Some(0),
         unobserved_scenes: HashSet::new(),
     };
@@ -656,6 +657,7 @@ fn orphan_watch_treats_missing_extended_material_resources_as_unknown() {
             root_scene: None,
             root_entity: None,
             texture_path: None,
+            collision_path: None,
             orphaned_frame: Some(0),
             unobserved_scenes: HashSet::new(),
         };
@@ -2562,5 +2564,120 @@ fn a_current_held_response_keeps_its_slot_and_replays_once_when_setup_ends() {
     assert_eq!(
         metrics.stale_responses, 1,
         "the replay is not counted stale"
+    );
+}
+
+#[test]
+fn shared_collision_charged_once_across_placements_and_released_on_prune() {
+    let (mut app, _dir) = fixture(true);
+    let mut catalog = StreamingCostCatalog::empty("shared-collision-test".into());
+    catalog.resources.insert(
+        "meshes/rock.glb".into(),
+        ResourceCost::new(
+            ResourceKind::SceneGeometry,
+            ByteEstimate::conservative(100_000, 100_000, "fixture geometry"),
+        ),
+    );
+    catalog.scenes.insert(
+        "meshes/rock.glb".into(),
+        SceneCost {
+            resource_keys: vec!["meshes/rock.glb".into()],
+            per_placement_collision: ByteEstimate::conservative(
+                2 * 1024 * 1024,
+                2 * 1024 * 1024,
+                "Per-placement collision from catalog",
+            ),
+            per_placement_ecs: ByteEstimate::conservative(1024, 1024, "ecs"),
+        },
+    );
+    {
+        let mut runtime = app.world_mut().resource_mut::<StreamingRuntime>();
+        runtime.catalog = catalog;
+        runtime.catalog_loaded = true;
+    }
+    let key = scene_key("meshes/rock.glb");
+    let first = app.world_mut().spawn_empty().id();
+    let second = app.world_mut().spawn_empty().id();
+    let third = app.world_mut().spawn_empty().id();
+    assert!(
+        app.world_mut()
+            .resource_mut::<StreamingRuntime>()
+            .reserve_scene(&key)
+    );
+    assert!(
+        app.world_mut()
+            .resource_mut::<StreamingRuntime>()
+            .reserve_scene_placement(&key, first, true)
+    );
+    let after_first = app
+        .world()
+        .resource::<StreamingRuntime>()
+        .ledger
+        .totals()
+        .resident_bytes;
+    assert_eq!(
+        after_first,
+        100_000 + 2 * 1024 * 1024 + SHARED_COLLISION_INSTANCE_BYTES + 1024
+    );
+    assert!(
+        app.world_mut()
+            .resource_mut::<StreamingRuntime>()
+            .reserve_scene_placement(&key, second, true)
+    );
+    assert!(
+        app.world_mut()
+            .resource_mut::<StreamingRuntime>()
+            .reserve_scene_placement(&key, third, true)
+    );
+    let after_three = app
+        .world()
+        .resource::<StreamingRuntime>()
+        .ledger
+        .totals()
+        .resident_bytes;
+    assert_eq!(
+        after_three,
+        after_first + 2 * (SHARED_COLLISION_INSTANCE_BYTES + 1024)
+    );
+}
+
+#[test]
+fn unknown_collision_catalog_scene_bounded_by_geometry_instead_of_64_mib() {
+    let (mut app, _dir) = fixture(true);
+    let mut catalog = StreamingCostCatalog::empty("unknown-collision-bound".into());
+    catalog.resources.insert(
+        "meshes/clutter.glb".into(),
+        ResourceCost::new(
+            ResourceKind::SceneGeometry,
+            ByteEstimate::conservative(256_000, 256_000, "fixture geometry"),
+        ),
+    );
+    catalog.scenes.insert(
+        "meshes/clutter.glb".into(),
+        SceneCost {
+            resource_keys: vec!["meshes/clutter.glb".into()],
+            per_placement_collision: ByteEstimate::unknown(
+                "No authored collision metadata; runtime may construct collision from render meshes",
+            ),
+            per_placement_ecs: ByteEstimate::conservative(1024, 1024, "ecs"),
+        },
+    );
+    {
+        let mut runtime = app.world_mut().resource_mut::<StreamingRuntime>();
+        runtime.catalog = catalog;
+        runtime.catalog_loaded = true;
+    }
+    let key = scene_key("meshes/clutter.glb");
+    let first = app.world_mut().spawn_empty().id();
+    let second = app.world_mut().spawn_empty().id();
+    assert!(
+        app.world_mut()
+            .resource_mut::<StreamingRuntime>()
+            .reserve_scene_with_placements(&key, &[(first, true), (second, true)])
+    );
+    let totals = app.world().resource::<StreamingRuntime>().ledger.totals();
+    assert_eq!(
+        totals.resident_bytes,
+        256_000 + 256_000 + 2 * (SHARED_COLLISION_INSTANCE_BYTES + 1024)
     );
 }
