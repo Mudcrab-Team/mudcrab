@@ -63,7 +63,7 @@ Mudcrab/
 | **`dummy-content`** | Library             | Synthetic test fixtures, isolated from the shipped crates. |
 
 The engine crate is not split yet. A layered target layout (Bevy-free rules crates, a world
-data foundation crate, one crate per engine system, a thin `engine` app crate) is **proposed** and provisional
+data foundation crate, one crate per engine system, a thin `engine` app crate) is **proposed** and not final
 in [ADR-0016](../../adr/0016-modular-engine-systems.md), with the phases in
 [modular-migration.md](modular-migration.md). In that proposal the Papyrus core becomes the
 first extracted crate, `scripting`.

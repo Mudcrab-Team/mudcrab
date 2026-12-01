@@ -176,8 +176,8 @@ Five layers. A crate may depend only on crates in its own layer or lower layers,
 cycle. The target is **proposed**. Only `shared`, `retail-rules`, `engine`, `converter`,
 `launcher`, `mo2` and `dummy-content` exist today.
 
-**The crate list and the layer table below are provisional.** They come from Mudcrab's code
-only. They stay provisional until the retail subsystem map (section 9) is reviewed. That map
+**The crate list and the layer table below are not final.** They come from Mudcrab's code
+only. They stay open to change until the retail subsystem map (section 9) is reviewed. That map
 can add systems (for example save and load, conditions, actor values) and can move a system
 to another layer.
 
@@ -487,7 +487,7 @@ subsystems and what a save holds. The contract designs, and the final crate list
 - Systems become crates one at a time, when their owners next touch them. No phase is a
   freeze-wide rewrite.
 - Every component and resource has a state class: persistent, derived or transient.
-- The crate list stays provisional until the retail subsystem map is reviewed. Phases 0 to 2
+- The crate list is not final until the retail subsystem map is reviewed. Phases 0 to 2
   do not wait for it.
 - Each system owns its config, settings and providers. `EngineConfig` shrinks phase by phase.
 - Build-time gains appear late. The first phases buy fewer conflicts and enforced boundaries.
