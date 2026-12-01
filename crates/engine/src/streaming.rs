@@ -2279,6 +2279,62 @@ fn spawn_cell(
     )
 }
 
+struct PreparedQuadrantPatch {
+    quadrant: u8,
+    cell_id: u32,
+    material: Handle<TerrainMaterial>,
+    surface: SwapSurface,
+    images: crate::render::TerrainImages,
+    geometry: Option<(Mesh, Option<Collider>)>,
+}
+
+/// Builds a quadrant's [`TerrainMaterial`] and initial [`SwapSurface`] before entity spawning so
+/// validation errors propagate through `spawn_cell_with_mode` instead of panicking inside a
+/// child-builder closure.
+fn prepare_quadrant_patch(
+    terrain: &TerrainSnapshot,
+    quadrant: u8,
+    geometry: Option<(Mesh, Option<Collider>)>,
+    catalog: &AssetCatalog,
+    asset_server: &AssetServer,
+    terrain_materials: &mut Assets<TerrainMaterial>,
+    colour_srgb: bool,
+) -> Result<PreparedQuadrantPatch, String> {
+    let (extension, images) =
+        TerrainExtension::from_quadrant(terrain, quadrant, catalog, asset_server, colour_srgb)?;
+    let material = terrain_materials.add(TerrainMaterial {
+        base: StandardMaterial {
+            base_color: Color::WHITE,
+            perceptual_roughness: 0.92,
+            cull_mode: None,
+            double_sided: true,
+            retail_surface: crate::render::retail_terrain_surface(colour_srgb),
+            ..default()
+        },
+        extension,
+    });
+    // The quadrant declares what its draw needs, for the render→main swap bridge
+    // (`crate::swap_bridge`): the material it draws with and every image that material
+    // binds. The images are the ones the readiness pass validates below, and the
+    // declaration is re-made there if a normal map has to be dropped.
+    let surface = SwapSurface::new(
+        material.id().untyped(),
+        images
+            .color
+            .iter()
+            .chain(images.normal.iter())
+            .map(|handle| handle.id()),
+    );
+    Ok(PreparedQuadrantPatch {
+        quadrant,
+        cell_id: terrain.cell_id,
+        material,
+        surface,
+        images,
+        geometry,
+    })
+}
+
 /// Build a cell hierarchy, either building terrain meshes and colliders inline (`Sync`) or
 /// offloading them onto [`AsyncComputeTaskPool`] (`Async`).
 #[allow(clippy::too_many_arguments)]
@@ -2337,9 +2393,10 @@ fn spawn_cell_with_mode(
     let has_merged_terrain = terrain.is_some() && active_merged.is_some();
 
     let mut sync_merged_cell = None;
-    let mut sync_quadrants = Vec::new();
+    let mut prepared_quadrants = Vec::new();
     let mut async_merged_meta = None;
     let mut async_quadrant_snapshot = None;
+    let mut async_quadrant_job = None;
     if terrain_build_mode == TerrainBuildMode::Sync {
         if let Some(spawn) = active_merged {
             let BuiltTerrainGeometry::Merged { mesh, collider } =
@@ -2354,30 +2411,58 @@ fn spawn_cell_with_mode(
             };
             let mesh = *mesh;
             sync_merged_cell = Some((mesh, collider, spawn.material, spawn.images));
-        } else if let Some(terrain_ref) = terrain.as_ref().filter(|_| terrain_hide_flags != 0x0F) {
+        } else if let Some(terrain) = terrain.as_ref().filter(|_| terrain_hide_flags != 0x0F) {
             let quadrants: Vec<u8> = (0..4u8)
-                .filter(|&quadrant| !terrain_ref.is_quadrant_hidden(quadrant))
+                .filter(|&quadrant| !terrain.is_quadrant_hidden(quadrant))
                 .collect();
             let BuiltTerrainGeometry::Quadrants(built) =
                 build_terrain_geometry(TerrainBuildJob::Quadrants {
-                    terrain: Arc::new(terrain_ref.clone()),
+                    terrain: Arc::new(terrain.clone()),
                     quadrants,
                     terrain_physics,
                 })?
             else {
                 unreachable!("quadrant build job produces quadrant geometry");
             };
-            sync_quadrants = built;
+            for (quadrant, mesh, collider) in built {
+                prepared_quadrants.push(prepare_quadrant_patch(
+                    terrain,
+                    quadrant,
+                    Some((mesh, collider)),
+                    catalog,
+                    asset_server,
+                    terrain_materials,
+                    colour_srgb,
+                )?);
+            }
             // The four quadrant meshes and their colliders, the cell's heaviest CPU work after
             // the references; a cell without terrain records nothing.
-            if !sync_quadrants.is_empty() {
+            if !prepared_quadrants.is_empty() {
                 profiler.record_elapsed("streaming/terrain_mesh", terrain_started);
             }
         }
     } else if let Some(spawn) = active_merged {
         async_merged_meta = Some(spawn);
     } else if terrain.is_some() && terrain_hide_flags != 0x0F {
-        async_quadrant_snapshot = terrain.take().map(Arc::new);
+        let terrain_arc = terrain.take().map(Arc::new);
+        if let Some(terrain) = terrain_arc.as_ref() {
+            let visible_quadrants: Vec<u8> = (0..4u8)
+                .filter(|&quadrant| !terrain.is_quadrant_hidden(quadrant))
+                .collect();
+            for &quadrant in &visible_quadrants {
+                prepared_quadrants.push(prepare_quadrant_patch(
+                    terrain,
+                    quadrant,
+                    None,
+                    catalog,
+                    asset_server,
+                    terrain_materials,
+                    colour_srgb,
+                )?);
+            }
+            async_quadrant_job = Some((Arc::clone(terrain), visible_quadrants));
+        }
+        async_quadrant_snapshot = terrain_arc;
     }
 
     let mut root_commands = commands.spawn((
@@ -2478,149 +2563,67 @@ fn spawn_cell_with_mode(
                 ),
             });
         }
-        if !sync_quadrants.is_empty()
-            && let Some(terrain_ref) = terrain.as_ref()
-        {
-            for (quadrant, mesh, collider) in sync_quadrants {
-                let (extension, images) = TerrainExtension::from_quadrant(
-                    terrain_ref,
-                    quadrant,
-                    catalog,
-                    asset_server,
-                    colour_srgb,
-                )
-                .expect("validated terrain material must build");
-                let material = terrain_materials.add(TerrainMaterial {
-                    base: StandardMaterial {
-                        base_color: Color::WHITE,
-                        perceptual_roughness: 0.92,
-                        cull_mode: None,
-                        double_sided: true,
-                        retail_surface: crate::render::retail_terrain_surface(colour_srgb),
-                        ..default()
-                    },
-                    extension,
-                });
-                // The quadrant declares what its draw needs, for the render→main swap bridge
-                // (`crate::swap_bridge`): the material it draws with and every image that material
-                // binds. The images are the ones the readiness pass validates below, and the
-                // declaration is re-made there if a normal map has to be dropped.
-                let surface = SwapSurface::new(
-                    material.id().untyped(),
-                    images
-                        .color
-                        .iter()
-                        .chain(images.normal.iter())
-                        .map(|handle| handle.id()),
-                );
+        if !prepared_quadrants.is_empty() {
+            let mut async_targets = Vec::with_capacity(prepared_quadrants.len());
+            for patch_data in prepared_quadrants {
                 let mut patch = parent.spawn((
-                    Name::new(format!("Terrain quadrant {quadrant}")),
-                    Mesh3d(meshes.add(mesh)),
-                    MeshMaterial3d(material),
+                    Name::new(format!("Terrain quadrant {}", patch_data.quadrant)),
+                    MeshMaterial3d(patch_data.material),
                     Transform::default(),
                     TerrainPatch,
                     Visibility::Hidden,
                     PendingTerrainProfile {
-                        cell_id: terrain_ref.cell_id,
-                        quadrant,
-                        images: images.color,
-                        normals: images.normal,
+                        cell_id: patch_data.cell_id,
+                        quadrant: patch_data.quadrant,
+                        images: patch_data.images.color,
+                        normals: patch_data.images.normal,
                     },
                     // Waiting for the render world from birth: the bridge removes the marker once
                     // the render world has drawn the quadrant. Nothing in this change reads the
                     // marker; the quadrant is still revealed by `track_surface_readiness`.
                     SwapWaiting,
-                    surface,
+                    patch_data.surface,
                 ));
                 if let Some(grid) = terrain_grid {
                     patch.insert(TerrainCoverage {
                         grid,
-                        quadrant,
+                        quadrant: patch_data.quadrant,
                         tier: None,
                     });
                 }
-                if let Some(collider) = collider {
-                    patch.insert((
-                        TerrainCollider,
-                        RigidBody::Fixed,
-                        collider,
-                        ColliderDisabled,
-                        crate::physics::world_collision_groups(),
-                    ));
+                if let Some((mesh, collider)) = patch_data.geometry {
+                    patch.insert(Mesh3d(meshes.add(mesh)));
+                    if let Some(collider) = collider {
+                        patch.insert((
+                            TerrainCollider,
+                            RigidBody::Fixed,
+                            collider,
+                            ColliderDisabled,
+                            crate::physics::world_collision_groups(),
+                        ));
+                    }
+                } else {
+                    patch.insert(PendingTerrainGeometry);
+                    async_targets.push((patch_data.quadrant, patch.id()));
                 }
             }
-        } else if let Some(terrain_arc) = async_quadrant_snapshot.clone() {
-            let visible_quadrants: Vec<u8> = (0..4u8)
-                .filter(|&quadrant| !terrain_arc.is_quadrant_hidden(quadrant))
-                .collect();
-            let mut targets = Vec::with_capacity(visible_quadrants.len());
-            for &quadrant in &visible_quadrants {
-                let (extension, images) = TerrainExtension::from_quadrant(
-                    &terrain_arc,
-                    quadrant,
-                    catalog,
-                    asset_server,
-                    colour_srgb,
-                )
-                .expect("validated terrain material must build");
-                let material = terrain_materials.add(TerrainMaterial {
-                    base: StandardMaterial {
-                        base_color: Color::WHITE,
-                        perceptual_roughness: 0.92,
-                        cull_mode: None,
-                        double_sided: true,
-                        retail_surface: crate::render::retail_terrain_surface(colour_srgb),
-                        ..default()
-                    },
-                    extension,
+            if let Some((terrain_arc, visible_quadrants)) = async_quadrant_job {
+                let job = TerrainBuildJob::Quadrants {
+                    terrain: terrain_arc,
+                    quadrants: visible_quadrants,
+                    terrain_physics,
+                };
+                pending_terrain_build = Some(PendingTerrainBuild {
+                    cell_id: payload.cell_id,
+                    key: payload.key,
+                    started: terrain_started,
+                    targets: PendingTerrainTargets::Quadrants(async_targets),
+                    task: Some(
+                        AsyncComputeTaskPool::get()
+                            .spawn(async move { build_terrain_geometry(job) }),
+                    ),
                 });
-                let surface = SwapSurface::new(
-                    material.id().untyped(),
-                    images
-                        .color
-                        .iter()
-                        .chain(images.normal.iter())
-                        .map(|handle| handle.id()),
-                );
-                let mut patch = parent.spawn((
-                    Name::new(format!("Terrain quadrant {quadrant}")),
-                    MeshMaterial3d(material),
-                    Transform::default(),
-                    TerrainPatch,
-                    Visibility::Hidden,
-                    PendingTerrainProfile {
-                        cell_id: terrain_arc.cell_id,
-                        quadrant,
-                        images: images.color,
-                        normals: images.normal,
-                    },
-                    PendingTerrainGeometry,
-                    SwapWaiting,
-                    surface,
-                ));
-                if let Some(grid) = terrain_grid {
-                    patch.insert(TerrainCoverage {
-                        grid,
-                        quadrant,
-                        tier: None,
-                    });
-                }
-                targets.push((quadrant, patch.id()));
             }
-            let job = TerrainBuildJob::Quadrants {
-                terrain: terrain_arc,
-                quadrants: visible_quadrants,
-                terrain_physics,
-            };
-            pending_terrain_build = Some(PendingTerrainBuild {
-                cell_id: payload.cell_id,
-                key: payload.key,
-                started: terrain_started,
-                targets: PendingTerrainTargets::Quadrants(targets),
-                task: Some(
-                    AsyncComputeTaskPool::get().spawn(async move { build_terrain_geometry(job) }),
-                ),
-            });
         }
         if let Some(terrain) = water_terrain
             && let Some(surface) = FlatWater::from_terrain(terrain)
