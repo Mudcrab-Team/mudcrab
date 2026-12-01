@@ -877,9 +877,10 @@ pub(super) fn start_pending_lod_loads(
             || timing.render_gap_ms > 35.0
     });
     let pipeline_full = (in_flight as f64) * cost_ms >= super::LOADING_PHASE_LOD_INFLIGHT_WINDOW_MS;
-    if !overloaded && !pipeline_full {
-        pacer.credit_ms = (pacer.credit_ms + super::LOADING_PHASE_LOD_ARRIVAL_SLICE_MS)
-            .min(super::LOADING_PHASE_LOD_ARRIVAL_SLICE_MS * 2.0);
+    if in_flight == 0 || (!overloaded && !pipeline_full) {
+        let max_credit = cost_ms.max(super::LOADING_PHASE_LOD_ARRIVAL_SLICE_MS * 2.0);
+        pacer.credit_ms =
+            (pacer.credit_ms + super::LOADING_PHASE_LOD_ARRIVAL_SLICE_MS).min(max_credit);
     }
 
     if pacer.credit_ms < cost_ms {
@@ -889,6 +890,11 @@ pub(super) fn start_pending_lod_loads(
     unstarted.sort_by_key(|(dist_sq, key, _)| (*dist_sq, *key));
     for (_, _, entity) in unstarted {
         if pacer.credit_ms < cost_ms {
+            break;
+        }
+        if in_flight > 0
+            && ((in_flight + 1) as f64) * cost_ms > super::LOADING_PHASE_LOD_INFLIGHT_WINDOW_MS
+        {
             break;
         }
         let Ok((_, _, mut pending)) = pending_chunks.get_mut(entity) else {
@@ -904,6 +910,7 @@ pub(super) fn start_pending_lod_loads(
             IoTaskPool::get().spawn(async move { verify_payload_hash(hash_path, expected_hash) }),
         );
         pacer.credit_ms -= cost_ms;
+        in_flight += 1;
     }
 }
 

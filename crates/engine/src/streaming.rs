@@ -4094,7 +4094,9 @@ impl LoadingSpawnPacer {
 
     fn note_models_armed(&mut self, armed: usize) {
         self.last_armed_models = armed;
-        self.last_armed_lod = 0;
+        if armed > 0 {
+            self.last_armed_lod = 0;
+        }
         self.expected_model_spawn_ms = match self.model_cost_ms {
             Some(cost) => armed as f64 * cost,
             None if armed > 0 => LOADING_PHASE_SPAWN_SLICE_MS,
@@ -5090,7 +5092,7 @@ fn track_surface_readiness(
     images: Res<Assets<Image>>,
     profile: Res<VisualProfile>,
     terrain: PendingTerrainSurfaceQuery,
-    pending_geometry: Query<(), (With<PendingTerrainGeometry>, Without<PendingTerrainProfile>)>,
+    pending_geometry: Query<(), With<PendingTerrainGeometry>>,
     water: Query<(Entity, &PendingWaterProfile, &MeshMaterial3d<WaterMaterial>)>,
     mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
     mut water_materials: ResMut<Assets<WaterMaterial>>,
