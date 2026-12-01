@@ -37,20 +37,38 @@ Inspired by project initiatives like OpenMW (OpenMorrowind), Mudcrab aims to pro
 
 ## 2. Workspace Crate Architecture
 
-During Phase 2, Mudcrab is organized into a **4-crate Cargo Workspace**. Phase 3 adds the isolated `scripting` crate as a fifth member:
+On `main` (2026-12-01), the Cargo workspace has **7 crates**:
 
 ```
 Mudcrab/
 ├── Cargo.toml                  # Workspace Root Manifest
 ├── crates/
-│   ├── launcher/    # UI App (Setup Wizard, Mod Manager, Launcher)
-│   ├── converter/   # Converter Pipeline (.nif ➔ .glb, .dds ➔ KTX2, .esm ➔ SQLite, .pex ➔ Luau)
-│   ├── shared/      # Versioned database/cache contracts shared by converter and engine
-│   └── engine/      # Bevy Game Engine Runtime (Render Pipeline, Physics, Audio, ECS Systems)
+│   ├── launcher/       # UI App (Setup Wizard, Mod Manager, Launcher)
+│   ├── converter/      # Converter Pipeline (.nif ➔ .glb, .dds ➔ KTX2, .esm ➔ SQLite, .pex ➔ Luau)
+│   ├── shared/         # Versioned database/cache contracts shared by converter and engine (no Bevy)
+│   ├── retail-rules/   # Pure retail Skyrim rules, proved with Kani (no Bevy)
+│   ├── engine/         # Bevy Game Engine Runtime (Render Pipeline, Physics, Streaming, Papyrus host, ECS Systems)
+│   ├── mo2/            # Read-only Mod Organizer 2 instance and profile resolution
+│   └── dummy-content/  # Synthetic fixture generator (isolated, see ADR-0001)
 ```
 
-| Crate Name       | Binary / Crate Type | Key Responsibilities                                                                                                            |
-| :--------------- | :------------------ | :------------------------------------------------------------------------------------------------------------------------------ |
+| Crate Name          | Binary / Crate Type | Key Responsibilities                                                                                                            |
+| :------------------ | :------------------ | :------------------------------------------------------------------------------------------------------------------------------ |
+| **`launcher`**      | GUI Executable      | First-run setup wizard, game path detection, built-in mod manager UI, triggers converter progress bar, and launches the engine. |
+| **`converter`**     | Library & CLI       | Heavy transformation logic (`mesh_tools`, `basis-universal`, `ddsfile`, `nom` parsers). Invoked directly by `launcher`.         |
+| **`shared`**        | Library             | Stable `rkyv` cache structures, schema versions, and converter/runtime data contracts. |
+| **`retail-rules`**  | Library             | Pure retail rules (no Bevy, no GPU types) with Kani proofs. |
+| **`engine`**        | Library & Game Executable | Bevy 0.19 runtime (`wgpu`, `rusqlite`, `bevy_rapier3d`). One library crate with about 209,000 lines; the Papyrus host still lives here. |
+| **`mo2`**           | Library             | Read-only Mod Organizer 2 instance and profile resolution. |
+| **`dummy-content`** | Library             | Synthetic test fixtures, isolated from the shipped crates. |
+
+The engine crate is not split yet. A layered target layout (Bevy-free rules crates, a world
+data foundation crate, one crate per engine system, a thin `engine` app crate) is **proposed**
+in [ADR-0016](../../adr/0016-modular-engine-systems.md), with the phases in
+[modular-migration.md](modular-migration.md). In that proposal the Papyrus core becomes the
+first extracted crate, `scripting`.
+
+--------------- | :------------------ | :------------------------------------------------------------------------------------------------------------------------------ |
 | **`launcher`**   | GUI Executable      | First-run setup wizard, game path detection, built-in mod manager UI, triggers converter progress bar, and launches the engine. |
 | **`converter`**  | Library & CLI       | Heavy transformation logic (`mesh_tools`, `basis-universal`, `ddsfile`, `nom` parsers). Invoked directly by `launcher`.         |
 | **`shared`**     | Library             | Stable `rkyv` cache structures, schema versions, and converter/runtime data contracts. |
@@ -63,7 +81,7 @@ Mudcrab/
 Mudcrab prioritizes a modern, developer-friendly modding ecosystem:
 
 - **Isolated Scripting Crate (`crates/scripting`):** Prevents script runtime changes from forcing full game engine recompilations.
-- **Phase boundary:** `crates/scripting` is introduced in Phase 3; the Phase 2 Papyrus compatibility module remains inside `engine` until that migration.
+- **Phase boundary:** `crates/scripting` does not exist yet. The Papyrus host and runtime remain inside `engine`. ADR-0016 (proposed) makes them the first extracted crate.
 - **Type Definitions (`.d.lua` / EmmyLua / LuaLS):** Generates static type definitions for IDEs (VS Code, Zed, Neovim, Cursor), providing instant autocompletion, inline API docs, and static type checking.
 - **Luarocks Package Distribution:** Enables distribution of type defs and community mod libraries via standard Lua package management tools.
 
