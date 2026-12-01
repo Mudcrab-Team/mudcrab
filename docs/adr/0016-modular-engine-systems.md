@@ -189,6 +189,9 @@ to another layer.
 | L3 tools | shots, capture, metrics, bug report, console | Yes |
 | L4 app | `engine` (binary, `app.rs` wiring, command line) | Yes |
 
+Crate names have no `mudcrab-` prefix (Taylor, 2026-12-01). A crate gets a prefix only if it is
+ever published.
+
 Direction rules:
 
 - A lower layer never names a higher layer.
@@ -357,12 +360,17 @@ The phases, gains, risks and gates are in
 [modular-migration.md](../specs/engine/modular-migration.md). Phases 0, 1 and 2 do not depend
 on the retail subsystem map or on the cross-cutting contracts (section 9). They move no system
 across a crate boundary and fix no final crate list, so they can start before the map is
-reviewed. Phase 3 and later phases wait for that review. Summary:
+reviewed. Phase 3 and later phases wait for that review.
+
+Timing (Taylor, 2026-12-01): the plan is not tied to a release or a release freeze. Phases 0
+and 1 start now, as small separate PRs. Phase 2 waits only until the open streaming PRs #1166,
+#1167 and #1168 are decided (merged or closed). Summary:
 
 0. Remove the five back-edges into `app`.
 1. Boundary ratchet with a baseline, and the build-time baseline (no code moves).
-2. Split `streaming.rs` into submodules by concern, after #1166, #1167 and #1168 land.
-3. First crate extraction: the Papyrus core to a Bevy-free `scripting` crate.
+2. Split `streaming.rs` into submodules by concern, after #1166, #1167 and #1168 are decided.
+3. First crate extraction: the Papyrus core to a Bevy-free `scripting` crate. This also waits
+   for the script runtime decision (section 9).
 4. Streaming API module; grass leaves `streaming.rs` (#890 step 3); foreign writers move to
    requests.
 5. Per-area config structs (#851), then `config-core`.
@@ -386,8 +394,9 @@ The Papyrus core is the best first crate:
 - Its only Bevy use is four `bevy::log` macro calls, which become `tracing` calls. Bevy logs
   through `tracing`, so the output does not change.
 - It already has a port trait (`FormSource`) and a test fake (`MemoryForms`).
-- Milestone A1 (Luau runtime runs converted Papyrus) will grow it. A move now is cheaper than
-  a move after that growth.
+- Script runtime work (milestone A1) will grow it once the runtime decision (section 9) is
+  made. A move before that growth is cheaper than a move after it. If the decision replaces
+  the Luau host, the crate boundary and its port trait still apply to the new runtime.
 - Its gain is small: about 2% of engine lines and 55 tests. Mudcrab already has Bevy-free
   crates (`shared`, `retail-rules`, `mo2`), so this move does not prove the Bevy `api` pattern.
   It proves the plumbing for taking a crate out of `engine`: workspace, CI paths, guards and
@@ -409,8 +418,8 @@ During live exterior traversal, `WalkSpawnHold` is not active. Physics therefore
 `CellCommitted` in the same `Update` frame, after `StreamingSet::Publish`. This adds no frame
 of delay to terrain collision relative to today. A test checks it.
 
-Rules for every move: no big moves before v0.1.0 ships. Move a system when its owner next
-touches it. A move changes no behaviour. Golden outputs and the test count stay the same.
+Rules for every move: do a large move between merge waves, not while open PRs in that area
+wait. Move a system when its owner next touches it. A move changes no behaviour. Golden outputs and the test count stay the same.
 
 ### 8. Risks, costs and when to stop
 
@@ -444,7 +453,7 @@ touches it. A move changes no behaviour. Golden outputs and the test count stay 
   - the boundary baseline does not fall over two milestones, or
   - after the first L2 crate extraction, an incremental `cargo test -p <that crate>` after a
     one-line change is not at least 25% faster than the phase 1 baseline for the same change
-    in `cargo test -p engine` (the threshold is a proposal for Taylor), or
+    in `cargo test -p engine` (Taylor accepted this threshold on 2026-12-01), or
   - the grass pilot (#890) ends without a second provider. Then keep the layers and the
     ratchet, and drop the provider registry.
 
@@ -480,12 +489,21 @@ and a save-system study have started. They will describe how retail Skyrim divid
 subsystems and what a save holds. The contract designs, and the final crate list and layers
 (section 2), follow from that work and get their own ADRs. This is a known gap in this ADR.
 
+Decided and open points (Taylor, 2026-12-01):
+
+- **Retail saves:** decided. Mudcrab loads a retail save through a one-way import into
+  Mudcrab's own save format. Mudcrab does not write retail saves.
+- **Script runtime:** open, under study. The choice is between the Luau runtime and a Papyrus
+  VM whose state can be saved. No Luau runtime work proceeds until this is decided.
+- **Save store:** open, under study. The options are a single file, SQLite, a git-like
+  content-addressed history, or a hybrid.
+
 ## Consequences
 
 - New cross-system access goes through `api` modules. The ratchet blocks new private edges and
   new foreign writes from the day it lands.
 - Systems become crates one at a time, when their owners next touch them. No phase is a
-  freeze-wide rewrite.
+  repository-wide rewrite.
 - Every component and resource has a state class: persistent, derived or transient.
 - The crate list is not final until the retail subsystem map is reviewed. Phases 0 to 2
   do not wait for it.
