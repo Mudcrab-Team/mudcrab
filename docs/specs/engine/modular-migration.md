@@ -9,46 +9,52 @@ small PRs. A move changes no behaviour: tests, golden outputs and the test count
 No big move starts before v0.1.0 ships. Each system moves when its owner next touches it, with
 that owner's agreement.
 
-Gains are **estimates** unless a row says "measured". Build-time baselines come from the
-survey (see [Evidence](#evidence)). The survey's build timing section was pending when this
-plan was written. All build-time gains below are therefore unverified estimates. Phase 1 must
-record the clean, incremental and test-build baseline before any extraction.
+Gains are **estimates** unless a row says "measured". The survey's build timing section was
+pending when this plan was written, so every build-time gain below is an unverified estimate.
+Phase 1 records the build-time baseline before any extraction.
+
+Every phase that moves files also updates, in the same PR, the path and package references
+listed in ADR-0016 section 8: `tools/`, `scripts/`, `run_tests.yml`, `pr_title.yml` scopes,
+`crates/engine/build.rs`, `crates/engine/tests/sqlite_null_guard.rs` and `shader_validation.rs`.
 
 ## Phases
 
 | # | Phase | Gain | Risk | Gate |
 |---|---|---|---|---|
-| 0 | **Remove the five back-edges into `app`** (`sun_rotation`, `sun_shadow_cascades_for`, `benchmark_jump_position`, the benchmark phase and route types). Move each item down to the module that owns it. Can join phase 1. | The survey measures the strongly connected component shrinking from 74 to 59 modules. | Low. Small moves of free functions and types. | Move-only diff. Same test count. |
-| 1 | **Boundary ratchet.** Add `tools/boundary_ratchet/` (config, baseline, `--base` check, unit tests) and a CI job. No code moves. | Stops new cross-system edges from the first day. Gives the baseline that later phases must lower. | Low. False positives from macros or glob imports; the baseline absorbs them. | Ratchet unit tests pass. The baseline matches `main`. The CI job fails on a seeded new edge. |
-| 2 | **Split `streaming.rs` into submodules** by concern: cell window, cell spawn, collision derivation (about lines 2524-3290 today), asset readiness and validation, terrain snapshot, water material. Start after #1166, #1167 and #1168 land. | Fewer conflicts. Those three PRs edit `streaming.rs` at the same time today. Estimate: most streaming PRs touch one or two submodules instead of one 15,000-line file. No build gain. | Medium. Large move diff; every open streaming PR must rebase. | Move-only diff (`git diff -M --color-moved` shows no changed lines outside `mod` and `use` lines). Same test count. Streaming tests pass. |
-| 3 | **First crate: `scripting`.** Move `papyrus_host.rs` and `papyrus_runtime.rs` to a Bevy-free crate. Change the four `bevy::log` calls to `tracing`. `papyrus_plugin.rs` stays in `engine` as the Bevy adapter. | Proves the crate pattern, the ratchet update and the CI path changes. Moves about 4,800 lines (about 2% of engine) and 55 tests out of the engine test binary. Papyrus tests build without Bevy. Build gain for other changes: small (estimate). | Low. 5 commits in 60 days; one module names it. | The crate builds with no Bevy dependency (ratchet check). Papyrus tests pass in the new crate. Engine tests pass. Log target `papyrus` unchanged. |
-| 4 | **Streaming API.** Add `streaming::api` with `StreamingSet`, `CommittedSurface`, `CellCommitted`, `CellRetired` and `CoverageRequest`. Grass reads `CommittedSurface`. Remove grass code from `streaming.rs` (#890 step 3). | Ratchet edge streaming → grass falls to 0. Other consumers (object LOD, trees) can use the same surface. | Medium. Surface timing can move by one frame. | Grass golden placement hashes unchanged. Ratchet baseline lowered. Streaming and grass tests pass. |
-| 5 | **Config split (#851).** First: per-area structs inside `config/` (`config.grass: GrassConfig`). Then: the `ConfigSection` trait and registry in a Bevy-free `config-core` crate. | Fewer `config.rs` conflicts (96 commits in 60 days). A new flag edits one area file. | Medium. `config.rs` is named in 39 modules; the first step conflicts with every open PR that adds a flag. Do it between merge waves. | Usage text and flag audit output byte-identical. Config tests pass. Flag inventory unchanged. |
-| 6 | **`world-data` foundation crate.** Move world data access (components, database, caches, catalogs). Move or invert the parts that name `sky`, `sun` and `lights`. Add a test-support crate for shared test helpers. | Precondition for all L2 crates. First real incremental build gain for changes outside `world` (estimate; to be measured before and after). | High. `world` is named by 46 modules. | Ratchet: `world-data` names no L2 or higher module. Measured clean, incremental and test-build times recorded before and after. |
-| 7 | **L2 system crates, in the order owners next touch them.** Likely order: grass (with `grass-rules`, #890 step 6), room culling, physics, sky, streaming last. | Each crate: its tests build and run alone. Gain grows as the `engine` crate shrinks. | Medium per crate. Streaming needs the physics direction fixed first (physics reacts to `CellCommitted`). | Per crate: move-only diff, same test count, golden checks for the system, ratchet baseline lowered, build times measured. |
+| 0 | **Remove the five back-edges into `app`** (`sun_rotation`, `sun_shadow_cascades_for`, `benchmark_jump_position`, the benchmark phase and route types). Move each item down to the module that owns it. Can join phase 1. | The survey measures the large cycle shrinking from 74 to 59 modules. | Low. Small moves of free functions and types. | Move-only diff. Same test count. |
+| 1 | **Boundary ratchet and build baseline.** Add `tools/boundary_ratchet/` (name rule, write rule, config, baseline, `--base` check, unit tests) and a CI job. Record build times. No code moves. | Stops new cross-system edges and new foreign writes. Gives the baselines that later phases must beat. | Low. False positives from macros or glob imports; the baseline absorbs them. | Ratchet unit tests pass. The baseline matches `main`. The CI job fails on a seeded new edge and on a seeded foreign `ResMut`. A build receipt records clean build, one-line incremental build and incremental `cargo test -p engine --no-run` times. It uses `workspace.py cargo --isolated` with `--timings`, and records the profile, source head, machine, `sccache` state and load. |
+| 2 | **Split `streaming.rs` into submodules** by concern: cell window, cell spawn, collision derivation (about lines 2524-3270 today), asset readiness and validation, terrain snapshot, water material. Start after #1166, #1167 and #1168 land. | Fewer conflicts in `streaming.rs`. Streaming PRs still meet in shared submodules, so conflicts fall but do not stop. No build gain. | Medium. Large move diff; every open streaming PR must rebase. | Move-only diff (`git diff -M --color-moved` shows no changed lines outside `mod` and `use` lines). Same test count. Streaming tests pass. |
+| 3 | **First crate: `scripting`.** Move `papyrus_host.rs` and `papyrus_runtime.rs` to a Bevy-free crate with `mlua`, `rusqlite`, `shared` and `tracing`. Change the four `bevy::log` calls to `tracing`. Expose the Luau runtime source as a `pub const` in `shared` instead of the `include_str!` path into `shared/src`. `papyrus_plugin.rs` stays in `engine` as the Bevy adapter. | Proves the plumbing for taking a crate out of `engine`: workspace, CI paths, guards and ratchet. Moves about 4,800 lines (about 2% of engine) and 55 tests out of the engine test binary. Papyrus tests build without Bevy. Build gain for other changes: small (estimate). It does not prove the Bevy API pattern. | Low. 5 commits since 2026-10-02; one module names it. | The crate has no Bevy, Rapier or wgpu dependency (ratchet check). Papyrus tests pass in the new crate. Engine tests pass. Log target `papyrus` unchanged. `sqlite_null_guard.rs` scans `crates/scripting/src`, and a seeded NULL fallback there fails it. |
+| 4 | **Streaming API.** Add `streaming::api` (section 1 of the ADR). Grass reads `CommittedSurface` and sets its `CoverageRequests` entry. Remove grass code from `streaming.rs` (#890 step 3). Replace the foreign writes of `ActiveSpace`, `RenderOrigin` and `StreamingMetrics` with `SwitchSpace`, per-system counters and request resources. | Ratchet edge streaming → grass falls to 0. Foreign writes to streaming resources fall to 0. Other consumers (object LOD, trees) can use the same surface. | Medium. Surface and space-switch timing can move in the frame. | Grass golden placement hashes unchanged. A test proves a consumer after `StreamingSet::Publish` sees `CommittedSurface` in the commit frame. Door crossing and shot tests pass unchanged. Ratchet baseline lowered. |
+| 5 | **Config split (#851).** First: per-area structs inside `config/` (`config.grass: GrassConfig`). Then: the `ConfigSection` trait, `IniValues` and registry in a Bevy-free `config-core` crate; `skyrim_ini.rs` writes move into the owning sections. | Fewer `config.rs` conflicts (96 commits since 2026-10-02). A new flag edits one area file. | Medium. `config` is named by 36 non-test modules; the first step conflicts with every open PR that adds a flag. Do it between merge waves. | Usage text and flag audit output byte-identical. `tools/flag_inventory/` output unchanged. The script-options test passes. A duplicate-flag test passes. |
+| 6 | **`world-data`, `collision` and `test-support` crates.** Move world data access (components, database, caches, catalogs) to `world-data`. Move `world/environment/` and the other code that names the 15 higher modules up to L2, or turn those edges into data or ports. Move Rapier collider construction to `collision`. Move shared test helpers (`app::add_test_world_camera`, `shots::SettleCounts`, `test_support`) to `test-support`. | Precondition for all L2 crates. Little build gain for streaming or grass changes, because they stay in `engine` (estimate). | High. `world` is named by 41 non-test modules. | Ratchet: `world-data` names no L2 or higher module. Same test count. Build times recorded and compared with phase 1. `run_tests.yml` test filters for `world::database::inventory_tests` updated. |
+| 7 | **L2 system crates, in the order owners next touch them.** Likely order: grass (with `grass-rules`, #890 step 6), room culling, physics, sky, streaming last. Streaming needs the physics reversal of ADR-0016 section 7 first. | Each crate: its tests build and run alone. **First stop check:** after the first L2 crate, compare its incremental `cargo test -p <crate>` time with the phase 1 `cargo test -p engine` time for the same one-line change. | Medium per crate. The physics reversal must keep same-frame origin rebasing and #1168's off-thread collider builds. | Per crate: move-only diff, same test count, golden checks for the system, ratchet baseline lowered, build times measured. For physics: the timing tests listed in ADR-0016 section 7. |
 | 8 | **Thin `engine`.** `engine` keeps the binary, `app.rs` wiring and L3 tools. | The top crate becomes small, so a change in one system relinks less code. | Low by then. | Build times measured against the phase 1 baseline. |
 
 ## First extraction
 
 Phase 3 extracts the Papyrus core, not streaming. ADR-0016 section 7 gives the evidence. In
-short: streaming names 39 other modules and sits in cycles with `physics`, `world` and
-`render`, so it cannot be a crate yet. The conflicts between streaming PRs are inside
-streaming's own files, so phase 2 (a submodule split) is the fix for them.
+short: outside tests, streaming names 35 other modules and is in the large cycle with
+`physics`, `world` and `render`, so it cannot be a crate yet. The conflicts between streaming
+PRs are inside streaming's own files, so phase 2 (a submodule split) reduces them.
 
 ## Stop rules
 
 Stop or change course if any of these is true:
 
 - The boundary baseline does not fall over two milestones.
-- After phase 6, the incremental test-build time of a typical streaming or grass change does not
-  fall by at least 25% (the threshold is a proposal for Taylor to confirm).
+- After the first L2 crate extraction (phase 7), the incremental `cargo test -p <crate>` time
+  for a one-line change is not at least 25% lower than the phase 1 `cargo test -p engine` time
+  for the same change. The threshold is a proposal for Taylor to confirm. No build-time stop
+  check runs before phase 7, because streaming and grass stay inside `engine` until then.
 - The grass pilot (#890) ends without a second provider. Then keep the layers and the ratchet,
   and drop the provider registry.
 
 ## Evidence
 
-- Source scan of `main` at `1d49297fe` (2026-12-01): line counts, `#[test]` counts, commit counts
-  over 60 days and `crate::<module>` edges per top-level module. ADR-0016 has the main numbers.
-- Survey of module coupling, build times and conflict hotspots: kept in the shared evidence
-  store under the task label `modular-arch-20261201`. Numbers that the survey did not measure are
-  marked unverified in ADR-0016.
+- Source scan of `main` at `1d49297fe` (2026-12-01): line counts, `#[test]` counts, commit
+  counts since 2026-10-02 and `crate::<module>` edges per top-level module. ADR-0016 lists the
+  main numbers and the commands.
+- Survey of module coupling and conflict hotspots (task label `modular-arch-20261201`), kept in
+  the shared evidence store. The main tables in ADR-0016 summarise it. Build timings were not
+  measured when this plan was written.

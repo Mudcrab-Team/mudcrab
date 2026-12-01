@@ -68,12 +68,6 @@ in [ADR-0016](../../adr/0016-modular-engine-systems.md), with the phases in
 [modular-migration.md](modular-migration.md). In that proposal the Papyrus core becomes the
 first extracted crate, `scripting`.
 
---------------- | :------------------ | :------------------------------------------------------------------------------------------------------------------------------ |
-| **`launcher`**   | GUI Executable      | First-run setup wizard, game path detection, built-in mod manager UI, triggers converter progress bar, and launches the engine. |
-| **`converter`**  | Library & CLI       | Heavy transformation logic (`mesh_tools`, `basis-universal`, `ddsfile`, `nom` parsers). Invoked directly by `launcher`.         |
-| **`shared`**     | Library             | Stable `rkyv` cache structures, schema versions, and converter/runtime data contracts. |
-| **`engine`**     | Game Executable     | Light, hyper-fast game binary (Bevy 0.19+, `wgpu`, `rusqlite`). Orchestrates transformed game assets and Bevy ECS systems at 60+ FPS.     |
-
 ---
 
 ## 3. Modder Developer Experience (DX) & Type Safety
@@ -92,7 +86,7 @@ Mudcrab prioritizes a modern, developer-friendly modding ecosystem:
 - **Language:** Rust (2024 Edition)
 - **Engine Framework:** [Bevy](https://bevyengine.org/) (v0.19+)
 - **Graphics Backend:** `wgpu` (Vulkan / Metal / DirectX 12 / WebGPU)
-- **Scripting Engine:** Dedicated `scripting` crate (Luau via `mlua` crate with `luau-jit` feature)
+- **Scripting Engine:** Luau via the `mlua` crate with the `luau-jit` feature. It runs in the Papyrus host inside `engine` today. A dedicated `scripting` crate is proposed (ADR-0016).
 - **Modder Tooling:** EmmyLua / LuaLS `.d.lua` type definitions + Luarocks package manager
 - **3D Exporter:** `mesh_tools` (`GltfBuilder`)
 - **Texture Encoder:** `basis-universal` + `ddsfile`
