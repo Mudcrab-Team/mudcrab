@@ -176,6 +176,11 @@ Five layers. A crate may depend only on crates in its own layer or lower layers,
 cycle. The target is **proposed**. Only `shared`, `retail-rules`, `engine`, `converter`,
 `launcher`, `mo2` and `dummy-content` exist today.
 
+**The crate list and the layer table below are provisional.** They come from Mudcrab's code
+only. They stay provisional until the retail subsystem map (section 9) is reviewed. That map
+can add systems (for example save and load, conditions, actor values) and can move a system
+to another layer.
+
 | Layer | Crates (proposed names) | Bevy |
 |---|---|---|
 | L0 data and rules | `shared`, `retail-rules` (both exist), `scripting` (Papyrus core: `mlua`, `rusqlite`), `config-core`, `grass-rules`, later other `*-rules` | No. CI enforces this. Other dependencies are allowed. |
@@ -349,7 +354,10 @@ pub fn place<R: PlacementRules>(rules: &R, cell: &GrassCell, out: &mut Vec<Place
 ### 7. Migration order
 
 The phases, gains, risks and gates are in
-[modular-migration.md](../specs/engine/modular-migration.md). Summary:
+[modular-migration.md](../specs/engine/modular-migration.md). Phases 0, 1 and 2 do not depend
+on the retail subsystem map or on the cross-cutting contracts (section 9). They move no system
+across a crate boundary and fix no final crate list, so they can start before the map is
+reviewed. Phase 3 and later phases wait for that review. Summary:
 
 0. Remove the five back-edges into `app`.
 1. Boundary ratchet with a baseline, and the build-time baseline (no code moves).
@@ -440,12 +448,47 @@ touches it. A move changes no behaviour. Golden outputs and the test count stay 
   - the grass pilot (#890) ends without a second provider. Then keep the layers and the
     ratchet, and drop the provider registry.
 
+### 9. Cross-cutting contracts
+
+This ADR so far is grounded in Mudcrab's code only. Skyrim's engine also has contracts that cut
+across every system. A system API that ignores them will need a second redesign. Every system
+must support these five contracts:
+
+| Contract | What a system must supply | Related work |
+|---|---|---|
+| **Save games** | Its persistent state, written as deltas against the base records from the plugins, plus the Papyrus VM state that refers to it. Load must restore the state without the original session. | Milestones A3 (world state and change records) and A4 (save and load) |
+| **Papyrus script bindings** | The native functions and properties that scripts call on its forms, through one binding registry, not through direct calls into the system. | Milestones A1 and A5; `papyrus_host::FormSource` today |
+| **Condition facts** | The facts that condition functions read (for example an actor value or a quest stage), through the fact-provider interface. | #580, milestone A2 |
+| **Events** | The game events that it sends and that scripts and other systems receive (for example activation, cell load, hit). | Milestones A1 and A5 |
+| **Forms and records** | Read access to its base records by form id, and the rules for references, overrides and load order. | `shared` and the world database today |
+
+**Rule (decided now): every component and resource has one state class.**
+
+| Class | Meaning | Save and load |
+|---|---|---|
+| Persistent | Game state that a save must keep (for example a reference's enable state or position change, a quest stage). | Saved as a delta against the base record. |
+| Derived | State rebuilt from persistent state and base records (for example a committed surface, colliders, render buffers). | Not saved. Rebuilt after load. |
+| Transient | Frame-local or session-local state (for example metrics, debug toggles, pending tasks). | Not saved. Reset on load. |
+
+- The owner states the class in the type's doc comment. The boundary ratchet (section 5) can
+  later check that every published `Component` and `Resource` names a class.
+- A persistent type must have a delta form against its base record. A type that cannot be
+  classified is a design defect in its system.
+
+**Pending.** The designs of the five contracts are not part of this ADR. A retail subsystem map
+and a save-system study have started. They will describe how retail Skyrim divides its
+subsystems and what a save holds. The contract designs, and the final crate list and layers
+(section 2), follow from that work and get their own ADRs. This is a known gap in this ADR.
+
 ## Consequences
 
 - New cross-system access goes through `api` modules. The ratchet blocks new private edges and
   new foreign writes from the day it lands.
 - Systems become crates one at a time, when their owners next touch them. No phase is a
   freeze-wide rewrite.
+- Every component and resource has a state class: persistent, derived or transient.
+- The crate list stays provisional until the retail subsystem map is reviewed. Phases 0 to 2
+  do not wait for it.
 - Each system owns its config, settings and providers. `EngineConfig` shrinks phase by phase.
 - Build-time gains appear late. The first phases buy fewer conflicts and enforced boundaries.
 - `docs/specs/engine/architecture.md` lists the crates on `main` and marks this layout as

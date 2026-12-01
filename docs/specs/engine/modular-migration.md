@@ -9,6 +9,10 @@ small PRs. A move changes no behaviour: tests, golden outputs and the test count
 No big move starts before v0.1.0 ships. Each system moves when its owner next touches it, with
 that owner's agreement.
 
+Phases 0, 1 and 2 do not depend on the retail subsystem map or the cross-cutting contracts
+(ADR-0016 section 9), and can start first. Phase 3 and later phases wait until that map is
+reviewed, because it can change the crate list and the layers.
+
 Gains are **estimates** unless a row says "measured". The survey's build timing section was
 pending when this plan was written, so every build-time gain below is an unverified estimate.
 Phase 1 records the build-time baseline before any extraction.
