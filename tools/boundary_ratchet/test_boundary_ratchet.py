@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Unit tests for tools/boundary_ratchet/boundary_ratchet.py."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import boundary_ratchet  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def run_git(root: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(root), *args],
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=True,
+    )
+    return res.stdout
+
+
+class BoundaryRatchetTests(unittest.TestCase):
+    def _make_repo(self, tmp: Path, *, enforce_api: bool = False) -> Path:
+        root = tmp / "repo"
+        (root / "crates" / "engine" / "src" / "sys_a").mkdir(parents=True)
+        (root / "crates" / "engine" / "src" / "sys_b").mkdir(parents=True)
+        (root / "crates" / "engine" / "src" / "sys_c").mkdir(parents=True)
+        (root / "crates" / "engine" / "src" / "priv_mod").mkdir(parents=True)
+        (root / "tools" / "boundary_ratchet").mkdir(parents=True)
+
+        (root / "crates" / "engine" / "Cargo.toml").write_text(
+            '[package]\nname = "engine"\nversion = "0.1.0"\n',
+            encoding="utf-8",
+        )
+        (root / "crates" / "engine" / "src" / "lib.rs").write_text(
+            "pub mod sys_a;\n"
+            "pub mod sys_b;\n"
+            "pub mod sys_c;\n"
+            "mod priv_mod;\n"
+            "#[cfg(test)]\n"
+            "pub mod test_support;\n",
+            encoding="utf-8",
+        )
+        (root / "crates" / "engine" / "src" / "sys_a.rs").write_text(
+            "pub mod api;\n"
+            "mod inner;\n"
+            "pub use inner::PromotedPublic;\n"
+            "pub(crate) use inner::CrateOnlyExport;\n"
+            "#[derive(Resource)]\n"
+            "pub struct StateA { pub count: u32 }\n"
+            "#[derive(Component)]\n"
+            "pub struct CompA { pub active: bool }\n"
+            "pub(crate) fn secret_a() {}\n",
+            encoding="utf-8",
+        )
+        (root / "crates" / "engine" / "src" / "sys_a" / "api.rs").write_text(
+            "pub use super::StateA;\n"
+            "pub fn public_fn() {}\n",
+            encoding="utf-8",
+        )
+        (root / "crates" / "engine" / "src" / "sys_a" / "inner.rs").write_text(
+            "pub struct PromotedPublic;\n"
+            "pub struct CrateOnlyExport;\n"
+            "pub fn intra_helper() {}\n",
+            encoding="utf-8",
+        )
+        (root / "crates" / "engine" / "src" / "sys_b.rs").write_text(
+            "pub mod sub;\n"
+            "pub fn b_fn() {}\n",
+            encoding="utf-8",
+        )
+        (root / "crates" / "engine" / "src" / "sys_b" / "sub.rs").write_text(
+            "pub fn sub_fn() {\n"
+            "    super::b_fn();\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        (root / "crates" / "engine" / "src" / "sys_c.rs").write_text(
+            "pub fn c_fn() {}\n",
+            encoding="utf-8",
+        )
+        (root / "crates" / "engine" / "src" / "priv_mod" / "mod.rs").write_text(
+            "pub fn hidden() {}\n",
+            encoding="utf-8",
+        )
+        (root / "crates" / "engine" / "src" / "test_support.rs").write_text(
+            "use crate::sys_a::StateA;\n"
+            "pub fn reset(mut s: ResMut<StateA>) { let _ = &mut s; }\n",
+            encoding="utf-8",
+        )
+
+        config = {
+            "format_version": 1,
+            "crates": {"engine": "crates/engine"},
+            "exempt_write_systems": ["test_infra"],
+            "write_exceptions": [],
+            "systems": {
+                "sys_a": {
+                    "layer": 2,
+                    "owner": "a",
+                    "modules": ["sys_a"],
+                    "paths": ["crates/engine/src/sys_a.rs", "crates/engine/src/sys_a"],
+                    "api": ["StateA", "public_fn"],
+                    "enforce_api": enforce_api,
+                    "allowed_deps": ["*"],
+                },
+                "sys_b": {
+                    "layer": 2,
+                    "owner": "b",
+                    "modules": ["sys_b"],
+                    "paths": ["crates/engine/src/sys_b.rs", "crates/engine/src/sys_b"],
+                    "api": [],
+                    "enforce_api": False,
+                    "allowed_deps": ["*"],
+                },
+                "sys_c": {
+                    "layer": 2,
+                    "owner": "c",
+                    "modules": ["sys_c"],
+                    "paths": ["crates/engine/src/sys_c.rs"],
+                    "api": [],
+                    "enforce_api": False,
+                    "allowed_deps": ["*"],
+                },
+                "priv_mod": {
+                    "layer": 2,
+                    "owner": "p",
+                    "modules": ["priv_mod"],
+                    "paths": ["crates/engine/src/priv_mod"],
+                    "api": [],
+                    "enforce_api": False,
+                    "allowed_deps": ["*"],
+                },
+                "test_infra": {
+                    "layer": 1,
+                    "owner": "tests",
+                    "modules": ["test_support"],
+                    "paths": ["crates/engine/src/test_support.rs"],
+                    "api": [],
+                    "enforce_api": False,
+                    "allowed_deps": ["*"],
+                },
+            },
+        }
+        (root / "tools" / "boundary_ratchet" / "config.json").write_text(
+            json.dumps(config, indent=2) + "\n", encoding="utf-8"
+        )
+        (root / "tools" / "boundary_ratchet" / "baseline.json").write_text(
+            json.dumps({"format_version": 1, "counts": {}, "revision": 1}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        run_git(root, "init")
+        run_git(root, "config", "user.email", "test@example.com")
+        run_git(root, "config", "user.name", "Test")
+        run_git(root, "add", ".")
+        run_git(root, "commit", "-m", "base")
+        return root
+
+    def _commit_file(self, root: Path, rel_path: str, content: str, msg: str = "edit") -> None:
+        p = root / rel_path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        run_git(root, "add", rel_path)
+        run_git(root, "commit", "-m", msg)
+
+    def test_clean_repo_passes_and_exempts_intra_system_super_and_test_support(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self.assertEqual(boundary_ratchet.main(["--root", str(root), "--check"]), 0)
+
+    def test_catches_non_pub_reaches_super_escape_and_glob(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b/sub.rs",
+                "use super::super::sys_a::{PromotedPublic, CrateOnlyExport, secret_a};\n"
+                "use crate::priv_mod::hidden;\n"
+                "use crate::sys_a::*;\n"
+                "pub fn sub_fn() {\n"
+                "    super::b_fn();\n"
+                "    secret_a();\n"
+                "    hidden();\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            counts, findings, _ = boundary_ratchet.scan_tree(root, cfg)
+            edges = {(f.from_system, f.to_system, f.rule, f.item) for f in findings}
+            # Intra-system `pub use inner::PromotedPublic` is public -> NOT flagged.
+            self.assertNotIn(("sys_b", "sys_a", "non_pub_reach", "PromotedPublic"), edges)
+            # `pub(crate) use` -> flagged.
+            self.assertIn(("sys_b", "sys_a", "non_pub_reach", "sys_a::inner::CrateOnlyExport"), edges)
+            # `super::super::sys_a::secret_a` -> flagged.
+            self.assertIn(("sys_b", "sys_a", "non_pub_reach", "secret_a"), edges)
+            # Private module -> flagged.
+            self.assertIn(("sys_b", "priv_mod", "non_pub_reach", "hidden"), edges)
+            # Glob import -> flagged.
+            self.assertIn(("sys_b", "sys_a", "non_pub_reach", "*"), edges)
+            self.assertEqual(boundary_ratchet.main(["--root", str(root), "--check"]), 1)
+
+    def test_pub_use_cannot_hide_private_reach_or_foreign_ownership(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            # sys_b re-exports sys_a::secret_a and sys_a::StateA; sys_c imports via sys_b.
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "pub use crate::sys_a::{StateA, secret_a};\n"
+                "pub fn b_fn() {}\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_c.rs",
+                "use crate::sys_b::{StateA, secret_a};\n"
+                "pub fn c_fn(mut s: ResMut<StateA>) {\n"
+                "    let _ = s.count;\n"
+                "    secret_a();\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            _, findings, _ = boundary_ratchet.scan_tree(root, cfg)
+            edges = {(f.from_system, f.to_system, f.rule, f.item) for f in findings}
+            self.assertIn(("sys_b", "sys_a", "non_pub_reach", "secret_a"), edges)
+            self.assertIn(("sys_c", "sys_a", "non_pub_reach", "secret_a"), edges)
+            self.assertIn(("sys_c", "sys_a", "foreign_field_reach", "StateA.count"), edges)
+            self.assertIn(("sys_c", "sys_a", "foreign_write", "StateA"), edges)
+
+    def test_enforce_api_blocks_non_api_items_and_non_api_reexports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp), enforce_api=True)
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::api::public_fn;\n"
+                "use crate::sys_a::PromotedPublic;\n"
+                "pub fn b_fn() { public_fn(); let _ = PromotedPublic; }\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            _, findings, _ = boundary_ratchet.scan_tree(root, cfg)
+            edges = {(f.from_system, f.to_system, f.rule, f.item) for f in findings}
+            self.assertNotIn(("sys_b", "sys_a", "non_pub_reach", "sys_a::api::public_fn"), edges)
+            self.assertIn(("sys_b", "sys_a", "non_pub_reach", "sys_a::inner::PromotedPublic"), edges)
+
+    def test_catches_all_foreign_write_forms_and_ignores_cfg_test_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::{CompA, StateA};\n"
+                "pub fn writer(\n"
+                "    mut s: ResMut<StateA>,\n"
+                "    mut q: Query<(Entity, &mut CompA)>,\n"
+                "    world: &mut World,\n"
+                "    mut cmds: Commands,\n"
+                ") {\n"
+                "    s.count += 1;\n"
+                "    let _ = world.resource_mut::<StateA>();\n"
+                "    let _ = world.get_mut::<CompA>(Entity::PLACEHOLDER);\n"
+                "    world.insert_resource(StateA { count: 0 });\n"
+                "    world.remove_resource::<StateA>();\n"
+                "    cmds.entity(Entity::PLACEHOLDER).insert(CompA { active: true });\n"
+                "    cmds.entity(Entity::PLACEHOLDER).remove::<CompA>();\n"
+                "    let _ = q;\n"
+                "}\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    use super::*;\n"
+                "    fn test_only_write(mut s: ResMut<StateA>) {\n"
+                "        let _ = StateA { count: 1 };\n"
+                "        s.count = 2;\n"
+                "    }\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            counts, findings, _ = boundary_ratchet.scan_tree(root, cfg)
+            write_hits = [f for f in findings if f.rule == "foreign_write"]
+            # ResMut, resource_mut, insert_resource, remove_resource -> 4 StateA writes
+            self.assertEqual(counts["sys_b|sys_a|foreign_write|StateA"], 4)
+            # Query<&mut>, get_mut, entity.insert, entity.remove -> 4 CompA writes
+            self.assertEqual(counts["sys_b|sys_a|foreign_write|CompA"], 4)
+            # #[cfg(test)] lines were NOT counted
+            self.assertTrue(all(f.line < 18 for f in write_hits))
+
+    def test_insert_resource_field_does_not_blamed_on_parent_struct(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::StateA;\n"
+                "pub fn init(app: &mut App, state: StateA) {\n"
+                "    app.insert_resource(state.count);\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            counts, _, _ = boundary_ratchet.scan_tree(root, cfg)
+            self.assertNotIn("sys_b|sys_a|foreign_write|StateA", counts)
+
+    def test_write_exception_allows_named_edge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            cfg_path = root / "tools/boundary_ratchet/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["write_exceptions"] = [
+                {
+                    "from_system": "sys_b",
+                    "to_system": "sys_a",
+                    "item": "StateA",
+                    "reason": "approved consumer entry",
+                }
+            ]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::StateA;\n"
+                "pub fn ok_writer(mut _s: ResMut<StateA>) {}\n",
+            )
+            self.assertEqual(boundary_ratchet.main(["--root", str(root), "--check"]), 0)
+
+    def test_baseline_ratchet_update_shrink_hint_and_base_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::StateA;\n"
+                "pub fn writer(mut _s: ResMut<StateA>) {}\n",
+            )
+            # Fails before baseline update
+            self.assertEqual(boundary_ratchet.main(["--root", str(root), "--check"]), 1)
+            # Update baseline and commit
+            self.assertEqual(
+                boundary_ratchet.main(["--root", str(root), "--update-baseline"]), 0
+            )
+            run_git(root, "add", "tools/boundary_ratchet/baseline.json")
+            run_git(root, "commit", "-m", "record baseline")
+            # Passes against HEAD, but fails --base HEAD~1 because baseline rose above base!
+            self.assertEqual(boundary_ratchet.main(["--root", str(root), "--check"]), 0)
+            self.assertEqual(
+                boundary_ratchet.main(["--root", str(root), "--check", "--base", "HEAD~1"]),
+                1,
+            )
+            # Remove the foreign write -> passes with shrink hint, fails --strict!
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\npub fn b_fn() {}\n",
+            )
+            self.assertEqual(boundary_ratchet.main(["--root", str(root), "--check"]), 0)
+            self.assertEqual(
+                boundary_ratchet.main(["--root", str(root), "--check", "--strict"]), 1
+            )
+
+    def test_l0_crate_forbids_bevy_and_layer_inversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            (root / "crates" / "l0_rules" / "src").mkdir(parents=True)
+            (root / "crates" / "l0_rules" / "Cargo.toml").write_text(
+                '[package]\nname = "l0_rules"\n[dependencies]\nbevy = "0.19"\n',
+                encoding="utf-8",
+            )
+            cfg_path = root / "tools/boundary_ratchet/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["crates"]["l0_rules"] = "crates/l0_rules"
+            cfg["l0_crates"] = ["l0_rules"]
+            cfg["crate_layers"] = {"l0_rules": 0, "engine": 4}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            self.assertEqual(boundary_ratchet.main(["--root", str(root), "--check"]), 1)
+
+    def test_real_repository_passes_and_maps_all_engine_files(self):
+        cfg = boundary_ratchet.load_config(
+            REPO_ROOT / "tools/boundary_ratchet/config.json"
+        )
+        modules, _ = boundary_ratchet.discover_modules(REPO_ROOT, cfg)
+        unmapped = [mf.rel_path for mf in modules if mf.system is None]
+        self.assertEqual(unmapped, [])
+        self.assertEqual(
+            boundary_ratchet.main(["--root", str(REPO_ROOT), "--check"]), 0
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

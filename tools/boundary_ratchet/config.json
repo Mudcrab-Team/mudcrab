@@ -1,0 +1,418 @@
+{
+  "format_version": 1,
+  "crates": {
+    "engine": "crates/engine"
+  },
+  "exempt_write_systems": [
+    "test_infra"
+  ],
+  "write_exceptions": [],
+  "systems": {
+    "config": {
+      "layer": 0,
+      "owner": "engine",
+      "modules": ["config", "skyrim_ini"],
+      "paths": [
+        "crates/engine/src/config.rs",
+        "crates/engine/src/config",
+        "crates/engine/src/skyrim_ini.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "papyrus": {
+      "layer": 0,
+      "owner": "papyrus",
+      "modules": ["papyrus_host", "papyrus_runtime", "papyrus_plugin"],
+      "paths": [
+        "crates/engine/src/papyrus_host.rs",
+        "crates/engine/src/papyrus_runtime.rs",
+        "crates/engine/src/papyrus_plugin.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "world": {
+      "layer": 1,
+      "owner": "world",
+      "modules": ["world"],
+      "paths": [
+        "crates/engine/src/world.rs",
+        "crates/engine/src/world"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "platform_infra": {
+      "layer": 1,
+      "owner": "engine",
+      "modules": [
+        "background_window",
+        "focus_pause",
+        "open_file_limit",
+        "fingerprint",
+        "extensions",
+        "swap_bridge"
+      ],
+      "paths": [
+        "crates/engine/src/background_window.rs",
+        "crates/engine/src/focus_pause.rs",
+        "crates/engine/src/open_file_limit.rs",
+        "crates/engine/src/fingerprint.rs",
+        "crates/engine/src/extensions.rs",
+        "crates/engine/src/swap_bridge.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "test_infra": {
+      "layer": 1,
+      "owner": "engine",
+      "modules": [
+        "test_support",
+        "bevy_source",
+        "vendored_bevy_patches",
+        "vendored_morph_shader"
+      ],
+      "paths": [
+        "crates/engine/src/test_support.rs",
+        "crates/engine/src/bevy_source.rs",
+        "crates/engine/src/vendored_bevy_patches.rs",
+        "crates/engine/src/vendored_morph_shader.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "streaming": {
+      "layer": 2,
+      "owner": "streaming",
+      "modules": [
+        "streaming",
+        "streaming_gpu_metrics",
+        "streaming_preparation",
+        "streaming_trace",
+        "mesh_preparation_retry",
+        "mesh_residency_audit",
+        "cell_commands",
+        "visibility_optimization",
+        "terrain_lod_noise"
+      ],
+      "paths": [
+        "crates/engine/src/streaming.rs",
+        "crates/engine/src/streaming",
+        "crates/engine/src/streaming_gpu_metrics.rs",
+        "crates/engine/src/streaming_preparation.rs",
+        "crates/engine/src/streaming_trace.rs",
+        "crates/engine/src/mesh_preparation_retry.rs",
+        "crates/engine/src/mesh_residency_audit.rs",
+        "crates/engine/src/cell_commands.rs",
+        "crates/engine/src/visibility_optimization.rs",
+        "crates/engine/src/terrain_lod_noise.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "physics": {
+      "layer": 2,
+      "owner": "physics",
+      "modules": [
+        "physics",
+        "movement_speeds",
+        "movement_speed_guard_tests",
+        "collision_measure",
+        "scene_placement_probe"
+      ],
+      "paths": [
+        "crates/engine/src/physics.rs",
+        "crates/engine/src/physics",
+        "crates/engine/src/movement_speeds.rs",
+        "crates/engine/src/movement_speed_guard_tests.rs",
+        "crates/engine/src/collision_measure.rs",
+        "crates/engine/src/scene_placement_probe.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "grass": {
+      "layer": 2,
+      "owner": "grass",
+      "modules": ["grass", "grass_render", "grass_tuning"],
+      "paths": [
+        "crates/engine/src/grass.rs",
+        "crates/engine/src/grass",
+        "crates/engine/src/grass_render.rs",
+        "crates/engine/src/grass_render_alpha_tests.rs",
+        "crates/engine/src/grass_tuning.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "room_culling": {
+      "layer": 2,
+      "owner": "room_culling",
+      "modules": ["room_culling"],
+      "paths": [
+        "crates/engine/src/room_culling.rs",
+        "crates/engine/src/room_culling"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "actors": {
+      "layer": 2,
+      "owner": "actors",
+      "modules": [
+        "actors",
+        "actor_animation",
+        "actor_body_weight",
+        "actor_drive",
+        "actor_head",
+        "actor_outfit",
+        "actor_skin_tone"
+      ],
+      "paths": [
+        "crates/engine/src/actors.rs",
+        "crates/engine/src/actor_animation.rs",
+        "crates/engine/src/actor_body_weight.rs",
+        "crates/engine/src/actor_drive.rs",
+        "crates/engine/src/actor_head.rs",
+        "crates/engine/src/actor_outfit.rs",
+        "crates/engine/src/actor_outfit",
+        "crates/engine/src/actor_skin_tone.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "doors": {
+      "layer": 2,
+      "owner": "doors",
+      "modules": ["doors", "door_crossing"],
+      "paths": [
+        "crates/engine/src/doors.rs",
+        "crates/engine/src/door_crossing.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "render_passes": {
+      "layer": 2,
+      "owner": "render",
+      "modules": [
+        "render",
+        "renderer_init",
+        "render_teardown",
+        "retail_hdr",
+        "retail_hdr_chain",
+        "retail_hdr_render",
+        "retail_hdr_gpu_tests",
+        "retail_image_space",
+        "retail_lighting",
+        "retail_lighting_gpu_tests",
+        "retail_fog",
+        "tone_mapping",
+        "color_pipeline",
+        "post_process_order",
+        "output_scale",
+        "visual_profile",
+        "underwater",
+        "underwater_pass",
+        "water_depth",
+        "sky",
+        "sun",
+        "weather_sky",
+        "lights",
+        "light_dynamics",
+        "emittance"
+      ],
+      "paths": [
+        "crates/engine/src/render.rs",
+        "crates/engine/src/renderer_init.rs",
+        "crates/engine/src/render_teardown.rs",
+        "crates/engine/src/retail_hdr.rs",
+        "crates/engine/src/retail_hdr_chain.rs",
+        "crates/engine/src/retail_hdr_render.rs",
+        "crates/engine/src/retail_hdr_gpu_tests.rs",
+        "crates/engine/src/retail_image_space.rs",
+        "crates/engine/src/retail_lighting.rs",
+        "crates/engine/src/retail_lighting_examples.rs",
+        "crates/engine/src/retail_lighting_gpu_tests.rs",
+        "crates/engine/src/retail_composite_gpu_tests.rs",
+        "crates/engine/src/retail_fog.rs",
+        "crates/engine/src/tone_mapping.rs",
+        "crates/engine/src/color_pipeline.rs",
+        "crates/engine/src/post_process_order.rs",
+        "crates/engine/src/output_scale.rs",
+        "crates/engine/src/visual_profile.rs",
+        "crates/engine/src/underwater.rs",
+        "crates/engine/src/underwater_pass.rs",
+        "crates/engine/src/water_depth.rs",
+        "crates/engine/src/sky.rs",
+        "crates/engine/src/sun.rs",
+        "crates/engine/src/weather_sky.rs",
+        "crates/engine/src/lights.rs",
+        "crates/engine/src/light_dynamics.rs",
+        "crates/engine/src/light_dynamics",
+        "crates/engine/src/emittance.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "materials_terrain": {
+      "layer": 2,
+      "owner": "materials",
+      "modules": [
+        "nif_material",
+        "nif_depth",
+        "object_materials",
+        "skin_material",
+        "prepass_vertex_alpha",
+        "terrain_merge",
+        "terrain_upload",
+        "terrain_normal",
+        "texture_binding",
+        "texture_fallback",
+        "raw_texel",
+        "shader_validation",
+        "ambient_pixel_tests"
+      ],
+      "paths": [
+        "crates/engine/src/nif_material.rs",
+        "crates/engine/src/nif_material",
+        "crates/engine/src/nif_depth.rs",
+        "crates/engine/src/object_materials.rs",
+        "crates/engine/src/object_materials",
+        "crates/engine/src/skin_material.rs",
+        "crates/engine/src/prepass_vertex_alpha.rs",
+        "crates/engine/src/terrain_merge.rs",
+        "crates/engine/src/terrain_merge",
+        "crates/engine/src/terrain_upload.rs",
+        "crates/engine/src/terrain_normal.rs",
+        "crates/engine/src/texture_binding.rs",
+        "crates/engine/src/texture_binding",
+        "crates/engine/src/texture_fallback.rs",
+        "crates/engine/src/raw_texel.rs",
+        "crates/engine/src/shader_validation.rs",
+        "crates/engine/src/ambient_pixel_tests.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "settings": {
+      "layer": 3,
+      "owner": "engine",
+      "modules": ["settings", "settings_ui", "settings_g6_tests"],
+      "paths": [
+        "crates/engine/src/settings.rs",
+        "crates/engine/src/settings_ui.rs",
+        "crates/engine/src/settings_g6_tests.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "shots": {
+      "layer": 3,
+      "owner": "engine",
+      "modules": ["shots", "capture_frame", "frame_sequence", "scene_evidence"],
+      "paths": [
+        "crates/engine/src/shots.rs",
+        "crates/engine/src/capture_frame.rs",
+        "crates/engine/src/frame_sequence.rs",
+        "crates/engine/src/scene_evidence.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "console": {
+      "layer": 3,
+      "owner": "engine",
+      "modules": ["console", "console_selection", "live_console"],
+      "paths": [
+        "crates/engine/src/console.rs",
+        "crates/engine/src/console_selection.rs",
+        "crates/engine/src/live_console.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "bug_report": {
+      "layer": 3,
+      "owner": "engine",
+      "modules": ["bug_report"],
+      "paths": [
+        "crates/engine/src/bug_report.rs",
+        "crates/engine/src/bug_report"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "route": {
+      "layer": 3,
+      "owner": "engine",
+      "modules": ["route", "matched_route"],
+      "paths": [
+        "crates/engine/src/route.rs",
+        "crates/engine/src/matched_route.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "metrics_profiling": {
+      "layer": 3,
+      "owner": "engine",
+      "modules": [
+        "metrics",
+        "indirect_metrics",
+        "profiling",
+        "pacing",
+        "frame_budget",
+        "schedule_timing",
+        "render_timing",
+        "hdr_probe"
+      ],
+      "paths": [
+        "crates/engine/src/metrics.rs",
+        "crates/engine/src/indirect_metrics.rs",
+        "crates/engine/src/profiling.rs",
+        "crates/engine/src/pacing.rs",
+        "crates/engine/src/frame_budget.rs",
+        "crates/engine/src/schedule_timing.rs",
+        "crates/engine/src/render_timing.rs",
+        "crates/engine/src/hdr_probe.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "app": {
+      "layer": 4,
+      "owner": "engine-lead",
+      "modules": ["app"],
+      "paths": [
+        "crates/engine/src/app.rs",
+        "crates/engine/src/main.rs",
+        "crates/engine/src/bin/world-inspect.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    }
+  }
+}
