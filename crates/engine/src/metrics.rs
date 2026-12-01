@@ -1,9 +1,8 @@
 use crate::{
-    app::AcceptanceCapture,
     config::EngineConfig,
     fingerprint::{RunFingerprint, records_measurements},
     frame_budget::{FrameBudgetReport, FrameSides, ScoredFrame, attribute},
-    pacing::{PacingReport, PacingTracker},
+    pacing::{PacingReport, PacingTracker, StreamingBenchmarkPhase, StreamingBenchmarkRoute},
     profiling::{
         CpuReport, GpuPassReport, MemoryReport, MetricSummary, ProfilingState,
         RenderMeasurementProbe, SceneReport, SystemMetadata, cpu_asset_bytes, reconcile_scene,
@@ -35,15 +34,60 @@ use bevy::{
         },
         mesh::RenderMesh,
         texture::GpuImage,
+        view::screenshot::ScreenshotCaptured,
     },
     world_serialization::WorldAsset,
 };
+use color_eyre::Result;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
     fs,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[derive(Resource, Default, PartialEq, Eq)]
+pub(crate) enum AcceptanceCapture {
+    #[default]
+    Waiting,
+    Requested,
+    Saved,
+}
+
+impl AcceptanceCapture {
+    pub(crate) fn ready(&self, config: &EngineConfig) -> bool {
+        config
+            .acceptance_screenshot
+            .as_ref()
+            .is_none_or(|path| *self == Self::Saved && path.is_file())
+    }
+}
+
+pub(crate) fn save_acceptance_screenshot(
+    path: PathBuf,
+) -> impl FnMut(On<ScreenshotCaptured>, ResMut<AcceptanceCapture>) {
+    move |event, mut capture| match write_acceptance_screenshot(event.image.clone(), &path) {
+        Ok(()) => {
+            *capture = AcceptanceCapture::Saved;
+            info!(path = %path.display(), "saved acceptance screenshot");
+        }
+        Err(error) => {
+            error!(%error, path = %path.display(), "failed to save acceptance screenshot")
+        }
+    }
+}
+
+fn write_acceptance_screenshot(image: Image, path: &Path) -> Result<()> {
+    let format = image::ImageFormat::from_path(path)?;
+    let rgb = crate::shots::decode_shot(image).map_err(color_eyre::eyre::Error::msg)?;
+    // Finish encoding before opening the destination. Writing in place follows symlinks
+    // and preserves the existing file's ownership and access permissions.
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    rgb.write_to(&mut encoded, format)?;
+    fs::write(path, encoded.into_inner())?;
+    Ok(())
+}
 
 pub struct AcceptanceMetricsPlugin;
 
@@ -194,10 +238,9 @@ fn benchmark_window(config: &EngineConfig, samples: &BenchmarkSamples) -> Benchm
 }
 
 fn route_snapshot(
-    route: &crate::app::StreamingBenchmarkRoute,
+    route: &StreamingBenchmarkRoute,
     elapsed_ms: f64,
 ) -> StreamingBenchmarkRouteSnapshot {
-    use crate::app::StreamingBenchmarkPhase;
     let offset_ms = elapsed_ms - route.latest_real_seconds * 1000.0;
     let timestamp = |seconds: f64| offset_ms + seconds * 1000.0;
     StreamingBenchmarkRouteSnapshot {
@@ -217,8 +260,7 @@ fn route_snapshot(
     }
 }
 
-fn route_window(route: &crate::app::StreamingBenchmarkRoute) -> BenchmarkWindow {
-    use crate::app::StreamingBenchmarkPhase;
+fn route_window(route: &StreamingBenchmarkRoute) -> BenchmarkWindow {
     match route.phase {
         StreamingBenchmarkPhase::Waiting => BenchmarkWindow::Warmup,
         StreamingBenchmarkPhase::Moving => BenchmarkWindow::Measured,
@@ -308,7 +350,7 @@ fn sample_streaming_trace(
     mut pending_ids: Local<Vec<bevy::asset::AssetId<WorldAsset>>>,
     mut profiler: ResMut<ProfilingState>,
     runtime: Option<Res<crate::streaming::runtime::StreamingRuntime>>,
-    route: Option<Res<crate::app::StreamingBenchmarkRoute>>,
+    route: Option<Res<StreamingBenchmarkRoute>>,
 ) {
     // Trace v1 has no interior identity. Do not label interior coordinates as exterior world
     // positions or compare motion across the transition; resume observations after leaving.
@@ -501,7 +543,7 @@ fn collect_and_finish(
     mut samples: ResMut<BenchmarkSamples>,
     mut profiler: ResMut<ProfilingState>,
     mut exit: MessageWriter<AppExit>,
-    route: Option<Res<crate::app::StreamingBenchmarkRoute>>,
+    route: Option<Res<StreamingBenchmarkRoute>>,
 ) {
     if samples.finished || !config.is_benchmark_run() {
         return;
@@ -573,8 +615,7 @@ fn collect_and_finish(
         // deadline ends a route that never became ready or never reached its end.
         let complete = match route.as_deref() {
             Some(route) => {
-                route.phase == crate::app::StreamingBenchmarkPhase::Finished
-                    || route_deadline_reached
+                route.phase == StreamingBenchmarkPhase::Finished || route_deadline_reached
             }
             None => {
                 frame_limit_reached
@@ -678,7 +719,7 @@ fn collect_and_finish(
         && screenshot_captured
         && route
             .as_ref()
-            .is_none_or(|route| route.phase == crate::app::StreamingBenchmarkPhase::Finished)
+            .is_none_or(|route| route.phase == StreamingBenchmarkPhase::Finished)
         // A `--route` run passes only once its route has finished: a window closed by its frame
         // or duration limit reports the partial route, and that is not a pass.
         && measurements.file_route.as_deref().is_none_or(RouteRunner::finished);
@@ -877,7 +918,7 @@ fn record_frame_ledger(
     render_timings: Res<RenderTimings>,
     streaming: Option<Res<StreamingMetrics>>,
     route: Option<Res<RouteRunner>>,
-    streaming_route: Option<Res<crate::app::StreamingBenchmarkRoute>>,
+    streaming_route: Option<Res<StreamingBenchmarkRoute>>,
     mut samples: ResMut<BenchmarkSamples>,
 ) {
     if samples.finished || samples.measurement_complete || !config.is_benchmark_run() {
@@ -923,7 +964,7 @@ fn record_frame_ledger(
 /// summary measures: the waiting for the world and the moving tail are not scored, so a loading
 /// hitch there cannot fail the frame budget. A file route scores its own frames.
 fn route_scoring(
-    streaming: Option<&crate::app::StreamingBenchmarkRoute>,
+    streaming: Option<&StreamingBenchmarkRoute>,
     file: Option<&RouteRunner>,
 ) -> Option<bool> {
     match (streaming, file) {
@@ -1183,7 +1224,7 @@ mod tests {
 
     #[test]
     fn route_report_clock_keeps_uncapped_real_frame_intervals() {
-        use crate::{app::StreamingBenchmarkPhase, profiling::ProfilingPlugin};
+        use crate::profiling::ProfilingPlugin;
         use bevy::time::TimeUpdateStrategy;
 
         let mut app = App::new();
@@ -1192,7 +1233,7 @@ mod tests {
                 streaming_benchmark_route_speed: Some(370.0),
                 ..default()
             })
-            .insert_resource(crate::app::StreamingBenchmarkRoute {
+            .insert_resource(StreamingBenchmarkRoute {
                 phase: StreamingBenchmarkPhase::Moving,
                 movement_started_real_seconds: Some(0.0),
                 ..default()
@@ -1390,7 +1431,7 @@ mod tests {
     /// bundle and the report are written, and acceptance fails because the route did not finish.
     #[test]
     fn unsettled_route_writes_bundle_and_fails_at_its_real_time_deadline() {
-        use crate::{app::StreamingBenchmarkRoute, profiling::ProfilingPlugin};
+        use crate::profiling::ProfilingPlugin;
         use bevy::time::TimeUpdateStrategy;
 
         let directory = tempfile::tempdir().unwrap();
@@ -1433,8 +1474,6 @@ mod tests {
 
     #[test]
     fn route_windows_exclude_wait_and_moving_tail_but_measure_stationary_tail() {
-        use crate::app::{StreamingBenchmarkPhase, StreamingBenchmarkRoute};
-
         let mut route = StreamingBenchmarkRoute::default();
         assert_eq!(route_window(&route), BenchmarkWindow::Warmup);
         route.phase = StreamingBenchmarkPhase::Moving;
@@ -1459,11 +1498,8 @@ mod tests {
     /// the same frame while the route moves is scored and misses the bar.
     #[test]
     fn a_streaming_route_scores_only_its_measured_window() {
-        use crate::{
-            app::{StreamingBenchmarkPhase, StreamingBenchmarkRoute},
-            frame_budget::{FrameBudgetReport, ScoredFrame},
-            profiling::ProfilingPlugin,
-        };
+        use crate::frame_budget::{FrameBudgetReport, ScoredFrame};
+        use crate::profiling::ProfilingPlugin;
         use bevy::time::TimeUpdateStrategy;
 
         let directory = tempfile::tempdir().unwrap();
@@ -2009,7 +2045,7 @@ mod tests {
         let world = app.world_mut();
         let request = world
             .spawn_empty()
-            .observe(crate::app::save_acceptance_screenshot(path.to_owned()))
+            .observe(save_acceptance_screenshot(path.to_owned()))
             .id();
         world.trigger(ScreenshotCaptured {
             entity: request,
@@ -2174,5 +2210,55 @@ mod tests {
             fs::read_dir(directory.path()).unwrap().next().is_none(),
             "the failed run left a report behind"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acceptance_screenshot_follows_links_and_preserves_access_modes() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("frames");
+        fs::create_dir(&target_dir).unwrap();
+        let reference = target_dir.join("reference");
+        fs::File::create(&reference).unwrap();
+        let target = target_dir.join("frame.png");
+        let link = dir.path().join("latest.png");
+        let intermediate = target_dir.join("current");
+        symlink("frames/current", &link).unwrap();
+        symlink("frame.png", &intermediate).unwrap();
+        write_acceptance_screenshot(Image::default(), &link).unwrap();
+        assert!(image::open(&target).is_ok());
+        assert_eq!(
+            fs::read_link(&intermediate).unwrap(),
+            Path::new("frame.png")
+        );
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode(),
+            reference.metadata().unwrap().permissions().mode()
+        );
+
+        let inode = target.metadata().unwrap().ino();
+        fs::write(&target, b"old frame").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        write_acceptance_screenshot(Image::default(), &link).unwrap();
+        assert_eq!(target.metadata().unwrap().ino(), inode);
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("frames/current"));
+        assert!(image::open(&target).is_ok());
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acceptance_screenshot_leaves_a_socket_in_place() {
+        use std::os::unix::{fs::FileTypeExt, net::UnixListener};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acceptance.png");
+        let _listener = UnixListener::bind(&path).unwrap();
+        assert!(write_acceptance_screenshot(Image::default(), &path).is_err());
+        assert!(path.metadata().unwrap().file_type().is_socket());
     }
 }
