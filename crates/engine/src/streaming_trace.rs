@@ -148,6 +148,10 @@ pub(crate) struct StreamingFrameSample {
     /// Present only for the opt-in route; timestamps share `elapsed_ms`'s epoch.
     pub streaming_benchmark_route: Option<StreamingBenchmarkRouteSnapshot>,
     pub camera: Option<CameraObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub near_pending: Option<[usize; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub near_cells: Option<[usize; 2]>,
     pub streaming: Option<StreamingSnapshot>,
     pub scene_admission: Option<SceneAdmissionSnapshot>,
     /// Populated by `push_frame` from the bounded scene ledger.
@@ -350,6 +354,8 @@ mod tests {
             benchmark_window,
             streaming_benchmark_route: None,
             camera: None,
+            near_pending: None,
+            near_cells: None,
             streaming: None,
             scene_admission: None,
             scenes: SceneCounts::default(),

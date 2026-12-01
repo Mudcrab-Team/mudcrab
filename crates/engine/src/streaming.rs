@@ -33,7 +33,7 @@ use crate::{
     },
 };
 use bevy::{
-    app::{Propagate, SceneSpawnerSystems},
+    app::{First, Last, Propagate, SceneSpawnerSystems},
     asset::{LoadState, RecursiveDependencyLoadState, RenderAssetUsages},
     camera::{primitives::MeshAabb, visibility::RenderLayers},
     ecs::system::SystemParam,
@@ -43,6 +43,7 @@ use bevy::{
     math::Affine3A,
     mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
     prelude::*,
+    tasks::{AsyncComputeTaskPool, Task, block_on},
     world_serialization::{WorldInstance, WorldInstanceReady},
 };
 use bevy_rapier3d::prelude::{
@@ -130,6 +131,55 @@ pub(crate) struct HiddenTerrainQuadrants {
 #[derive(Component)]
 struct PendingMergedTerrain;
 
+/// Marks a terrain patch whose mesh and optional collider are still building on
+/// [`AsyncComputeTaskPool`]. Readiness systems keep the entity hidden and its collider disabled
+/// until `apply_ready_terrain_builds` removes this marker.
+#[derive(Component)]
+pub(super) struct PendingTerrainGeometry;
+
+/// Off-thread terrain mesh and collider construction task attached to a streamed cell root.
+#[derive(Component)]
+struct PendingTerrainBuild {
+    cell_id: u32,
+    key: CellKey,
+    started: Instant,
+    targets: PendingTerrainTargets,
+    task: Option<Task<Result<BuiltTerrainGeometry, String>>>,
+}
+
+enum PendingTerrainTargets {
+    Merged(Entity),
+    Quadrants(Vec<(u8, Entity)>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerrainBuildMode {
+    Sync,
+    Async,
+}
+
+enum TerrainBuildJob {
+    Merged {
+        cell: Box<TerrainCellMesh>,
+        classes: Arc<TerrainClasses>,
+        land_hide_flags: u8,
+        terrain_physics: bool,
+    },
+    Quadrants {
+        terrain: Arc<TerrainSnapshot>,
+        quadrants: Vec<u8>,
+        terrain_physics: bool,
+    },
+}
+
+enum BuiltTerrainGeometry {
+    Merged {
+        mesh: Box<Mesh>,
+        collider: Option<Collider>,
+    },
+    Quadrants(Vec<(u8, Mesh, Option<Collider>)>),
+}
+
 /// Marks the merged terrain mesh entity of a cell, for the scene gauges.
 #[derive(Component)]
 pub(crate) struct MergedTerrainCell;
@@ -177,6 +227,9 @@ impl Plugin for StreamingPlugin {
             .init_resource::<DiagnosticFallbackAssets>()
             .init_resource::<TerrainContinuity>()
             .init_resource::<SceneSpawnBatch>()
+            .init_resource::<LoadingFrameTiming>()
+            .init_resource::<LoadingSpawnPacer>()
+            .init_resource::<lod::LoadingLodLoadPacer>()
             .init_resource::<ActiveSpace>()
             .init_resource::<StaticCollisionCache>()
             .init_resource::<admission::SceneAdmission>()
@@ -211,32 +264,46 @@ impl Plugin for StreamingPlugin {
                     .before(finish_streaming_commit_budget)
                     .before(update_render_origin),
             )
+            .add_systems(First, record_frame_phases_first)
+            .add_systems(Last, record_frame_phases_last)
             .add_systems(
                 Update,
                 (
                     begin_loading_phase
                         .after(PlayerControlsSystems)
+                        .before(begin_loading_frame_timing),
+                    begin_loading_frame_timing
+                        .after(begin_loading_phase)
                         .before(runtime::update_streaming_control),
                     (
-                        runtime::update_streaming_control,
-                        plan_cells,
-                        despawn_cells,
-                        lod::plan_lod_chunks,
-                        (collect_cells, large_references::update).chain(),
-                        lod::collect_lod_chunks,
-                        requests::dispatch_scene_requests,
-                        arm_pending_models,
-                        (track_asset_readiness, large_references::set_deadlines).chain(),
-                        track_surface_readiness,
-                        track_merged_surface_readiness,
-                        lod::track_lod_readiness,
-                        lod::batch_ready_lod_chunks,
-                        lod::update_terrain_lod_visibility,
-                        near_terrain_blend::update_near_terrain_blend,
-                        finish_streaming_commit_budget,
-                        update_render_origin,
-                        validate_streaming_lifecycle,
-                        runtime::observe_streaming_ownership,
+                        (
+                            runtime::update_streaming_control,
+                            plan_cells,
+                            despawn_cells,
+                            lod::plan_lod_chunks,
+                            apply_ready_terrain_builds,
+                            (collect_cells, large_references::update).chain(),
+                            lod::collect_lod_chunks,
+                            lod::start_pending_lod_loads,
+                            requests::dispatch_scene_requests,
+                            arm_pending_models,
+                            lod::arm_ready_lod_chunks,
+                            (track_asset_readiness, large_references::set_deadlines).chain(),
+                        )
+                            .chain(),
+                        (
+                            track_surface_readiness,
+                            track_merged_surface_readiness,
+                            lod::track_lod_readiness,
+                            lod::batch_ready_lod_chunks,
+                            lod::update_terrain_lod_visibility,
+                            near_terrain_blend::update_near_terrain_blend,
+                            finish_streaming_commit_budget,
+                            update_render_origin,
+                            validate_streaming_lifecycle,
+                            runtime::observe_streaming_ownership,
+                        )
+                            .chain(),
                     )
                         .chain()
                         .after(PlayerControlsSystems),
@@ -428,11 +495,42 @@ impl StreamingWorld {
     }
 }
 
+/// Mudcrab tuning (non-retail): shared wall-clock budget for `Update` streaming work (terrain
+/// apply, cell/LOD commits, readiness validation, and batching) per frame during `LoadingPhase`.
+/// Chosen from hidden macOS M4 Pro profiling (`origin/main` spent up to 156 ms in `Update` when
+/// unbounded) to keep worst frames under 100 ms without item-count caps.
+pub(super) const LOADING_PHASE_COMMIT_SLICE_MICROS: u64 = 10_000;
+
+/// Mudcrab tuning (non-retail): target wall-clock `SpawnScene` slice per frame during
+/// `LoadingPhase` to keep `SpawnScene` and downstream `extract_commands_and_assets` bounded
+/// without item-count caps, because `origin/main` spiked to 265-298 ms and a 12 ms target still
+/// overshot to 50 ms on dense scenes (triggering 282 ms `extract_commands_and_assets`).
+pub(super) const LOADING_PHASE_SPAWN_SLICE_MS: f64 = 8.0;
+
+/// Mudcrab tuning (non-retail): target per-frame `PreUpdate + extract` arrival wall-clock slice
+/// during `LoadingPhase` for asynchronous LOD chunk GLB loads to keep worst frames bounded,
+/// because launching all 354 LOD chunk GLBs together added up to 21,319 meshes in one frame
+/// (`PreUpdate` 90 ms, `extract_commands_and_assets` 187 ms; 6 ms allowed 9 chunks to finish
+/// together for a 106 ms frame at r16).
+pub(super) const LOADING_PHASE_LOD_ARRIVAL_SLICE_MS: f64 = 4.0;
+
+/// Mudcrab tuning (non-retail): maximum predicted arrival work in milliseconds allowed in flight
+/// for deferred `LoadingPhase` LOD chunk GLB decodes (`IoTaskPool` latency backpressure without
+/// item-count caps). Chosen from hidden macOS M4 Pro profiling to keep initial pipeline lookahead
+/// bounded before pipelined extract attribution calibrates per-chunk arrival cost.
+pub(super) const LOADING_PHASE_LOD_INFLIGHT_WINDOW_MS: f64 = 16.0;
+
+/// Mudcrab tuning (non-retail): total frame-time ceiling in milliseconds above which
+/// [`lod::LoadingLodLoadPacer`] pauses adding new arrival credit for deferred LOD chunk GLB loads.
+/// Chosen from hidden macOS M4 Pro profiling to keep worst frames under 100 ms.
+pub(super) const LOADING_PHASE_FRAME_PACE_CEILING_MS: f64 = 45.0;
+
 #[derive(Resource)]
-struct StreamingCommitBudget {
-    frame_started: Instant,
+pub(super) struct StreamingCommitBudget {
+    pub(super) frame_started: Instant,
+    frame_begun: bool,
     remaining: usize,
-    commits: usize,
+    pub(super) commits: usize,
     lod_priority: bool,
     reserved_for_lod: bool,
     prefer_deferred_response: bool,
@@ -442,6 +540,7 @@ impl Default for StreamingCommitBudget {
     fn default() -> Self {
         Self {
             frame_started: Instant::now(),
+            frame_begun: false,
             remaining: 0,
             commits: 0,
             lod_priority: false,
@@ -452,6 +551,25 @@ impl Default for StreamingCommitBudget {
 }
 
 impl StreamingCommitBudget {
+    fn begin_frame(&mut self) {
+        self.frame_started = Instant::now();
+        self.frame_begun = true;
+        self.commits = 0;
+        self.lod_priority = !self.lod_priority;
+        self.reserved_for_lod = false;
+    }
+
+    fn ensure_frame_started(&mut self) {
+        if !self.frame_begun {
+            self.frame_started = Instant::now();
+            self.frame_begun = true;
+        }
+    }
+
+    fn finish_frame(&mut self) {
+        self.frame_begun = false;
+    }
+
     fn reserve_for_lod(&mut self, waiting: bool, frame_limit: usize) {
         self.reserved_for_lod = waiting && (self.lod_priority || frame_limit > 1);
     }
@@ -461,22 +579,44 @@ impl StreamingCommitBudget {
             .saturating_sub(usize::from(self.reserved_for_lod))
     }
 
-    fn elapsed_limit_reached(
+    pub(super) fn effective_limit_micros(
         &self,
         runtime: Option<&runtime::StreamingRuntime>,
         config: &EngineConfig,
-    ) -> bool {
-        let limit_micros = runtime
+        loading_phase: bool,
+    ) -> u64 {
+        let base = runtime
             .and_then(|runtime| runtime.decision)
             .map_or(config.max_commit_micros_per_frame, |decision| {
                 decision.budgets.max_commit_micros
             });
+        if loading_phase {
+            base.min(LOADING_PHASE_COMMIT_SLICE_MICROS)
+        } else {
+            base
+        }
+    }
+
+    pub(super) fn loading_slice_elapsed(&self, loading_phase: bool) -> bool {
+        self.frame_begun
+            && loading_phase
+            && self.frame_started.elapsed().as_micros()
+                >= u128::from(LOADING_PHASE_COMMIT_SLICE_MICROS)
+    }
+
+    pub(super) fn elapsed_limit_reached_for_phase(
+        &self,
+        runtime: Option<&runtime::StreamingRuntime>,
+        config: &EngineConfig,
+        loading_phase: bool,
+    ) -> bool {
+        let limit_micros = self.effective_limit_micros(runtime, config, loading_phase);
         self.commits != 0 && self.frame_started.elapsed().as_micros() >= u128::from(limit_micros)
     }
 }
 
 /// Tracks whether the engine is in a non-gameplay loading phase (initial `world_ready` hold or
-/// a door-crossing black screen) where per-frame spawn/commit/upload caps are lifted.
+/// a door-crossing black screen) where count caps lift under shared wall-clock and byte budgets.
 #[derive(Resource, Debug, Default)]
 pub(crate) struct LoadingPhase {
     initial_hold: bool,
@@ -497,6 +637,17 @@ impl LoadingPhase {
         self.active
     }
 
+    /// Mudcrab tuning (non-retail): keeps GPU asset uploads bounded by bytes per frame during
+    /// `LoadingPhase` (capped at 4 MiB/frame during startup bursts instead of `None` or 16 MiB)
+    /// to keep `render/prepare` and `extract_commands_and_assets` (`87 ms` at 8 MiB on `r8`
+    /// `f=51` -> `133 ms` frame) bounded, because `None` dumped all uploads at once (`590 ms`),
+    /// then restores `config.max_upload_bytes_per_frame()` when `LoadingPhase` exits.
+    pub(crate) fn upload_bytes_limit(config: &EngineConfig) -> Option<usize> {
+        config
+            .max_upload_bytes_per_frame()
+            .map(|bytes| bytes.min(4 * 1024 * 1024))
+    }
+
     fn set_active(
         &mut self,
         next: bool,
@@ -507,7 +658,7 @@ impl LoadingPhase {
         self.active = next;
         if let Some(upload) = upload {
             if next {
-                upload.max_bytes = None;
+                upload.max_bytes = Self::upload_bytes_limit(config);
             } else if was_active {
                 upload.max_bytes = config.max_upload_bytes_per_frame();
             }
@@ -1125,6 +1276,7 @@ fn plan_cells(
     loading_phase: Option<Res<LoadingPhase>>,
 ) {
     let plan_started = Instant::now();
+    commit_budget.begin_frame();
     commit_budget.remaining = if loading_phase
         .as_deref()
         .is_some_and(LoadingPhase::is_active)
@@ -1138,9 +1290,6 @@ fn plan_cells(
                 decision.budgets.max_cell_commits
             })
     };
-    commit_budget.commits = 0;
-    commit_budget.lod_priority = !commit_budget.lod_priority;
-    commit_budget.reserved_for_lod = false;
     let Ok(camera) = camera.single() else {
         streaming.planned_center = None;
         return;
@@ -1155,16 +1304,14 @@ fn plan_cells(
     let wanted = wanted_cells(&space, config.worldspace_id, center, config.stream_radius);
     let mut ordered: Vec<_> = wanted.iter().copied().collect();
     let controlled = config.streaming_controls_enabled();
-    if config.prioritize_streaming || controlled {
-        ordered.sort_by_key(|key| match *key {
-            CellKey::Exterior { grid_x, grid_y, .. } => {
-                let dx = i64::from(grid_x) - i64::from(center.x);
-                let dy = i64::from(grid_y) - i64::from(center.y);
-                (dx * dx + dy * dy, cell_order_key(*key))
-            }
-            _ => (0, cell_order_key(*key)),
-        });
-    }
+    ordered.sort_by_key(|key| match *key {
+        CellKey::Exterior { grid_x, grid_y, .. } => {
+            let dx = i64::from(grid_x) - i64::from(center.x);
+            let dy = i64::from(grid_y) - i64::from(center.y);
+            (dx * dx + dy * dy, cell_order_key(*key))
+        }
+        _ => (0, cell_order_key(*key)),
+    });
     let request_limit = if controlled {
         commit_budget.remaining
     } else {
@@ -1428,8 +1575,7 @@ fn collect_cells(
         .merge
         .as_deref()
         .is_some_and(TerrainMerge::holds_cells);
-    let frame_commit_started = Instant::now();
-    commit_budget.frame_started = frame_commit_started;
+    commit_budget.ensure_frame_started();
     release_stale_held_responses(&mut streaming, &mut metrics, &mut profiler);
     let loading_phase = loading_phase
         .as_deref()
@@ -1448,7 +1594,8 @@ fn collect_cells(
         if commit_budget.remaining_for_cells() == 0 {
             break;
         }
-        if commit_budget.elapsed_limit_reached(runtime.as_deref(), &config) {
+        if commit_budget.elapsed_limit_reached_for_phase(runtime.as_deref(), &config, loading_phase)
+        {
             break;
         }
         let mut take_deferred = || {
@@ -1640,7 +1787,7 @@ fn collect_cells(
                     } else {
                         None
                     };
-                let root = spawn_cell(
+                let root = spawn_cell_with_mode(
                     &mut commands,
                     &asset_server,
                     &catalog,
@@ -1663,6 +1810,7 @@ fn collect_cells(
                     &mut streaming.next_model_sequence,
                     &mut profiler,
                     profile.decodes_colour_srgb(),
+                    TerrainBuildMode::Async,
                 );
                 match root {
                     Ok(root) => {
@@ -1720,12 +1868,13 @@ fn collect_cells(
 
 fn finish_streaming_commit_budget(
     config: Res<EngineConfig>,
-    budget: Res<StreamingCommitBudget>,
+    mut budget: ResMut<StreamingCommitBudget>,
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
     mut runtime: Option<ResMut<runtime::StreamingRuntime>>,
     loading_phase: Option<Res<LoadingPhase>>,
 ) {
+    budget.finish_frame();
     if let Some(runtime) = runtime.as_mut() {
         runtime.previous_commit_ms = budget.frame_started.elapsed().as_secs_f64() * 1000.0;
     }
@@ -1871,9 +2020,325 @@ fn reference_placement(
     (world_position, transform, model_bounds, bounds)
 }
 
+fn build_terrain_geometry(job: TerrainBuildJob) -> Result<BuiltTerrainGeometry, String> {
+    match job {
+        TerrainBuildJob::Merged {
+            cell,
+            classes,
+            land_hide_flags,
+            terrain_physics,
+        } => {
+            let mesh = crate::terrain_merge::mesh::build_merged_mesh(
+                &cell,
+                &classes.ids_by_form_id,
+                land_hide_flags,
+            )?;
+            // Skip hidden quadrants for terrain colliders as well as render meshes: inferred
+            // from retail behaviour (in retail, the player walks on placed architecture/roads
+            // over hidden LAND; exact retail rule is unverified).
+            let collider = terrain_physics
+                .then(|| terrain_collider_from_mesh(&mesh))
+                .transpose()?;
+            Ok(BuiltTerrainGeometry::Merged {
+                mesh: Box::new(mesh),
+                collider,
+            })
+        }
+        TerrainBuildJob::Quadrants {
+            terrain,
+            quadrants,
+            terrain_physics,
+        } => {
+            let built = quadrants
+                .into_iter()
+                .map(|quadrant| {
+                    let mesh = build_terrain_quadrant_mesh(&terrain, quadrant)?;
+                    // Skip hidden quadrants for terrain colliders as well as render meshes: inferred
+                    // from retail behaviour (in retail, the player walks on placed architecture/roads
+                    // over hidden LAND; exact retail rule is unverified).
+                    let collider = terrain_physics
+                        .then(|| terrain_collider_from_mesh(&mesh))
+                        .transpose()?;
+                    Ok((quadrant, mesh, collider))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Ok(BuiltTerrainGeometry::Quadrants(built))
+        }
+    }
+}
+
+fn attach_terrain_patch_geometry(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    entity: Entity,
+    mesh: Mesh,
+    collider: Option<Collider>,
+) {
+    let mut patch = commands.entity(entity);
+    patch
+        .insert(Mesh3d(meshes.add(mesh)))
+        .remove::<PendingTerrainGeometry>();
+    if let Some(collider) = collider {
+        patch.insert((
+            TerrainCollider,
+            RigidBody::Fixed,
+            collider,
+            ColliderDisabled,
+            crate::physics::world_collision_groups(),
+        ));
+    }
+}
+
+fn cell_distance_sq_to_center(key: CellKey, center: Option<IVec2>) -> i128 {
+    let Some(center) = center else {
+        return 0;
+    };
+    match key {
+        CellKey::Exterior { grid_x, grid_y, .. } => {
+            let dx = i128::from(grid_x) - i128::from(center.x);
+            let dy = i128::from(grid_y) - i128::from(center.y);
+            dx * dx + dy * dy
+        }
+        CellKey::Interior(_) => 0,
+    }
+}
+
+/// Applies finished off-thread terrain mesh and collider builds onto their waiting patch entities,
+/// nearest cells first, within the frame's shared streaming commit budget.
+#[allow(clippy::too_many_arguments)]
+fn apply_ready_terrain_builds(
+    mut commands: Commands,
+    config: Res<EngineConfig>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut streaming: ResMut<StreamingWorld>,
+    mut commit_budget: ResMut<StreamingCommitBudget>,
+    mut continuity: ResMut<TerrainContinuity>,
+    mut metrics: ResMut<StreamingMetrics>,
+    mut profiler: ResMut<ProfilingState>,
+    (runtime, loading_phase): (
+        Option<Res<runtime::StreamingRuntime>>,
+        Option<Res<LoadingPhase>>,
+    ),
+    mut pending: Query<(Entity, &mut PendingTerrainBuild)>,
+) {
+    commit_budget.ensure_frame_started();
+    let loading_phase = loading_phase
+        .as_deref()
+        .is_some_and(LoadingPhase::is_active);
+    let center = streaming.planned_center;
+    let mut ready: Vec<_> = pending
+        .iter()
+        .filter(|(_, build)| build.task.as_ref().is_some_and(Task::is_finished))
+        .map(|(root, build)| {
+            (
+                cell_distance_sq_to_center(build.key, center),
+                cell_order_key(build.key),
+                root,
+            )
+        })
+        .collect();
+    if ready.is_empty() {
+        return;
+    }
+    ready.sort_unstable();
+    let mut applied = 0usize;
+    for (_, _, root) in ready {
+        if applied != 0
+            && commit_budget.elapsed_limit_reached_for_phase(
+                runtime.as_deref(),
+                &config,
+                loading_phase,
+            )
+        {
+            break;
+        }
+        let Ok((_, mut build)) = pending.get_mut(root) else {
+            continue;
+        };
+        let Some(task) = build.task.take() else {
+            continue;
+        };
+        let key = build.key;
+        let cell_id = build.cell_id;
+        let started = build.started;
+        let result = block_on(task);
+        let matches_resident = matches!(
+            streaming.cells.get(&key),
+            Some(CellStatus::Resident { root: current } | CellStatus::Retiring { root: current })
+                if *current == root
+        );
+        if !matches_resident {
+            commands.entity(root).remove::<PendingTerrainBuild>();
+            continue;
+        }
+        match result {
+            Ok(BuiltTerrainGeometry::Merged { mesh, collider }) => {
+                profiler.record_completed_latency_elapsed("streaming/terrain_mesh", started);
+                if let PendingTerrainTargets::Merged(target) = build.targets {
+                    attach_terrain_patch_geometry(
+                        &mut commands,
+                        &mut meshes,
+                        target,
+                        *mesh,
+                        collider,
+                    );
+                }
+                commands.entity(root).remove::<PendingTerrainBuild>();
+                applied += 1;
+                commit_budget.commits = commit_budget.commits.saturating_add(1);
+            }
+            Ok(BuiltTerrainGeometry::Quadrants(quadrants)) => {
+                profiler.record_completed_latency_elapsed("streaming/terrain_mesh", started);
+                if let PendingTerrainTargets::Quadrants(targets) = &build.targets {
+                    for (quadrant, mesh, collider) in quadrants {
+                        if let Some((_, target)) =
+                            targets.iter().find(|(target_q, _)| *target_q == quadrant)
+                        {
+                            attach_terrain_patch_geometry(
+                                &mut commands,
+                                &mut meshes,
+                                *target,
+                                mesh,
+                                collider,
+                            );
+                        }
+                    }
+                }
+                commands.entity(root).remove::<PendingTerrainBuild>();
+                applied += 1;
+                commit_budget.commits = commit_budget.commits.saturating_add(1);
+            }
+            Err(reason) => {
+                error!(cell = format_args!("{cell_id:08X}"), %reason, "terrain collider build failed");
+                metrics.failed_cells = metrics.failed_cells.saturating_add(1);
+                metrics.terrain_validation_failures =
+                    metrics.terrain_validation_failures.saturating_add(1);
+                metrics.asset_failures.push(AssetFailure {
+                    model_path: format!("terrain/{cell_id:08X}"),
+                    reference_form_id: 0,
+                    base_form_id: 0,
+                    cell_id,
+                    dependency_chain: vec![reason],
+                });
+                profiler.increment("terrain/validation_failures", 1);
+                commands.entity(root).despawn();
+                continuity.edges.remove(&key);
+                streaming.cells.insert(key, CellStatus::Failed);
+                applied += 1;
+                commit_budget.commits = commit_budget.commits.saturating_add(1);
+            }
+        }
+    }
+}
+
 /// Build a cell hierarchy and request its model scenes, recording their IDs for optional tracing.
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn spawn_cell(
+    commands: &mut Commands,
+    asset_server: &AssetServer,
+    catalog: &AssetCatalog,
+    actor_catalog: &ActorCatalog,
+    reflection: &WaterReflectionTexture,
+    meshes: &mut Assets<Mesh>,
+    terrain_materials: &mut Assets<TerrainMaterial>,
+    water_materials: &mut Assets<WaterMaterial>,
+    origin: IVec2,
+    lights: bool,
+    terrain_physics: bool,
+    schedule_scenes: bool,
+    manage_large_references: bool,
+    payload: CellPayload,
+    terrain: Option<TerrainSnapshot>,
+    merged: Option<MergedSpawn>,
+    model_sequence: &mut u64,
+    profiler: &mut ProfilingState,
+    colour_srgb: bool,
+) -> Result<Entity, String> {
+    spawn_cell_with_mode(
+        commands,
+        asset_server,
+        catalog,
+        actor_catalog,
+        reflection,
+        meshes,
+        terrain_materials,
+        water_materials,
+        origin,
+        lights,
+        terrain_physics,
+        schedule_scenes,
+        manage_large_references,
+        payload,
+        terrain,
+        merged,
+        model_sequence,
+        profiler,
+        colour_srgb,
+        TerrainBuildMode::Sync,
+    )
+}
+
+struct PreparedQuadrantPatch {
+    quadrant: u8,
+    cell_id: u32,
+    material: Handle<TerrainMaterial>,
+    surface: SwapSurface,
+    images: crate::render::TerrainImages,
+    geometry: Option<(Mesh, Option<Collider>)>,
+}
+
+/// Builds a quadrant's [`TerrainMaterial`] and initial [`SwapSurface`] before entity spawning so
+/// validation errors propagate through `spawn_cell_with_mode` instead of panicking inside a
+/// child-builder closure.
+fn prepare_quadrant_patch(
+    terrain: &TerrainSnapshot,
+    quadrant: u8,
+    geometry: Option<(Mesh, Option<Collider>)>,
+    catalog: &AssetCatalog,
+    asset_server: &AssetServer,
+    terrain_materials: &mut Assets<TerrainMaterial>,
+    colour_srgb: bool,
+) -> Result<PreparedQuadrantPatch, String> {
+    let (extension, images) =
+        TerrainExtension::from_quadrant(terrain, quadrant, catalog, asset_server, colour_srgb)?;
+    let material = terrain_materials.add(TerrainMaterial {
+        base: StandardMaterial {
+            base_color: Color::WHITE,
+            perceptual_roughness: 0.92,
+            cull_mode: None,
+            double_sided: true,
+            retail_surface: crate::render::retail_terrain_surface(colour_srgb),
+            ..default()
+        },
+        extension,
+    });
+    // The quadrant declares what its draw needs, for the render→main swap bridge
+    // (`crate::swap_bridge`): the material it draws with and every image that material
+    // binds. The images are the ones the readiness pass validates below, and the
+    // declaration is re-made there if a normal map has to be dropped.
+    let surface = SwapSurface::new(
+        material.id().untyped(),
+        images
+            .color
+            .iter()
+            .chain(images.normal.iter())
+            .map(|handle| handle.id()),
+    );
+    Ok(PreparedQuadrantPatch {
+        quadrant,
+        cell_id: terrain.cell_id,
+        material,
+        surface,
+        images,
+        geometry,
+    })
+}
+
+/// Build a cell hierarchy, either building terrain meshes and colliders inline (`Sync`) or
+/// offloading them onto [`AsyncComputeTaskPool`] (`Async`).
+#[allow(clippy::too_many_arguments)]
+fn spawn_cell_with_mode(
     commands: &mut Commands,
     asset_server: &AssetServer,
     catalog: &AssetCatalog,
@@ -1893,6 +2358,7 @@ fn spawn_cell(
     model_sequence: &mut u64,
     profiler: &mut ProfilingState,
     colour_srgb: bool,
+    terrain_build_mode: TerrainBuildMode,
 ) -> Result<Entity, String> {
     let spawn_started = Instant::now();
     let reference_count = payload
@@ -1917,51 +2383,88 @@ fn spawn_cell(
     } else {
         payload.land_hide_flags & 0x0F
     };
-    // The merged cell's one mesh and its one collider, built from the same buffers. When all four
-    // quadrants are hidden (`0x0F`), omit the mesh and collider altogether rather than building an
-    // empty trimesh; `HiddenTerrainQuadrants` still suppresses near LOD tiles.
-    let merged_cell = if terrain_hide_flags == 0x0F {
+    // When all four quadrants are hidden (`0x0F`), omit the mesh and collider altogether rather than
+    // building an empty trimesh; `HiddenTerrainQuadrants` still suppresses near LOD tiles.
+    let active_merged = if terrain_hide_flags == 0x0F {
         None
     } else {
         merged
-            .map(|spawn| {
-                let mesh = crate::terrain_merge::mesh::build_merged_mesh(
-                    &spawn.cell,
-                    &spawn.classes.ids_by_form_id,
-                    terrain_hide_flags,
-                )?;
-                // Skip hidden quadrants for terrain colliders as well as render meshes: inferred
-                // from retail behaviour (in retail, the player walks on placed architecture/roads
-                // over hidden LAND; exact retail rule is unverified).
-                let collider = terrain_physics
-                    .then(|| terrain_collider_from_mesh(&mesh))
-                    .transpose()?;
-                Ok::<_, String>((mesh, collider, spawn.material, spawn.images))
-            })
-            .transpose()?
     };
-    let terrain_quadrants = if let (Some(terrain), None) = (&terrain, &merged_cell) {
-        (0..4u8)
-            .filter(|&quadrant| !terrain.is_quadrant_hidden(quadrant))
-            .map(|quadrant| {
-                let mesh = build_terrain_quadrant_mesh(terrain, quadrant)?;
-                // Skip hidden quadrants for terrain colliders as well as render meshes: inferred
-                // from retail behaviour (in retail, the player walks on placed architecture/roads
-                // over hidden LAND; exact retail rule is unverified).
-                let collider = terrain_physics
-                    .then(|| terrain_collider_from_mesh(&mesh))
-                    .transpose()?;
-                Ok((quadrant, mesh, collider))
-            })
-            .collect::<Result<Vec<_>, String>>()?
-    } else {
-        Vec::new()
-    };
-    // The four quadrant meshes and their colliders, the cell's heaviest CPU work after the
-    // references; a cell without terrain records nothing.
-    if !terrain_quadrants.is_empty() {
-        profiler.record_elapsed("streaming/terrain_mesh", terrain_started);
+    let has_merged_terrain = terrain.is_some() && active_merged.is_some();
+
+    let mut sync_merged_cell = None;
+    let mut prepared_quadrants = Vec::new();
+    let mut async_merged_meta = None;
+    let mut async_quadrant_snapshot = None;
+    let mut async_quadrant_job = None;
+    if terrain_build_mode == TerrainBuildMode::Sync {
+        if let Some(spawn) = active_merged {
+            let BuiltTerrainGeometry::Merged { mesh, collider } =
+                build_terrain_geometry(TerrainBuildJob::Merged {
+                    cell: spawn.cell,
+                    classes: spawn.classes,
+                    land_hide_flags: terrain_hide_flags,
+                    terrain_physics,
+                })?
+            else {
+                unreachable!("merged build job produces merged geometry");
+            };
+            let mesh = *mesh;
+            sync_merged_cell = Some((mesh, collider, spawn.material, spawn.images));
+        } else if let Some(terrain) = terrain.as_ref().filter(|_| terrain_hide_flags != 0x0F) {
+            let quadrants: Vec<u8> = (0..4u8)
+                .filter(|&quadrant| !terrain.is_quadrant_hidden(quadrant))
+                .collect();
+            let BuiltTerrainGeometry::Quadrants(built) =
+                build_terrain_geometry(TerrainBuildJob::Quadrants {
+                    terrain: Arc::new(terrain.clone()),
+                    quadrants,
+                    terrain_physics,
+                })?
+            else {
+                unreachable!("quadrant build job produces quadrant geometry");
+            };
+            for (quadrant, mesh, collider) in built {
+                prepared_quadrants.push(prepare_quadrant_patch(
+                    terrain,
+                    quadrant,
+                    Some((mesh, collider)),
+                    catalog,
+                    asset_server,
+                    terrain_materials,
+                    colour_srgb,
+                )?);
+            }
+            // The four quadrant meshes and their colliders, the cell's heaviest CPU work after
+            // the references; a cell without terrain records nothing.
+            if !prepared_quadrants.is_empty() {
+                profiler.record_elapsed("streaming/terrain_mesh", terrain_started);
+            }
+        }
+    } else if let Some(spawn) = active_merged {
+        async_merged_meta = Some(spawn);
+    } else if terrain.is_some() && terrain_hide_flags != 0x0F {
+        let terrain_arc = terrain.take().map(Arc::new);
+        if let Some(terrain) = terrain_arc.as_ref() {
+            let visible_quadrants: Vec<u8> = (0..4u8)
+                .filter(|&quadrant| !terrain.is_quadrant_hidden(quadrant))
+                .collect();
+            for &quadrant in &visible_quadrants {
+                prepared_quadrants.push(prepare_quadrant_patch(
+                    terrain,
+                    quadrant,
+                    None,
+                    catalog,
+                    asset_server,
+                    terrain_materials,
+                    colour_srgb,
+                )?);
+            }
+            async_quadrant_job = Some((Arc::clone(terrain), visible_quadrants));
+        }
+        async_quadrant_snapshot = terrain_arc;
     }
+
     let mut root_commands = commands.spawn((
         Name::new(format!("Cell {:08X}", payload.cell_id)),
         CellRef(payload.cell_id),
@@ -1971,7 +2474,7 @@ fn spawn_cell(
     ));
     if let CellKey::Exterior { grid_x, grid_y, .. } = payload.key {
         root_commands.insert(ExteriorCellGrid(IVec2::new(grid_x, grid_y)));
-        if merged_cell.is_none() && terrain_hide_flags != 0 {
+        if !has_merged_terrain && terrain_hide_flags != 0 {
             root_commands.insert(HiddenTerrainQuadrants {
                 grid: IVec2::new(grid_x, grid_y),
                 mask: terrain_hide_flags,
@@ -1990,214 +2493,244 @@ fn spawn_cell(
         ));
     }
     let root = root_commands.id();
+    let mut pending_terrain_build = None;
     commands.entity(root).with_children(|parent| {
-        if let Some(terrain) = terrain {
-            if let Some((mesh, collider, material, images)) = merged_cell {
-                // Waiting for the render world from birth, like a quadrant: the grid's LOD tiles
-                // stay drawn until the bridge confirms the merged mesh drawn
-                // (`lod::update_terrain_lod_visibility`). The cell declares the shared material and
-                // every land texture array it binds. The later seam material binds its atlas
-                // and noise after the swap. Merged surface accounting tracks the spawn resources
-                // only, so it omits these later bindings.
-                let surface = SwapSurface::new(material.id().untyped(), images.iter().copied());
-                let mut patch = parent.spawn((
-                    Name::new("Terrain cell"),
-                    Mesh3d(meshes.add(mesh)),
-                    MeshMaterial3d(material),
-                    Transform::default(),
-                    TerrainPatch,
-                    MergedTerrainCell,
-                    Visibility::Hidden,
-                    PendingMergedTerrain,
-                    SwapWaiting,
-                    surface,
-                ));
-                if let Some(grid) = terrain_grid {
-                    patch.insert(MergedTerrainCoverage { grid });
-                }
-                if let Some(collider) = collider {
-                    patch.insert((
-                        TerrainCollider,
-                        RigidBody::Fixed,
-                        collider,
-                        ColliderDisabled,
-                        crate::physics::world_collision_groups(),
-                    ));
-                }
+        let water_terrain = async_quadrant_snapshot.as_deref().or(terrain.as_ref());
+        if let Some((mesh, collider, material, images)) = sync_merged_cell {
+            // Waiting for the render world from birth, like a quadrant: the grid's LOD tiles
+            // stay drawn until the bridge confirms the merged mesh drawn
+            // (`lod::update_terrain_lod_visibility`). The cell declares the shared material and
+            // every land texture array it binds. The later seam material binds its atlas
+            // and noise after the swap. Merged surface accounting tracks the spawn resources
+            // only, so it omits these later bindings.
+            let surface = SwapSurface::new(material.id().untyped(), images.iter().copied());
+            let mut patch = parent.spawn((
+                Name::new("Terrain cell"),
+                Mesh3d(meshes.add(mesh)),
+                MeshMaterial3d(material),
+                Transform::default(),
+                TerrainPatch,
+                MergedTerrainCell,
+                Visibility::Hidden,
+                PendingMergedTerrain,
+                SwapWaiting,
+                surface,
+            ));
+            if let Some(grid) = terrain_grid {
+                patch.insert(MergedTerrainCoverage { grid });
             }
-            for (quadrant, mesh, collider) in terrain_quadrants {
-                let (extension, images) = TerrainExtension::from_quadrant(
-                    &terrain,
-                    quadrant,
-                    catalog,
-                    asset_server,
-                    colour_srgb,
-                )
-                .expect("validated terrain material must build");
-                let material = terrain_materials.add(TerrainMaterial {
-                    base: StandardMaterial {
-                        base_color: Color::WHITE,
-                        perceptual_roughness: 0.92,
-                        cull_mode: None,
-                        double_sided: true,
-                        retail_surface: crate::render::retail_terrain_surface(colour_srgb),
-                        ..default()
-                    },
-                    extension,
-                });
-                // The quadrant declares what its draw needs, for the render→main swap bridge
-                // (`crate::swap_bridge`): the material it draws with and every image that material
-                // binds. The images are the ones the readiness pass validates below, and the
-                // declaration is re-made there if a normal map has to be dropped.
-                let surface = SwapSurface::new(
-                    material.id().untyped(),
-                    images
-                        .color
-                        .iter()
-                        .chain(images.normal.iter())
-                        .map(|handle| handle.id()),
-                );
+            if let Some(collider) = collider {
+                patch.insert((
+                    TerrainCollider,
+                    RigidBody::Fixed,
+                    collider,
+                    ColliderDisabled,
+                    crate::physics::world_collision_groups(),
+                ));
+            }
+        } else if let Some(spawn) = async_merged_meta {
+            let surface =
+                SwapSurface::new(spawn.material.id().untyped(), spawn.images.iter().copied());
+            let mut patch = parent.spawn((
+                Name::new("Terrain cell"),
+                MeshMaterial3d(spawn.material),
+                Transform::default(),
+                TerrainPatch,
+                MergedTerrainCell,
+                Visibility::Hidden,
+                PendingMergedTerrain,
+                PendingTerrainGeometry,
+                SwapWaiting,
+                surface,
+            ));
+            if let Some(grid) = terrain_grid {
+                patch.insert(MergedTerrainCoverage { grid });
+            }
+            let patch_entity = patch.id();
+            let job = TerrainBuildJob::Merged {
+                cell: spawn.cell,
+                classes: spawn.classes,
+                land_hide_flags: terrain_hide_flags,
+                terrain_physics,
+            };
+            pending_terrain_build = Some(PendingTerrainBuild {
+                cell_id: payload.cell_id,
+                key: payload.key,
+                started: terrain_started,
+                targets: PendingTerrainTargets::Merged(patch_entity),
+                task: Some(
+                    AsyncComputeTaskPool::get().spawn(async move { build_terrain_geometry(job) }),
+                ),
+            });
+        }
+        if !prepared_quadrants.is_empty() {
+            let mut async_targets = Vec::with_capacity(prepared_quadrants.len());
+            for patch_data in prepared_quadrants {
                 let mut patch = parent.spawn((
-                    Name::new(format!("Terrain quadrant {quadrant}")),
-                    Mesh3d(meshes.add(mesh)),
-                    MeshMaterial3d(material),
+                    Name::new(format!("Terrain quadrant {}", patch_data.quadrant)),
+                    MeshMaterial3d(patch_data.material),
                     Transform::default(),
                     TerrainPatch,
                     Visibility::Hidden,
                     PendingTerrainProfile {
-                        cell_id: terrain.cell_id,
-                        quadrant,
-                        images: images.color,
-                        normals: images.normal,
+                        cell_id: patch_data.cell_id,
+                        quadrant: patch_data.quadrant,
+                        images: patch_data.images.color,
+                        normals: patch_data.images.normal,
                     },
                     // Waiting for the render world from birth: the bridge removes the marker once
                     // the render world has drawn the quadrant. Nothing in this change reads the
                     // marker; the quadrant is still revealed by `track_surface_readiness`.
                     SwapWaiting,
-                    surface,
+                    patch_data.surface,
                 ));
                 if let Some(grid) = terrain_grid {
                     patch.insert(TerrainCoverage {
                         grid,
-                        quadrant,
+                        quadrant: patch_data.quadrant,
                         tier: None,
                     });
                 }
-                if let Some(collider) = collider {
-                    patch.insert((
-                        TerrainCollider,
-                        RigidBody::Fixed,
-                        collider,
-                        ColliderDisabled,
-                        crate::physics::world_collision_groups(),
-                    ));
+                if let Some((mesh, collider)) = patch_data.geometry {
+                    patch.insert(Mesh3d(meshes.add(mesh)));
+                    if let Some(collider) = collider {
+                        patch.insert((
+                            TerrainCollider,
+                            RigidBody::Fixed,
+                            collider,
+                            ColliderDisabled,
+                            crate::physics::world_collision_groups(),
+                        ));
+                    }
+                } else {
+                    patch.insert(PendingTerrainGeometry);
+                    async_targets.push((patch_data.quadrant, patch.id()));
                 }
             }
-            if let Some(surface) = FlatWater::from_terrain(&terrain) {
-                let water_mesh = meshes.add(Plane3d::default().mesh().size(CELL_SIZE, CELL_SIZE));
-                let water_colors = surface
-                    .water_type_form_id
-                    .and_then(|form_id| catalog.water_colors(form_id));
-                let flow_normal = surface
-                    .water_type_form_id
-                    .and_then(|form_id| catalog.water_flow(form_id))
-                    .map(|path| {
-                        asset_server
-                            .load_builder()
-                            .with_settings(|settings: &mut ImageLoaderSettings| {
-                                settings.is_srgb = false;
-                            })
-                            .load(path.to_owned())
-                    });
-                // The three noise normal maps of the water's record, read from its record bytes.
-                let noise = surface
-                    .water_type_form_id
-                    .and_then(|form_id| catalog.water_noise(form_id));
-                let noise_textures: [Option<Handle<Image>>; 3] = noise
-                    .map(|noise| {
-                        noise.textures.each_ref().map(|path| {
-                            path.as_ref().map(|path| {
-                                asset_server
-                                    .load_builder()
-                                    .with_settings(|settings: &mut ImageLoaderSettings| {
-                                        settings.is_srgb = false;
-                                    })
-                                    .load(path.to_owned())
-                            })
-                        })
-                    })
-                    .unwrap_or_default();
-                // The cell's flow map, for a water whose FNAM asks for retail's flow-map program
-                // when the pack has the cell's map (RF-WATER-036) and the water has its flow
-                // normal texture (NAM5).
-                let flow = match payload.key {
-                    CellKey::Exterior { grid_x, grid_y, .. }
-                        if flow_normal.is_some()
-                            && water_colors.is_some_and(|colors| colors.uses_flow_map()) =>
-                    {
-                        catalog.water_flow_map(grid_x, grid_y).map(|path| {
-                            (
-                                IVec2::new(grid_x, grid_y),
-                                asset_server
-                                    .load_builder()
-                                    .with_settings(|settings: &mut ImageLoaderSettings| {
-                                        settings.is_srgb = false;
-                                    })
-                                    .load::<Image>(path),
-                            )
-                        })
-                    }
-                    _ => None,
+            if let Some((terrain_arc, visible_quadrants)) = async_quadrant_job {
+                let job = TerrainBuildJob::Quadrants {
+                    terrain: terrain_arc,
+                    quadrants: visible_quadrants,
+                    terrain_physics,
                 };
-                // The flow maps of the east, south and south-east neighbours, which the flow
-                // program's shifted taps read at this cell's edges (RF-WATER-063). A neighbour
-                // without a map in the pack stays unbound.
-                let flow_neighbours: [Option<Handle<Image>>; 3] =
-                    flow_neighbour_paths(flow.as_ref().map(|(grid, _)| *grid), |cell| {
-                        catalog.water_flow_map(cell.x, cell.y)
-                    })
-                    .map(|path| {
-                        path.map(|path| {
+                pending_terrain_build = Some(PendingTerrainBuild {
+                    cell_id: payload.cell_id,
+                    key: payload.key,
+                    started: terrain_started,
+                    targets: PendingTerrainTargets::Quadrants(async_targets),
+                    task: Some(
+                        AsyncComputeTaskPool::get()
+                            .spawn(async move { build_terrain_geometry(job) }),
+                    ),
+                });
+            }
+        }
+        if let Some(terrain) = water_terrain
+            && let Some(surface) = FlatWater::from_terrain(terrain)
+        {
+            let water_mesh = meshes.add(Plane3d::default().mesh().size(CELL_SIZE, CELL_SIZE));
+            let water_colors = surface
+                .water_type_form_id
+                .and_then(|form_id| catalog.water_colors(form_id));
+            let flow_normal = surface
+                .water_type_form_id
+                .and_then(|form_id| catalog.water_flow(form_id))
+                .map(|path| {
+                    asset_server
+                        .load_builder()
+                        .with_settings(|settings: &mut ImageLoaderSettings| {
+                            settings.is_srgb = false;
+                        })
+                        .load(path.to_owned())
+                });
+            // The three noise normal maps of the water's record, read from its record bytes.
+            let noise = surface
+                .water_type_form_id
+                .and_then(|form_id| catalog.water_noise(form_id));
+            let noise_textures: [Option<Handle<Image>>; 3] = noise
+                .map(|noise| {
+                    noise.textures.each_ref().map(|path| {
+                        path.as_ref().map(|path| {
                             asset_server
                                 .load_builder()
                                 .with_settings(|settings: &mut ImageLoaderSettings| {
                                     settings.is_srgb = false;
                                 })
-                                .load::<Image>(path)
+                                .load(path.to_owned())
                         })
-                    });
-                let water_material = water_materials.add(water_material(
-                    water_colors,
-                    reflection.0.clone(),
-                    flow_normal.clone(),
-                    flow.clone(),
-                    flow_neighbours.clone(),
-                    noise.map(|noise| (noise, noise_textures.clone())),
-                    matches!(payload.key, CellKey::Interior(_)),
-                ));
-                let mut water = parent.spawn((
-                    Name::new("Water"),
-                    Mesh3d(water_mesh),
-                    MeshMaterial3d(water_material),
-                    Transform::from_translation(Vec3::new(
-                        CELL_SIZE * 0.5,
-                        surface.height,
-                        -CELL_SIZE * 0.5,
-                    )),
-                    WaterSurface,
-                    Visibility::Hidden,
-                    PendingWaterProfile {
-                        cell_id: terrain.cell_id,
-                        flow_normal,
-                        flow,
-                        flow_neighbours,
-                        noise: noise_textures.into_iter().flatten().collect(),
-                    },
-                    RenderLayers::layer(WATER_LAYER),
-                ));
-                if let Some(body) = FlatWaterBody::from_terrain(payload.key, &terrain) {
-                    water.insert(body);
+                    })
+                })
+                .unwrap_or_default();
+            // The cell's flow map, for a water whose FNAM asks for retail's flow-map program
+            // when the pack has the cell's map (RF-WATER-036) and the water has its flow
+            // normal texture (NAM5).
+            let flow = match payload.key {
+                CellKey::Exterior { grid_x, grid_y, .. }
+                    if flow_normal.is_some()
+                        && water_colors.is_some_and(|colors| colors.uses_flow_map()) =>
+                {
+                    catalog.water_flow_map(grid_x, grid_y).map(|path| {
+                        (
+                            IVec2::new(grid_x, grid_y),
+                            asset_server
+                                .load_builder()
+                                .with_settings(|settings: &mut ImageLoaderSettings| {
+                                    settings.is_srgb = false;
+                                })
+                                .load::<Image>(path),
+                        )
+                    })
                 }
+                _ => None,
+            };
+            // The flow maps of the east, south and south-east neighbours, which the flow
+            // program's shifted taps read at this cell's edges (RF-WATER-063). A neighbour
+            // without a map in the pack stays unbound.
+            let flow_neighbours: [Option<Handle<Image>>; 3] =
+                flow_neighbour_paths(flow.as_ref().map(|(grid, _)| *grid), |cell| {
+                    catalog.water_flow_map(cell.x, cell.y)
+                })
+                .map(|path| {
+                    path.map(|path| {
+                        asset_server
+                            .load_builder()
+                            .with_settings(|settings: &mut ImageLoaderSettings| {
+                                settings.is_srgb = false;
+                            })
+                            .load::<Image>(path)
+                    })
+                });
+            let water_material = water_materials.add(water_material(
+                water_colors,
+                reflection.0.clone(),
+                flow_normal.clone(),
+                flow.clone(),
+                flow_neighbours.clone(),
+                noise.map(|noise| (noise, noise_textures.clone())),
+                matches!(payload.key, CellKey::Interior(_)),
+            ));
+            let mut water = parent.spawn((
+                Name::new("Water"),
+                Mesh3d(water_mesh),
+                MeshMaterial3d(water_material),
+                Transform::from_translation(Vec3::new(
+                    CELL_SIZE * 0.5,
+                    surface.height,
+                    -CELL_SIZE * 0.5,
+                )),
+                WaterSurface,
+                Visibility::Hidden,
+                PendingWaterProfile {
+                    cell_id: terrain.cell_id,
+                    flow_normal,
+                    flow,
+                    flow_neighbours,
+                    noise: noise_textures.into_iter().flatten().collect(),
+                },
+                RenderLayers::layer(WATER_LAYER),
+            ));
+            if let Some(body) = FlatWaterBody::from_terrain(payload.key, terrain) {
+                water.insert(body);
             }
         }
         let references_started = Instant::now();
@@ -2465,6 +2998,9 @@ fn spawn_cell(
             Some(references_started.elapsed().as_secs_f64() * 1000.0),
         );
     });
+    if let Some(build) = pending_terrain_build {
+        commands.entity(root).insert(build);
+    }
     profiler.increment("streaming/references_spawned", reference_count as u64);
     profiler.increment("streaming/references_suppressed", suppressed_count as u64);
     profiler.record_elapsed("streaming/spawn_cell", spawn_started);
@@ -3444,6 +3980,174 @@ struct SceneSpawnBatch {
     started: Option<Instant>,
 }
 
+/// Lightweight per-frame wall-clock phase measurements (no `--profile-output` dependency) used
+/// during `LoadingPhase` to pace async asset arrivals and extract work.
+#[derive(Resource, Default)]
+pub(super) struct LoadingFrameTiming {
+    first_started: Option<Instant>,
+    last_finished: Option<Instant>,
+    pub(super) pre_update_ms: f64,
+    pub(super) render_gap_ms: f64,
+    pub(super) last_frame_ms: f64,
+}
+
+fn record_frame_phases_first(mut timing: ResMut<LoadingFrameTiming>) {
+    let now = Instant::now();
+    timing.render_gap_ms = match timing.last_finished {
+        Some(last) => now.saturating_duration_since(last).as_secs_f64() * 1000.0,
+        None => 0.0,
+    };
+    timing.first_started = Some(now);
+}
+
+fn begin_loading_frame_timing(
+    time: Option<Res<Time<Real>>>,
+    mut timing: ResMut<LoadingFrameTiming>,
+) {
+    timing.pre_update_ms = match timing.first_started {
+        Some(first) => first.elapsed().as_secs_f64() * 1000.0,
+        None => 0.0,
+    };
+    if let Some(time) = time {
+        timing.last_frame_ms = time.delta_secs_f64() * 1000.0;
+    }
+}
+
+fn record_frame_phases_last(mut timing: ResMut<LoadingFrameTiming>) {
+    timing.last_finished = Some(Instant::now());
+}
+
+/// Measured wall-clock feedback pacer for `SpawnScene` during `LoadingPhase` (never a fixed
+/// item-count cap). Probes at 1 item on the first ready frame, scales up by at most 2x
+/// per frame while within [`LOADING_PHASE_SPAWN_SLICE_MS`], and scales down
+/// proportionally if a frame overshoots the slice.
+#[derive(Resource, Default)]
+pub(super) struct LoadingSpawnPacer {
+    last_spawn_ms: f64,
+    last_spawned_count: u64,
+    last_armed_models: usize,
+    last_armed_lod: usize,
+    model_allowance: usize,
+    lod_allowance: usize,
+    model_cost_ms: Option<f64>,
+    lod_cost_ms: Option<f64>,
+    expected_model_spawn_ms: f64,
+    sample_recorded: bool,
+}
+
+impl LoadingSpawnPacer {
+    fn record_spawn_pass(&mut self, spawn_ms: f64, spawned_count: u64) {
+        self.last_spawn_ms = spawn_ms;
+        self.last_spawned_count = spawned_count;
+        self.sample_recorded = true;
+    }
+
+    fn update_costs(&mut self) {
+        if !self.sample_recorded {
+            return;
+        }
+        self.sample_recorded = false;
+        if self.last_spawned_count == 0 || self.last_spawn_ms <= 0.0 {
+            return;
+        }
+        if self.last_armed_models > 0 && self.last_armed_lod == 0 {
+            let sample = self.last_spawn_ms / (self.last_armed_models as f64);
+            self.model_cost_ms = Some(match self.model_cost_ms {
+                Some(prev) if sample > prev => prev * 0.5 + sample * 0.5,
+                Some(prev) => prev * 0.8 + sample * 0.2,
+                None => sample,
+            });
+        } else if self.last_armed_lod > 0 {
+            let attributed_model_ms = match self.model_cost_ms {
+                Some(cost) => self.last_armed_models as f64 * cost,
+                None => 0.0,
+            };
+            let lod_ms = (self.last_spawn_ms - attributed_model_ms).max(0.0);
+            if lod_ms > 0.0 {
+                let sample = lod_ms / (self.last_armed_lod as f64);
+                self.lod_cost_ms = Some(match self.lod_cost_ms {
+                    Some(prev) if sample > prev => prev * 0.5 + sample * 0.5,
+                    Some(prev) => prev * 0.8 + sample * 0.2,
+                    None => sample,
+                });
+            }
+        }
+    }
+
+    fn next_model_allowance(&mut self) -> usize {
+        self.update_costs();
+        let allowance = if self.last_spawn_ms > LOADING_PHASE_SPAWN_SLICE_MS * 1.25
+            && self.last_armed_models > 0
+        {
+            ((self.last_armed_models as f64) * (LOADING_PHASE_SPAWN_SLICE_MS / self.last_spawn_ms))
+                .floor()
+                .max(1.0) as usize
+        } else if let Some(cost) = self.model_cost_ms {
+            let target = (LOADING_PHASE_SPAWN_SLICE_MS / cost.max(0.002))
+                .round()
+                .max(1.0) as usize;
+            let ramp_cap = self.model_allowance.max(1).saturating_mul(2);
+            target.min(ramp_cap)
+        } else {
+            self.model_allowance.max(1)
+        };
+        self.model_allowance = allowance;
+        allowance
+    }
+
+    fn note_models_armed(&mut self, armed: usize) {
+        self.last_armed_models = armed;
+        if armed > 0 {
+            self.last_armed_lod = 0;
+        }
+        self.expected_model_spawn_ms = match self.model_cost_ms {
+            Some(cost) => armed as f64 * cost,
+            None if armed > 0 => LOADING_PHASE_SPAWN_SLICE_MS,
+            None => 0.0,
+        };
+    }
+
+    pub(super) fn clear_model_spawn_expectation(&mut self) {
+        self.last_armed_models = 0;
+        self.expected_model_spawn_ms = 0.0;
+    }
+
+    pub(super) fn last_armed_models(&self) -> usize {
+        self.last_armed_models
+    }
+
+    pub(super) fn next_lod_allowance(&mut self) -> usize {
+        self.update_costs();
+        let remaining_ms = (LOADING_PHASE_SPAWN_SLICE_MS - self.expected_model_spawn_ms).max(0.0);
+        let allowance = if remaining_ms <= 0.1 {
+            0
+        } else if self.last_spawn_ms > LOADING_PHASE_SPAWN_SLICE_MS * 1.25
+            && self.last_armed_lod > 0
+        {
+            ((self.last_armed_lod as f64) * (remaining_ms / self.last_spawn_ms))
+                .floor()
+                .max(1.0) as usize
+        } else if let Some(cost) = self.lod_cost_ms {
+            let target = (remaining_ms / cost.max(0.05)).floor().max(1.0) as usize;
+            let ramp_cap = self.lod_allowance.max(1).saturating_mul(2);
+            target.min(ramp_cap)
+        } else {
+            self.lod_allowance.max(1)
+        };
+        if allowance > 0 {
+            self.lod_allowance = allowance;
+        }
+        allowance
+    }
+
+    pub(super) fn note_lod_armed(&mut self, armed: usize) {
+        self.last_armed_lod = armed;
+        if armed > 0 {
+            self.lod_allowance = armed;
+        }
+    }
+}
+
 fn begin_scene_spawn_batch(mut batch: ResMut<SceneSpawnBatch>) {
     batch.started = Some(Instant::now());
 }
@@ -3464,15 +4168,20 @@ fn end_scene_spawn_batch(
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
     mut runtime: Option<ResMut<runtime::StreamingRuntime>>,
+    mut pacer: Option<ResMut<LoadingSpawnPacer>>,
 ) {
+    let spawned = spawned.iter().count() as u64;
+    let armed = armed.iter().count() as u64;
     if let Some(started) = batch.started.take() {
+        let spawn_ms = started.elapsed().as_secs_f64() * 1000.0;
         if let Some(runtime) = runtime.as_mut() {
-            runtime.previous_spawn_ms = started.elapsed().as_secs_f64() * 1000.0;
+            runtime.previous_spawn_ms = spawn_ms;
+        }
+        if let Some(pacer) = pacer.as_deref_mut() {
+            pacer.record_spawn_pass(spawn_ms, spawned);
         }
         profiler.record_elapsed("scene/spawn_batch", started);
     }
-    let spawned = spawned.iter().count() as u64;
-    let armed = armed.iter().count() as u64;
     metrics.instances_spawned_this_frame = spawned;
     metrics.max_instances_spawned_per_frame = metrics.max_instances_spawned_per_frame.max(spawned);
     metrics.instances_armed_this_frame = armed;
@@ -3504,7 +4213,7 @@ fn arm_pending_models(
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
     mut runtime: Option<ResMut<runtime::StreamingRuntime>>,
-    loading_phase: Option<Res<LoadingPhase>>,
+    (loading_phase, mut pacer): (Option<Res<LoadingPhase>>, Option<ResMut<LoadingSpawnPacer>>),
 ) {
     use bevy::math::DVec3;
     let started = Instant::now();
@@ -3561,7 +4270,13 @@ fn arm_pending_models(
     let budget = decision.map_or(config.max_model_spawns_per_frame, |decision| {
         decision.budgets.max_model_activations
     });
-    let armed = if loading_phase || (budget == 0 && decision.is_none()) {
+    let armed = if loading_phase {
+        if let Some(pacer) = pacer.as_deref_mut() {
+            pacer.next_model_allowance().min(ready.len())
+        } else {
+            ready.len()
+        }
+    } else if budget == 0 && decision.is_none() {
         ready.len()
     } else {
         budget.min(ready.len())
@@ -3620,6 +4335,13 @@ fn arm_pending_models(
         state.activation_choices = choices;
     }
     let armed = actually_armed;
+    if let Some(pacer) = pacer.as_deref_mut() {
+        if loading_phase {
+            pacer.note_models_armed(armed);
+        } else {
+            pacer.clear_model_spawn_expectation();
+        }
+    }
     let depth = backlog.saturating_sub(armed);
     metrics.arming_queue_depth = depth;
     metrics.peak_arming_queue_depth = metrics.peak_arming_queue_depth.max(backlog);
@@ -3679,13 +4401,18 @@ fn track_asset_readiness(
     mut fallback_assets: ResMut<DiagnosticFallbackAssets>,
     mut static_cache: ResMut<StaticCollisionCache>,
     (mut meshes, mut materials, camera, mut pacing, clutter, palettes, profile): ReadinessExtras,
-    (mut metrics, mut runtime): (
+    (mut metrics, mut runtime, commit_budget, loading_phase): (
         ResMut<StreamingMetrics>,
         Option<ResMut<runtime::StreamingRuntime>>,
+        Option<Res<StreamingCommitBudget>>,
+        Option<Res<LoadingPhase>>,
     ),
     mut profiler: ResMut<ProfilingState>,
 ) {
     let started = Instant::now();
+    let loading_phase = loading_phase
+        .as_deref()
+        .is_some_and(LoadingPhase::is_active);
     // While flying, how far from the camera each model is when it finishes loading: the number
     // that says how far behind loading falls at speed. The camera is a root entity, so its
     // `Transform` is its world position; `GlobalTransform` only updates in PostUpdate, after
@@ -3705,15 +4432,29 @@ fn track_asset_readiness(
         &mut pending
     {
         if completed_this_scan != 0
-            && runtime
-                .as_ref()
-                .and_then(|runtime| runtime.decision)
-                .is_some_and(|decision| {
-                    started.elapsed().as_micros()
-                        >= u128::from(decision.budgets.max_collision_micros)
-                })
+            || commit_budget
+                .as_deref()
+                .is_some_and(|budget| budget.commits != 0)
         {
-            break;
+            let loading_limit_reached = loading_phase
+                && commit_budget.as_deref().map_or_else(
+                    || {
+                        started.elapsed().as_micros()
+                            >= u128::from(LOADING_PHASE_COMMIT_SLICE_MICROS)
+                    },
+                    |budget| budget.loading_slice_elapsed(true),
+                );
+            let adaptive_limit_reached = completed_this_scan != 0
+                && runtime
+                    .as_ref()
+                    .and_then(|runtime| runtime.decision)
+                    .is_some_and(|decision| {
+                        started.elapsed().as_micros()
+                            >= u128::from(decision.budgets.max_collision_micros)
+                    });
+            if loading_limit_reached || adaptive_limit_reached {
+                break;
+            }
         }
         let static_candidate = pending.static_physics
             && fixed_collision_record_eligible(pending.base_record_type.as_deref(), &pending.path);
@@ -4319,7 +5060,7 @@ fn apply_land_shadow_policy(
 /// before any cell was committed, so there is nothing left to wait for.
 fn track_merged_surface_readiness(
     mut commands: Commands,
-    pending: Query<Entity, With<PendingMergedTerrain>>,
+    pending: Query<Entity, (With<PendingMergedTerrain>, Without<PendingTerrainGeometry>)>,
     mut lod_streaming: ResMut<lod::LodStreaming>,
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
@@ -4336,16 +5077,25 @@ fn track_merged_surface_readiness(
 }
 
 #[allow(clippy::too_many_arguments)]
+type PendingTerrainSurfaceQuery<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static PendingTerrainProfile,
+        Option<&'static MeshMaterial3d<TerrainMaterial>>,
+    ),
+    Without<PendingTerrainGeometry>,
+>;
+
+#[allow(clippy::too_many_arguments)]
 fn track_surface_readiness(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     images: Res<Assets<Image>>,
     profile: Res<VisualProfile>,
-    terrain: Query<(
-        Entity,
-        &PendingTerrainProfile,
-        Option<&MeshMaterial3d<TerrainMaterial>>,
-    )>,
+    terrain: PendingTerrainSurfaceQuery,
+    pending_geometry: Query<(), With<PendingTerrainGeometry>>,
     water: Query<(Entity, &PendingWaterProfile, &MeshMaterial3d<WaterMaterial>)>,
     mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
     mut water_materials: ResMut<Assets<WaterMaterial>>,
@@ -4353,7 +5103,8 @@ fn track_surface_readiness(
     mut profiler: ResMut<ProfilingState>,
     mut failed_normals: Local<HashSet<String>>,
 ) {
-    metrics.pending_surface_instances = terrain.iter().count() + water.iter().count();
+    metrics.pending_surface_instances =
+        terrain.iter().count() + water.iter().count() + pending_geometry.iter().count();
     let mut completed = 0usize;
     for (entity, pending, material) in &terrain {
         let mut normals_dropped = false;
@@ -8713,6 +9464,7 @@ mod tests {
 
     /// Replenish the real cell collector's allowance without installing the camera planner.
     fn reset_grass_commit_test_budget(mut budget: ResMut<StreamingCommitBudget>) {
+        budget.begin_frame();
         budget.remaining = 1;
     }
 
@@ -8889,7 +9641,12 @@ mod tests {
             .init_resource::<VisualProfile>()
             .add_systems(
                 Update,
-                (reset_grass_commit_test_budget, collect_cells).chain(),
+                (
+                    reset_grass_commit_test_budget,
+                    collect_cells,
+                    apply_ready_terrain_builds,
+                )
+                    .chain(),
             );
         crate::grass::add_cpu_streaming_test_system(&mut app);
         if let Some(valid) = merged {
@@ -8906,7 +9663,14 @@ mod tests {
         commit_grass_test_cell(&mut app, 41, 0);
         commit_grass_test_cell(&mut app, 42, 1);
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        while !app.world().resource::<crate::grass::GrassMetrics>().ready {
+        while !app.world().resource::<crate::grass::GrassMetrics>().ready
+            || app
+                .world_mut()
+                .query_filtered::<Entity, With<PendingTerrainBuild>>()
+                .iter(app.world())
+                .count()
+                > 0
+        {
             app.update();
             assert!(Instant::now() < deadline, "fixture grass did not settle");
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -9215,6 +9979,7 @@ mod tests {
                 (
                     reset_grass_commit_test_budget,
                     collect_cells,
+                    apply_ready_terrain_builds,
                     track_merged_surface_readiness,
                     despawn_cells,
                 )
@@ -9222,9 +9987,32 @@ mod tests {
             );
         install_grass_test_merged_terrain(&mut app, directory.path(), &resident, &arriving, true);
 
-        // Commit cell (0, 0) and let `track_merged_surface_readiness` enable its terrain collider.
+        // Commit cell (0, 0) and let `apply_ready_terrain_builds` + `track_merged_surface_readiness`
+        // attach and enable its terrain collider.
         commit_grass_test_cell(&mut app, 41, 0);
-        app.update();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            app.update();
+            let pending = app
+                .world_mut()
+                .query_filtered::<Entity, With<PendingTerrainBuild>>()
+                .iter(app.world())
+                .count();
+            let colliders = app
+                .world_mut()
+                .query_filtered::<Entity, (With<TerrainCollider>, Without<ColliderDisabled>)>()
+                .iter(app.world())
+                .count();
+            if pending == 0 && colliders == 1 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "resident terrain collider did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Step one more frame so Rapier registers the newly enabled collider.
         app.update();
 
         let resident_collider = {
@@ -13791,6 +14579,7 @@ mod tests {
             ..default()
         };
         let expected_upload = config.max_upload_bytes_per_frame();
+        let expected_loading_upload = LoadingPhase::upload_bytes_limit(&config);
         app.insert_resource(config)
             .insert_resource(LoadingPhase::initial_startup())
             .insert_resource(RenderAssetBytesPerFrame {
@@ -13804,16 +14593,28 @@ mod tests {
             spawn_pending_reference(&mut app, handle.clone(), sequence);
         }
 
-        // During initial loading phase, upload budget is lifted and all 5 models arm in one frame.
+        // During initial loading phase, upload budget stays byte-bounded and model arming is
+        // time-paced via `LoadingSpawnPacer` (probing at 1 without an arbitrary item-count cap).
+        app.insert_resource(LoadingSpawnPacer::default());
         app.world_mut()
             .run_system_once(begin_loading_phase)
             .unwrap();
         assert!(app.world().resource::<LoadingPhase>().is_active());
         assert_eq!(
             app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
-            None
+            expected_loading_upload
         );
-        app.world_mut().run_system_once(arm_pending_models).unwrap();
+        for expected_armed in 1..=5 {
+            app.world_mut().run_system_once(arm_pending_models).unwrap();
+            let (armed, pending) = armed_and_pending(&mut app);
+            assert!(armed >= expected_armed && armed + pending == 5);
+            if pending == 0 {
+                break;
+            }
+            app.world_mut()
+                .resource_mut::<LoadingSpawnPacer>()
+                .record_spawn_pass(0.05, armed as u64);
+        }
         assert_eq!(armed_and_pending(&mut app), (5, 0));
 
         // Mark the single window cell resident and satisfy the 2-frame ready latch.
@@ -13857,6 +14658,7 @@ mod tests {
             ..default()
         };
         let expected_upload = config.max_upload_bytes_per_frame();
+        let expected_loading_upload = LoadingPhase::upload_bytes_limit(&config);
         app.insert_resource(config)
             .insert_resource(LoadingPhase::default())
             .insert_resource(RenderAssetBytesPerFrame {
@@ -13870,7 +14672,7 @@ mod tests {
         assert!(app.world().resource::<LoadingPhase>().is_active());
         assert_eq!(
             app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
-            None
+            expected_loading_upload
         );
 
         app.insert_resource(crate::door_crossing::DoorCrossing::recovery_for_test());
@@ -13918,11 +14720,255 @@ mod tests {
             commits: 1,
             ..default()
         };
-        assert!(budget.elapsed_limit_reached(None, &config));
+        assert!(budget.elapsed_limit_reached_for_phase(None, &config, false));
 
         app.insert_resource(LoadingPhase::default());
         app.world_mut().run_system_once(plan_cells).unwrap();
         assert_eq!(app.world().resource::<StreamingCommitBudget>().remaining, 1);
+    }
+
+    #[test]
+    fn loading_spawn_pacer_scales_and_backs_off_by_measured_spawn_time() {
+        let mut pacer = LoadingSpawnPacer::default();
+        assert_eq!(pacer.next_model_allowance(), 1, "probing starts at 1");
+        pacer.note_models_armed(1);
+        pacer.record_spawn_pass(0.02, 1);
+        assert_eq!(
+            pacer.next_model_allowance(),
+            2,
+            "fast probe ramps up smoothly without hitting a fixed count ceiling"
+        );
+        pacer.note_models_armed(2);
+        pacer.record_spawn_pass(0.04, 2);
+        assert_eq!(pacer.next_model_allowance(), 4);
+
+        // Overshoot triggers proportional backoff on the next frame.
+        pacer.note_models_armed(4);
+        pacer.record_spawn_pass(LOADING_PHASE_SPAWN_SLICE_MS * 2.0, 4);
+        assert_eq!(pacer.next_model_allowance(), 2);
+    }
+
+    #[test]
+    fn offthread_terrain_build_applies_nearest_first_and_gates_readiness_and_collision() {
+        let mut app = model_app();
+        app.init_resource::<AssetCatalog>()
+            .init_resource::<ActorCatalog>()
+            .init_resource::<TerrainContinuity>()
+            .init_resource::<StreamingCommitBudget>()
+            .init_resource::<lod::LodStreaming>()
+            .init_asset::<TerrainMaterial>()
+            .init_asset::<WaterMaterial>()
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(WaterReflectionTexture(Handle::default()))
+            .insert_resource(LoadingPhase::initial_startup());
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .planned_center = Some(IVec2::ZERO);
+
+        let spawn_async_cell = |app: &mut App, key: CellKey, cell_id: u32| {
+            let mut terrain = terrain_fixture(cell_id, 0.0);
+            terrain.layers.clear();
+            let world = app.world_mut();
+            world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                world.resource_scope(
+                    |world, mut terrain_materials: Mut<Assets<TerrainMaterial>>| {
+                        world.resource_scope(
+                            |world, mut water_materials: Mut<Assets<WaterMaterial>>| {
+                                let asset_server = world.resource::<AssetServer>().clone();
+                                let catalog = AssetCatalog::default();
+                                let actor_catalog = ActorCatalog::default();
+                                let reflection = WaterReflectionTexture(Handle::default());
+                                let mut profiler = ProfilingState::default();
+                                let mut seq = 0;
+                                let mut commands = world.commands();
+                                let root = spawn_cell_with_mode(
+                                    &mut commands,
+                                    &asset_server,
+                                    &catalog,
+                                    &actor_catalog,
+                                    &reflection,
+                                    &mut meshes,
+                                    &mut terrain_materials,
+                                    &mut water_materials,
+                                    IVec2::ZERO,
+                                    false,
+                                    true,
+                                    false,
+                                    false,
+                                    CellPayload {
+                                        generation: 1,
+                                        key,
+                                        cell_id,
+                                        references: Vec::new(),
+                                        land_hide_flags: 0,
+                                    },
+                                    Some(terrain),
+                                    None,
+                                    &mut seq,
+                                    &mut profiler,
+                                    true,
+                                    TerrainBuildMode::Async,
+                                )
+                                .expect("async cell spawn");
+                                world
+                                    .resource_mut::<StreamingWorld>()
+                                    .cells
+                                    .insert(key, CellStatus::Resident { root });
+                            },
+                        );
+                    },
+                );
+            });
+            app.world_mut().flush();
+        };
+
+        let far_key = exterior_key(5, 5);
+        let near_key = exterior_key(0, 0);
+        spawn_async_cell(&mut app, far_key, 0x0100);
+        spawn_async_cell(&mut app, near_key, 0x0200);
+
+        // Before off-thread builds apply, readiness cannot finish and colliders are absent.
+        app.add_systems(
+            Update,
+            (apply_ready_terrain_builds, track_surface_readiness).chain(),
+        );
+
+        // Wait briefly for AsyncComputeTaskPool jobs to finish, then verify both cells apply
+        // meshes and TerrainColliders cleanly and track_surface_readiness enables them.
+        for _ in 0..200 {
+            let pending = app
+                .world_mut()
+                .query_filtered::<Entity, With<PendingTerrainBuild>>()
+                .iter(app.world())
+                .count();
+            let pending_geom = app
+                .world_mut()
+                .query_filtered::<Entity, With<PendingTerrainGeometry>>()
+                .iter(app.world())
+                .count();
+            if pending == 0 && pending_geom == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            app.update();
+        }
+        // Run one more update so track_surface_readiness reveals and enables colliders.
+        app.update();
+
+        let patches = app
+            .world_mut()
+            .query_filtered::<(
+                &Visibility,
+                Has<ColliderDisabled>,
+                Has<PendingTerrainGeometry>,
+            ), With<TerrainCollider>>()
+            .iter(app.world())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            patches.len(),
+            8,
+            "both cells' 4 quadrants have TerrainCollider"
+        );
+        for (visibility, disabled, pending_geom) in patches {
+            assert_eq!(*visibility, Visibility::Inherited);
+            assert!(
+                !disabled,
+                "collider must be enabled once geometry + surface ready"
+            );
+            assert!(!pending_geom);
+        }
+    }
+
+    #[test]
+    fn offthread_terrain_build_failure_marks_cell_failed_without_silent_fallback() {
+        let mut app = model_app();
+        app.init_resource::<AssetCatalog>()
+            .init_resource::<ActorCatalog>()
+            .init_resource::<TerrainContinuity>()
+            .init_resource::<StreamingCommitBudget>()
+            .init_asset::<TerrainMaterial>()
+            .init_asset::<WaterMaterial>()
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(WaterReflectionTexture(Handle::default()))
+            .add_systems(Update, apply_ready_terrain_builds);
+
+        let key = exterior_key(1, 2);
+        let mut invalid_terrain = terrain_fixture(0x0300, 0.0);
+        invalid_terrain.layers.clear();
+        invalid_terrain.width = 1; // Invalid height field triggers explicit Err, no silent fallback.
+
+        let world = app.world_mut();
+        world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+            world.resource_scope(
+                |world, mut terrain_materials: Mut<Assets<TerrainMaterial>>| {
+                    world.resource_scope(
+                        |world, mut water_materials: Mut<Assets<WaterMaterial>>| {
+                            let asset_server = world.resource::<AssetServer>().clone();
+                            let catalog = AssetCatalog::default();
+                            let actor_catalog = ActorCatalog::default();
+                            let reflection = WaterReflectionTexture(Handle::default());
+                            let mut profiler = ProfilingState::default();
+                            let mut seq = 0;
+                            let mut commands = world.commands();
+                            let root = spawn_cell_with_mode(
+                                &mut commands,
+                                &asset_server,
+                                &catalog,
+                                &actor_catalog,
+                                &reflection,
+                                &mut meshes,
+                                &mut terrain_materials,
+                                &mut water_materials,
+                                IVec2::ZERO,
+                                false,
+                                true,
+                                false,
+                                false,
+                                CellPayload {
+                                    generation: 1,
+                                    key,
+                                    cell_id: 0x0300,
+                                    references: Vec::new(),
+                                    land_hide_flags: 0,
+                                },
+                                Some(invalid_terrain),
+                                None,
+                                &mut seq,
+                                &mut profiler,
+                                true,
+                                TerrainBuildMode::Async,
+                            )
+                            .expect("async cell spawn");
+                            world
+                                .resource_mut::<StreamingWorld>()
+                                .cells
+                                .insert(key, CellStatus::Resident { root });
+                        },
+                    );
+                },
+            );
+        });
+        app.world_mut().flush();
+
+        for _ in 0..200 {
+            app.update();
+            if matches!(
+                app.world().resource::<StreamingWorld>().cells.get(&key),
+                Some(CellStatus::Failed)
+            ) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        assert!(matches!(
+            app.world().resource::<StreamingWorld>().cells.get(&key),
+            Some(CellStatus::Failed)
+        ));
+        let metrics = app.world().resource::<StreamingMetrics>();
+        assert_eq!(metrics.failed_cells, 1);
+        assert_eq!(metrics.terrain_validation_failures, 1);
+        assert_eq!(metrics.asset_failures.len(), 1);
     }
 }
 

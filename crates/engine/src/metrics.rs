@@ -12,13 +12,15 @@ use crate::{
     render::RendererMetrics,
     render_timing::{PipelineActivity, RenderTimingPlugin, RenderTimings},
     route::{RouteReport, RouteRunner},
-    streaming::{ActiveSpace, RenderOrigin, StreamingMetrics},
+    streaming::{
+        ActiveSpace, PendingAssetProfile, RenderOrigin, StreamingMetrics, streaming_center,
+    },
     streaming_gpu_metrics::StreamingGpuMetricsBridge,
     streaming_trace::{
         BenchmarkWindow, CameraMotion, CameraObservation, StreamingBenchmarkRouteSnapshot,
         StreamingFrameSample,
     },
-    world::components::{CELL_SIZE, StreamingCamera},
+    world::components::{CELL_SIZE, ExteriorCellGrid, StreamingCamera},
 };
 use bevy::ecs::system::SystemParam;
 use bevy::{
@@ -291,6 +293,14 @@ fn observe_camera(
 /// per-frame span maps in `First`. Spans recorded after this system in `Last`, or by render-world
 /// callbacks that land after it, therefore never reach the per-frame trace. They still reach the
 /// aggregate profile, so the trace's span totals can be slightly lower than the aggregate.
+#[derive(bevy::ecs::system::SystemParam)]
+struct NearStreamingQueries<'w, 's> {
+    cells: Query<'w, 's, (&'static ExteriorCellGrid, &'static Children)>,
+    pending: Query<'w, 's, (), With<PendingAssetProfile>>,
+    cameras: Query<'w, 's, (Entity, &'static GlobalTransform), With<StreamingCamera>>,
+    origin: Option<Res<'w, RenderOrigin>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sample_streaming_trace(
     config: Res<EngineConfig>,
@@ -301,30 +311,60 @@ fn sample_streaming_trace(
     bridge: Option<Res<StreamingGpuMetricsBridge>>,
     server: Option<Res<AssetServer>>,
     mut events: MessageReader<AssetEvent<WorldAsset>>,
-    cameras: Query<(Entity, &GlobalTransform), With<StreamingCamera>>,
-    origin: Option<Res<RenderOrigin>>,
     space: Option<Res<ActiveSpace>>,
     mut previous_camera: Local<Option<PreviousCamera>>,
     mut pending_ids: Local<Vec<bevy::asset::AssetId<WorldAsset>>>,
     mut profiler: ResMut<ProfilingState>,
     runtime: Option<Res<crate::streaming::runtime::StreamingRuntime>>,
     route: Option<Res<crate::app::StreamingBenchmarkRoute>>,
+    near: NearStreamingQueries,
 ) {
     // Trace v1 has no interior identity. Do not label interior coordinates as exterior world
     // positions or compare motion across the transition; resume observations after leaving.
     let active = space.as_deref().copied().unwrap_or_default();
-    let camera = match cameras.single().ok().filter(|_| active.interior.is_none()) {
+    let camera = match near
+        .cameras
+        .single()
+        .ok()
+        .filter(|_| active.interior.is_none())
+    {
         Some((entity, transform)) => Some(observe_camera(
             entity,
             transform,
             active.exterior_worldspace(config.worldspace_id),
-            origin.as_ref().map_or(IVec2::ZERO, |origin| origin.0),
+            near.origin.as_ref().map_or(IVec2::ZERO, |origin| origin.0),
             &mut previous_camera,
         )),
         None => {
             *previous_camera = None;
             None
         }
+    };
+    let (near_pending, near_cells) = if let Some(camera) = camera.as_ref() {
+        let center = streaming_center(
+            Vec3::from_array(camera.world_position.map(|v| v as f32)),
+            IVec2::ZERO,
+        );
+        let mut counts = [0, 0];
+        let mut cells = [0, 0];
+        for (grid, children) in &near.cells {
+            let offset = (grid.0 - center).abs().max_element();
+            if offset <= 2 {
+                let pending = children
+                    .iter()
+                    .filter(|child| near.pending.contains(*child))
+                    .count();
+                counts[1] += pending;
+                cells[1] += 1;
+                if offset <= 1 {
+                    counts[0] += pending;
+                    cells[0] += 1;
+                }
+            }
+        }
+        (Some(counts), Some(cells))
+    } else {
+        (None, None)
     };
     let sample = StreamingFrameSample {
         main_frame: profiler.main_frame(),
@@ -337,6 +377,8 @@ fn sample_streaming_trace(
             .as_deref()
             .map(|route| route_snapshot(route, profiler.elapsed_ms())),
         camera,
+        near_pending,
+        near_cells,
         streaming: streaming.as_deref().map(Into::into),
         scene_admission: (config.prioritize_streaming || config.max_scene_loads != 0)
             .then(|| {
