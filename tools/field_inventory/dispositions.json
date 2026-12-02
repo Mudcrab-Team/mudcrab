@@ -74627,11 +74627,11 @@
     "WRLD.NAM2.water": {
       "disposition": "respected",
       "owner": "Mudcrab maintainers",
-      "reason": "Provides default exterior water type (WATR) for cells whose own XCWT is absent or unresolved.",
+      "reason": "Provides default exterior water type (WATR) for cells whose own XCWT is absent or unresolved, following PNAM 0x8.",
       "evidence": [
         {
           "path": "crates/converter/src/esm/cell_cache.rs",
-          "anchor": "(record.form_id, (height, view.get_form_id(b\"NAM2\")))"
+          "anchor": "water_type_form_id: view.get_form_id(b\"NAM2\"),"
         },
         {
           "path": "crates/converter/src/esm/environment.rs",
@@ -74672,20 +74672,23 @@
       "issue": "#1079"
     },
     "WRLD.NAMA.distant_lod_multiplier": {
-      "disposition": "dropped",
+      "disposition": "respected",
       "owner": "Mudcrab maintainers",
-      "reason": "Exported to worldspace_environment.lod_multiplier, but lod_objects.rs hardcodes OBJECT_LOD_NAMA = 1.0 instead of reading NAMA (e.g. 0.25 city worldspaces).",
+      "reason": "Exported to worldspace_environment.lod_multiplier and applied by lod_objects.rs via EnvironmentCatalog::worldspace_lod_multiplier.",
       "evidence": [
         {
           "path": "crates/converter/src/esm/environment.rs",
           "anchor": ".real(\"lod_multiplier\", f32_at(sized(view, b\"NAMA\", &[4]), 0))"
         },
         {
+          "path": "crates/engine/src/world/environment.rs",
+          "anchor": "pub fn worldspace_lod_multiplier(&self, worldspace: u32) -> Option<f32> {"
+        },
+        {
           "path": "crates/engine/src/streaming/lod_objects.rs",
-          "anchor": "/// The worldspace multiplier for object LOD (RF-LOD-005): the WRLD `NAMA` value, 1.0 unless the"
+          "anchor": ".and_then(|env| env.worldspace_lod_multiplier(active_world))"
         }
-      ],
-      "issue": "#1062"
+      ]
     },
     "WRLD.NNAM.canopy_shadow_unused": {
       "disposition": "not-applicable",

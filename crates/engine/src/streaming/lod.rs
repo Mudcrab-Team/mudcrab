@@ -12,6 +12,7 @@ use crate::{
     world::{
         components::{CELL_SIZE, StreamingCamera},
         database::{LodChunkMetadata, LodChunkQuery, WorldDatabase},
+        environment::EnvironmentCatalog,
     },
 };
 use bevy::{
@@ -292,6 +293,22 @@ pub(super) fn lod_worldspace(
     Some(space.map_or(configured, |space| space.exterior_worldspace(configured)))
 }
 
+/// Resolve `WRLD PNAM` bit `0x02` (`Use LOD Data`) from the active exterior worldspace to the
+/// worldspace whose LOD chunks and origin apply. Falls back to `active` when no catalog or
+/// `worldspace_environment` row exists for legacy databases and minimal tests.
+pub(super) fn lod_data_worldspace(
+    active: u32,
+    environment: Option<&EnvironmentCatalog>,
+) -> Option<u32> {
+    let Some(environment) = environment else {
+        return Some(active);
+    };
+    if environment.worldspace(active).is_none() {
+        return Some(active);
+    }
+    environment.worldspace_lod(active)
+}
+
 /// Whether a resident chunk stays: it must belong to the streamed worldspace and lie within its
 /// tier's unload radius of the camera's cell.
 fn keep_resident_chunk(
@@ -332,6 +349,7 @@ pub(super) fn plan_lod_chunks(
     mut commands: Commands,
     config: Res<EngineConfig>,
     space: Option<Res<ActiveSpace>>,
+    environment: Option<Res<EnvironmentCatalog>>,
     database: Res<WorldDatabase>,
     origin: Res<RenderOrigin>,
     camera: Query<&Transform, With<StreamingCamera>>,
@@ -349,6 +367,7 @@ pub(super) fn plan_lod_chunks(
     };
     let Some(worldspace_id) =
         lod_worldspace(config.stream_radius, space.as_deref(), config.worldspace_id)
+            .and_then(|active| lod_data_worldspace(active, environment.as_deref()))
     else {
         if streaming.center.take().is_some() {
             streaming.generation = streaming.generation.wrapping_add(1);
@@ -2754,6 +2773,21 @@ mod tests {
             interior: Some(7),
         };
         assert_eq!(lod_worldspace(3, Some(&inside), 60), None);
+    }
+
+    #[test]
+    fn lod_data_worldspace_follows_pnam_use_lod_data() {
+        let catalog = EnvironmentCatalog::with_worldspace_lod_for_tests([
+            (60, None, Some(0), Some(1.0)),
+            (107119, Some(60), Some(0x7f), Some(0.25)),
+            (93553, Some(60), Some(0x44), Some(0.25)),
+            (998, Some(998), Some(0x02), Some(1.0)),
+        ]);
+        assert_eq!(lod_data_worldspace(107119, None), Some(107119));
+        assert_eq!(lod_data_worldspace(999, Some(&catalog)), Some(999));
+        assert_eq!(lod_data_worldspace(107119, Some(&catalog)), Some(60));
+        assert_eq!(lod_data_worldspace(93553, Some(&catalog)), Some(93553));
+        assert_eq!(lod_data_worldspace(998, Some(&catalog)), None);
     }
 
     #[test]

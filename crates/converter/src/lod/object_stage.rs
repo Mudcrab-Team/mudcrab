@@ -654,14 +654,45 @@ pub(crate) fn build_object_lod(
         );
         return Ok(stage);
     }
-    let worlds: Vec<(u32, Option<String>, i32, i32)> = connection
-        .prepare(
-            "SELECT w.id, w.editor_id, w.lod_origin_x, w.lod_origin_y FROM worldspaces w \
-             WHERE w.lod_origin_x IS NOT NULL AND w.lod_origin_y IS NOT NULL \
-             AND EXISTS(SELECT 1 FROM lod_chunks c WHERE c.worldspace_id = w.id) ORDER BY w.id",
-        )?
+    const WRLD_PNAM_USE_LOD_DATA: i64 = 0x2;
+    let has_env_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='worldspace_environment')",
+        [],
+        |row| row.get(0),
+    )?;
+    // Child worldspaces with WRLD PNAM bit 0x2 (Use LOD Data, CommonLibSSE-NG
+    // TESWorldSpace::GetTerrainManager) inherit their parent's LOD at runtime.
+    let worlds_sql = if has_env_table {
+        "SELECT w.id, w.editor_id, w.lod_origin_x, w.lod_origin_y, w.parent_world, e.parent_flags \
+         FROM worldspaces w \
+         LEFT JOIN worldspace_environment e ON e.worldspace_id = w.id \
+         WHERE w.lod_origin_x IS NOT NULL AND w.lod_origin_y IS NOT NULL \
+         AND EXISTS(SELECT 1 FROM lod_chunks c WHERE c.worldspace_id = w.id) ORDER BY w.id"
+    } else {
+        "SELECT w.id, w.editor_id, w.lod_origin_x, w.lod_origin_y, w.parent_world, NULL AS parent_flags \
+         FROM worldspaces w \
+         WHERE w.lod_origin_x IS NOT NULL AND w.lod_origin_y IS NOT NULL \
+         AND EXISTS(SELECT 1 FROM lod_chunks c WHERE c.worldspace_id = w.id) ORDER BY w.id"
+    };
+    struct ObjectWorldRow {
+        id: u32,
+        editor_id: Option<String>,
+        origin_x: i32,
+        origin_y: i32,
+        parent_world: Option<u32>,
+        parent_flags: Option<i64>,
+    }
+    let mut statement = connection.prepare(worlds_sql)?;
+    let worlds: Vec<ObjectWorldRow> = statement
         .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok(ObjectWorldRow {
+                id: row.get(0)?,
+                editor_id: row.get(1)?,
+                origin_x: row.get(2)?,
+                origin_y: row.get(3)?,
+                parent_world: row.get(4)?,
+                parent_flags: row.get(5)?,
+            })
         })?
         .collect::<std::result::Result<_, _>>()?;
     let scratch =
@@ -670,7 +701,20 @@ pub(crate) fn build_object_lod(
     let mut verify = |name: &str, path: &Path| -> Result<serde_json::Value> {
         Ok(serde_json::json!({ "archive": name, "path": path }))
     };
-    for (id, editor_id, origin_x, origin_y) in worlds {
+    for ObjectWorldRow {
+        id,
+        editor_id,
+        origin_x,
+        origin_y,
+        parent_world,
+        parent_flags,
+    } in worlds
+    {
+        if parent_world.is_some()
+            && matches!(parent_flags, Some(flags) if (flags & WRLD_PNAM_USE_LOD_DATA) != 0)
+        {
+            continue;
+        }
         let Some(editor_id) = editor_id else {
             stage.warnings.push(format!(
                 "object LOD skipped for worldspace {id:08X}: it has no editor id"
@@ -1343,5 +1387,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 0, "no object table for a pack without object LOD");
+    }
+
+    #[test]
+    fn child_worldspace_with_pnam_use_lod_data_skips_own_object_lod() {
+        let data = data_with(&[((0, -16), bto(0, -16, &[(0, 0, 1)]))]);
+        let child_meshes = data.path().join("Meshes/Terrain/ChildWorld/Objects");
+        let child_textures = data.path().join("textures/terrain/childworld/objects");
+        fs::create_dir_all(&child_meshes).unwrap();
+        fs::create_dir_all(&child_textures).unwrap();
+        fs::write(
+            child_meshes.join("ChildWorld.16.0.0.bto"),
+            bto(0, 0, &[(0, 0, 1)]),
+        )
+        .unwrap();
+        let dds = dummy_content::dds::generate(
+            &dummy_content::dds::Spec::new(dummy_content::dds::Format::X8R8G8B8, 8, 8),
+            &mut dummy_content::rng::Rng::new(0),
+        )
+        .unwrap();
+        fs::write(child_textures.join("childworld.objects.dds"), dds).unwrap();
+
+        let staging = tempfile::tempdir().unwrap();
+        let connection = staged(staging.path());
+        connection
+            .execute_batch(
+                "INSERT INTO worldspaces(id, editor_id, parent_world, flags, lod_origin_x, lod_origin_y) \
+                 VALUES (62, 'ChildWorld', 60, 0, 0, 0);
+                 INSERT INTO worldspace_environment(worldspace_id, parent_flags) VALUES (62, 2);
+                 INSERT INTO lod_chunks(worldspace_id, tier, anchor_x, anchor_y, payload_path, content_hash, bounds_min_x, bounds_min_y, bounds_min_z, bounds_max_x, bounds_max_y, bounds_max_z, source_cells) \
+                 VALUES (62, 16, 0, 0, 'lod/0000003e/16/cell_0_0.glb', 'h', 0, 0, 0, 1, 1, 1, '0,0');",
+            )
+            .unwrap();
+        let stage = build_object_lod(&config(data.path()), staging.path(), &connection).unwrap();
+        assert_eq!(stage.chunks.len(), 1);
+        let child_chunks: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM lod_object_chunks WHERE worldspace_id = 62",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_chunks, 0);
     }
 }
