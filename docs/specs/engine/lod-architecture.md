@@ -113,13 +113,14 @@ additive table `lod_object_chunks`, with its own R-tree and the same row contrac
 chunks. A pack without the table has no object LOD and the engine does nothing for it. The
 object path (`streaming/lod_objects.rs`) works as follows.
 
-- **Rule (RF-LOD-004, RF-LOD-005).** A block is dropped when its box distance is at or beyond
+- **Rule (RF-LOD-004, RF-LOD-005, RF-LOD-006).** A block is dropped when its box distance is at or beyond
   `fBlockMaximumDistance`, checked at every visited block and never scaled. Otherwise a level-16
   block splits under `fBlockLevel1Distance` x sqrt(NAMA) and a level-8 block under
-  `fBlockLevel0Distance` x sqrt(NAMA). `NAMA` is read from the active worldspace's `WRLD NAMA`
-  (falling back to `1.0` when absent or invalid; retail uses `0.25` for Whiterun, Markarth,
-  Windhelm and Alftand), while block selection follows `WRLD PNAM` bit `0x02` to the parent
-  worldspace when set.
+  `fBlockLevel0Distance` x sqrt(NAMA), or whenever it overlaps the active large-reference square
+  (`uLargeRefLODGridSize` around the camera cell when `uLargeRefLODGridSize / 2 > stream_radius`).
+  `NAMA` is read from the active worldspace's `WRLD NAMA` (falling back to `1.0` when absent or
+  invalid; retail uses `0.25` for Whiterun, Markarth, Windhelm and Alftand), while block selection
+  follows `WRLD PNAM` bit `0x02` to the parent worldspace when set.
 - **Tiers (RF-LOD-004).** The engine measures squared XY distance from the continuous camera
   position to the block rectangle. It uses strict comparisons at the default distances of 60,000,
   90,000 and 250,000 world units (the Ultra preset, #949). Movement within a cell can change the selected tier.
@@ -226,10 +227,9 @@ replaced it, so `--ini` values no longer reproduce those runs.
 The camera far plane follows the largest configured reach.
 
 Not yet honoured: level-32 terrain (no compiled tier), `fTreeLoadDistance`
-(Phase 3), the `[LOD]` fade-out multipliers, the mesh LOD fade distances and retail's
-flag 0x8000, RF-LOD-006, which forces level 4 in blocks touching that square: no
-difference at the High preset, but at Low, `fSplitDistanceMult` 0.5,
-retail would force level 4 out to about 18,000 units and Mudcrab does not), and the
+(Phase 3), the `[LOD]` fade-out multipliers, the mesh LOD fade distances, and retail's
+flag 0x8000 (RF-LOD-006) on terrain chunks (already honoured on object LOD chunks, whereas
+terrain selection does not yet force level 4 at low `fSplitDistanceMult`), and the
 Skyrim quality presets themselves. The engine does not search for the user's
 `My Games` INI files; a launcher or script passes them explicitly.
 

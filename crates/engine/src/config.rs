@@ -226,32 +226,69 @@ impl TerrainLodDistances {
     /// the outer gate, which is why the gate must be checked for each visited block.
     ///
     /// Terrain uses a different rule ([`Self::terrain_tier`]); the two share only the block box.
-    /// `camera` is the continuous position in Creation world XY units. Retail flag 0x8000
-    /// (blocks touching the large-reference square always split, RF-LOD-006) is not implemented.
+    /// `camera` is the continuous position in Creation world XY units. When `large_ref_radius` is
+    /// `Some(r)` (`r >= 0`), retail flag `0x8000` (RF-LOD-006) forces any visited level-16 or
+    /// level-8 block that overlaps `[camera_cell - r, camera_cell + r]` to split toward level 4
+    /// whenever it passes the `fBlockMaximumDistance` gate; `None` disables the override (e.g.
+    /// when promotion is disabled at Low's width 5).
     pub fn object_tier(
         &self,
         camera: DVec2,
         cell: DVec2,
         origin: IVec2,
         nama: f32,
+        large_ref_radius: Option<i32>,
     ) -> Option<LodTier> {
         let scale = f64::from(nama.max(0.0));
         let split_squared = |distance: f32| f64::from(distance).powi(2) * scale;
         let maximum_squared = f64::from(self.block_maximum_distance).powi(2);
-        let distance_squared = |level| Self::block_distance_squared(camera, cell, origin, level);
+        let grid_origin = origin.as_dvec2();
+        let cell_size = f64::from(CELL_SIZE);
+        let camera_cell = (camera / cell_size).floor();
+        let large_ref_bounds = large_ref_radius
+            .filter(|radius| *radius >= 0)
+            .map(|radius| {
+                let radius = f64::from(radius);
+                (
+                    camera_cell - DVec2::splat(radius),
+                    camera_cell + DVec2::splat(radius),
+                )
+            });
+        let block_min_cell =
+            |level: f64| grid_origin + ((cell - grid_origin) / level).floor() * level;
+        let touches_large_ref = |min_cell: DVec2, level: f64| {
+            let Some((sq_min, sq_max)) = large_ref_bounds else {
+                return false;
+            };
+            let max_cell = min_cell + DVec2::splat(level - 1.0);
+            min_cell.x <= sq_max.x
+                && max_cell.x >= sq_min.x
+                && min_cell.y <= sq_max.y
+                && max_cell.y >= sq_min.y
+        };
+        let distance_squared = |min_cell: DVec2, level: f64| {
+            let min = min_cell * cell_size;
+            let max = min + DVec2::splat(level * cell_size);
+            (min - camera)
+                .max(camera - max)
+                .max(DVec2::ZERO)
+                .length_squared()
+        };
         for (level, tier, split) in [
             (16, LodTier::Tier16, self.block_level1_distance),
             (8, LodTier::Tier8, self.block_level0_distance),
         ] {
-            let distance = distance_squared(level);
+            let level = f64::from(level);
+            let min_cell = block_min_cell(level);
+            let distance = distance_squared(min_cell, level);
             if distance >= maximum_squared {
                 return None;
             }
-            if distance >= split_squared(split) {
+            if distance >= split_squared(split) && !touches_large_ref(min_cell, level) {
                 return Some(tier);
             }
         }
-        (distance_squared(4) < maximum_squared).then_some(LodTier::Tier4)
+        (distance_squared(block_min_cell(4.0), 4.0) < maximum_squared).then_some(LodTier::Tier4)
     }
 
     /// Squared planar distance in Creation units between `camera` and the `level`-cell block
@@ -1164,6 +1201,21 @@ impl EngineConfig {
     /// `uLargeRefLODGridSize` is the side, so the radius is half of it, rounded down.
     pub fn large_ref_grid_radius(&self) -> i32 {
         self.large_ref_grid_size.max(1) / 2
+    }
+
+    /// Effective half-width (in exterior cells around the camera's cell) of the active
+    /// large-reference promotion window, or `None` when promotion is disabled.
+    ///
+    /// Matches `large_references::window_enabled`: promotion requires exterior streaming enabled
+    /// (`stream_radius >= 0`), `large_ref_grid_size > 0`, and `large_ref_grid_radius()` strictly
+    /// greater than `stream_radius` (for example, the retail Low preset's `uLargeRefLODGridSize =
+    /// 5` with `uGridsToLoad = 5` gives radius `2 == stream_radius`, so promotion is off).
+    pub fn effective_large_ref_grid_radius(&self) -> Option<i32> {
+        let grid_radius = self.large_ref_grid_radius();
+        (self.stream_radius >= 0
+            && self.large_ref_grid_size > 0
+            && self.stream_radius < grid_radius)
+            .then_some(grid_radius)
     }
 
     /// The horizontal field of view this run's camera starts with, in degrees. Retail uses the
@@ -5925,6 +5977,7 @@ mod tests {
                 IVec2::new(x, 0).as_dvec2(),
                 IVec2::ZERO,
                 nama,
+                None,
             )
         };
         // Block [0, 8) holds the camera: level 4.
@@ -5986,8 +6039,9 @@ mod tests {
     fn ultra_object_distances_hand_over_later_than_high() {
         let camera = DVec2::new(-10_000.0, f64::from(CELL_SIZE) / 2.0);
         let cell = IVec2::new(8, 0).as_dvec2();
-        let tier =
-            |distances: &TerrainLodDistances| distances.object_tier(camera, cell, IVec2::ZERO, 1.0);
+        let tier = |distances: &TerrainLodDistances| {
+            distances.object_tier(camera, cell, IVec2::ZERO, 1.0, None)
+        };
         assert_eq!(tier(&TerrainLodDistances::default()), Some(LodTier::Tier4));
         assert_eq!(
             tier(&TerrainLodDistances::high_preset()),
@@ -6010,6 +6064,7 @@ mod tests {
                     IVec2::new(cell, 0).as_dvec2(),
                     IVec2::ZERO,
                     1.0,
+                    None,
                 )
             };
             assert_eq!(
@@ -6038,6 +6093,7 @@ mod tests {
                     IVec2::new(cell, 0).as_dvec2(),
                     IVec2::ZERO,
                     1.0,
+                    None,
                 )
             };
             assert_eq!(
@@ -6064,6 +6120,7 @@ mod tests {
             IVec2::new(63, 47).as_dvec2(),
             IVec2::ZERO,
             16.0,
+            None,
         );
         assert_eq!(far, None);
         // With NAMA 1.0 the level-16 block (233,453 away, inside 250,000) does not split, so it
@@ -6073,7 +6130,8 @@ mod tests {
                 DVec2::splat(f64::from(CELL_SIZE) / 2.0),
                 IVec2::new(63, 47).as_dvec2(),
                 IVec2::ZERO,
-                1.0
+                1.0,
+                None,
             ),
             Some(LodTier::Tier16)
         );
@@ -6090,6 +6148,7 @@ mod tests {
                 IVec2::new(x, 0).as_dvec2(),
                 origin,
                 100.0,
+                None,
             )
         };
         assert_eq!(tier(62, &high), Some(LodTier::Tier4));
@@ -6123,6 +6182,94 @@ mod tests {
         // block [16, 32) (15.5 cells = 63,488) is inside it: cell 31 is tier 8, cell 32 is tier 16.
         assert_eq!(tier(31), Some(LodTier::Tier8));
         assert_eq!(tier(32), Some(LodTier::Tier16));
+    }
+
+    /// RF-LOD-006: blocks overlapping the active large-reference square force tier 4 even at low
+    /// split distances, while non-overlapping sibling/outer blocks and disabled windows stay on
+    /// distance thresholds. The `fBlockMaximumDistance` outer gate still applies.
+    #[test]
+    fn object_tier_forces_tier_four_when_block_overlaps_active_large_ref_square() {
+        let low_split = TerrainLodDistances {
+            block_level0_distance: 100.0,
+            block_level1_distance: 200.0,
+            block_maximum_distance: 250_000.0,
+            ..TerrainLodDistances::high_preset()
+        };
+        // Camera in cell (2, 0) with radius 5 -> active large-ref square [-3..=7] x [-5..=5].
+        let camera_c2 = DVec2::new(2.5, 0.5) * f64::from(CELL_SIZE);
+        let tier_at = |camera: DVec2, cell: (i32, i32), radius: Option<i32>| {
+            low_split.object_tier(
+                camera,
+                IVec2::new(cell.0, cell.1).as_dvec2(),
+                IVec2::ZERO,
+                1.0,
+                radius,
+            )
+        };
+        // Level-8 block [0, 8) x [0, 8) overlaps [-3..=7]: forced to Tier4.
+        assert_eq!(tier_at(camera_c2, (4, 0), Some(5)), Some(LodTier::Tier4));
+        // Level-8 block [-8, 0) x [-8, 0) overlaps [-3..=-1] x [-5..=-1]: forced to Tier4.
+        assert_eq!(tier_at(camera_c2, (-4, -4), Some(5)), Some(LodTier::Tier4));
+        // Sibling level-8 block [8, 16) x [0, 8) starts at cell 8 > 7 (adjacent boundary only,
+        // zero cell overlap): stays on low distance -> Tier8.
+        assert_eq!(tier_at(camera_c2, (8, 0), Some(5)), Some(LodTier::Tier8));
+        // Outside level-16 block [16, 32) x [0, 16) stays on Tier16.
+        assert_eq!(tier_at(camera_c2, (16, 0), Some(5)), Some(LodTier::Tier16));
+        // Outside Y edge [0, 8) x [8, 16) stays on Tier8 (min_y = 8 > 5).
+        assert_eq!(tier_at(camera_c2, (0, 8), Some(5)), Some(LodTier::Tier8));
+
+        // Shift camera to cell (4, 0) -> square [-1..=9] x [-5..=5] now overlaps [8, 16) x [0, 8).
+        let camera_c4 = DVec2::new(4.5, 0.5) * f64::from(CELL_SIZE);
+        assert_eq!(tier_at(camera_c4, (8, 0), Some(5)), Some(LodTier::Tier4));
+        // And [-16, -8) x [0, 8) is still outside [-1..=9] -> Tier8.
+        assert_eq!(tier_at(camera_c4, (-12, 0), Some(5)), Some(LodTier::Tier8));
+
+        // Disabled promotion (`None`, e.g. Low preset width 5) leaves distant non-zero-distance
+        // overlapping block [8, 16) at Tier8 under low split distances.
+        assert_eq!(tier_at(camera_c4, (8, 0), None), Some(LodTier::Tier8));
+
+        // Outer gate fBlockMaximumDistance still drops even an overlapping block beyond reach.
+        let tight_max = TerrainLodDistances {
+            block_maximum_distance: 100.0,
+            ..low_split
+        };
+        assert_eq!(
+            tight_max.object_tier(
+                camera_c4,
+                IVec2::new(8, 0).as_dvec2(),
+                IVec2::ZERO,
+                1.0,
+                Some(5),
+            ),
+            None
+        );
+    }
+
+    /// Low preset ships `uLargeRefLODGridSize = 5` (radius 2), which equals default `stream_radius`
+    /// (`uGridsToLoad = 5`) and therefore disables promotion and the RF-LOD-006 override.
+    #[test]
+    fn effective_large_ref_grid_radius_tracks_low_preset_and_disabled_promotion() {
+        let mut config = EngineConfig::default();
+        assert_eq!(config.stream_radius, 2);
+        assert_eq!(config.large_ref_grid_size, 11);
+        assert_eq!(config.effective_large_ref_grid_radius(), Some(5));
+
+        config.large_ref_grid_size = 5;
+        assert_eq!(config.effective_large_ref_grid_radius(), None);
+
+        config.large_ref_grid_size = 3;
+        assert_eq!(config.effective_large_ref_grid_radius(), None);
+
+        config.large_ref_grid_size = 0;
+        assert_eq!(config.effective_large_ref_grid_radius(), None);
+
+        config.large_ref_grid_size = 5;
+        config.stream_radius = 1;
+        assert_eq!(config.effective_large_ref_grid_radius(), Some(2));
+
+        config.large_ref_grid_size = 11;
+        config.stream_radius = -1;
+        assert_eq!(config.effective_large_ref_grid_radius(), None);
     }
 }
 

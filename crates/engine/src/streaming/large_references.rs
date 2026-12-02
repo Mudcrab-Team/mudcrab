@@ -246,7 +246,7 @@ fn in_window(key: CellKey, window: Option<(u32, IVec2)>, grid_radius: i32) -> bo
 }
 
 pub(super) fn window_enabled(ordinary_radius: i32, grid_radius: i32) -> bool {
-    ordinary_radius < grid_radius
+    ordinary_radius >= 0 && ordinary_radius < grid_radius
 }
 
 impl LargeReferences {
