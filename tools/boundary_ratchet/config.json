@@ -1,13 +1,46 @@
 {
   "format_version": 1,
   "crates": {
-    "engine": "crates/engine"
+    "engine": "crates/engine",
+    "shared": "crates/shared",
+    "retail-rules": "crates/retail-rules"
+  },
+  "l0_crates": [
+    "shared",
+    "retail-rules"
+  ],
+  "crate_layers": {
+    "shared": 0,
+    "retail-rules": 0,
+    "engine": 4
   },
   "exempt_write_systems": [
     "test_infra"
   ],
   "write_exceptions": [],
   "systems": {
+    "shared": {
+      "layer": 0,
+      "owner": "shared",
+      "modules": [],
+      "paths": [
+        "crates/shared/src"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": []
+    },
+    "retail_rules": {
+      "layer": 0,
+      "owner": "retail-rules",
+      "modules": [],
+      "paths": [
+        "crates/retail-rules/src"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": []
+    },
     "config": {
       "layer": 0,
       "owner": "engine",

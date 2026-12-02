@@ -394,6 +394,384 @@ class BoundaryRatchetTests(unittest.TestCase):
             boundary_ratchet.main(["--root", str(REPO_ROOT), "--check"]), 0
         )
 
+    def test_enum_resource_and_component_foreign_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_a.rs",
+                "pub mod api;\n"
+                "mod inner;\n"
+                "pub use inner::PromotedPublic;\n"
+                "pub(crate) use inner::CrateOnlyExport;\n"
+                "#[derive(Resource)]\n"
+                "pub struct StateA { pub count: u32 }\n"
+                "#[derive(Resource)]\n"
+                "pub enum EnumRes { Idle, Active }\n"
+                "#[derive(Component)]\n"
+                "pub enum EnumComp { Initial { x: u32 } }\n"
+                "pub(crate) fn secret_a() {}\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::{EnumComp, EnumRes};\n"
+                "pub fn write_enums(\n"
+                "    mut r: ResMut<EnumRes>,\n"
+                "    world: &mut World,\n"
+                "    mut cmds: Commands,\n"
+                ") {\n"
+                "    let _ = &mut r;\n"
+                "    let _ = world.resource_mut::<EnumRes>();\n"
+                "    world.insert_resource(EnumRes::Active);\n"
+                "    cmds.entity(Entity::PLACEHOLDER).insert(EnumComp::Initial { x: 1 });\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            counts, _, _ = boundary_ratchet.scan_tree(root, cfg)
+            self.assertEqual(counts.get("sys_b|sys_a|foreign_write|EnumRes"), 3)
+            self.assertEqual(counts.get("sys_b|sys_a|foreign_write|EnumComp"), 1)
+
+    def test_insert_resource_associated_fn_catches_foreign_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::StateA;\n"
+                "pub fn init(world: &mut World) {\n"
+                "    world.insert_resource(StateA::default());\n"
+                "    world.insert_resource(crate::sys_a::StateA::new(1));\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            counts, _, _ = boundary_ratchet.scan_tree(root, cfg)
+            self.assertEqual(counts.get("sys_b|sys_a|foreign_write|StateA"), 2)
+
+    def test_glob_reexport_preserves_original_owner_and_catches_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "pub use crate::sys_a::*;\n"
+                "pub fn b_fn() {}\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_c.rs",
+                "use crate::sys_b::{StateA, secret_a};\n"
+                "pub fn c_fn(mut s: ResMut<StateA>) {\n"
+                "    let _ = s.count;\n"
+                "    secret_a();\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            _, findings, _ = boundary_ratchet.scan_tree(root, cfg)
+            edges = {(f.from_system, f.to_system, f.rule, f.item) for f in findings}
+            self.assertIn(("sys_c", "sys_a", "non_pub_reach", "secret_a"), edges)
+            self.assertIn(("sys_c", "sys_a", "foreign_field_reach", "StateA.count"), edges)
+            self.assertIn(("sys_c", "sys_a", "foreign_write", "StateA"), edges)
+
+    def test_inline_module_external_children_are_scanned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "pub mod nested {\n"
+                "    pub mod child;\n"
+                "}\n"
+                "pub fn b_fn() {}\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b/nested/child.rs",
+                "use crate::sys_a::StateA;\n"
+                "pub fn child_fn(mut s: ResMut<StateA>) {\n"
+                "    let _ = s.count;\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            _, by_mod = boundary_ratchet.discover_modules(root, cfg)
+            self.assertIn("sys_b::nested::child", by_mod)
+            _, findings, _ = boundary_ratchet.scan_tree(root, cfg)
+            edges = {(f.from_system, f.to_system, f.rule, f.item) for f in findings}
+            self.assertIn(("sys_b", "sys_a", "foreign_field_reach", "StateA.count"), edges)
+            self.assertIn(("sys_b", "sys_a", "foreign_write", "StateA"), edges)
+
+    def test_check_fails_closed_on_unmapped_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/lib.rs",
+                "pub mod sys_a;\n"
+                "pub mod sys_b;\n"
+                "pub mod sys_c;\n"
+                "pub mod unmapped_mod;\n"
+                "mod priv_mod;\n"
+                "#[cfg(test)]\n"
+                "pub mod test_support;\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/unmapped_mod.rs",
+                "use crate::sys_a::StateA;\n"
+                "pub fn f(mut _s: ResMut<StateA>) {}\n",
+            )
+            self.assertNotEqual(boundary_ratchet.main(["--root", str(root), "--check"]), 0)
+
+    def test_module_qualified_and_aliased_imports_catch_writes_and_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a;\n"
+                "use crate::sys_a as alias_a;\n"
+                "pub fn f(\n"
+                "    mut s: ResMut<sys_a::StateA>,\n"
+                "    r: &alias_a::StateA,\n"
+                "    q: &crate::sys_a::StateA,\n"
+                ") {\n"
+                "    let _ = r.count;\n"
+                "    let _ = q.count;\n"
+                "    let _ = &mut s;\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            counts, _, _ = boundary_ratchet.scan_tree(root, cfg)
+            self.assertEqual(counts.get("sys_b|sys_a|foreign_write|StateA"), 1)
+            self.assertEqual(counts.get("sys_b|sys_a|foreign_field_reach|StateA.count"), 2)
+
+    def test_variable_bindings_are_lexically_scoped_and_shadowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::StateA;\n"
+                "pub struct Local { pub count: u32 }\n"
+                "pub fn f1(state: &StateA) {\n"
+                "    let _ = state.count;\n"
+                "    {\n"
+                "        let state = Local { count: 1 };\n"
+                "        let _ = state.count;\n"
+                "    }\n"
+                "    let _ = state.count;\n"
+                "}\n"
+                "pub fn f2(state: &Local) {\n"
+                "    let _ = state.count;\n"
+                "}\n"
+                "pub fn f3() {\n"
+                "    let state = Local { count: 2 };\n"
+                "    let _ = state.count;\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            counts, _, _ = boundary_ratchet.scan_tree(root, cfg)
+            self.assertEqual(counts.get("sys_b|sys_a|foreign_field_reach|StateA.count"), 2)
+
+    def test_multiline_derive_and_intervening_multiline_attr(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_a.rs",
+                "pub mod api;\n"
+                "mod inner;\n"
+                "pub use inner::PromotedPublic;\n"
+                "pub(crate) use inner::CrateOnlyExport;\n"
+                "#[derive(\n"
+                "    Resource,\n"
+                "    Component,\n"
+                ")]\n"
+                "#[allow(\n"
+                "    dead_code,\n"
+                ")]\n"
+                "pub struct MultiLineEcs { pub val: u32 }\n"
+                "#[derive(Resource)]\n"
+                "pub struct StateA { pub count: u32 }\n"
+                "pub(crate) fn secret_a() {}\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::MultiLineEcs;\n"
+                "pub fn write_multiline(world: &mut World, mut cmds: Commands) {\n"
+                "    cmds.entity(Entity::PLACEHOLDER).insert(MultiLineEcs { val: 1 });\n"
+                "    world.remove::<MultiLineEcs>();\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            counts, _, _ = boundary_ratchet.scan_tree(root, cfg)
+            self.assertEqual(counts.get("sys_b|sys_a|foreign_write|MultiLineEcs"), 2)
+
+    def test_super_escape_inside_cfg_test_inline_mod(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "pub fn b_fn() {}\n"
+                "#[cfg(test)]\n"
+                "mod tests {\n"
+                "    use super::super::sys_a::secret_a;\n"
+                "    #[test]\n"
+                "    fn t() { secret_a(); }\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            _, findings, _ = boundary_ratchet.scan_tree(root, cfg)
+            edges = {(f.from_system, f.to_system, f.rule, f.item) for f in findings}
+            self.assertIn(("sys_b", "sys_a", "non_pub_reach", "secret_a"), edges)
+
+    def test_l0_crate_catches_subcrates_renamed_and_table_deps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            (root / "crates" / "l0_rules" / "src").mkdir(parents=True)
+            (root / "crates" / "l0_rules" / "Cargo.toml").write_text(
+                '[package]\n'
+                'name = "l0_rules"\n'
+                '[dependencies]\n'
+                'bevy_ecs = "0.19"\n'
+                'my_bevy = { package = "bevy", version = "0.19" }\n'
+                'higher = { package = "engine", path = "../engine" }\n'
+                '[dependencies.wgpu]\n'
+                'version = "29.0"\n'
+                '[target.\'cfg(unix)\'.dependencies]\n'
+                'rapier3d = "0.22"\n',
+                encoding="utf-8",
+            )
+            cfg_path = root / "tools/boundary_ratchet/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["crates"]["l0_rules"] = "crates/l0_rules"
+            cfg["l0_crates"] = ["l0_rules"]
+            cfg["crate_layers"] = {"l0_rules": 0, "engine": 4}
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            errs = boundary_ratchet.check_crate_manifests(root, cfg)
+            joined = "\n".join(errs)
+            self.assertIn("bevy_ecs", joined)
+            self.assertIn("bevy", joined)
+            self.assertIn("wgpu", joined)
+            self.assertIn("rapier3d", joined)
+            self.assertIn("engine", joined)
+
+    def test_allowed_deps_rejects_disallowed_system(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            cfg_path = root / "tools/boundary_ratchet/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["systems"]["sys_b"]["allowed_deps"] = []
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::api::public_fn;\n"
+                "pub fn b_fn() { public_fn(); }\n",
+            )
+            self.assertEqual(boundary_ratchet.main(["--root", str(root), "--check"]), 1)
+
+    def test_enforce_api_blocks_bypass_and_supports_multi_module_systems(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp), enforce_api=True)
+            self._commit_file(
+                root,
+                "crates/engine/src/lib.rs",
+                "pub mod sys_a;\n"
+                "pub mod sys_a_extra;\n"
+                "pub mod sys_b;\n"
+                "pub mod sys_c;\n"
+                "mod priv_mod;\n"
+                "#[cfg(test)]\n"
+                "pub mod test_support;\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_a_extra.rs",
+                "pub mod api;\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_a_extra/api.rs",
+                "pub struct ExtraApi;\n",
+            )
+            cfg_path = root / "tools/boundary_ratchet/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["systems"]["sys_a"]["modules"].append("sys_a_extra")
+            cfg["systems"]["sys_a"]["paths"].extend(
+                ["crates/engine/src/sys_a_extra.rs", "crates/engine/src/sys_a_extra"]
+            )
+            cfg["systems"]["sys_a"]["api"].append("ExtraApi")
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::StateA;\n"
+                "use crate::sys_a_extra::api::ExtraApi;\n"
+                "pub fn b_fn(_: StateA, _: ExtraApi) {}\n",
+            )
+            loaded = boundary_ratchet.load_config(cfg_path)
+            _, findings, _ = boundary_ratchet.scan_tree(root, loaded)
+            edges = {(f.from_system, f.to_system, f.rule, f.item) for f in findings}
+            self.assertIn(("sys_b", "sys_a", "non_pub_reach", "StateA"), edges)
+            self.assertNotIn(("sys_b", "sys_a", "non_pub_reach", "sys_a_extra::api::ExtraApi"), edges)
+
+    def test_fallback_toml_dep_extractor_matches_tables_and_renames(self):
+        cargo_toml = (
+            '[package]\nname = "l0_rules"\n'
+            '[dependencies]\n'
+            'bevy_ecs = "0.19"\n'
+            'my_bevy = {\n  package = "bevy",\n  version = "0.19"\n}\n'
+            '[dependencies.wgpu]\nversion = "29.0"\n'
+            '[target.\'cfg(unix)\'.dev-dependencies.rapier3d]\nversion = "0.22"\n'
+        )
+        deps = boundary_ratchet._fallback_extract_cargo_deps(cargo_toml)
+        self.assertEqual(set(deps), {"bevy_ecs", "bevy", "wgpu", "rapier3d"})
+
+    def test_glob_reexport_ambiguity_does_not_arbitrarily_choose(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "pub use crate::sys_a::*;\n"
+                "pub use crate::sys_c::*;\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_a.rs",
+                "pub mod api;\n"
+                "mod inner;\n"
+                "pub use inner::PromotedPublic;\n"
+                "pub(crate) use inner::CrateOnlyExport;\n"
+                "#[derive(Resource)]\n"
+                "pub struct StateA { pub count: u32 }\n"
+                "pub fn dup_fn() {}\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_c.rs",
+                "pub fn dup_fn() {}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            modules, _ = boundary_ratchet.discover_modules(root, cfg)
+            cat = boundary_ratchet.build_catalog(modules, cfg)
+            orig_mod, orig_item, _, _ = boundary_ratchet.follow_reexports(cat, "sys_b", "dup_fn", cfg)
+            self.assertEqual((orig_mod, orig_item), ("sys_b", "dup_fn"))
+
 
 if __name__ == "__main__":
     unittest.main()

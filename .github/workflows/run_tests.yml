@@ -566,9 +566,9 @@ jobs:
             # No usable push base (for example the first push of a branch): compare
             # baseline.json against origin/main so the baseline cannot grow silently.
             git fetch --no-tags origin main
-            python3 -B tools/boundary_ratchet/boundary_ratchet.py --check --base origin/main
+            python3 -B tools/boundary_ratchet/boundary_ratchet.py --check --strict --base origin/main
           else
-            python3 -B tools/boundary_ratchet/boundary_ratchet.py --check --base "$base"
+            python3 -B tools/boundary_ratchet/boundary_ratchet.py --check --strict --base "$base"
           fi
 
   clippy:
