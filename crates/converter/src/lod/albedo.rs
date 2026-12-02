@@ -367,6 +367,11 @@ impl LinearImage {
     }
 }
 
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "normalized color is clamped to [0, 1] before scaling to 0..=255"
+)]
 fn normalized_to_byte(color: f32) -> u8 {
     (color.clamp(0.0, 1.0) * 255.0).round() as u8
 }
@@ -696,8 +701,11 @@ fn encode_atlas_batch_with(
 ) -> Result<Vec<EncodedTerrainAtlas>> {
     let inputs: Vec<_> = atlases
         .into_par_iter()
-        .map(|atlas| (atlas.size as u32, linear_mip_chain(atlas.size, atlas.rgba)))
-        .collect();
+        .map(|atlas| {
+            let size = u32::try_from(atlas.size).wrap_err("terrain atlas dimension exceeds u32")?;
+            Ok((size, linear_mip_chain(atlas.size, atlas.rgba)))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut gpu_results: Vec<Option<Result<EncodedTexture>>> =
         (0..inputs.len()).map(|_| None).collect();
     if let Some(encode) = gpu_encode {
@@ -771,18 +779,25 @@ fn encode_atlas_batch_with(
         .collect()
 }
 
-fn encode_linear_atlas(size: usize, rgba: Vec<u8>) -> Result<Vec<u8>> {
+fn encode_atlas(size: usize, rgba: Vec<u8>, encoding: TextureEncoding) -> Result<Vec<u8>> {
     ensure!(
         rgba.len() == size * size * 4,
         "atlas has {} bytes, expected {size}x{size} RGBA8",
         rgba.len()
     );
-    TextureConverter::encode_rgba_mips(
-        size as u32,
-        size as u32,
-        &linear_mip_chain(size, rgba),
-        TextureEncoding::DataLinear,
-    )
+    let side = u32::try_from(size).wrap_err("terrain atlas dimension exceeds u32")?;
+    let levels = match encoding {
+        TextureEncoding::DataLinear => linear_mip_chain(size, rgba),
+        TextureEncoding::ColorSrgb => srgb_mip_chain(size, rgba),
+        TextureEncoding::NormalLinear => {
+            color_eyre::eyre::bail!("terrain albedo atlas cannot encode normal data")
+        }
+    };
+    TextureConverter::encode_rgba_mips(side, side, &levels, encoding)
+}
+
+fn encode_linear_atlas(size: usize, rgba: Vec<u8>) -> Result<Vec<u8>> {
+    encode_atlas(size, rgba, TextureEncoding::DataLinear)
 }
 
 /// Publishes a square sRGB RGBA8 image as a terrain LOD atlas is published: the given base level
@@ -791,17 +806,7 @@ fn encode_linear_atlas(size: usize, rgba: Vec<u8>) -> Result<Vec<u8>> {
 ///
 /// Public so a GPU probe can sample exactly the levels a compiled chunk carries.
 pub fn encode_srgb_atlas(size: usize, rgba: Vec<u8>) -> Result<Vec<u8>> {
-    ensure!(
-        rgba.len() == size * size * 4,
-        "atlas has {} bytes, expected {size}x{size} RGBA8",
-        rgba.len()
-    );
-    TextureConverter::encode_rgba_mips(
-        size as u32,
-        size as u32,
-        &srgb_mip_chain(size, rgba),
-        TextureEncoding::ColorSrgb,
-    )
+    encode_atlas(size, rgba, TextureEncoding::ColorSrgb)
 }
 
 fn linear_mip_chain(size: usize, rgba: Vec<u8>) -> Vec<Vec<u8>> {
@@ -866,7 +871,7 @@ fn downsample_rgba_with(
                 .iter()
                 .map(|&offset| u16::from(rgba[offset + 3]))
                 .sum::<u16>();
-            output[destination + 3] = ((alpha + 2) / 4) as u8;
+            output[destination + 3] = u8::try_from((alpha + 2) / 4).unwrap_or(255);
         }
     }
     output
