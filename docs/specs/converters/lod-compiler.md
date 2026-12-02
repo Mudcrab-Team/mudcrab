@@ -459,6 +459,17 @@ LOD-B13|2026-09-30|coarse quadrant edges omitted intermediate full terrain heigh
 LOD-B14|2026-09-30|globally generated atlas mips outgrew tile gutters and could sample adjacent or unused tiles|LOD-V11
 LOD-B15|2026-12-02|self-built terrain LOD baked sRGB-decoded diffuse multiplied by raw VCLR tint and re-encoded sRGB while `skyrim` loaded chunk albedo as UNORM (#1090)|LOD-V9, LOD-V11
 
+### Per-worldspace terrain LOD coverage (#688)
+
+`converter reconcile` reports per-worldspace terrain LOD coverage in `ReconcileReport::terrain_coverage` (`worldspaces`, `LAND` cells, `lod_origin_present`, `chunk_count`, `disposition`, and `reason`). On the registered Skyrim SE + CC pack (`52` worldspaces, `4,673` terrain LOD chunks):
+
+- **Covered (`14` worldspaces, `51,257` `LAND` cells)**: the `14` worlds shipping retail `lodsettings/<world>.lod` and `meshes/terrain/<world>/` blocks (`DLC2SolstheimWorld`, `Tamriel`, `Sovngarde`, `DLC01SoulCairn`, `DLC01FalmerValley`, `SkuldafnWorld`, `JaphetsFollyWorld`, `MarkarthWorld`, `Blackreach`, `DLC2ApocryphaWorld`, `DLC1HunterHQWorld`, `DeepwoodRedoubtWorld`, `ccBGSSSE067DeadlandsWorld`, `ccKRTSSE001QNWorld`).
+- **Acceptable gaps (`37` worldspaces)**:
+  - `4` worlds with `0` `LAND` cells (`no_land_cells`): `WhiterunDragonsreachWorld`, `FXLightWorldSpace`, `KatariahWorld`, `LabyrinthianMazeWorld`.
+  - `33` enclosed/city/test worlds (`no_lodsettings_small_world`, `768` `LAND` cells): every world with `LAND` cells lacking both retail `lodsettings/<world>.lod` and `.btr` files whose `WRLD.DATA` flag bit `0x01` (`Small World`) is set (including `TestSnow`, `FallowstoneCaveWorldEnd`, `BluePalaceWingWorld`, `ccBGSSSE031BlackboneIsle`, `WhiterunWorld`, `SolitudeWorld`, `RiftenWorld`, `WindhelmWorld`).
+- **Flagged review gap (`1` worldspace, `337` `LAND` cells)**:
+  - `DLC01Boneyard` (`0x0200528D`, `337` `LAND` cells, `no_lodsettings_uses_parent_lod`): `WRLD.DATA` does not set `Small World` (`data_flags = 2`), and `parent_flags & 0x04` (`Use LOD Data`) is set with `parent_world = Tamriel`, yet retail archives ship no `lodsettings/dlc01boneyard.lod` and no `meshes/terrain/dlc01boneyard/` blocks. It remains uncovered until parent-world LOD delegation or explicit origin synthesis is implemented.
+
 ## Owned blocking compilation
 
 Terrain compilation runs on Tokio's blocking pool with owned configuration,

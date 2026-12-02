@@ -115,6 +115,61 @@ pub struct Totals {
     pub difference: u64,
 }
 
+/// Gap review disposition for a worldspace in the terrain LOD coverage report (#688).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerrainGapDisposition {
+    Covered,
+    AcceptableGap,
+    ReviewGap,
+    UnexplainedGap,
+}
+
+/// Per-worldspace terrain LOD coverage row (#688).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TerrainWorldCoverage {
+    pub worldspace_id: u32,
+    pub worldspace_hex: String,
+    pub editor_id: String,
+    pub land_cells: u64,
+    pub lod_origin_present: bool,
+    pub chunk_count: u64,
+    pub small_world: bool,
+    pub uses_parent_lod: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retail_lodsettings: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retail_terrain_blocks: Option<bool>,
+    pub disposition: TerrainGapDisposition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+}
+
+/// Totals across every worldspace in the pack's `worldspaces` table (#688).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TerrainCoverageTotals {
+    pub worldspaces: usize,
+    pub with_land_cells: usize,
+    pub without_land_cells: usize,
+    pub with_lod_origin: usize,
+    pub with_chunks: usize,
+    pub without_chunks_with_land: usize,
+    pub total_land_cells: u64,
+    pub covered_land_cells: u64,
+    pub uncovered_land_cells: u64,
+    pub total_chunks: u64,
+    pub acceptable_gaps: usize,
+    pub review_gaps: usize,
+    pub unexplained_gaps: usize,
+}
+
+/// Reconciled per-worldspace terrain LOD coverage for a pack (#688).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TerrainWorldCoverageReport {
+    pub totals: TerrainCoverageTotals,
+    pub worldspaces: Vec<TerrainWorldCoverage>,
+}
+
 /// The reconciliation report.
 #[derive(Debug, Clone, Serialize)]
 pub struct ReconcileReport {
@@ -123,6 +178,7 @@ pub struct ReconcileReport {
     pub null_is_unknown: bool,
     pub totals: Totals,
     pub categories: Vec<CategoryReport>,
+    pub terrain_coverage: TerrainWorldCoverageReport,
 }
 
 impl ReconcileReport {
@@ -132,6 +188,7 @@ impl ReconcileReport {
             null_is_unknown: true,
             totals: Totals::default(),
             categories: Vec::new(),
+            terrain_coverage: TerrainWorldCoverageReport::default(),
         }
     }
 
@@ -206,6 +263,7 @@ pub fn run(options: &Options) -> Result<ReconcileReport> {
         }
     }
     compare_large_references(&mut report, &pack, rnam_retail.as_ref(), rnam_reason);
+    report.terrain_coverage = build_terrain_world_coverage(&pack, retail.as_ref());
 
     Ok(report)
 }
@@ -227,6 +285,42 @@ pub fn print_report(report: &ReconcileReport) {
             row.unexplained
                 .map_or_else(|| "unknown".to_owned(), |value| value.to_string()),
             status(row.status),
+        );
+    }
+    let coverage = &report.terrain_coverage;
+    if !coverage.worldspaces.is_empty() {
+        println!("\nTerrain LOD worldspace coverage:");
+        println!(
+            "| worldspace | form_id | land_cells | lod_origin | chunks | disposition | reason |"
+        );
+        println!("|---|---|---:|:---:|---:|---|---|");
+        for row in &coverage.worldspaces {
+            println!(
+                "| {} | {} | {} | {} | {} | {} | {} |",
+                row.editor_id,
+                row.worldspace_hex,
+                row.land_cells,
+                if row.lod_origin_present { "yes" } else { "no" },
+                row.chunk_count,
+                gap_disposition_label(row.disposition),
+                row.reason.unwrap_or("-"),
+            );
+        }
+        let ct = &coverage.totals;
+        println!(
+            "Terrain coverage totals: {} worldspaces ({} with LAND, {} without LAND), {} with lod_origin, {} with chunks ({} LAND cells covered), {} LAND-bearing worldspaces without chunks ({} LAND cells uncovered), {} total chunks [acceptable={}, review={}, unexplained={}]",
+            ct.worldspaces,
+            ct.with_land_cells,
+            ct.without_land_cells,
+            ct.with_lod_origin,
+            ct.with_chunks,
+            ct.covered_land_cells,
+            ct.without_chunks_with_land,
+            ct.uncovered_land_cells,
+            ct.total_chunks,
+            ct.acceptable_gaps,
+            ct.review_gaps,
+            ct.unexplained_gaps,
         );
     }
     let totals = &report.totals;
@@ -272,6 +366,15 @@ fn status(status: Status) -> &'static str {
         Status::Unexplained => "unexplained",
         Status::Unknown => "unknown",
         Status::OutOfScope => "out of scope",
+    }
+}
+
+fn gap_disposition_label(disposition: TerrainGapDisposition) -> &'static str {
+    match disposition {
+        TerrainGapDisposition::Covered => "covered",
+        TerrainGapDisposition::AcceptableGap => "acceptable_gap",
+        TerrainGapDisposition::ReviewGap => "review_gap",
+        TerrainGapDisposition::UnexplainedGap => "unexplained_gap",
     }
 }
 
@@ -395,6 +498,7 @@ type ObjectBlocks = BTreeMap<String, BTreeMap<u32, BTreeSet<(i32, i32)>>>;
 struct Retail {
     index: FileIndex,
     terrain: TerrainBlocks,
+    lodsettings: BTreeSet<String>,
     objects: ObjectBlocks,
     atlases: BTreeMap<String, u64>,
     normal_atlases: BTreeMap<String, u64>,
@@ -408,12 +512,17 @@ impl Retail {
     /// Lists every `.bsa` and the loose terrain trees once. Every path is kept in the file index,
     /// so a missing or unexplained file can name its near matches.
     fn list(data: &Path) -> Result<Self> {
-        let wanted =
-            |path: &str| path.ends_with(".btr") || path.ends_with(".bto") || path.ends_with(".dds");
+        let wanted = |path: &str| {
+            path.ends_with(".btr")
+                || path.ends_with(".bto")
+                || path.ends_with(".dds")
+                || path.ends_with(".lod")
+        };
         let (found, index) = providers(data, &wanted)?;
         let mut retail = Self {
             index,
             terrain: BTreeMap::new(),
+            lodsettings: BTreeSet::new(),
             objects: BTreeMap::new(),
             atlases: BTreeMap::new(),
             normal_atlases: BTreeMap::new(),
@@ -421,6 +530,14 @@ impl Retail {
             unclassified: BTreeMap::new(),
         };
         for path in found.keys() {
+            if let Some(world) = path
+                .strip_prefix("lodsettings/")
+                .and_then(|rest| rest.strip_suffix(".lod"))
+                .filter(|world| !world.is_empty() && !world.contains('/'))
+            {
+                retail.lodsettings.insert(world.to_owned());
+                continue;
+            }
             if let Some((id, kind)) = classify(path) {
                 let (world, level, x, y) = id;
                 let presence = retail
@@ -603,9 +720,18 @@ impl PackRnam {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct PackWorldTerrainFacts {
+    land_cells: u64,
+    chunk_count: Option<u64>,
+    small_world: bool,
+    uses_parent_lod: bool,
+}
+
 struct Pack {
     worlds: BTreeMap<String, PackWorld>,
     worlds_by_id: BTreeMap<u32, PackWorld>,
+    world_terrain_facts: BTreeMap<u32, PackWorldTerrainFacts>,
     terrain: TerrainState,
     objects: ObjectState,
     rnam: RnamState,
@@ -641,6 +767,7 @@ impl Pack {
         .wrap_err_with(|| format!("cannot open {}", database.display()))?;
         let (worlds, worlds_by_id) = read_worlds(&connection)
             .wrap_err("the pack has no readable worldspace table; it is not a converter pack")?;
+        let world_terrain_facts = read_world_terrain_facts(&connection, &worlds_by_id)?;
         let manifest = read_manifest(root);
         let (terrain, reconciliation) = match &manifest {
             Ok(Some(manifest)) => (
@@ -707,6 +834,7 @@ impl Pack {
         Ok(Self {
             worlds,
             worlds_by_id,
+            world_terrain_facts,
             terrain,
             objects,
             rnam,
@@ -760,6 +888,93 @@ fn read_worlds(
         by_id.insert(world.id, world);
     }
     Ok((by_name, by_id))
+}
+
+fn read_world_terrain_facts(
+    connection: &Connection,
+    worlds_by_id: &BTreeMap<u32, PackWorld>,
+) -> Result<BTreeMap<u32, PackWorldTerrainFacts>> {
+    let mut facts: BTreeMap<u32, PackWorldTerrainFacts> = worlds_by_id
+        .keys()
+        .map(|&id| (id, PackWorldTerrainFacts::default()))
+        .collect();
+    if has_table(connection, "cells")? && has_table(connection, "land")? {
+        let mut statement = connection.prepare(
+            "SELECT c.worldspace_id, COUNT(*) \
+             FROM cells c JOIN land l ON l.cell_id = c.id \
+             WHERE c.worldspace_id IS NOT NULL \
+             GROUP BY c.worldspace_id",
+        )?;
+        let rows =
+            statement.query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (world_id, count) = row?;
+            if let Some(entry) = facts.get_mut(&world_id) {
+                entry.land_cells = u64::try_from(count)?;
+            }
+        }
+    }
+    if has_table(connection, "lod_chunks")? {
+        let mut counts = BTreeMap::new();
+        let readable = (|| -> rusqlite::Result<()> {
+            let mut statement = connection
+                .prepare("SELECT worldspace_id, COUNT(*) FROM lod_chunks GROUP BY worldspace_id")?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)))?;
+            for row in rows {
+                let (world_id, count) = row?;
+                counts.insert(
+                    world_id,
+                    u64::try_from(count).map_err(|err| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Integer,
+                            Box::new(err),
+                        )
+                    })?,
+                );
+            }
+            Ok(())
+        })();
+        match readable {
+            Ok(()) => {
+                for (&world_id, entry) in &mut facts {
+                    entry.chunk_count = Some(counts.get(&world_id).copied().unwrap_or(0));
+                }
+            }
+            Err(error) => {
+                eprintln!("Terrain LOD coverage chunk query failed: {error:#}");
+            }
+        }
+    } else {
+        for entry in facts.values_mut() {
+            entry.chunk_count = Some(0);
+        }
+    }
+    if has_table(connection, "worldspace_environment")? {
+        let mut statement = connection.prepare(
+            "SELECT w.id, w.parent_world, we.data_flags, we.parent_flags \
+             FROM worldspaces w \
+             LEFT JOIN worldspace_environment we ON we.worldspace_id = w.id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, u32>(0)?,
+                row.get::<_, Option<u32>>(1)?,
+                row.get::<_, Option<u32>>(2)?,
+                row.get::<_, Option<u32>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (world_id, parent_world, data_flags, parent_flags) = row?;
+            if let Some(entry) = facts.get_mut(&world_id) {
+                entry.small_world = data_flags.is_some_and(|flags| (flags & 0x01) != 0);
+                entry.uses_parent_lod = parent_world.is_some_and(|id| id != 0)
+                    && parent_flags.is_some_and(|flags| (flags & 0x04) != 0);
+            }
+        }
+    }
+    Ok(facts)
 }
 
 fn terrain_state(
@@ -1238,6 +1453,125 @@ fn world_match<'a>(
         Some(selected) if selected.contains(retail_world) => WorldMatch::MissingFromPack,
         Some(_) => WorldMatch::NotSelected,
         None => WorldMatch::SelectionUnknown,
+    }
+}
+
+fn build_terrain_world_coverage(
+    pack: &Pack,
+    retail: Option<&Retail>,
+) -> TerrainWorldCoverageReport {
+    let mut totals = TerrainCoverageTotals::default();
+    let mut worldspaces = Vec::with_capacity(pack.worlds_by_id.len());
+    for world in pack.worlds_by_id.values() {
+        let facts =
+            pack.world_terrain_facts
+                .get(&world.id)
+                .copied()
+                .unwrap_or(PackWorldTerrainFacts {
+                    land_cells: 0,
+                    chunk_count: Some(0),
+                    small_world: false,
+                    uses_parent_lod: false,
+                });
+        let lod_origin_present = world.origin.is_some();
+        let lower_name = world.editor_id.to_ascii_lowercase();
+        let retail_lodsettings = retail.map(|data| data.lodsettings.contains(&lower_name));
+        let retail_terrain_blocks = retail.map(|data| data.terrain.contains_key(&lower_name));
+        let chunk_count = facts.chunk_count.unwrap_or(0);
+        let (disposition, reason) = if facts.chunk_count.is_none() {
+            (
+                TerrainGapDisposition::UnexplainedGap,
+                Some("lod_chunks_unreadable"),
+            )
+        } else if chunk_count > 0 {
+            (TerrainGapDisposition::Covered, None)
+        } else if facts.land_cells == 0 {
+            (TerrainGapDisposition::AcceptableGap, Some("no_land_cells"))
+        } else if !lod_origin_present {
+            match retail_lodsettings {
+                Some(true) => (
+                    TerrainGapDisposition::UnexplainedGap,
+                    Some("lodsettings_present_without_pack_origin"),
+                ),
+                Some(false) if facts.small_world => (
+                    TerrainGapDisposition::AcceptableGap,
+                    Some("no_lodsettings_small_world"),
+                ),
+                Some(false) if facts.uses_parent_lod => (
+                    TerrainGapDisposition::ReviewGap,
+                    Some("no_lodsettings_uses_parent_lod"),
+                ),
+                Some(false) => (
+                    TerrainGapDisposition::UnexplainedGap,
+                    Some("no_lodsettings_missing"),
+                ),
+                None => (
+                    TerrainGapDisposition::UnexplainedGap,
+                    Some("no_lod_origin_retail_unknown"),
+                ),
+            }
+        } else {
+            match retail_terrain_blocks {
+                Some(false) => (
+                    TerrainGapDisposition::ReviewGap,
+                    Some("lod_origin_without_retail_terrain"),
+                ),
+                _ => (
+                    TerrainGapDisposition::UnexplainedGap,
+                    Some("lod_origin_present_no_chunks"),
+                ),
+            }
+        };
+
+        totals.worldspaces += 1;
+        totals.total_land_cells += facts.land_cells;
+        totals.total_chunks += chunk_count;
+        if facts.land_cells > 0 {
+            totals.with_land_cells += 1;
+        } else {
+            totals.without_land_cells += 1;
+        }
+        if lod_origin_present {
+            totals.with_lod_origin += 1;
+        }
+        if chunk_count > 0 {
+            totals.with_chunks += 1;
+            totals.covered_land_cells += facts.land_cells;
+        } else if facts.land_cells > 0 {
+            totals.without_chunks_with_land += 1;
+            totals.uncovered_land_cells += facts.land_cells;
+        }
+        match disposition {
+            TerrainGapDisposition::Covered => {}
+            TerrainGapDisposition::AcceptableGap => totals.acceptable_gaps += 1,
+            TerrainGapDisposition::ReviewGap => totals.review_gaps += 1,
+            TerrainGapDisposition::UnexplainedGap => totals.unexplained_gaps += 1,
+        }
+
+        worldspaces.push(TerrainWorldCoverage {
+            worldspace_id: world.id,
+            worldspace_hex: format!("0x{:08X}", world.id),
+            editor_id: world.editor_id.clone(),
+            land_cells: facts.land_cells,
+            lod_origin_present,
+            chunk_count,
+            small_world: facts.small_world,
+            uses_parent_lod: facts.uses_parent_lod,
+            retail_lodsettings,
+            retail_terrain_blocks,
+            disposition,
+            reason,
+        });
+    }
+    worldspaces.sort_by(|left, right| {
+        right
+            .land_cells
+            .cmp(&left.land_cells)
+            .then_with(|| left.worldspace_id.cmp(&right.worldspace_id))
+    });
+    TerrainWorldCoverageReport {
+        totals,
+        worldspaces,
     }
 }
 
@@ -3954,5 +4288,97 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("outside the pack"), "{error}");
+    }
+
+    #[test]
+    fn terrain_world_coverage_reconciles_land_chunks_and_gap_reasons() {
+        let data = full_data();
+        fs::create_dir_all(data.path().join("lodsettings")).unwrap();
+        fs::write(data.path().join("lodsettings/covered.lod"), [0u8; 8]).unwrap();
+        terrain_block(data.path(), "covered", 4, (0, 0), true, true, true);
+        object_block(
+            data.path(),
+            "covered",
+            16,
+            (0, 0),
+            Some("covered.objects.dds"),
+        );
+
+        let pack = pack_with(&[
+            (1, "Covered"),
+            (2, "EmptyWorld"),
+            (3, "SmallCave"),
+            (4, "DLC01Boneyard"),
+        ]);
+        {
+            let connection = Connection::open(pack.path().join("skyrim_world.db")).unwrap();
+            connection
+                .execute_batch(
+                    "UPDATE worldspaces SET lod_origin_x=NULL, lod_origin_y=NULL, parent_world=1 WHERE id IN (2, 3, 4);
+                     INSERT INTO worldspace_environment(worldspace_id, data_flags, parent_flags) VALUES
+                       (1, 0, NULL),
+                       (2, 1, 4),
+                       (3, 67, 4),
+                       (4, 2, 4);
+                     INSERT INTO cells(id, worldspace_id, grid_x, grid_y, flags, data) VALUES
+                       (100, 1, 0, 0, 0, X''),
+                       (300, 3, 0, 0, 0, X''),
+                       (301, 3, 1, 0, 0, X''),
+                       (400, 4, 0, 0, 0, X''),
+                       (401, 4, 1, 0, 0, X''),
+                       (402, 4, 2, 0, 0, X'');
+                     INSERT INTO land(cell_id, heightmap) VALUES
+                       (100, X'00'),
+                       (300, X'00'),
+                       (301, X'00'),
+                       (400, X'00'),
+                       (401, X'00'),
+                       (402, X'00');",
+                )
+                .unwrap();
+        }
+        let mut manifest = retail_manifest(&["covered"]);
+        add_terrain_chunk(pack.path(), &mut manifest, 1, 4, (0, 0));
+        write_manifest(pack.path(), &manifest);
+
+        let report = check(data.path(), pack.path());
+        let totals = &report.terrain_coverage.totals;
+        assert_eq!(totals.worldspaces, 4);
+        assert_eq!(totals.with_land_cells, 3);
+        assert_eq!(totals.without_land_cells, 1);
+        assert_eq!(totals.with_chunks, 1);
+        assert_eq!(totals.without_chunks_with_land, 2);
+        assert_eq!(totals.covered_land_cells, 1);
+        assert_eq!(totals.uncovered_land_cells, 5);
+        assert_eq!(totals.acceptable_gaps, 2);
+        assert_eq!(totals.review_gaps, 1);
+        assert_eq!(totals.unexplained_gaps, 0);
+
+        let by_name = |name: &str| {
+            report
+                .terrain_coverage
+                .worldspaces
+                .iter()
+                .find(|row| row.editor_id == name)
+                .unwrap()
+        };
+        assert_eq!(
+            by_name("Covered").disposition,
+            TerrainGapDisposition::Covered
+        );
+        assert_eq!(by_name("Covered").reason, None);
+        assert_eq!(by_name("EmptyWorld").reason, Some("no_land_cells"));
+        assert_eq!(
+            by_name("SmallCave").reason,
+            Some("no_lodsettings_small_world")
+        );
+        assert_eq!(
+            by_name("DLC01Boneyard").disposition,
+            TerrainGapDisposition::ReviewGap
+        );
+        assert_eq!(
+            by_name("DLC01Boneyard").reason,
+            Some("no_lodsettings_uses_parent_lod")
+        );
     }
 }
