@@ -25,9 +25,8 @@ This ratchet tracks and caps cross-system boundary violations in `crates/engine`
 
 4. **Cross-system move refactors and `--base`**
    - Moving functions or types between configured systems re-keys existing edges under the new `from_system` or `to_system` (`0 -> N` on the new key while the old key drops `M -> 0`).
-   - Because `--base` forbids raising any edge key in `baseline.json` above the merge-base, a move refactor should:
-     1. Keep cross-system moved items behind `pub` / `<mod>::api` where possible so `non_pub_reach` edges are eliminated rather than shifted; and
-     2. For unavoidable re-keyed edges during planned Phases 2–7 migrations, document the exact `M -> 0` / `0 -> N` key shift in the PR description and land the baseline update with explicit reviewer approval (or land the move first and update `baseline.json` on top of it).
+   - `--base` strictly rejects any key in `baseline.json` whose count exceeds the merge-base (there is no approval override).
+   - Keep cross-system moved items behind `pub` / `<mod>::api` and migrate callers to the public API so moves do not shift private or field-reach counts onto new keys above the merge-base. When a standalone baseline re-key is required (for example, Phase 1 landing on top of Phase 0), regenerate `baseline.json` against the post-move `origin/main`.
 
 ## Commands
 

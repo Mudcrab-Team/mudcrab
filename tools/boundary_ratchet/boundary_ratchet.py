@@ -262,6 +262,18 @@ def is_test_path(rel_path: str) -> bool:
 
 
 @dataclass
+class ParsedModule:
+    raw: str
+    clean: str
+    raw_lines: list[str]
+    lines: list[str]
+    starts: list[int]
+    t_lines: set[int]
+    line_mods: list[str]
+    inline_pub: dict[str, bool]
+
+
+@dataclass
 class ModuleFile:
     path: Path
     rel_path: str
@@ -272,6 +284,30 @@ class ModuleFile:
     mod_vis: str
     is_test_only: bool
     is_bin_root: bool = False
+    _parsed: ParsedModule | None = field(default=None, repr=False, compare=False)
+
+
+def get_parsed_module(mf: ModuleFile) -> ParsedModule:
+    if mf._parsed is not None:
+        return mf._parsed
+    raw = mf.path.read_text(encoding="utf-8", errors="replace")
+    clean = mask_code(raw)
+    raw_lines = raw.splitlines()
+    lines = clean.splitlines()
+    starts = line_starts(clean)
+    t_lines = test_line_numbers(clean, mf.is_test_only)
+    line_mods, inline_pub = compute_line_modpaths(lines, mf.modpath, mf.effective_public, t_lines)
+    mf._parsed = ParsedModule(
+        raw=raw,
+        clean=clean,
+        raw_lines=raw_lines,
+        lines=lines,
+        starts=starts,
+        t_lines=t_lines,
+        line_mods=line_mods,
+        inline_pub=inline_pub,
+    )
+    return mf._parsed
 
 
 @dataclass
@@ -429,29 +465,32 @@ INLINE_MOD_RE = re.compile(
 )
 
 
-def parse_mod_decls(raw_src: str) -> list[dict[str, object]]:
-    no_comments = strip_comments_preserve_strings(raw_src)
+def parse_mod_decls(raw_src: str, clean_src: str | None = None) -> list[dict[str, object]]:
+    masked = clean_src if clean_src is not None else mask_code(raw_src)
     decls: list[dict[str, object]] = []
-    pending_attrs: list[str] = []
+    pending_clean_attrs: list[str] = []
+    pending_raw_attrs: list[str] = []
     brace_depth = 0
     inline_stack: list[dict[str, object]] = []
 
-    for line in no_comments.splitlines():
+    for line, raw_line in zip(masked.splitlines(), raw_src.splitlines()):
         s = line.strip()
         if s.startswith("#["):
-            pending_attrs.append(s)
+            pending_clean_attrs.append(s)
+            pending_raw_attrs.append(raw_line.strip())
             continue
 
         m = MOD_DECL_RE.match(line)
         if m:
             vis = (m.group(1) or "private").strip()
             name = m.group(2)
-            attrs_text = " ".join(pending_attrs)
+            clean_attrs_text = " ".join(pending_clean_attrs)
+            raw_attrs_text = " ".join(pending_raw_attrs)
             is_test = bool(
                 any(bool(a["is_test"]) for a in inline_stack)
-                or re.search(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b)", attrs_text)
+                or re.search(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b)", clean_attrs_text)
             )
-            path_m = re.search(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]', attrs_text)
+            path_m = re.search(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]', raw_attrs_text)
             ancestry = [
                 (str(a["name"]), str(a["vis"]), a["path"]) for a in inline_stack
             ]
@@ -464,19 +503,21 @@ def parse_mod_decls(raw_src: str) -> list[dict[str, object]]:
                     "inline_ancestry": ancestry,
                 }
             )
-            pending_attrs.clear()
+            pending_clean_attrs.clear()
+            pending_raw_attrs.clear()
             continue
 
         im = INLINE_MOD_RE.match(line)
         if im:
             mvis = (im.group(1) or "private").strip()
             mname = im.group(2)
-            attrs_text = " ".join(pending_attrs)
+            clean_attrs_text = " ".join(pending_clean_attrs)
+            raw_attrs_text = " ".join(pending_raw_attrs)
             m_is_test = bool(
                 any(bool(a["is_test"]) for a in inline_stack)
-                or re.search(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b)", attrs_text)
+                or re.search(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b)", clean_attrs_text)
             )
-            m_path_m = re.search(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]', attrs_text)
+            m_path_m = re.search(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]', raw_attrs_text)
             m_path = m_path_m.group(1) if m_path_m else None
             opens = line.count("{")
             closes = line.count("}")
@@ -493,11 +534,13 @@ def parse_mod_decls(raw_src: str) -> list[dict[str, object]]:
             brace_depth += opens - closes
             while inline_stack and brace_depth <= int(inline_stack[-1]["depth"]):
                 inline_stack.pop()
-            pending_attrs.clear()
+            pending_clean_attrs.clear()
+            pending_raw_attrs.clear()
             continue
 
         if s and not s.startswith("#["):
-            pending_attrs.clear()
+            pending_clean_attrs.clear()
+            pending_raw_attrs.clear()
 
         for ch in line:
             if ch == "{":
@@ -516,13 +559,15 @@ def resolve_mod_file(
     explicit_path: str | None,
     inline_ancestry: Iterable[tuple[str, str, str | None]] = (),
 ) -> Path | None:
+    ancestry = list(inline_ancestry)
     parent_dir = parent_file.parent
     is_mod_root = parent_file.name in ("lib.rs", "main.rs", "mod.rs")
     stem_dir = parent_dir if is_mod_root else (parent_dir / parent_file.stem)
-    for anc_name, _anc_vis, anc_path in inline_ancestry:
+    for anc_name, _anc_vis, anc_path in ancestry:
         stem_dir = stem_dir / (anc_path if anc_path else anc_name)
     if explicit_path:
-        for base in (stem_dir, parent_dir):
+        bases = (stem_dir, parent_dir) if ancestry else (parent_dir, stem_dir)
+        for base in bases:
             cand = (base / explicit_path).resolve()
             if cand.is_file():
                 return cand
@@ -578,11 +623,9 @@ def discover_modules(root: Path, config: dict) -> tuple[list[ModuleFile], dict[s
                 modules.append(mf)
                 by_modpath[modpath] = mf
 
-                raw = resolved_p.read_text(encoding="utf-8", errors="replace")
-                clean = mask_code(raw)
-                t_lines = test_line_numbers(clean, mf.is_test_only)
+                parsed = get_parsed_module(mf)
 
-                for child in parse_mod_decls(raw):
+                for child in parse_mod_decls(parsed.raw, clean_src=parsed.clean):
                     cname = str(child["name"])
                     ancestry = child.get("inline_ancestry") or ()
                     cpath = resolve_mod_file(resolved_p, cname, child["path"], ancestry)  # type: ignore[arg-type]
@@ -600,18 +643,19 @@ def discover_modules(root: Path, config: dict) -> tuple[list[ModuleFile], dict[s
                         mf.is_test_only or bool(child["is_test"]),
                     )
 
-                for inc_m in re.finditer(r'\binclude!\s*\(\s*"([^"]+\.rs)"\s*\)', raw):
-                    inc_rel = inc_m.group(1)
-                    inc_path = (resolved_p.parent / inc_rel).resolve()
-                    if inc_path.is_file() and inc_path not in visited:
-                        inc_line = raw[: inc_m.start()].count("\n") + 1
-                        walk(
-                            inc_path,
-                            f"{modpath}::{inc_path.stem}",
-                            False,
-                            "private",
-                            mf.is_test_only or (inc_line in t_lines),
-                        )
+                if "include!" in parsed.raw:
+                    for inc_m in re.finditer(r'\binclude!\s*\(\s*"([^"]+\.rs)"\s*\)', parsed.raw):
+                        inc_rel = inc_m.group(1)
+                        inc_path = (resolved_p.parent / inc_rel).resolve()
+                        if inc_path.is_file() and inc_path not in visited:
+                            inc_line = parsed.raw[: inc_m.start()].count("\n") + 1
+                            walk(
+                                inc_path,
+                                f"{modpath}::{inc_path.stem}",
+                                False,
+                                "private",
+                                mf.is_test_only or (inc_line in parsed.t_lines),
+                            )
 
             for decl in parse_mod_decls(lib_raw):
                 name = str(decl["name"])
@@ -835,8 +879,10 @@ class Catalog:
     mod_eff_pub: dict[str, bool] = field(default_factory=dict)
     # (modpath, struct_name) -> StructInfo
     structs: dict[tuple[str, str], StructInfo] = field(default_factory=dict)
-    # (modpath, exported_name) -> (orig_modpath, orig_item, reexport_vis, line_no, file_rel, orig_alias_sys)
+    # (modpath, exported_name) -> (orig_modpath, orig_item, reexport_vis, line_no, file_rel)
     reexports: dict[tuple[str, str], tuple[str, str, str, int, str]] = field(default_factory=dict)
+    # modpath -> {exported_name: (orig_modpath, orig_item, reexport_vis, line_no, file_rel)}
+    reexports_by_mod: dict[str, dict[str, tuple[str, str, str, int, str]]] = field(default_factory=lambda: defaultdict(dict))
     # modpath -> list of (orig_modpath, reexport_vis, line_no, file_rel)
     glob_reexports: dict[str, list[tuple[str, str, int, str]]] = field(default_factory=lambda: defaultdict(list))
     # short struct name -> list[StructInfo] (used as fallback if uniquely named)
@@ -890,13 +936,13 @@ def build_catalog(modules: list[ModuleFile], config: dict) -> Catalog:
     for mf in modules:
         if mf.is_test_only:
             continue
-        raw = mf.path.read_text(encoding="utf-8", errors="replace")
-        clean = mask_code(raw)
-        lines = clean.splitlines()
-        starts = line_starts(clean)
-        t_lines = test_line_numbers(clean, False)
-        line_mods, inline_pub = compute_line_modpaths(lines, mf.modpath, mf.effective_public, t_lines)
-        for mp, ep in inline_pub.items():
+        parsed = get_parsed_module(mf)
+        clean = parsed.clean
+        lines = parsed.lines
+        starts = parsed.starts
+        t_lines = parsed.t_lines
+        line_mods = parsed.line_mods
+        for mp, ep in parsed.inline_pub.items():
             cat.mod_eff_pub.setdefault(mp, ep)
 
         # Brace depth relative to the active inline mod
@@ -1003,11 +1049,10 @@ def build_catalog(modules: list[ModuleFile], config: dict) -> Catalog:
                                     j += 1
                                     continue
                                 if s_depth == 1:
-                                    fm = re.match(
-                                        r"^\s*(pub(?:\s*\([^)]*\))?)?\s*([a-z_][a-z0-9_]*)\s*:",
+                                    for fm in re.finditer(
+                                        r"(?:^|[,{])\s*(pub(?:\s*\([^)]*\))?)?\s*([a-z_][a-z0-9_]*)\s*:",
                                         l2,
-                                    )
-                                    if fm:
+                                    ):
                                         fields[fm.group(2)] = (fm.group(1) or "private").strip()
                                 s_depth += l2.count("{") - l2.count("}")
                                 if s_depth <= 0:
@@ -1059,7 +1104,9 @@ def build_catalog(modules: list[ModuleFile], config: dict) -> Catalog:
                     cat.glob_reexports[modp].append((dst_mod, vis, line_no, mf.rel_path))
                 else:
                     exported = alias or (dst_mod.split("::")[-1] if item == "self" else item)
-                    cat.reexports[(modp, exported)] = (dst_mod, item, vis, line_no, mf.rel_path)
+                    reexport_val = (dst_mod, item, vis, line_no, mf.rel_path)
+                    cat.reexports[(modp, exported)] = reexport_val
+                    cat.reexports_by_mod[modp][exported] = reexport_val
 
     return cat
 
@@ -1118,13 +1165,20 @@ def follow_reexports(
         entry = cat.reexports.get((cur_mod, cur_item))
         if entry is not None:
             orig_mod, orig_item, vis, _, _ = entry
+        elif (
+            (cur_mod, cur_item) in cat.item_vis
+            or (cur_mod, cur_item) in cat.structs
+            or f"{cur_mod}::{cur_item}" in cat.mod_eff_pub
+        ):
+            break
         elif cur_item not in ("*", "self"):
             visited_mods = {m for m, it in seen if it == cur_item and m != cur_mod}
             cands = _resolve_glob_targets(cat, cur_mod, cur_item, visited_mods)
             distinct_targets = {(m, it) for m, it, _ in cands}
             if len(distinct_targets) != 1:
                 break
-            orig_mod, orig_item, vis = cands[0]
+            orig_mod, orig_item, _ = cands[0]
+            vis = "pub" if any(v == "pub" for _, _, v in cands) else cands[0][2]
         else:
             break
         if vis != "pub":
@@ -1168,6 +1222,10 @@ def is_api_allowed(
     if sys_cfg.get("enforce_api", False):
         api_items = set(sys_cfg.get("api", []))
         check_mod = dst_mod if same_sys_pub else orig_mod
+        is_mod_import = orig_item == "self"
+        if orig_item != "self" and f"{check_mod}::{orig_item}" in cat.mod_eff_pub:
+            check_mod = f"{check_mod}::{orig_item}"
+            is_mod_import = True
         sys_modules = sys_cfg.get("modules", [])
         in_api_mod = (
             check_mod == "api"
@@ -1177,11 +1235,11 @@ def is_api_allowed(
                 for m in sys_modules
             )
         )
-        qualified = f"{check_mod}::{orig_item}"
+        qualified = check_mod if is_mod_import else f"{check_mod}::{orig_item}"
         if not in_api_mod:
             if qualified not in api_items:
                 return False, f"non-API item `{qualified}`"
-        elif orig_item != "self" and api_items:
+        elif not is_mod_import and api_items:
             if orig_item not in api_items and qualified not in api_items:
                 return False, f"non-API item `{qualified}`"
     return True, ""
@@ -1195,9 +1253,9 @@ BIND_RE = re.compile(
     rf"\b([a-z_][a-z0-9_]*)\s*:\s*"
     rf"(?:&(?:\s*'[a-z_]+)?\s*(?:mut\s+)?)?"
     rf"(?:Option\s*<\s*)?"
-    rf"(?:ResMut|Res|Single|Populated|Arc|Box|Mutex|RwLock)?\s*<?\s*"
+    rf"(?:(?:ResMut|Res|Single|Populated|Arc|Box|Mutex|RwLock)\s*<\s*)?"
     rf"(?:'[A-Za-z_][A-Za-z0-9_]*\s*,\s*)?"
-    rf"(?:&(?:\s*mut\s+)?)?({TYPE_PATH_PAT})\b"
+    rf"(?:&(?:\s*'[a-z_]+)?\s*(?:mut\s+)?)?({TYPE_PATH_PAT})\b"
 )
 FIELD_ACCESS_RE = re.compile(r"\b([a-z_][a-z0-9_]*)\.([a-z_][a-z0-9_]*)\b(?!\s*\()")
 FN_HEAD_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b")
@@ -1211,6 +1269,20 @@ METHOD_MUT_RE = re.compile(
 )
 INSERT_RES_RE = re.compile(r"\.\s*insert_resource\s*\(")
 INSERT_ENT_RE = re.compile(r"\.\s*(?:insert|insert_if_new|try_insert)\s*\(")
+LIT_HEAD_RE = re.compile(rf"\b({TYPE_PATH_PAT})\s*\{{")
+RESOURCE_GET_RE = re.compile(
+    rf"\.\s*(?:resource|get_resource|get_resource_mut|resource_mut)\s*::\s*<\s*({TYPE_PATH_PAT})\s*>"
+)
+CONSTRUCTOR_CALL_RE = re.compile(
+    rf"^\s*(?:&(?:\s*mut\s+)?)?({TYPE_PATH_PAT})::(?:default|new)\s*\("
+)
+IF_LET_SOME_RE = re.compile(
+    r"\b(?:if|while)\s+let\s+Some\s*\(\s*(?:mut\s+)?([a-z_][a-z0-9_]*)\s*\)\s*="
+)
+LET_ELSE_SOME_RE = re.compile(
+    r"\blet\s+Some\s*\(\s*(?:mut\s+)?([a-z_][a-z0-9_]*)\s*\)\s*="
+)
+CLOSURE_START_RE = re.compile(r"(?:^|[=(,\s{!])(?:move\s+)?\|")
 
 
 def normalize_type_expr(type_expr: str) -> str:
@@ -1223,7 +1295,19 @@ def normalize_type_expr(type_expr: str) -> str:
     return "::".join(segs)
 
 
-def resolve_type_ref(
+def _lookup_in_mod_chain(by_mod: dict[str, dict[str, object]], modp: str, key: str):
+    cur = modp
+    while cur:
+        bucket = by_mod.get(cur)
+        if bucket is not None and key in bucket:
+            return bucket[key]
+        if "::" not in cur:
+            break
+        cur = cur.rsplit("::", 1)[0]
+    return None
+
+
+def _resolve_type_segments(
     type_expr: str,
     file_modpath: str,
     imported_structs: dict[str, StructInfo],
@@ -1234,11 +1318,9 @@ def resolve_type_ref(
     imported_mods: dict[str, str] | None = None,
     crate_name: str = "engine",
 ) -> StructInfo | None:
-    """Resolve a type reference like `StreamingMetrics`, `sys_a::StateA`, or `StateA::default`."""
-    norm = normalize_type_expr(type_expr)
-    if "::" not in norm:
-        return imported_structs.get(norm)
-    segs = [s.strip() for s in norm.split("::") if s.strip()]
+    if "::" not in type_expr:
+        return imported_structs.get(type_expr)
+    segs = [s.strip() for s in type_expr.split("::") if s.strip()]
     resolved = resolve_segments(segs, file_modpath, crate_names, is_bin_root, crate_name=crate_name)
     if resolved is not None and resolved[0] == "crate":
         _, dmod, ditem = resolved
@@ -1255,11 +1337,53 @@ def resolve_type_ref(
     return None
 
 
+def resolve_type_ref(
+    type_expr: str,
+    file_modpath: str,
+    imported_structs: dict[str, StructInfo],
+    cat: Catalog,
+    crate_names: set[str],
+    is_bin_root: bool,
+    config: dict,
+    imported_mods: dict[str, str] | None = None,
+    crate_name: str = "engine",
+) -> StructInfo | None:
+    """Resolve a type reference like `StreamingMetrics`, `A::StateA`, or `StateA::default`."""
+    direct = _resolve_type_segments(
+        type_expr,
+        file_modpath,
+        imported_structs,
+        cat,
+        crate_names,
+        is_bin_root,
+        config,
+        imported_mods=imported_mods,
+        crate_name=crate_name,
+    )
+    if direct is not None:
+        return direct
+    norm = normalize_type_expr(type_expr)
+    if norm == type_expr:
+        return None
+    return _resolve_type_segments(
+        norm,
+        file_modpath,
+        imported_structs,
+        cat,
+        crate_names,
+        is_bin_root,
+        config,
+        imported_mods=imported_mods,
+        crate_name=crate_name,
+    )
+
+
 def _collect_glob_structs(
     cat: Catalog,
     modpath: str,
     imported_structs: dict[str, StructInfo],
     visited: set[str],
+    config: dict,
 ) -> None:
     if modpath in visited:
         return
@@ -1267,8 +1391,95 @@ def _collect_glob_structs(
     for (sm, sn), sinfo in cat.structs.items():
         if sm == modpath:
             imported_structs[sn] = sinfo
+    for rexported, (dmod, ditem, _, _, _) in cat.reexports_by_mod.get(modpath, {}).items():
+        omod, oitem, _, _ = follow_reexports(cat, dmod, ditem, config)
+        if (omod, oitem) in cat.structs:
+            imported_structs[rexported] = cat.structs[(omod, oitem)]
     for glob_mod, _, _, _ in cat.glob_reexports.get(modpath, []):
-        _collect_glob_structs(cat, glob_mod, imported_structs, visited)
+        _collect_glob_structs(cat, glob_mod, imported_structs, visited, config)
+
+
+def _top_level_brace_text(body: str) -> str:
+    """Blank nested `{ ... }` blocks inside a struct literal body so inner keys stay isolated."""
+    out: list[str] = []
+    depth = 0
+    for ch in body:
+        if ch == "{":
+            depth += 1
+            out.append(" ")
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            out.append(" ")
+        elif depth == 0:
+            out.append(ch)
+        else:
+            out.append("\n" if ch == "\n" else " ")
+    return "".join(out)
+
+
+def _top_level_entity_var_candidates(arg: str) -> list[str]:
+    """Return top-level (or tuple-level) lowercase variable names in `.insert(arg)`."""
+    out: list[str] = []
+    paren = bracket = brace = 0
+    top_chars: list[str] = []
+    for ch in arg:
+        if ch == "(":
+            paren += 1
+            if paren == 1 and brace == 0 and bracket == 0:
+                top_chars.append(" ")
+                continue
+        elif ch == ")":
+            if paren == 1 and brace == 0 and bracket == 0:
+                paren = 0
+                top_chars.append(" ")
+                continue
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        if brace == 0 and bracket == 0 and paren <= 1:
+            top_chars.append(ch)
+        else:
+            top_chars.append(" ")
+    masked = "".join(top_chars)
+    for vm in re.finditer(r"(?<![.\w:])([a-z_][a-z0-9_]*)(?!\s*[.(:{])", masked):
+        out.append(vm.group(1))
+    return out
+
+
+def _scan_closure_expr_end(code: str, start: int) -> int:
+    paren = bracket = brace = 0
+    i = start
+    n = len(code)
+    while i < n:
+        ch = code[i]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            if paren == 0 and bracket == 0 and brace == 0:
+                return i
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            if paren == 0 and bracket == 0 and brace == 0:
+                return i
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            if paren == 0 and bracket == 0 and brace == 0:
+                return i
+            brace = max(0, brace - 1)
+        elif ch in (",", ";") and paren == 0 and bracket == 0 and brace == 0:
+            return i
+        i += 1
+    return n
 
 
 def _split_top_level_commas(text: str) -> list[str]:
@@ -1418,13 +1629,13 @@ def scan_module(
     cat: Catalog,
     config: dict,
 ) -> list[Finding]:
-    raw = mf.path.read_text(encoding="utf-8", errors="replace")
-    clean = mask_code(raw)
-    raw_lines = raw.splitlines()
-    lines = clean.splitlines()
-    starts = line_starts(clean)
-    t_lines = test_line_numbers(clean, mf.is_test_only)
-    line_mods, _ = compute_line_modpaths(lines, mf.modpath, mf.effective_public, t_lines)
+    parsed = get_parsed_module(mf)
+    clean = parsed.clean
+    raw_lines = parsed.raw_lines
+    lines = parsed.lines
+    starts = parsed.starts
+    t_lines = parsed.t_lines
+    line_mods = parsed.line_mods
     crate_names = set(config["crates"].keys())
     exempt_write_systems = set(config.get("exempt_write_systems", []))
 
@@ -1433,8 +1644,44 @@ def scan_module(
         return []
 
     findings: list[Finding] = []
-    imported_structs: dict[str, StructInfo] = {}
-    imported_mods: dict[str, str] = {}
+    imported_structs_by_mod: dict[str, dict[str, StructInfo]] = defaultdict(dict)
+    imported_mods_by_mod: dict[str, dict[str, str]] = defaultdict(dict)
+    merged_structs_cache: dict[str, dict[str, StructInfo]] = {}
+    merged_mods_cache: dict[str, dict[str, str]] = {}
+
+    def structs_for_mod(modp: str) -> dict[str, StructInfo]:
+        cached = merged_structs_cache.get(modp)
+        if cached is not None:
+            return cached
+        chain: list[str] = []
+        cur = modp
+        while cur:
+            chain.append(cur)
+            if "::" not in cur:
+                break
+            cur = cur.rsplit("::", 1)[0]
+        merged: dict[str, StructInfo] = {}
+        for mp in reversed(chain):
+            merged.update(imported_structs_by_mod.get(mp, ()))
+        merged_structs_cache[modp] = merged
+        return merged
+
+    def mods_for_mod(modp: str) -> dict[str, str]:
+        cached = merged_mods_cache.get(modp)
+        if cached is not None:
+            return cached
+        chain: list[str] = []
+        cur = modp
+        while cur:
+            chain.append(cur)
+            if "::" not in cur:
+                break
+            cur = cur.rsplit("::", 1)[0]
+        merged: dict[str, str] = {}
+        for mp in reversed(chain):
+            merged.update(imported_mods_by_mod.get(mp, ()))
+        merged_mods_cache[modp] = merged
+        return merged
 
     def snippet_at(line_no: int) -> str:
         if 1 <= line_no <= len(raw_lines):
@@ -1443,7 +1690,8 @@ def scan_module(
 
     def check_allowed_dep(cur_sys: str, to_sys: str, item_label: str, line_no: int) -> None:
         cur_cfg = config["systems"].get(cur_sys, {})
-        allowed_deps = cur_cfg.get("allowed_deps", ["*"])
+        allowed_deps = cur_sys_cfg = cur_cfg.get("allowed_deps", ["*"])
+        del cur_sys_cfg
         if "*" not in allowed_deps and to_sys not in allowed_deps:
             findings.append(
                 Finding(
@@ -1471,6 +1719,14 @@ def scan_module(
             orig_mod, orig_item, reexport_pub, same_sys_pub = follow_reexports(
                 cat, dst_mod, item, config
             )
+            if line_no not in t_lines and not mf.is_test_only:
+                if orig_item == "self":
+                    local_mod = alias or (dst_mod.split("::")[-1] if item == "self" else item)
+                    imported_mods_by_mod[modp][local_mod] = orig_mod
+                elif f"{orig_mod}::{orig_item}" in cat.mod_eff_pub:
+                    local_mod = alias or orig_item
+                    imported_mods_by_mod[modp][local_mod] = f"{orig_mod}::{orig_item}"
+
             to_sys = system_for_modpath(orig_mod, config)
             if to_sys is None or to_sys == cur_sys:
                 # Intra-system `use` from non-pub module? Check if `dst_mod` itself was cross-system
@@ -1482,19 +1738,13 @@ def scan_module(
                 orig_item = item
                 same_sys_pub = False
 
-            # Record imported foreign structs and module aliases for non-test field/write analysis
+            # Record imported foreign structs for non-test field/write analysis
             if line_no not in t_lines and not mf.is_test_only:
-                if orig_item == "self":
-                    local_mod = alias or (dst_mod.split("::")[-1] if item == "self" else item)
-                    imported_mods[local_mod] = orig_mod
-                elif f"{orig_mod}::{orig_item}" in cat.mod_eff_pub:
-                    local_mod = alias or orig_item
-                    imported_mods[local_mod] = f"{orig_mod}::{orig_item}"
                 if (orig_mod, orig_item) in cat.structs:
                     local_name = alias or orig_item
-                    imported_structs[local_name] = cat.structs[(orig_mod, orig_item)]
+                    imported_structs_by_mod[modp][local_name] = cat.structs[(orig_mod, orig_item)]
                 elif orig_item == "*":
-                    _collect_glob_structs(cat, orig_mod, imported_structs, set())
+                    _collect_glob_structs(cat, orig_mod, imported_structs_by_mod[modp], set(), config)
 
             item_label = orig_item if orig_mod == to_sys else f"{orig_mod}::{orig_item}"
             check_allowed_dep(cur_sys, to_sys, item_label, line_no)
@@ -1542,7 +1792,7 @@ def scan_module(
                 continue
             if line_no not in t_lines and not mf.is_test_only:
                 if (orig_mod, orig_item) in cat.structs:
-                    imported_structs[orig_item] = cat.structs[(orig_mod, orig_item)]
+                    imported_structs_by_mod[modp][orig_item] = cat.structs[(orig_mod, orig_item)]
             item_label = orig_item if orig_mod == to_sys else f"{orig_mod}::{orig_item}"
             check_allowed_dep(cur_sys, to_sys, item_label, line_no)
             ok, reason = is_api_allowed(
@@ -1588,17 +1838,44 @@ def scan_module(
         sinfo = resolve_type_ref(
             type_expr,
             modp,
-            imported_structs,
+            structs_for_mod(modp),
             cat,
             crate_names,
             mf.is_bin_root,
             config,
-            imported_mods=imported_mods,
+            imported_mods=mods_for_mod(modp),
             crate_name=mf.crate_name,
         )
         return modp, cur_sys, sinfo
 
-    # Build lexical scope events for variable bindings (parameters, `let`, `for`, `{ ... }`)
+    def infer_expr_struct(rhs: str, offset: int) -> StructInfo | None:
+        _, cur_sys, _ = resolve_at(offset, "")
+        rm = RESOURCE_GET_RE.search(rhs)
+        if rm:
+            _, _, sinfo = resolve_at(offset, rm.group(1))
+            return sinfo if sinfo is not None and sinfo.system != cur_sys else None
+        cm = CONSTRUCTOR_CALL_RE.match(rhs)
+        if cm:
+            _, _, sinfo = resolve_at(offset, cm.group(1))
+            return sinfo if sinfo is not None and sinfo.system != cur_sys else None
+        lm = LIT_HEAD_RE.match(rhs.lstrip())
+        if lm:
+            _, _, sinfo = resolve_at(offset, lm.group(1))
+            return sinfo if sinfo is not None and sinfo.system != cur_sys else None
+        return None
+
+    def is_self_rebind(vname: str, rhs: str) -> bool:
+        return bool(
+            re.match(
+                rf"^(?:&(?:\s*mut\s+)?\s*\*?\s*)?{re.escape(vname)}"
+                rf"(?:\?|\.(?:as_ref|as_mut|as_deref|as_deref_mut|clone|cloned|copied|"
+                rf"into_inner|unwrap|unwrap_or|unwrap_or_else|unwrap_or_default|ok|"
+                rf"ok_or|ok_or_else|expect)\b|\s*$)",
+                rhs.strip(),
+            )
+        )
+
+    # Build lexical scope events for variable bindings (parameters, closures, `let`, `for`, `{ ... }`)
     pending_scope_at: dict[int, dict[str, StructInfo | None]] = defaultdict(dict)
     events: list[tuple[int, int, tuple]] = []
 
@@ -1629,6 +1906,75 @@ def scan_module(
                 if pm and pm.group(1) not in reserved_var_names:
                     pending_scope_at[body_brace][pm.group(1)] = None
 
+    # Typed closures `|param: Type, ...| ...`
+    for cm in CLOSURE_START_RE.finditer(prod_code):
+        open_pipe = cm.end() - 1
+        if open_pipe + 1 < len(prod_code) and prod_code[open_pipe + 1] == "|":
+            continue
+        close_pipe = -1
+        angle = paren = bracket = 0
+        j = open_pipe + 1
+        while j < len(prod_code):
+            ch = prod_code[j]
+            prev = prod_code[j - 1] if j > 0 else ""
+            if ch in (";", "{", "}"):
+                break
+            if ch == "<":
+                angle += 1
+            elif ch == ">" and prev not in ("-", "="):
+                angle = max(0, angle - 1)
+            elif ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "|" and angle == 0 and paren == 0 and bracket == 0:
+                close_pipe = j
+                break
+            j += 1
+        if close_pipe == -1:
+            continue
+        params_text = prod_code[open_pipe + 1 : close_pipe]
+        if ":" not in params_text:
+            continue
+        chunks = _split_top_level_commas(params_text)
+        closure_params: dict[str, StructInfo | None] = {}
+        valid_closure = True
+        for chunk in chunks:
+            bm = BIND_RE.search(chunk)
+            if bm and bm.group(1) not in reserved_var_names:
+                _, cur_sys, sinfo = resolve_at(open_pipe, bm.group(2))
+                if sinfo is not None and sinfo.system == cur_sys:
+                    sinfo = None
+                closure_params[bm.group(1)] = sinfo
+            else:
+                pm = re.match(r"^\s*(?:mut\s+|ref\s+)*([a-z_][a-z0-9_]*)\s*(?::|$)", chunk)
+                if pm and pm.group(1) not in reserved_var_names:
+                    closure_params[pm.group(1)] = None
+                elif chunk.strip() in ("_", ""):
+                    continue
+                else:
+                    valid_closure = False
+                    break
+        if not valid_closure or not closure_params:
+            continue
+        k = close_pipe + 1
+        while k < len(prod_code) and prod_code[k].isspace():
+            k += 1
+        if k < len(prod_code) and prod_code[k] == "{":
+            pending_scope_at[k].update(closure_params)
+        elif prod_code.startswith("->", k):
+            body_brace = _scan_to_body_brace(prod_code, k)
+            if body_brace is not None:
+                pending_scope_at[body_brace].update(closure_params)
+        else:
+            expr_end = _scan_closure_expr_end(prod_code, close_pipe + 1)
+            events.append((close_pipe + 1, 2, ("open", closure_params)))
+            events.append((expr_end, 1, ("close",)))
+
     for lm in LET_STMT_RE.finditer(prod_code):
         vname = lm.group(1)
         if vname in reserved_var_names:
@@ -1640,22 +1986,49 @@ def scan_module(
         eq_idx = _find_top_level_eq(stmt)
         lhs = stmt[:eq_idx] if eq_idx != -1 else stmt
         rhs = stmt[eq_idx + 1 :] if eq_idx != -1 else ""
-        v_idx = lhs.find(vname)
-        bm = BIND_RE.match(lhs[v_idx:]) if v_idx != -1 else None
+        v_idx = lm.start(1) - lm.start()
+        bm = BIND_RE.match(lhs[v_idx:]) if v_idx >= 0 else None
         if bm:
             _, cur_sys, sinfo = resolve_at(lm.start(), bm.group(2))
             if sinfo is not None and sinfo.system == cur_sys:
                 sinfo = None
-            events.append((semi_off + 1, 2, ("bind", vname, sinfo)))
+            events.append((semi_off + 1, 0, ("bind", vname, sinfo)))
         elif ":" in lhs:
-            events.append((semi_off + 1, 2, ("bind", vname, None)))
+            events.append((semi_off + 1, 0, ("bind", vname, None)))
         else:
-            if not re.match(
-                rf"^\s*(?:&(?:\s*mut\s+)?\s*\*?\s*)?{re.escape(vname)}"
-                rf"(?:\s*\.\s*(?:as_ref|as_mut|clone|into_inner)\s*\(\s*\))?\s*$",
-                rhs,
-            ):
-                events.append((semi_off + 1, 2, ("bind", vname, None)))
+            inferred = infer_expr_struct(rhs, lm.start())
+            if inferred is not None:
+                events.append((semi_off + 1, 0, ("bind", vname, inferred)))
+            elif not is_self_rebind(vname, rhs):
+                events.append((semi_off + 1, 0, ("bind", vname, None)))
+
+    for im in IF_LET_SOME_RE.finditer(prod_code):
+        vname = im.group(1)
+        if vname in reserved_var_names:
+            continue
+        body_brace = _scan_to_body_brace(prod_code, im.end())
+        if body_brace is None:
+            continue
+        rhs = prod_code[im.end() : body_brace]
+        inferred = infer_expr_struct(rhs, im.start())
+        if inferred is not None:
+            pending_scope_at[body_brace][vname] = inferred
+        elif not is_self_rebind(vname, rhs):
+            pending_scope_at[body_brace][vname] = None
+
+    for lm in LET_ELSE_SOME_RE.finditer(prod_code):
+        vname = lm.group(1)
+        if vname in reserved_var_names:
+            continue
+        semi_off = _scan_let_end(prod_code, lm.end())
+        if semi_off is None:
+            continue
+        rhs = prod_code[lm.end() : semi_off]
+        inferred = infer_expr_struct(rhs, lm.start())
+        if inferred is not None:
+            events.append((semi_off + 1, 0, ("bind", vname, inferred)))
+        elif not is_self_rebind(vname, rhs):
+            events.append((semi_off + 1, 0, ("bind", vname, None)))
 
     for fm in FOR_BIND_RE.finditer(prod_code):
         vname = fm.group(1)
@@ -1667,50 +2040,42 @@ def scan_module(
     for bm in re.finditer(r"[{}]", prod_code):
         off = bm.start()
         if bm.group(0) == "{":
-            events.append((off, 1, ("open", pending_scope_at.get(off))))
+            events.append((off, 2, ("open", pending_scope_at.get(off))))
         else:
-            events.append((off, 0, ("close",)))
+            events.append((off, 1, ("close",)))
 
     # 2. Foreign field reach (`foreign_field_reach`)
     for m in FIELD_ACCESS_RE.finditer(prod_code):
         events.append((m.start(), 3, ("field", m.group(1), m.group(2), m.start())))
 
-    check_writes = from_sys not in exempt_write_systems
-    if check_writes:
-        for m in INSERT_RES_RE.finditer(prod_code):
-            open_paren = m.end() - 1
-            close_paren = find_matching_bracket(prod_code, open_paren)
-            arg = prod_code[open_paren + 1 : close_paren].strip()
-            tm = re.match(r"^((?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*)\s*(?:$|\(|\{|::)", arg)
-            if tm:
-                ident = tm.group(1)
-                has_dot = arg[tm.end(1) :].lstrip().startswith(".")
-                events.append((m.start(), 3, ("insert_res", ident, m.start(), has_dot)))
+    for m in INSERT_RES_RE.finditer(prod_code):
+        open_paren = m.end() - 1
+        close_paren = find_matching_bracket(prod_code, open_paren)
+        arg = prod_code[open_paren + 1 : close_paren].strip()
+        tm = re.match(r"^((?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*)\s*(?:$|\(|\{|::)", arg)
+        if tm:
+            events.append((m.start(), 3, ("insert_res", tm.group(1), m.start())))
 
-        for m in INSERT_ENT_RE.finditer(prod_code):
-            open_paren = m.end() - 1
-            close_paren = find_matching_bracket(prod_code, open_paren)
-            arg = prod_code[open_paren + 1 : close_paren]
-            events.append((m.start(), 3, ("insert_ent", arg, m.start())))
+    for m in INSERT_ENT_RE.finditer(prod_code):
+        open_paren = m.end() - 1
+        close_paren = find_matching_bracket(prod_code, open_paren)
+        arg = prod_code[open_paren + 1 : close_paren]
+        events.append((m.start(), 3, ("insert_ent", arg, m.start())))
 
-    def emit_write(offset: int, type_expr: str, via: str, require_ecs: str | None = None) -> None:
+    def emit_write_info(
+        offset: int,
+        sinfo: StructInfo | None,
+        via: str,
+        require_ecs: str | None = None,
+    ) -> None:
+        if sinfo is None:
+            return
         line_no = line_of_offset(starts, offset)
         modp = line_mods[line_no - 1]
         cur_sys = system_for_modpath(modp, config) or from_sys
         if cur_sys in exempt_write_systems:
             return
-        sinfo = resolve_type_ref(
-            type_expr,
-            modp,
-            imported_structs,
-            cat,
-            crate_names,
-            mf.is_bin_root,
-            config,
-            imported_mods=imported_mods,
-            crate_name=mf.crate_name,
-        )
-        if sinfo is None or sinfo.system == cur_sys:
+        if sinfo.system == cur_sys:
             return
         if require_ecs == "component" and not sinfo.is_component:
             return
@@ -1730,6 +2095,10 @@ def scan_module(
                 detail=via,
             )
         )
+
+    def emit_write(offset: int, type_expr: str, via: str, require_ecs: str | None = None) -> None:
+        _, _, sinfo = resolve_at(offset, type_expr)
+        emit_write_info(offset, sinfo, via, require_ecs=require_ecs)
 
     scopes: list[dict[str, StructInfo | None]] = [{}]
 
@@ -1770,43 +2139,35 @@ def scan_module(
                         )
                     )
         elif kind == "insert_res":
-            _, ident, offset, has_dot = payload
-            sinfo = lookup_var(ident) if ("::" not in ident and not has_dot) else None
+            _, ident, offset = payload
+            sinfo = lookup_var(ident) if "::" not in ident else None
             if sinfo is not None:
-                emit_write(offset, sinfo.name, "insert_resource(var)")
+                emit_write_info(offset, sinfo, "insert_resource(var)")
             elif ident[0].isupper() or "::" in ident:
                 emit_write(offset, ident, "insert_resource")
         elif kind == "insert_ent":
             _, arg, offset = payload
             for tm in re.finditer(r"\b((?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Z][A-Za-z0-9_]*)\b", arg):
                 emit_write(offset, tm.group(1), "entity.insert", require_ecs="component")
-            for vm in re.finditer(r"\b([a-z_][a-z0-9_]*)\b", arg):
-                vname = vm.group(1)
+            for vname in _top_level_entity_var_candidates(arg):
                 sinfo = lookup_var(vname)
                 if sinfo is not None and sinfo.is_component:
-                    emit_write(offset, sinfo.name, "entity.insert(var)", require_ecs="component")
+                    emit_write_info(offset, sinfo, "entity.insert(var)", require_ecs="component")
 
     # Struct literals/patterns (`Type { field }` or `mod::Type { field }`)
-    lit_re = re.compile(rf"\b({TYPE_PATH_PAT})\s*\{{([^}}]{{1,600}})\}}")
-    for m in lit_re.finditer(prod_code):
+    for m in LIT_HEAD_RE.finditer(prod_code):
+        if prod_code[: m.start()].rstrip().endswith("->"):
+            continue
         type_expr = m.group(1)
-        body = m.group(2)
         line_no = line_of_offset(starts, m.start())
         modp = line_mods[line_no - 1]
         cur_sys = system_for_modpath(modp, config) or from_sys
-        sinfo = resolve_type_ref(
-            type_expr,
-            modp,
-            imported_structs,
-            cat,
-            crate_names,
-            mf.is_bin_root,
-            config,
-            imported_mods=imported_mods,
-            crate_name=mf.crate_name,
-        )
+        _, _, sinfo = resolve_at(m.start(), type_expr)
         if sinfo is None or not sinfo.fields or sinfo.system == cur_sys:
             continue
+        open_brace = m.end() - 1
+        close_brace = find_matching_bracket(prod_code, open_brace)
+        body = _top_level_brace_text(prod_code[open_brace + 1 : close_brace])
         for fname in sinfo.fields:
             if re.search(rf"(?<![.\w]){re.escape(fname)}\s*(?::|,|$)", body):
                 findings.append(
@@ -1823,24 +2184,23 @@ def scan_module(
                 )
 
     # 3. Remaining foreign write forms (`ResMut`, `Query<&mut>`, `.resource_mut`, etc.)
-    if check_writes:
-        # (a) ResMut<T>
-        for m in RES_MUT_RE.finditer(prod_code):
-            emit_write(m.start(), m.group(1), "ResMut")
+    # (a) ResMut<T>
+    for m in RES_MUT_RE.finditer(prod_code):
+        emit_write(m.start(), m.group(1), "ResMut")
 
-        # (b) Query<... &mut T ...>, Single<... &mut T ...>, Populated<... &mut T ...>
-        for qm in QUERY_START_RE.finditer(prod_code):
-            lt_pos = qm.end() - 1
-            gt_pos = find_matching_angle(prod_code, lt_pos)
-            inner = prod_code[lt_pos + 1 : gt_pos]
-            for mm in MUT_REF_IN_QUERY_RE.finditer(inner):
-                emit_write(lt_pos + 1 + mm.start(), mm.group(1), "Query<&mut>")
+    # (b) Query<... &mut T ...>, Single<... &mut T ...>, Populated<... &mut T ...>
+    for qm in QUERY_START_RE.finditer(prod_code):
+        lt_pos = qm.end() - 1
+        gt_pos = find_matching_angle(prod_code, lt_pos)
+        inner = prod_code[lt_pos + 1 : gt_pos]
+        for mm in MUT_REF_IN_QUERY_RE.finditer(inner):
+            emit_write(lt_pos + 1 + mm.start(), mm.group(1), "Query<&mut>")
 
-        # (c) .resource_mut::<T>(), .get_resource_mut::<T>(), .get_mut::<T>(), .remove_resource::<T>(), .remove::<T>()
-        for m in METHOD_MUT_RE.finditer(prod_code):
-            method_text = prod_code[m.start() : m.end()]
-            req = "component" if ".remove::<" in method_text else None
-            emit_write(m.start(), m.group(1), "mut/remove method", require_ecs=req)
+    # (c) .resource_mut::<T>(), .get_resource_mut::<T>(), .get_mut::<T>(), .remove_resource::<T>(), .remove::<T>()
+    for m in METHOD_MUT_RE.finditer(prod_code):
+        method_text = prod_code[m.start() : m.end()]
+        req = "component" if ".remove::<" in method_text else None
+        emit_write(m.start(), m.group(1), "mut/remove method", require_ecs=req)
 
     return findings
 
@@ -1865,76 +2225,155 @@ def _strip_toml_comment(line: str) -> str:
     return line
 
 
-def _fallback_extract_cargo_deps(text: str) -> list[str]:
-    """Extract Cargo dependency package names on Python < 3.11 without `tomllib`."""
-    deps: list[str] = []
-    mode: str | None = None  # "table" or "single"
-    single_pkg: str | None = None
+def _unquote_toml_key(raw_key: str) -> str:
+    k = raw_key.strip()
+    if (k.startswith('"') and k.endswith('"')) or (k.startswith("'") and k.endswith("'")):
+        return k[1:-1]
+    return k
+
+
+def _extract_toml_str_field(text: str, field_name: str) -> str | None:
+    m = re.search(rf'\b{re.escape(field_name)}\s*=\s*(?:"([^"]+)"|\'([^\']+)\')', text)
+    if m:
+        return m.group(1) if m.group(1) is not None else m.group(2)
+    return None
+
+
+def _fallback_parse_dep_entries(text: str, *, workspace_mode: bool = False) -> dict[str, tuple[str | None, bool]]:
+    """Parse TOML dependency tables into `{dep_alias: (package_override, is_workspace)}`."""
+    entries: dict[str, tuple[str | None, bool]] = {}
+    mode: str | None = None
+    single_alias: str | None = None
     buf = ""
     brace_depth = 0
-    dep_section_re = re.compile(
-        r"^\[\s*(?:target\.[^\]]+\.)?(?:dev-|build-)?dependencies(?:\.([A-Za-z0-9_-]+))?\s*\]$"
-    )
+    if workspace_mode:
+        dep_section_re = re.compile(
+            r"^\[\s*workspace\.dependencies(?:\.([A-Za-z0-9_\"'-]+))?\s*\]$"
+        )
+    else:
+        dep_section_re = re.compile(
+            r"^\[\s*(?:target\.[^\]]+\.)?(?:dev-|build-)?dependencies(?:\.([A-Za-z0-9_\"'-]+))?\s*\]$"
+        )
 
-    def flush_single() -> None:
-        nonlocal single_pkg
-        if single_pkg is not None:
-            deps.append(single_pkg)
-            single_pkg = None
+    def record(alias: str, pkg: str | None, is_ws: bool) -> None:
+        prev_pkg, prev_ws = entries.get(alias, (None, False))
+        entries[alias] = (pkg or prev_pkg, is_ws or prev_ws)
 
     for raw_line in text.splitlines():
         line = _strip_toml_comment(raw_line).strip()
         if not line:
             continue
         if brace_depth == 0 and line.startswith("[") and not line.startswith("[["):
-            flush_single()
             hm = dep_section_re.match(line)
             if hm:
                 if hm.group(1):
                     mode = "single"
-                    single_pkg = hm.group(1)
+                    single_alias = _unquote_toml_key(hm.group(1))
+                    record(single_alias, None, False)
                 else:
                     mode = "table"
+                    single_alias = None
             else:
                 mode = None
+                single_alias = None
             continue
         if mode is None:
             continue
-        if mode == "single":
-            pm = re.match(r'^package\s*=\s*"([^"]+)"', line)
-            if pm:
-                single_pkg = pm.group(1)
+        if mode == "single" and single_alias is not None:
+            pkg = _extract_toml_str_field(line, "package") if re.match(r"^package\s*=", line) else None
+            is_ws = bool(re.match(r"^workspace\s*=\s*true\b", line))
+            if pkg or is_ws:
+                record(single_alias, pkg, is_ws)
             continue
         buf = f"{buf} {line}".strip() if buf else line
         brace_depth += line.count("{") - line.count("}")
         if brace_depth > 0:
             continue
         brace_depth = 0
-        km = re.match(r'^([A-Za-z0-9_-]+)\s*=\s*(.+)$', buf)
+        km = re.match(r'^((?:"[^"]+"|\'[^\']+\'|[A-Za-z0-9_.-]+))\s*=\s*(.+)$', buf)
         buf = ""
         if km:
-            dep_key = km.group(1)
-            rhs = km.group(2)
-            pm = re.search(r'\bpackage\s*=\s*"([^"]+)"', rhs)
-            deps.append(pm.group(1) if pm else dep_key)
+            raw_lhs = km.group(1).strip()
+            rhs = km.group(2).strip()
+            if "." in raw_lhs and not (raw_lhs.startswith('"') or raw_lhs.startswith("'")):
+                alias_part, sub_part = raw_lhs.split(".", 1)
+                alias = _unquote_toml_key(alias_part)
+                sub = _unquote_toml_key(sub_part)
+                if sub == "package":
+                    m_val = re.match(r'^(?:"([^"]+)"|\'([^\']+)\')', rhs)
+                    if m_val:
+                        record(alias, m_val.group(1) or m_val.group(2), False)
+                elif sub == "workspace" and rhs.startswith("true"):
+                    record(alias, None, True)
+                else:
+                    record(alias, None, False)
+            else:
+                alias = _unquote_toml_key(raw_lhs)
+                pkg = _extract_toml_str_field(rhs, "package")
+                is_ws = bool(re.search(r"\bworkspace\s*=\s*true\b", rhs))
+                record(alias, pkg, is_ws)
+    return entries
 
-    flush_single()
+
+def _resolve_dep_entries(
+    entries: dict[str, tuple[str | None, bool]],
+    workspace_deps: dict[str, str] | None = None,
+) -> list[str]:
+    deps: list[str] = []
+    ws = workspace_deps or {}
+    for alias, (pkg, is_ws) in entries.items():
+        if pkg:
+            deps.append(pkg)
+        elif is_ws and alias in ws:
+            deps.append(ws[alias])
+        else:
+            deps.append(alias)
     return deps
 
 
-def _extract_cargo_deps(text: str) -> list[str]:
+def _extract_workspace_deps(root: Path) -> dict[str, str]:
+    manifest = root / "Cargo.toml"
+    if not manifest.is_file():
+        return {}
+    text = manifest.read_text(encoding="utf-8", errors="replace")
     if tomllib is not None:
         data = tomllib.loads(text)
-        deps: list[str] = []
+        ws = data.get("workspace")
+        table = ws.get("dependencies") if isinstance(ws, dict) else None
+        out: dict[str, str] = {}
+        if isinstance(table, dict):
+            for key, spec in table.items():
+                if isinstance(spec, dict) and isinstance(spec.get("package"), str):
+                    out[str(key)] = spec["package"]
+                else:
+                    out[str(key)] = str(key)
+        return out
+    parsed = _fallback_parse_dep_entries(text, workspace_mode=True)
+    return {alias: (pkg or alias) for alias, (pkg, _) in parsed.items()}
+
+
+def _fallback_extract_cargo_deps(text: str, workspace_deps: dict[str, str] | None = None) -> list[str]:
+    """Extract Cargo dependency package names on Python < 3.11 without `tomllib`."""
+    entries = _fallback_parse_dep_entries(text, workspace_mode=False)
+    return _resolve_dep_entries(entries, workspace_deps)
+
+
+def _extract_cargo_deps(text: str, workspace_deps: dict[str, str] | None = None) -> list[str]:
+    if tomllib is not None:
+        data = tomllib.loads(text)
+        entries: dict[str, tuple[str | None, bool]] = {}
 
         def collect(table: object) -> None:
             if not isinstance(table, dict):
                 return
             for key, spec in table.items():
-                if isinstance(spec, dict) and isinstance(spec.get("package"), str):
-                    deps.append(spec["package"])
+                alias = str(key)
+                if isinstance(spec, dict):
+                    pkg = spec.get("package") if isinstance(spec.get("package"), str) else None
+                    is_ws = spec.get("workspace") is True
+                    entries[alias] = (pkg, is_ws)
                 else:
-                    deps.append(str(key))
+                    entries[alias] = (None, False)
 
         for section in ("dependencies", "dev-dependencies", "build-dependencies"):
             collect(data.get(section))
@@ -1944,8 +2383,8 @@ def _extract_cargo_deps(text: str) -> list[str]:
                 if isinstance(tcfg, dict):
                     for section in ("dependencies", "dev-dependencies", "build-dependencies"):
                         collect(tcfg.get(section))
-        return deps
-    return _fallback_extract_cargo_deps(text)
+        return _resolve_dep_entries(entries, workspace_deps)
+    return _fallback_extract_cargo_deps(text, workspace_deps)
 
 
 def _is_forbidden_l0_dep(pkg: str) -> bool:
@@ -1966,12 +2405,13 @@ def check_crate_manifests(root: Path, config: dict) -> list[str]:
     l0_crates = set(config.get("l0_crates", []))
     crate_layers = config.get("crate_layers", {})
     norm_layers = {k.replace("-", "_"): (k, v) for k, v in crate_layers.items()}
+    workspace_deps = _extract_workspace_deps(root)
     for crate_name, crate_rel in sorted(config["crates"].items()):
         manifest = root / crate_rel / "Cargo.toml"
         if not manifest.is_file():
             continue
         text = manifest.read_text(encoding="utf-8", errors="replace")
-        deps = _extract_cargo_deps(text)
+        deps = _extract_cargo_deps(text, workspace_deps)
         rel_manifest = manifest.relative_to(root).as_posix()
         if crate_name in l0_crates:
             for dep in deps:
