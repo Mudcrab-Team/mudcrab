@@ -1131,6 +1131,45 @@ mod tests {
         assert_eq!(sun_rotation(&EngineConfig::default(), None), Quat::IDENTITY);
     }
 
+    /// Ultra's 10,000 default is measured from the camera, so overhead acceptance and streaming
+    /// benchmark cameras pin `None` (grid fit): the acceptance camera, 20,000 units above the
+    /// ground, and the benchmark camera, 6,000 units up, still keep their ground inside the last
+    /// cascade. A plain run stays at `ULTRA_SUN_SHADOW_DISTANCE`.
+    #[test]
+    fn overhead_capture_scenarios_keep_their_sun_shadows() {
+        let play = EngineConfig::run_from_args(["--headless".to_owned()]);
+        let acceptance = EngineConfig::run_from_args([
+            "--acceptance-screenshot".to_owned(),
+            "acceptance.png".to_owned(),
+        ]);
+        let benchmark = EngineConfig::run_from_args(
+            [
+                "--streaming-benchmark-route-speed",
+                "100",
+                "--benchmark-duration",
+                "5",
+            ]
+            .map(str::to_owned),
+        );
+        assert_eq!(
+            play.sun_shadow_distance_limit,
+            Some(crate::config::ULTRA_SUN_SHADOW_DISTANCE)
+        );
+        let play_last = *sun_shadow_cascades(&play).bounds.last().unwrap();
+        for (name, config) in [("acceptance", &acceptance), ("benchmark", &benchmark)] {
+            let height = config.camera_offset().y;
+            let last = *sun_shadow_cascades(config).bounds.last().unwrap();
+            assert!(
+                last > height + crate::world::components::CELL_SIZE,
+                "{name}: the ground under a camera {height} up is inside the last cascade ({last})"
+            );
+            assert!(
+                last > play_last,
+                "{name} reaches further than play's Ultra distance ({last} vs {play_last})"
+            );
+        }
+    }
+
     /// The range is the camera's own distance to the far corner of the drawn grid, not the corner's
     /// distance from the grid centre: the acceptance screenshot camera is 20,000 units above the
     /// grid it looks at, and its shadows have to reach as far down and out as it looks.
