@@ -1065,8 +1065,10 @@ mod tests {
     use crate::{
         config::EngineConfig,
         profiling::ProfilingState,
-        streaming::{RenderOrigin, StreamingCommitBudget, StreamingMetrics},
-        world::components::{CELL_SIZE, StreamingCamera, TerrainPatch},
+        streaming::{
+            HiddenTerrainQuadrants, RenderOrigin, StreamingCommitBudget, StreamingMetrics,
+        },
+        world::components::{CELL_SIZE, StreamingCamera},
     };
     use bevy::{ecs::system::RunSystemOnce, mesh::PrimitiveTopology};
     use shared::lod::{TERRAIN_QUADRANT_INDEX_COUNT, TERRAIN_QUADRANT_VERTEX_COUNT};
@@ -1410,17 +1412,9 @@ mod tests {
         }
     }
 
-    fn full_quadrant(app: &mut App, grid: IVec2, quadrant: u8) -> Entity {
+    fn hide_quadrants(app: &mut App, grid: IVec2, mask: u8) -> Entity {
         app.world_mut()
-            .spawn((
-                TerrainPatch,
-                TerrainCoverage {
-                    grid,
-                    quadrant,
-                    tier: None,
-                },
-                TerrainSurfaceReady,
-            ))
+            .spawn(HiddenTerrainQuadrants { grid, mask })
             .id()
     }
 
@@ -1469,16 +1463,10 @@ mod tests {
         app.update();
         assert_gauges(&app, 0.0, 0.0);
 
-        full_quadrant(&mut app, IVec2::ZERO, 0);
-        app.world_mut()
-            .resource_mut::<LodStreaming>()
-            .visibility_dirty = true;
+        hide_quadrants(&mut app, IVec2::ZERO, 0x01);
         app.update();
         assert_gauges(&app, 0.0, 1.0);
-        full_quadrant(&mut app, IVec2::new(3, 0), 0);
-        app.world_mut()
-            .resource_mut::<LodStreaming>()
-            .visibility_dirty = true;
+        hide_quadrants(&mut app, IVec2::new(3, 0), 0x01);
         app.update();
         assert_gauges(&app, 0.0, 2.0);
         let revision = app.world().resource::<LodStreaming>().visibility_revision;
@@ -1496,10 +1484,8 @@ mod tests {
         let mut app = selection_app();
         let fixture = fixture(&mut app, &[IVec2::ZERO, IVec2::new(3, 0)], LodTier::Tier4);
         ready_source(&mut app, &fixture);
-        full_quadrant(&mut app, IVec2::ZERO, 0);
-        for quadrant in 0..4 {
-            full_quadrant(&mut app, IVec2::new(3, 0), quadrant);
-        }
+        hide_quadrants(&mut app, IVec2::ZERO, 0x01);
+        hide_quadrants(&mut app, IVec2::new(3, 0), 0x0F);
         app.update();
         let revision = app.world().resource::<LodStreaming>().visibility_revision;
         assert_eq!(
@@ -1685,11 +1671,11 @@ mod tests {
             );
         }
 
-        // A full-detail surface loses readiness on the same update that yesterday's initial
+        // A hidden quadrant clears on the same update that yesterday's initial
         // three-quadrant upload is acknowledged. The new four-quadrant mask remains inactive.
         let mut app = selection_app();
         let fixture = fixture(&mut app, &[IVec2::ZERO], LodTier::Tier4);
-        let near = full_quadrant(&mut app, IVec2::ZERO, 0);
+        let hidden = hide_quadrants(&mut app, IVec2::ZERO, 0x01);
         ready_source(&mut app, &fixture);
         queue_source(&mut app, &fixture);
         drain_batching(&mut app, &[fixture.root]);
@@ -1701,9 +1687,7 @@ mod tests {
             .mesh
             .id();
         acknowledge_uploads(&app, fixture.root);
-        app.world_mut()
-            .entity_mut(near)
-            .remove::<TerrainSurfaceReady>();
+        app.world_mut().entity_mut(hidden).despawn();
         app.update();
         let chunk = app.world().get::<LodTerrainBatches>(fixture.root).unwrap();
         assert!(chunk.source_children.is_some());
@@ -1801,10 +1785,7 @@ mod tests {
                 .is_none()
         );
         app.update();
-        let near = full_quadrant(&mut app, IVec2::ZERO, 0);
-        app.world_mut()
-            .resource_mut::<LodStreaming>()
-            .visibility_dirty = true;
+        let hidden = hide_quadrants(&mut app, IVec2::ZERO, 0x01);
         app.update();
         let revision = app.world().resource::<LodStreaming>().visibility_revision;
         assert_eq!(
@@ -1838,7 +1819,7 @@ mod tests {
             3
         );
         // A later real coverage removal is independent of the retired source-ID transfer set.
-        app.world_mut().entity_mut(near).remove::<TerrainCoverage>();
+        app.world_mut().entity_mut(hidden).despawn();
         app.update();
         assert_eq!(
             app.world().resource::<LodStreaming>().visibility_revision,
@@ -1937,7 +1918,17 @@ mod tests {
             .query_filtered::<Entity, With<StreamingCamera>>();
         let camera = cameras.single(app.world()).unwrap();
         app.world_mut().entity_mut(camera).despawn();
-        let real = full_quadrant(&mut app, IVec2::ZERO, 0);
+        let real = app
+            .world_mut()
+            .spawn((
+                TerrainCoverage {
+                    grid: IVec2::ZERO,
+                    quadrant: 0,
+                    tier: Some(LodTier::Tier4),
+                },
+                TerrainSurfaceReady,
+            ))
+            .id();
         app.world_mut()
             .entity_mut(real)
             .remove::<TerrainSurfaceReady>();
@@ -2100,6 +2091,7 @@ mod tests {
                 base: StandardMaterial::default(),
                 extension: LandNoise {
                     image: Some(Handle::default()),
+                    ..default()
                 },
             });
         for &primitive in &fixture.primitives {
@@ -2293,21 +2285,7 @@ mod tests {
         assert_eq!(app.world().get::<Children>(fixture.root).unwrap().len(), 1);
         assert!(app.world().get::<WorldAssetRoot>(fixture.root).is_none());
         let original = app.world().get::<Mesh3d>(entity).unwrap().0.clone();
-        let full_detail = app
-            .world_mut()
-            .spawn((
-                TerrainPatch,
-                TerrainCoverage {
-                    grid: IVec2::ZERO,
-                    quadrant: 0,
-                    tier: None,
-                },
-                TerrainSurfaceReady,
-            ))
-            .id();
-        app.world_mut()
-            .resource_mut::<LodStreaming>()
-            .visibility_dirty = true;
+        let hidden = hide_quadrants(&mut app, IVec2::ZERO, 0x01);
         app.update();
         let pending = app.world().get::<Mesh3d>(entity).unwrap().0.clone();
         assert_ne!(
@@ -2378,9 +2356,7 @@ mod tests {
         );
         // A second handoff supersedes the still-delayed three-quadrant mask. Its old acknowledgment
         // must not activate stale geometry, even if the renderer was preparing it concurrently.
-        app.world_mut()
-            .entity_mut(full_detail)
-            .remove::<TerrainSurfaceReady>();
+        app.world_mut().entity_mut(hidden).despawn();
         app.update();
         let latest = app.world().get::<Mesh3d>(entity).unwrap().0.clone();
         assert_ne!(latest.id(), pending.id());

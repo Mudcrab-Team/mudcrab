@@ -7,6 +7,7 @@ use bevy::{
     },
     pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
     prelude::*,
+    render::render_resource::ShaderType,
     shader::{ShaderRef, load_shader_library},
 };
 
@@ -14,16 +15,40 @@ use crate::{config::EngineConfig, visual_profile::VisualProfile};
 
 pub(crate) type NoisyTerrainLodMaterial = ExtendedMaterial<StandardMaterial, LandNoise>;
 
-#[derive(Asset, TypePath, Clone, bevy::render::render_resource::AsBindGroup)]
+#[derive(ShaderType, Reflect, Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct TerrainLodSettings {
+    /// `xy`: loaded-grid rectangle centre in render-origin Creation XY.
+    /// `zw`: half extents minus 15.0 (negative when no lowering rectangle is active).
+    pub overlap_rect: Vec4,
+    /// `x`: 1.0 when land noise is enabled, else 0.0.
+    /// `y`: local Z drop amount (`230.0`, retail `fLODLandDropAmount`).
+    pub flags: Vec4,
+}
+
+impl TerrainLodSettings {
+    pub const EMPTY_RECT: Vec4 = Vec4::new(0.0, 0.0, -1.0, -1.0);
+}
+
+#[derive(Asset, TypePath, Clone, Default, bevy::render::render_resource::AsBindGroup)]
 pub(crate) struct LandNoise {
     #[texture(100)]
     #[sampler(101)]
     pub image: Option<Handle<Image>>,
+    #[uniform(102)]
+    pub settings: TerrainLodSettings,
 }
 
 impl MaterialExtension for LandNoise {
+    fn vertex_shader() -> ShaderRef {
+        "embedded://engine/shaders/terrain_lod_noise.wgsl".into()
+    }
+
     fn fragment_shader() -> ShaderRef {
         "embedded://engine/shaders/terrain_lod_noise.wgsl".into()
+    }
+
+    fn prepass_vertex_shader() -> ShaderRef {
+        "embedded://engine/shaders/terrain_lod_prepass.wgsl".into()
     }
 }
 
@@ -78,6 +103,7 @@ impl Plugin for TerrainLodNoisePlugin {
             app.add_plugins(TerrainBlendShaderPlugin);
         }
         embedded_asset!(app, "shaders/terrain_lod_noise.wgsl");
+        embedded_asset!(app, "shaders/terrain_lod_prepass.wgsl");
         app.add_plugins(MaterialPlugin::<NoisyTerrainLodMaterial>::default())
             .add_systems(Startup, load_land_noise)
             .add_systems(Update, report_land_noise_load_failure);
@@ -241,5 +267,57 @@ mod tests {
             );
             assert!((value - expected).abs() < 0.000002);
         }
+    }
+
+    #[test]
+    fn lod_land_drop_lowers_only_strictly_inside_overlap_rect() {
+        // Rect covering [-10240, 10240]^2 minus 15 => centre (0, 0), half extent 10225.
+        let rect = "const overlap_rect = vec4<f32>(0.0, 0.0, 10225.0, 10225.0); const drop_amount: f32 = 230.0;";
+        let inside = evaluate(
+            "lod_land_drop",
+            &format!(
+                "{rect} const creation_xy = vec2<f32>(5000.0, -5000.0); const view_depth: f32 = 1000.0;"
+            ),
+            "",
+        );
+        assert!((inside - 230.000001).abs() < 1e-4, "inside={inside}");
+        // On the cell boundary (10240 >= 10225): un-lowered so the skirt edge meets near land.
+        let boundary = evaluate(
+            "lod_land_drop",
+            &format!(
+                "{rect} const creation_xy = vec2<f32>(10240.0, 0.0); const view_depth: f32 = 1000.0;"
+            ),
+            "",
+        );
+        assert_eq!(boundary, 0.0);
+        // Empty rect (-1, -1): nothing lowers.
+        let empty = evaluate(
+            "lod_land_drop",
+            "const overlap_rect = vec4<f32>(0.0, 0.0, -1.0, -1.0); const drop_amount: f32 = 230.0; const creation_xy = vec2<f32>(0.0, 0.0); const view_depth: f32 = 1000.0;",
+            "",
+        );
+        assert_eq!(empty, 0.0);
+    }
+
+    #[test]
+    fn lod_clip_z_bias_applies_beyond_70000_in_reverse_z() {
+        let near = evaluate(
+            "lod_clip_z_bias",
+            "const clip_z: f32 = 15.0; const clip_w: f32 = 50000.0;",
+            "",
+        );
+        assert_eq!(near, 15.0);
+        let far = evaluate(
+            "lod_clip_z_bias",
+            "const clip_z: f32 = 15.0; const clip_w: f32 = 80000.0;",
+            "",
+        );
+        assert_eq!(far, 14.5);
+        let ortho = evaluate(
+            "lod_clip_z_bias",
+            "const clip_z: f32 = 0.5; const clip_w: f32 = 1.0;",
+            "",
+        );
+        assert_eq!(ortho, 0.5);
     }
 }

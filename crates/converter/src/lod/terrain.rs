@@ -1,10 +1,7 @@
-//! Phase 1 terrain chunk compiler: coarse terrain GLB per chunk.
+//! Self-built terrain chunk compiler: coarse terrain GLB per chunk.
 //!
 //! One file per chunk, one stable node per source cell, a `terrain` group
-//! beneath each cell node holding that cell's coarse terrain batches
-//! (GEOM-05). Phase 2 adds the sibling `objects` group; the runtime hides
-//! each group independently when the matching full cell (or nearer tier) is
-//! drawable.
+//! beneath each cell node holding that cell's coarse terrain quadrant meshes.
 //!
 //! Coordinates: chunk-local Creation units. The runtime parents the spawned
 //! scene under a chunk root positioned at the chunk's world origin, exactly

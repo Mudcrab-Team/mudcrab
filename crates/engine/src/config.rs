@@ -135,6 +135,10 @@ impl Default for LodFadeSettings {
 /// dump, unverified for 1.7.104); the presets use 5, 7, 9 and 11.
 pub const ULTRA_LARGE_REF_LOD_GRID_SIZE: i32 = 11;
 
+/// Retail `fLODLandDropAmount:LOD` (`230.0`): local Z drop applied in the LOD land vertex shader
+/// inside the loaded near-terrain rectangle (verified facts, skyrim_decomp#822 G07/G08).
+pub const LOD_LAND_DROP_AMOUNT: f32 = 230.0;
+
 /// The block levels the terrain rule tests, coarse to fine, with the tier that draws when a block
 /// of that level is not split. Level 32 is absent: no level-32 tier is compiled.
 const TERRAIN_LEVELS: [(i32, LodTier); 2] = [(16, LodTier::Tier16), (8, LodTier::Tier8)];
@@ -151,30 +155,18 @@ impl TerrainLodDistances {
             * std::f64::consts::SQRT_2) as f32
     }
 
-    /// RF-LOD-001: the planar distance (Z ignored) from the centre of the camera's cell to the
-    /// box of the aligned `level`-cell block that holds `cell`; zero inside the box. Blocks start
-    /// at the worldspace LOD origin (RF-LOD-001, block coordinate formula).
-    ///
-    /// Engineering guard: retail measures from the camera position. Mudcrab refreshes the LOD
-    /// selection when the camera crosses a cell, so it uses the cell centre. The camera can be up
-    /// to 2,048 units from the centre on each axis, so the position error in the plane is up to
-    /// 2,048 x sqrt(2) = 2,896 units, which is 8.3% of the smallest default split distance
-    /// (34,756).
-    pub fn terrain_block_distance(camera: IVec2, cell: IVec2, origin: IVec2, level: i32) -> f32 {
+    /// RF-LOD-001: the planar distance (Z ignored) from the continuous camera position in Creation
+    /// world XY units to the box of the aligned `level`-cell block that holds `cell`; zero inside
+    /// the box. Blocks start at the worldspace LOD origin (RF-LOD-001, block coordinate formula).
+    pub fn terrain_block_distance(camera: DVec2, cell: IVec2, origin: IVec2, level: i32) -> f32 {
         let cell_size = f64::from(CELL_SIZE);
         let level = f64::from(level.max(1));
-        // f64 holds every i32 exactly, so extreme cells cannot overflow.
-        let axis = |camera: i32, cell: i32, origin: i32| {
-            let origin = f64::from(origin);
-            let start = origin + ((f64::from(cell) - origin) / level).floor() * level;
-            let point = (f64::from(camera) + 0.5) * cell_size;
-            let low = start * cell_size;
-            let high = (start + level) * cell_size;
-            (low - point).max(point - high).max(0.0)
-        };
-        let dx = axis(camera.x, cell.x, origin.x);
-        let dy = axis(camera.y, cell.y, origin.y);
-        dx.hypot(dy) as f32
+        let grid_origin = origin.as_dvec2();
+        // f64 holds every i32 cell coordinate exactly, so extreme cells cannot overflow.
+        let min =
+            (grid_origin + ((cell.as_dvec2() - grid_origin) / level).floor() * level) * cell_size;
+        let max = min + DVec2::splat(level * cell_size);
+        (min - camera).max(camera - max).max(DVec2::ZERO).length() as f32
     }
 
     /// The tier retail's terrain rule draws for `cell`, or `None` beyond the outer reach.
@@ -183,7 +175,7 @@ impl TerrainLodDistances {
     /// own mesh unless its box distance is under its split distance, then its four children are
     /// tested. A block of level 16 that is not split draws tier 16. A block of level 8 that is
     /// not split draws tier 8. Otherwise tier 4 draws. The edges are block-aligned steps, not
-    /// circles, so where a tier ends depends on where the camera cell sits in its block.
+    /// circles, so where a tier ends depends on where the camera sits in its block.
     ///
     /// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that
     /// touches the `uLargeRefLODGridSize` square. At the default High preset it changes nothing,
@@ -195,7 +187,7 @@ impl TerrainLodDistances {
     /// tier 16 draws wherever retail would draw level 16 or 32. The outer reach is
     /// `fBlockMaximumDistance` x `fSplitDistanceMult` from the cell's own box (the previous
     /// reach of tier 16), because retail's far plane (353,840, RF-FOG-003) is not applied yet.
-    pub fn terrain_tier(&self, camera: IVec2, cell: IVec2, origin: IVec2) -> Option<LodTier> {
+    pub fn terrain_tier(&self, camera: DVec2, cell: IVec2, origin: IVec2) -> Option<LodTier> {
         let outer = f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult);
         if f64::from(Self::terrain_block_distance(camera, cell, origin, 1)) >= outer {
             return None;
@@ -5798,10 +5790,13 @@ mod tests {
     #[test]
     fn terrain_block_distance_is_planar_to_the_aligned_block_box() {
         let cell = f64::from(CELL_SIZE);
+        let cell_center = |gx: i32, gy: i32| {
+            DVec2::new((f64::from(gx) + 0.5) * cell, (f64::from(gy) + 0.5) * cell)
+        };
         // Inside the block: zero. The camera is the centre of cell (0, 0).
         assert_eq!(
             TerrainLodDistances::terrain_block_distance(
-                IVec2::ZERO,
+                cell_center(0, 0),
                 IVec2::new(3, 2),
                 IVec2::ZERO,
                 8
@@ -5810,7 +5805,7 @@ mod tests {
         );
         // The block [8, 16) starts at x = 8 cells; the camera is at x = 0.5 cells.
         let east = TerrainLodDistances::terrain_block_distance(
-            IVec2::ZERO,
+            cell_center(0, 0),
             IVec2::new(12, 0),
             IVec2::ZERO,
             8,
@@ -5818,7 +5813,7 @@ mod tests {
         assert_eq!(f64::from(east), 7.5 * cell);
         // A block off both axes: the distance is the hypotenuse to the nearest corner.
         let corner = TerrainLodDistances::terrain_block_distance(
-            IVec2::ZERO,
+            cell_center(0, 0),
             IVec2::new(9, 9),
             IVec2::ZERO,
             8,
@@ -5826,7 +5821,7 @@ mod tests {
         assert!((f64::from(corner) - (7.5 * cell).hypot(7.5 * cell)).abs() < 1.0);
         // West and south of the origin: floor alignment keeps cell -1 in block [-8, 0).
         let west = TerrainLodDistances::terrain_block_distance(
-            IVec2::new(7, 0),
+            cell_center(7, 0),
             IVec2::new(-1, 0),
             IVec2::ZERO,
             8,
@@ -5834,7 +5829,7 @@ mod tests {
         assert_eq!(f64::from(west), 7.5 * cell);
         // Blocks start at the worldspace LOD origin, not at zero.
         let shifted = TerrainLodDistances::terrain_block_distance(
-            IVec2::new(0, 0),
+            cell_center(0, 0),
             IVec2::new(12, 0),
             IVec2::new(-3, 0),
             8,
@@ -5848,7 +5843,8 @@ mod tests {
     #[test]
     fn terrain_tier_walks_the_retail_block_tree() {
         let high = TerrainLodDistances::high_preset();
-        let tier = |x: i32| high.terrain_tier(IVec2::ZERO, IVec2::new(x, 0), IVec2::ZERO);
+        let cam = DVec2::splat(f64::from(CELL_SIZE) * 0.5);
+        let tier = |x: i32| high.terrain_tier(cam, IVec2::new(x, 0), IVec2::ZERO);
         // Block [0, 8) holds the camera.
         assert_eq!(tier(7), Some(LodTier::Tier4));
         // Block [8, 16) is 30,720 units away: under 34,756, split.
@@ -6062,15 +6058,35 @@ mod tests {
     #[test]
     fn terrain_tier_boundaries_sit_at_the_split_distances() {
         let high = TerrainLodDistances::high_preset();
-        // Camera cell 0; the level-8 block [8, 16) is split while 7.5 cells (30,720) < 34,756 and
-        // the block [16, 24) is not (15.5 cells = 63,488 > 34,756). So, east of the camera and with the camera cell at the start of its block, tier 4 stops at cell 15.
-        let tier = |x: i32| high.terrain_tier(IVec2::ZERO, IVec2::new(x, 0), IVec2::ZERO);
+        // Camera at cell (0, 0) centre; the level-8 block [8, 16) is split while 7.5 cells (30,720) < 34,756 and
+        // the block [16, 24) is not (15.5 cells = 63,488 > 34,756). So, east of the camera and with the camera at the start of its block, tier 4 stops at cell 15.
+        let cam = DVec2::splat(f64::from(CELL_SIZE) * 0.5);
+        let tier = |x: i32| high.terrain_tier(cam, IVec2::new(x, 0), IVec2::ZERO);
         assert_eq!(tier(15), Some(LodTier::Tier4));
         assert_eq!(tier(16), Some(LodTier::Tier8));
         // Tier 8 stops where block [32, 48) (31.5 cells = 129,024) is past 69,512 but the level-16
         // block [16, 32) (15.5 cells = 63,488) is inside it: cell 31 is tier 8, cell 32 is tier 16.
         assert_eq!(tier(31), Some(LodTier::Tier8));
         assert_eq!(tier(32), Some(LodTier::Tier16));
+    }
+
+    #[test]
+    fn terrain_tier_crosses_split_distance_inside_one_camera_cell() {
+        let high = TerrainLodDistances::high_preset();
+        let split8 = f64::from(high.terrain_split_distance(8));
+        // Block [16, 24) starts at x = 16 * 4096 = 65536; threshold is 65536 - split8 (~30780),
+        // which sits inside cell 7 (28672..32768). Moving continuously inside cell 7 switches tier.
+        let x = 16.0 * f64::from(CELL_SIZE) - split8;
+        let cell_of = |pos_x: f64| (pos_x / f64::from(CELL_SIZE)).floor();
+        assert_eq!(cell_of(x - 1.0), cell_of(x + 1.0));
+        assert_eq!(
+            high.terrain_tier(DVec2::new(x + 1.0, 0.0), IVec2::new(16, 0), IVec2::ZERO),
+            Some(LodTier::Tier4)
+        );
+        assert_eq!(
+            high.terrain_tier(DVec2::new(x - 1.0, 0.0), IVec2::new(16, 0), IVec2::ZERO),
+            Some(LodTier::Tier8)
+        );
     }
 }
 

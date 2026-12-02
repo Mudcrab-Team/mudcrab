@@ -836,15 +836,25 @@ fn a_merged_cell_spawns_one_terrain_entity_with_one_collider() {
 }
 
 #[test]
-fn a_merged_cell_hides_its_lod_tiles_in_all_four_quadrants() {
+fn a_merged_cell_activates_lowering_rect_once_drawn() {
     use shared::lod::LodTier;
     let mut app = App::new();
-    app.insert_resource(EngineConfig::default())
-        .insert_resource(RenderOrigin(IVec2::ZERO))
-        .insert_resource(StreamingMetrics::default())
-        .insert_resource(ProfilingState::default())
-        .insert_resource(lod::LodStreaming::default())
-        .add_systems(Update, lod::update_terrain_lod_visibility);
+    app.insert_resource(EngineConfig {
+        stream_radius: 0,
+        ..default()
+    })
+    .insert_resource(RenderOrigin(IVec2::ZERO))
+    .insert_resource(StreamingMetrics::default())
+    .insert_resource(ProfilingState::default())
+    .insert_resource(lod::LodStreaming::default())
+    .add_systems(
+        Update,
+        (
+            lod::update_terrain_lod_visibility,
+            lod::update_terrain_lod_overlap,
+        )
+            .chain(),
+    );
     let world = app.world_mut();
     world.spawn((
         StreamingCamera,
@@ -873,10 +883,10 @@ fn a_merged_cell_hides_its_lod_tiles_in_all_four_quadrants() {
             "with no full-detail terrain the near LOD tile shows"
         );
     }
-    // The merged mesh of the same cell becomes ready: it covers every quadrant at once.
-    app.world_mut()
-        .resource_mut::<lod::LodStreaming>()
-        .visibility_dirty = true;
+    assert_eq!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT
+    );
     let merged = app
         .world_mut()
         .spawn((
@@ -887,27 +897,33 @@ fn a_merged_cell_hides_its_lod_tiles_in_all_four_quadrants() {
         ))
         .id();
     app.update();
-    for tile in &tiles {
-        assert_eq!(
-            *app.world().get::<Visibility>(*tile).unwrap(),
-            Visibility::Inherited,
-            "a merged cell still waiting for the render world keeps the LOD tiles drawn"
-        );
-    }
-    // The swap bridge confirms the merged mesh drawn and removes the marker: the removal alone
-    // triggers the refresh.
+    assert_eq!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
+        "a merged cell still waiting for the render world keeps LOD un-lowered"
+    );
+    // The swap bridge confirms the merged mesh drawn and removes the marker: the lowering
+    // rectangle activates in the vertex shader while LOD tiles remain visible.
     app.world_mut().entity_mut(merged).remove::<SwapWaiting>();
     app.update();
+    assert_ne!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
+        "one drawn merged cell lowers LOD land across its cell"
+    );
     for tile in &tiles {
         assert_eq!(
             *app.world().get::<Visibility>(*tile).unwrap(),
-            Visibility::Hidden,
-            "one drawn merged cell hides the LOD tiles of all four quadrants"
+            Visibility::Inherited
         );
     }
-    // Despawning it brings the tiles back: the removal alone triggers the refresh.
+    // Despawning it un-lowers the LOD tiles.
     app.world_mut().entity_mut(merged).despawn();
     app.update();
+    assert_eq!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT
+    );
     for tile in &tiles {
         assert_eq!(
             *app.world().get::<Visibility>(*tile).unwrap(),
