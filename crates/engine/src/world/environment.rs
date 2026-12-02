@@ -697,7 +697,7 @@ impl EnvironmentCatalog {
     fn resolve_worldspace_id(&self, mut worldspace: u32, flag: u8) -> Option<u32> {
         for _ in 0..=self.worldspaces.len() {
             let environment = self.worldspaces.get(&worldspace)?;
-            if environment.parent_flags.unwrap_or(0) & flag == 0 {
+            if !matches!(environment.parent_flags, Some(flags) if flags & flag != 0) {
                 return Some(worldspace);
             }
             worldspace = *self.parent_worlds.get(&worldspace)?;

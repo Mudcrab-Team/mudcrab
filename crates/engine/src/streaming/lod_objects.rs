@@ -734,6 +734,7 @@ pub(super) fn update_lod_objects(
         .as_deref()
         .and_then(|env| env.worldspace_lod_multiplier(active_world))
         .filter(|value| value.is_finite() && *value >= 0.0)
+        // retail-default: RF-LOD-005 (TESWorldSpace constructor sets NAMA distantLodMultiplier to 1.0 when absent)
         .unwrap_or(DEFAULT_OBJECT_LOD_NAMA);
     if objects.worldspace_id != Some(worldspace_id) {
         objects.reset(&mut commands, Some(worldspace_id));
