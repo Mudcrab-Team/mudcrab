@@ -2248,14 +2248,17 @@ pub(super) fn project_cell(
     Ok((grid_x, grid_y, record.worldspace_form_id))
 }
 
-/// Sentinel limit for exported `REAL` scalars: catches IEEE infinity and Creation `FLT_MAX`/large-sentinel markers without rejecting valid far-clip scalars (`lights.near_clip`).
-const REAL_COLUMN_MAGNITUDE_LIMIT: f64 = 1.0e9;
+/// Sentinel limit for exported world-height `REAL` scalars (`XCLW` `2_147_483_648.0`, `4_294_953_216.0`, `FLT_MAX`).
+const WATER_HEIGHT_MAGNITUDE_LIMIT: f64 = 1.0e9;
+
+/// Finite/`f32::MAX` ceiling for general `REAL` columns across all base tables.
+const GENERAL_REAL_MAGNITUDE_LIMIT: f64 = 1.0e38;
 
 fn quote_sqlite_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Checks every non-virtual base table's `REAL` columns for finite values within `[-1e9, 1e9)`.
+/// Checks every non-virtual base table's `REAL` columns for finite values and sentinel markers.
 pub fn validate_real_column_ranges(conn: &Connection) -> Result<()> {
     let mut table_stmt = conn.prepare(
         "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY name",
@@ -2296,19 +2299,23 @@ pub fn validate_real_column_ranges(conn: &Connection) -> Result<()> {
             .collect::<Result<Vec<_>>>()?;
 
         for col in real_columns {
+            let limit = if table == "cell_environment" && col == "water_height" {
+                WATER_HEIGHT_MAGNITUDE_LIMIT
+            } else {
+                GENERAL_REAL_MAGNITUDE_LIMIT
+            };
             let quoted_col = quote_sqlite_identifier(&col);
             let check_sql = format!(
                 "SELECT EXISTS(SELECT 1 FROM {quoted_table} WHERE {quoted_col} IS NOT NULL AND (typeof({quoted_col}) NOT IN ('real', 'integer') OR abs({quoted_col}) >= ?1))"
             );
-            let bad: bool =
-                conn.query_row(&check_sql, [REAL_COLUMN_MAGNITUDE_LIMIT], |row| row.get(0))?;
+            let bad: bool = conn.query_row(&check_sql, [limit], |row| row.get(0))?;
             if bad {
                 return Err(rusqlite::Error::FromSqlConversionFailure(
                     0,
                     rusqlite::types::Type::Real,
                     Box::new(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        format!("{table}.{col} contains out-of-range REAL value (>= 1e9)"),
+                        format!("{table}.{col} contains out-of-range REAL value (>= {limit})"),
                     )),
                 ));
             }
