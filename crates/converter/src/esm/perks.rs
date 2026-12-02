@@ -7,7 +7,7 @@
 use super::{
     extractors::SubrecordView,
     gameplay_common::{
-        ClearedConditionSlots, ConditionEntry, Links, condition_link_offsets,
+        ClearedConditionSlots, ConditionEntry, Links, condition_link_offsets, condition_link_slots,
         decode_subrecord_text, insert_conditions, sql_index,
     },
     projection_omissions::{OmissionCategory, ProjectionOmissions},
@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS perks (
     playable INTEGER,
     hidden INTEGER,
     next_perk_id INTEGER,
-    conditions_complete INTEGER NOT NULL DEFAULT 1
+    conditions_complete INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_perks_editor_id ON perks(editor_id);
 CREATE TABLE IF NOT EXISTS perk_effects (
@@ -315,11 +315,11 @@ fn collect_cleared_ctda_links(
     for (ctda_index, (raw_ctda, canon_ctda)) in raw_ctdas.zip(canon_ctdas).enumerate() {
         let mut slots = ClearedConditionSlots::default();
         let mut any = false;
-        for offset in condition_link_offsets(raw_ctda) {
-            if u32_at(raw_ctda, offset).is_some_and(|id| id != 0)
-                && u32_at(canon_ctda, offset) == Some(0)
+        for desc in condition_link_slots(raw_ctda) {
+            if u32_at(raw_ctda, desc.offset).is_some_and(|id| id != 0)
+                && u32_at(canon_ctda, desc.offset) == Some(0)
             {
-                slots.mark_offset(offset);
+                slots.mark_slot(desc.slot);
                 any = true;
             }
         }
@@ -518,6 +518,7 @@ fn function_allows_parameter_type(function: u8, parameter_type: Option<u8>) -> b
         10 => parameter_type == Some(5),
         11 => parameter_type == Some(6),
         15 => parameter_type == Some(7),
+        // retail-enum: #599 unknown entry-point function IDs are rejected as perk_effect_undecoded
         _ => false,
     }
 }
@@ -1106,6 +1107,7 @@ pub(crate) fn insert_record(
                     omissions,
                 )?;
             }
+            // retail-enum: #599 unknown PRKE effect_type (> 2) is rejected as perk_effect_undecoded
             other => {
                 omissions.record(
                     OmissionCategory::PerkEffectUndecoded,

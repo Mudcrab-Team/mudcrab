@@ -2452,7 +2452,7 @@ CREATE TABLE IF NOT EXISTS perks (
     playable INTEGER,
     hidden INTEGER,
     next_perk_id INTEGER,
-    conditions_complete INTEGER NOT NULL DEFAULT 1
+    conditions_complete INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_perks_editor_id ON perks(editor_id);
 

@@ -79,6 +79,7 @@ impl Links<'_> {
         })
     }
 }
+/// Decode a NUL-terminated subrecord string as UTF-8 with Windows-1252 fallback.
 ///
 /// The in-house frontend stores UTF-8 in `canonical_bytes`, whereas the legacy frontend leaves
 /// Windows-1252 bytes in non-localized subrecords (`EDID`, `EPFD` text, `CIS1`, `CIS2`).
@@ -190,10 +191,24 @@ pub(crate) fn condition_param_kinds(ctda: &[u8]) -> (&'static str, &'static str)
     parameter_kinds(ctda)
 }
 
-/// Byte offsets, labels, and allowed target record types for FormID fields inside a 32-byte `CTDA`.
-pub(crate) fn condition_link_slots(
-    ctda: &[u8],
-) -> Vec<(usize, &'static str, &'static [&'static [u8; 4]])> {
+/// Link slots inside a 32-byte `CTDA` subrecord.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConditionLinkSlot {
+    ComparisonGlobal,
+    Param1,
+    Param2,
+    Reference,
+}
+
+pub(crate) struct ConditionLinkDescriptor {
+    pub(crate) offset: usize,
+    pub(crate) slot: ConditionLinkSlot,
+    pub(crate) label: &'static str,
+    pub(crate) targets: &'static [&'static [u8; 4]],
+}
+
+/// Byte offsets, slots, labels, and allowed target record types for FormID fields inside a 32-byte `CTDA`.
+pub(crate) fn condition_link_slots(ctda: &[u8]) -> Vec<ConditionLinkDescriptor> {
     const GLOB: &[&[u8; 4]] = &[b"GLOB"];
     const REFR: &[&[u8; 4]] = &[
         b"PLYR", b"ACHR", b"REFR", b"PGRE", b"PHZD", b"PMIS", b"PARW", b"PBAR", b"PBEA", b"PCON",
@@ -204,17 +219,37 @@ pub(crate) fn condition_link_slots(
     }
     let mut slots = Vec::new();
     if ctda[0] & 0x04 != 0 {
-        slots.push((4, "comparison_global", GLOB));
+        slots.push(ConditionLinkDescriptor {
+            offset: 4,
+            slot: ConditionLinkSlot::ComparisonGlobal,
+            label: "comparison_global",
+            targets: GLOB,
+        });
     }
     let (first, second) = condition_param_kinds(ctda);
     if let Some(targets) = condition_param_targets(first) {
-        slots.push((12, "param1", targets));
+        slots.push(ConditionLinkDescriptor {
+            offset: 12,
+            slot: ConditionLinkSlot::Param1,
+            label: "param1",
+            targets,
+        });
     }
     if let Some(targets) = condition_param_targets(second) {
-        slots.push((16, "param2", targets));
+        slots.push(ConditionLinkDescriptor {
+            offset: 16,
+            slot: ConditionLinkSlot::Param2,
+            label: "param2",
+            targets,
+        });
     }
     if u32::from_le_bytes([ctda[20], ctda[21], ctda[22], ctda[23]]) == 2 {
-        slots.push((24, "reference", REFR));
+        slots.push(ConditionLinkDescriptor {
+            offset: 24,
+            slot: ConditionLinkSlot::Reference,
+            label: "reference",
+            targets: REFR,
+        });
     }
     slots
 }
@@ -223,7 +258,7 @@ pub(crate) fn condition_link_slots(
 pub(crate) fn condition_link_offsets(ctda: &[u8]) -> Vec<usize> {
     condition_link_slots(ctda)
         .into_iter()
-        .map(|(offset, _, _)| offset)
+        .map(|entry| entry.offset)
         .collect()
 }
 
@@ -238,13 +273,12 @@ pub(crate) struct ClearedConditionSlots {
 }
 
 impl ClearedConditionSlots {
-    pub(crate) fn mark_offset(&mut self, offset: usize) {
-        match offset {
-            4 => self.comparison_global = true,
-            12 => self.param1 = true,
-            16 => self.param2 = true,
-            24 => self.reference = true,
-            _ => {}
+    pub(crate) fn mark_slot(&mut self, slot: ConditionLinkSlot) {
+        match slot {
+            ConditionLinkSlot::ComparisonGlobal => self.comparison_global = true,
+            ConditionLinkSlot::Param1 => self.param1 = true,
+            ConditionLinkSlot::Param2 => self.param2 = true,
+            ConditionLinkSlot::Reference => self.reference = true,
         }
     }
 }

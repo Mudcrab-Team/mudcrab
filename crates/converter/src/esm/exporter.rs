@@ -340,11 +340,6 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
     // Optional perk and condition tables (db-schema.md section 22, #599).
     conn.execute_batch(crate::esm::gameplay_common::GAMEPLAY_COMMON_TABLES_SQL)?;
     conn.execute_batch(crate::esm::perks::PERK_TABLES_SQL)?;
-    add_missing_columns(
-        conn,
-        "perks",
-        &[("conditions_complete", "INTEGER NOT NULL DEFAULT 1")],
-    )?;
     // `CREATE TABLE IF NOT EXISTS` leaves a reused older table as it was; give it the columns
     // later exports added, so a subset export can still insert into it.
     add_missing_columns(conn, "lights", LIGHT_DETAIL_COLUMNS)?;

@@ -1871,7 +1871,15 @@ fn optional_guards_non_integral_av_bad_perk_data_and_incomplete_top_conditions()
         fs::write(&skyrim_path, skyrim).unwrap();
         let db = dir.path().join("skyrim_world.db");
 
-        EsmParser::convert_plugins_with_reader(&[skyrim_path], &db, reader, dir.path()).unwrap();
+        let conversion = EsmParser::convert_plugins_with_reader_and_schemas(
+            &[skyrim_path],
+            &db,
+            reader,
+            dir.path(),
+            "english",
+            None,
+        )
+        .unwrap();
         let conn = Connection::open(db).unwrap();
 
         let ep_count: i64 = conn
@@ -1922,6 +1930,22 @@ fn optional_guards_non_integral_av_bad_perk_data_and_incomplete_top_conditions()
                 omissions.categories[OmissionCategory::PerkUnusableData.name()].count,
                 1,
                 "{reader:?}: {omissions:?}"
+            );
+        } else {
+            assert!(
+                !omissions
+                    .categories
+                    .contains_key(OmissionCategory::PerkUnusableData.name()),
+                "inhouse rejects short PERK DATA at decode time before projection: {omissions:?}"
+            );
+            assert!(
+                conversion
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("in-house reader skipped 1 records")
+                        && w.contains("perk_data")),
+                "expected in-house decode skip warning for short PERK DATA, got {:?}",
+                conversion.warnings
             );
         }
     }

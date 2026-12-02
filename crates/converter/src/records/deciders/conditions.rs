@@ -468,7 +468,8 @@ fn vats_parameter(selector: u32) -> &'static str {
 /// Resolve the effective `(param1, param2)` kinds for a 32-byte `CTDA` subrecord.
 pub(crate) fn parameter_kinds(parent: &[u8]) -> (&'static str, &'static str) {
     let index = u16::from_le_bytes([parent[8], parent[9]]);
-    let (first, second) = function_parameters(index).unwrap_or(("unknown", "unknown"));
+    // retail-enum: #599 unknown CTDA function yields non-link parameter kinds
+    let (first, second) = function_parameters(index).unwrap_or(("unknown", "unknown")); // retail-default: #599 "unknown" avoids inventing FormIDs
     let adjust = |mut kind: &'static str| -> &'static str {
         if matches!(kind, "object_reference" | "actor" | "package") {
             if parent[0] & 2 != 0 {

@@ -688,6 +688,7 @@ fn sanitize_legacy_perk_condition_links(
         perk_id: u32,
         sub_index: usize,
         offset: usize,
+        slot: gameplay_common::ConditionLinkSlot,
         section_and_idx: Option<(Option<usize>, usize)>,
     }
     let mut invalid_offsets: Vec<InvalidConditionLink> = Vec::new();
@@ -701,6 +702,7 @@ fn sanitize_legacy_perk_condition_links(
                 .names
                 .get(record.load_order as usize)
                 .map(String::as_str)
+                // retail-default: #599 diagnostic warning label only, never written to DB or runtime
                 .unwrap_or("<unknown>");
             let mut current_effect: Option<usize> = None;
             let mut next_effect = 0usize;
@@ -734,22 +736,26 @@ fn sanitize_legacy_perk_condition_links(
                     }
                     None => None,
                 };
-                for (offset, slot, targets) in gameplay_common::condition_link_slots(data) {
+                for desc in gameplay_common::condition_link_slots(data) {
                     let raw = u32::from_le_bytes([
-                        data[offset],
-                        data[offset + 1],
-                        data[offset + 2],
-                        data[offset + 3],
+                        data[desc.offset],
+                        data[desc.offset + 1],
+                        data[desc.offset + 2],
+                        data[desc.offset + 3],
                     ]);
-                    if let Some(reason) = links.mismatch_reason(raw, targets) {
+                    if let Some(reason) = links.mismatch_reason(raw, desc.targets) {
                         warnings.skipped_optional(
                             plugin,
-                            format!("PERK {perk_id:08X} CTDA {slot} target {raw:08X} {reason}"),
+                            format!(
+                                "PERK {perk_id:08X} CTDA {} target {raw:08X} {reason}",
+                                desc.label
+                            ),
                         );
                         invalid_offsets.push(InvalidConditionLink {
                             perk_id,
                             sub_index,
-                            offset,
+                            offset: desc.offset,
+                            slot: desc.slot,
                             section_and_idx,
                         });
                     }
@@ -761,6 +767,7 @@ fn sanitize_legacy_perk_condition_links(
         perk_id,
         sub_index,
         offset,
+        slot,
         section_and_idx,
     } in invalid_offsets
     {
@@ -777,7 +784,7 @@ fn sanitize_legacy_perk_condition_links(
                 .cleared_condition_links
                 .entry((section, ctda_idx))
                 .or_default()
-                .mark_offset(offset);
+                .mark_slot(slot);
         }
     }
 }
@@ -1752,12 +1759,12 @@ fn remap_record_form_ids(
                         }
                         None => None,
                     };
-                    for offset in gameplay_common::condition_link_offsets(data) {
+                    for desc in gameplay_common::condition_link_slots(data) {
                         let value = u32::from_le_bytes([
-                            data[offset],
-                            data[offset + 1],
-                            data[offset + 2],
-                            data[offset + 3],
+                            data[desc.offset],
+                            data[desc.offset + 1],
+                            data[desc.offset + 2],
+                            data[desc.offset + 3],
                         ]);
                         let resolved = remap_with_validation(value, true).unwrap_or_else(|error| {
                             warnings.skipped_optional(
@@ -1774,11 +1781,11 @@ fn remap_record_form_ids(
                                 cleared_perk_condition_links
                                     .entry((section, ctda_idx))
                                     .or_default()
-                                    .mark_offset(offset);
+                                    .mark_slot(desc.slot);
                             }
                             0
                         });
-                        data[offset..offset + 4].copy_from_slice(&resolved.to_le_bytes());
+                        data[desc.offset..desc.offset + 4].copy_from_slice(&resolved.to_le_bytes());
                     }
                     continue;
                 }
