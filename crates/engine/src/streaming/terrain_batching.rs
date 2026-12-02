@@ -387,7 +387,9 @@ impl LodBatchPreparation<'_, '_> {
                 ),
                 _ => return Err("terrain primitive must have one material".into()),
             };
-            if base.is_none_or(|material| material.alpha_mode != AlphaMode::Opaque) {
+            if base.is_none_or(|material| {
+                !matches!(material.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_))
+            }) {
                 return Err("terrain material is missing or requires transparency ordering".into());
             }
             let mesh_handle = mesh_handles
@@ -2853,6 +2855,37 @@ mod tests {
             app.world()
                 .resource::<LodStreaming>()
                 .terrain_batch_controls_warned
+        );
+    }
+
+    #[test]
+    fn batches_accept_masked_prepass_pin_on_noisy_terrain_lod_material() {
+        use crate::terrain_lod_noise::{LandNoise, TerrainLodSettings};
+        let mut app = test_app();
+        app.init_resource::<Assets<NoisyTerrainLodMaterial>>();
+        let fixture = fixture(&mut app, &[IVec2::ZERO], LodTier::Tier4);
+        let noisy_material = app
+            .world_mut()
+            .resource_mut::<Assets<NoisyTerrainLodMaterial>>()
+            .add(NoisyTerrainLodMaterial {
+                base: StandardMaterial {
+                    alpha_mode: AlphaMode::Mask(0.0),
+                    ..default()
+                },
+                extension: LandNoise {
+                    settings: TerrainLodSettings::default(),
+                    image: None,
+                },
+            });
+        for &primitive in &fixture.primitives {
+            app.world_mut()
+                .entity_mut(primitive)
+                .remove::<MeshMaterial3d<StandardMaterial>>()
+                .insert(MeshMaterial3d(noisy_material.clone()));
+        }
+        assert!(
+            prepare(&mut app, &fixture).is_ok(),
+            "noisy terrain LOD material with AlphaMode::Mask(0.0) must batch cleanly"
         );
     }
 }

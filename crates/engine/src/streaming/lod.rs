@@ -6,7 +6,6 @@ use super::{
 use crate::{
     config::{EngineConfig, LOD_LAND_DROP_AMOUNT, TerrainLodDistances},
     profiling::ProfilingState,
-    swap_bridge::SwapWaiting,
     terrain_lod_noise::{
         LandNoise, LandNoiseMaterials, NoisyTerrainLodMaterial, TerrainLodSettings,
     },
@@ -1518,16 +1517,8 @@ pub(super) struct HiddenTerrainState<'w, 's> {
 }
 
 type AddedLodSurfaceFilter = (Added<TerrainSurfaceReady>, Without<super::TerrainPatch>);
-type NearTerrainQuadrantItem<'a> = (
-    &'a TerrainCoverage,
-    Has<TerrainSurfaceReady>,
-    Has<SwapWaiting>,
-);
-type NearMergedTerrainItem<'a> = (
-    &'a MergedTerrainCoverage,
-    Has<TerrainSurfaceReady>,
-    Has<SwapWaiting>,
-);
+type NearTerrainQuadrantItem<'a> = (&'a TerrainCoverage, Has<TerrainSurfaceReady>);
+type NearMergedTerrainItem<'a> = (&'a MergedTerrainCoverage, Has<TerrainSurfaceReady>);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update_terrain_lod_visibility(
@@ -2170,6 +2161,7 @@ pub(super) fn update_terrain_lod_overlap(
             .as_deref()
             .and_then(|streaming| streaming.planned_center)
             .or_else(|| {
+                // silent-ok: test worlds and pre-camera frames have no StreamingCamera yet
                 camera.single().ok().map(|cam| {
                     streaming_center(config.acceptance_screenshot.is_some(), origin.0, cam)
                 })
@@ -2180,12 +2172,12 @@ pub(super) fn update_terrain_lod_overlap(
             lod_worldspace(config.stream_radius, space.as_deref(), config.worldspace_id);
         let mut has_terrain = HashSet::new();
         let mut quadrant_mask: HashMap<IVec2, u8> = HashMap::new();
-        for (coverage, ready, waiting) in &quadrant_patches {
+        for (coverage, ready) in &quadrant_patches {
             if coverage.tier.is_some() || coverage.quadrant >= 4 {
                 continue;
             }
             has_terrain.insert(coverage.grid);
-            if ready && !waiting {
+            if ready {
                 *quadrant_mask.entry(coverage.grid).or_default() |= 1 << coverage.quadrant;
             }
         }
@@ -2197,9 +2189,9 @@ pub(super) fn update_terrain_lod_overlap(
             }
         }
         let mut merged_ready = HashSet::new();
-        for (coverage, ready, waiting) in &merged_patches {
+        for (coverage, ready) in &merged_patches {
             has_terrain.insert(coverage.grid);
-            if ready && !waiting {
+            if ready {
                 merged_ready.insert(coverage.grid);
             }
         }
@@ -3886,6 +3878,7 @@ mod tests {
                             tier: None,
                         },
                         TerrainSurfaceReady,
+                        crate::swap_bridge::SwapWaiting,
                     ))
                     .id(),
             );

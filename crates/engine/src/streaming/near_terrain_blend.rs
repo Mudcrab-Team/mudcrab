@@ -173,13 +173,11 @@ pub(super) fn update_near_terrain_blend(
     let noise = land_noise
         .as_ref()
         .and_then(|image| image.loaded(&asset_server));
-    let camera_xy = world
-        .origin
-        .as_deref()
-        .zip(world.camera.single().ok())
-        .map(|(origin, cam)| {
-            streaming_camera_xy(world.config.acceptance_screenshot.is_some(), origin.0, cam)
-        });
+    // silent-ok: test worlds and pre-camera frames have no StreamingCamera yet
+    let camera = world.camera.single().ok();
+    let camera_xy = world.origin.as_deref().zip(camera).map(|(origin, cam)| {
+        streaming_camera_xy(world.config.acceptance_screenshot.is_some(), origin.0, cam)
+    });
     let mut cells = bevy::platform::collections::HashMap::new();
     let mut select = |grid: IVec2, parent: Entity| {
         cells

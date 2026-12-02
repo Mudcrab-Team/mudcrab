@@ -887,12 +887,13 @@ fn a_merged_cell_activates_lowering_rect_once_drawn() {
         app.world().resource::<lod::LodStreaming>().overlap_rect,
         crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT
     );
+    // Even while `SwapWaiting` remains present (e.g., behind the camera), `TerrainSurfaceReady`
+    // immediately lowers LOD land across its cell while LOD tiles stay visible.
     let merged = app
         .world_mut()
         .spawn((
             TerrainPatch,
             MergedTerrainCoverage { grid: IVec2::ZERO },
-            TerrainSurfaceReady,
             SwapWaiting,
         ))
         .id();
@@ -900,16 +901,16 @@ fn a_merged_cell_activates_lowering_rect_once_drawn() {
     assert_eq!(
         app.world().resource::<lod::LodStreaming>().overlap_rect,
         crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
-        "a merged cell still waiting for the render world keeps LOD un-lowered"
+        "an unready merged cell keeps LOD un-lowered"
     );
-    // The swap bridge confirms the merged mesh drawn and removes the marker: the lowering
-    // rectangle activates in the vertex shader while LOD tiles remain visible.
-    app.world_mut().entity_mut(merged).remove::<SwapWaiting>();
+    app.world_mut()
+        .entity_mut(merged)
+        .insert(TerrainSurfaceReady);
     app.update();
     assert_ne!(
         app.world().resource::<lod::LodStreaming>().overlap_rect,
         crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
-        "one drawn merged cell lowers LOD land across its cell"
+        "one ready merged cell lowers LOD land across its cell even with SwapWaiting set"
     );
     for tile in &tiles {
         assert_eq!(
