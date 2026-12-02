@@ -183,10 +183,10 @@ to another layer.
 
 | Layer | Crates (proposed names) | Bevy |
 |---|---|---|
-| L0 data and rules | `shared`, `retail-rules` (both exist), `scripting` (Papyrus core: `mlua`, `rusqlite`), `config-core`, `grass-rules`, later other `*-rules` | No. CI enforces this. Other dependencies are allowed. |
-| L1 foundation | `world-data` (cell keys, world components, database, caches, catalogs), `collision` (Rapier collider construction, no ECS systems), `diagnostics` (profiler counters only), `test-support` (shared test app and published-state builders; dev-dependency only) | Yes |
+| L0 data and rules | `shared`, `retail-rules` (both exist), `scripting` (Papyrus core: `mlua`, `rusqlite`), `config-core`, `grass-rules`, later other `*-rules`, `save-format` (save container, plugin table, form key namespace, hashing), `save-importer` (one-way `.ess` import) | No. CI enforces this. Other dependencies are allowed. |
+| L1 foundation | `world-data` (cell keys, world components, database, caches, catalogs), `collision` (Rapier collider construction, no ECS systems), `diagnostics` (profiler counters only), `test-support` (shared test app and published-state builders; dev-dependency only), `save-core` (`SaveContributor`, save registry, save and load contexts) | Yes |
 | L2 systems | `streaming`, `physics`, `grass`, `room-culling`, `sky`, render backends | Yes |
-| L3 tools | shots, capture, metrics, bug report, console | Yes |
+| L3 tools | shots, capture, metrics, bug report, console, save orchestrator (save and load I/O) | Yes |
 | L4 app | `engine` (binary, `app.rs` wiring, command line) | Yes |
 
 Crate names have no `mudcrab-` prefix (Taylor, 2026-12-01). A crate gets a prefix only if it is
@@ -376,6 +376,9 @@ and 1 start now, as small separate PRs. Phase 2 waits only until the open stream
 5. Per-area config structs (#851), then `config-core`.
 6. `world-data` and `test-support` crates. This is the precondition for every L2 crate.
 7. L2 system crates in the order their owners next touch them; streaming last.
+8. Thin `engine`: the binary, app wiring and L3 tools.
+9. Save foundation (`save-format`, `save-core`, the orchestrator, wide form ids, the `.ess`
+   importer). It does not wait for phases 2 to 8 (section 9, save contract).
 
 **First extraction: Papyrus core, not streaming.** The lead's hypothesis was streaming. The
 evidence rejects streaming as the first crate:
@@ -465,7 +468,7 @@ must support these five contracts:
 
 | Contract | What a system must supply | Related work |
 |---|---|---|
-| **Save games** | Its persistent state, written as deltas against the base records from the plugins, plus the Papyrus VM state that refers to it. Load must restore the state without the original session. | Milestones A3 (world state and change records) and A4 (save and load) |
+| **Save games** | A `SaveContributor` implementation for its persistent state, written as the cumulative difference from plugin defaults, plus the script VM state that refers to it. Load must restore the state without the original session. **Designed:** see [Save contract](#save-contract). | Milestones A3 (world state and change records) and A4 (save and load); #1174 |
 | **Papyrus script bindings** | The native functions and properties that scripts call on its forms, through one binding registry, not through direct calls into the system. | Milestones A1 and A5; `papyrus_host::FormSource` today |
 | **Condition facts** | The facts that condition functions read (for example an actor value or a quest stage), through the fact-provider interface. | #580, milestone A2 |
 | **Events** | The game events that it sends and that scripts and other systems receive (for example activation, cell load, hit). | Milestones A1 and A5 |
@@ -481,13 +484,17 @@ must support these five contracts:
 
 - The owner states the class in the type's doc comment. The boundary ratchet (section 5) can
   later check that every published `Component` and `Resource` names a class.
+- The class decides the save duty. A system's `SaveContributor` writes exactly its persistent
+  state. Derived state is rebuilt in `finish_load` or after the `SaveLoaded` notice. Transient
+  state is reset in `revert`. A persistent item that no `SaveContributor` writes is a defect.
 - A persistent type must have a delta form against its base record. A type that cannot be
   classified is a design defect in its system.
 
-**Pending.** The designs of the five contracts are not part of this ADR. A retail subsystem map
-and a save-system study have started. They will describe how retail Skyrim divides its
-subsystems and what a save holds. The contract designs, and the final crate list and layers
-(section 2), follow from that work and get their own ADRs. This is a known gap in this ADR.
+**Pending.** The designs of four contracts (Papyrus script bindings, condition facts, events,
+and forms and records) are not part of this ADR. The final crate list and layers (section 2)
+also wait for the review of the retail subsystem map. Those designs get their own ADRs. The
+save contract is designed (Taylor approved it on 2026-12-01). The next subsection records it
+at decision level.
 
 Decided and open points (Taylor, 2026-12-01):
 
@@ -495,8 +502,99 @@ Decided and open points (Taylor, 2026-12-01):
   Mudcrab's own save format. Mudcrab does not write retail saves.
 - **Script runtime:** open, under study. The choice is between the Luau runtime and a Papyrus
   VM whose state can be saved. No Luau runtime work proceeds until this is decided.
-- **Save store:** open, under study. The options are a single file, SQLite, a git-like
-  content-addressed history, or a hybrid.
+- **Save store:** decided. One self-contained `.mudsave` file per save (see below).
+
+#### Save contract
+
+Decided by Taylor on 2026-12-01. The full design study is in the shared evidence store (task
+label `modular-arch-20261201`, save design revision 9). This subsection records only the
+decisions.
+
+**Retail grounding.** In retail Skyrim, one save coordinator calls into every stateful domain
+(references, actors, quests, cells, locations, sky, audio, UI, the script VM, created objects).
+Each domain saves, loads, finishes loading and reverts its own state. The changed state is
+stored as change records against the plugin records. Mudcrab keeps that split: one
+coordinator and one serializer per system. Mudcrab does not copy retail's file format or its
+form id limits.
+
+**Layers.**
+
+| Layer | Crate | Contents |
+|---|---|---|
+| L0 | `save-format` | Bevy-free container: archive framing, header, chunk index, playthrough plugin table, the wide form key namespace, hashing. The `.ess` importer and command-line tools share it. |
+| L1 | `save-core` | The `SaveContributor` trait, the save registry, save and load contexts, prepared-load values, system dependencies and schema version bounds. |
+| L2 | each system | Implements `SaveContributor` and registers it in its plugin. Keeps a persistent change log that does not depend on cell residency, so a retired cell keeps its changes. A system must not rely only on Bevy `Changed<T>` on entities that can despawn. |
+| L3/L4 | save orchestrator | Owns all file I/O, the save and load fences, the clean-chunk cache, preflight and the load phases. Chunk contents stay opaque to it. |
+
+```rust
+// save-core (L1). A sketch, not compiled code.
+pub trait SaveContributor: Send + Sync + 'static {
+    const SYSTEM: SystemId;
+    fn depends_on(&self) -> &'static [SystemId];          // load order; revert runs in reverse
+    fn schema_version(&self) -> SchemaVersion;
+    fn check_save(&self) -> bool;                          // dirty since the last durable save?
+    fn snapshot(&mut self, cx: &mut SaveContext) -> SnapshotEpoch; // O(1) swap at the barrier
+    fn revert(&mut self, cx: &mut LoadContext);
+    fn init_load(&mut self, buckets: &[BucketSlice], cx: &mut LoadContext) -> Result<PreparedLoad, LoadError>;
+    fn load(&mut self, prepared: PreparedLoad, cx: &mut LoadContext);
+    fn finish_load(&mut self, cx: &mut LoadContext);
+}
+```
+
+**Container.**
+
+- One self-contained `.mudsave` file per save, named `<kind>_<seq>_<uuid>.mudsave`. It is a ZIP
+  archive with stored (uncompressed) entries. Each system compresses its own chunk payloads.
+- Entry order: a JSON header first (for the load menu), then a screenshot, then one chunk entry
+  per `(system, plugin)` pair. Each chunk entry starts with an index of its buckets, with a
+  schema version and hashes per bucket.
+- A save holds the **cumulative difference from plugin defaults**. It never holds unchanged
+  plugin data, and it never depends on an earlier save. Cell resets bound its growth.
+- Rotation follows Skyrim: autosaves and quicksaves rotate with Skyrim's slot counts. **Manual
+  saves are never pruned.**
+- Writes are atomic: write a temporary file, sync it, rename it, sync the directory, and only
+  then remove rotated files.
+
+**Load phases.** The orchestrator runs these phases in order:
+
+1. `preflight`: read-only. Validate the header and the plugin list, check schema versions and
+   hashes. Nothing in the live world changes yet.
+2. `revert`: in reverse dependency order, after all in-flight asynchronous tasks stop.
+3. `init_load`: in dependency order. Decode each bucket once, remap form keys, allocate
+   created objects.
+4. `load`: in dependency order. Apply the prepared state. The single-writer rule applies.
+5. `finish_load`: in dependency order. Resolve links between systems, then send `SaveLoaded`
+   so that systems rebuild derived state.
+
+A **missing plugin** produces a warning, and the load continues. The chunks of that plugin are
+kept verbatim and written back into later saves, so they return if the plugin returns.
+
+**Form identity: no arbitrary limits.** Internal persistent form ids are wide (for example a
+64-bit runtime id), so created forms have no 24-bit ceiling. Today `shared`'s `FormKey` caps the
+local id at 24 bits, and the engine uses raw `u32` form ids. Both must change before saves
+can be independent of load order. A 32-bit id exists only as a reusable view pool for
+Papyrus `GetFormID` and other numeric script interfaces.
+
+**Integrity.**
+
+- A hash mismatch on a chunk that still decodes produces a warning. The load continues, and the
+  save carries a persistent `modified_or_damaged` flag into later saves and bug reports.
+- Only an undecodable or missing chunk stops a load. The stop happens before the live world
+  changes, and the error names the `(system, plugin)` chunk.
+
+**Save pause target.** No frame goes over its budget during a save. On the main thread, the
+save barrier only swaps change-log buffers and collects cached chunk bytes. All encoding,
+compression, hashing and disk I/O run off the main thread. The target for the barrier is well
+under 1 ms, so it fits inside the frame budget with the rest of the frame. This target is
+**unverified** until an implementation is measured.
+
+**Schema migration** across versions is a follow-up: #1174. Until it lands, a save outside the
+supported schema range fails safely in `preflight`.
+
+**Retail import.** A Bevy-free `save-importer` crate (L0) translates a retail `.ess` save
+one way into a new `.mudsave` and writes an import report that lists what it could not import.
+It never changes the original file. Mudcrab never writes `.ess` files. Which script VM state
+can be imported depends on the open script runtime decision.
 
 ## Consequences
 
@@ -504,7 +602,8 @@ Decided and open points (Taylor, 2026-12-01):
   new foreign writes from the day it lands.
 - Systems become crates one at a time, when their owners next touch them. No phase is a
   repository-wide rewrite.
-- Every component and resource has a state class: persistent, derived or transient.
+- Every component and resource has a state class: persistent, derived or transient. Each L2
+  system that owns persistent state implements `SaveContributor`.
 - The crate list is not final until the retail subsystem map is reviewed. Phases 0 to 2
   do not wait for it.
 - Each system owns its config, settings and providers. `EngineConfig` shrinks phase by phase.
