@@ -670,18 +670,16 @@ fn spawn_render_mesh(
     if let Some(tag) = state.tag {
         entity.insert(MeshTag(tag));
     }
-    if state.not_shadow_caster {
-        entity.insert(NotShadowCaster);
-    }
-    if state.not_shadow_receiver {
-        entity.insert(NotShadowReceiver);
-    }
     if state.transmitted_shadow_receiver {
         entity.insert(TransmittedShadowReceiver);
     }
     if state.no_frustum_culling {
         entity.insert(NoFrustumCulling);
     }
+    // LOD land neither receives nor casts shadows (`RF-SHADER-013`, `RF-SHADER-014`), even when
+    // `[Display] bDrawLandShadows=1`, and this function spawns only LOD terrain batches and their
+    // fallback primitives.
+    entity.insert((NotShadowCaster, NotShadowReceiver));
     entity.id()
 }
 
@@ -2351,9 +2349,14 @@ mod tests {
                 .copied()
                 .chain([batch.entity])
             {
+                let entity = app.world().entity(entity);
                 assert!(
-                    app.world().entity(entity).contains::<LandMesh>(),
+                    entity.contains::<LandMesh>(),
                     "a LOD terrain render mesh lacks LandMesh"
+                );
+                assert!(
+                    entity.contains::<NotShadowCaster>() && entity.contains::<NotShadowReceiver>(),
+                    "a LOD terrain render mesh still casts or receives shadows"
                 );
             }
         }
