@@ -318,10 +318,13 @@ impl LinearImage {
                     image.height(),
                     |x, y| {
                         let pixel = image.get_pixel(x, y);
+                        // Sample raw normalized diffuse bytes directly without sRGB decoding so
+                        // `SelfBuilt` LOD matches near terrain under the `skyrim` raw-texel
+                        // profile (`SPEC-1 §1`).
                         Rgb([
-                            srgb_to_linear(pixel[0]),
-                            srgb_to_linear(pixel[1]),
-                            srgb_to_linear(pixel[2]),
+                            f32::from(pixel[0]) / 255.0,
+                            f32::from(pixel[1]) / 255.0,
+                            f32::from(pixel[2]) / 255.0,
                         ])
                     },
                 ));
@@ -362,6 +365,14 @@ impl LinearImage {
             )
         })
     }
+}
+
+fn normalized_to_byte(color: f32) -> u8 {
+    (color.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn byte_to_normalized(byte: u8) -> f32 {
+    f32::from(byte) / 255.0
 }
 
 fn srgb_to_linear(byte: u8) -> f32 {
@@ -629,7 +640,7 @@ impl TerrainAtlas {
                         let offset = ((base_y + y) * size + base_x + x) * 4;
                         for channel in 0..3 {
                             atlas.rgba[offset + channel] =
-                                linear_to_srgb(diffuse[channel] * tint[channel]);
+                                normalized_to_byte(diffuse[channel] * tint[channel]);
                         }
                         atlas.rgba[offset + 3] = 255;
                     }
@@ -651,7 +662,7 @@ impl TerrainAtlas {
     }
 
     pub fn encode(self) -> Result<Vec<u8>> {
-        encode_srgb_atlas(self.size, self.rgba)
+        encode_linear_atlas(self.size, self.rgba)
     }
 
     /// Uses the same authored three-mip chain for both encoders. The caller
@@ -669,7 +680,7 @@ impl TerrainAtlas {
             Some(gpu) => encode_atlas_batch_with(
                 atlases,
                 Some(&|textures| {
-                    gpu.encode_prepared_batch(textures, TextureEncoding::ColorSrgb, post_threads)
+                    gpu.encode_prepared_batch(textures, TextureEncoding::DataLinear, post_threads)
                 }),
             ),
             None => encode_atlas_batch_with(atlases, None),
@@ -685,7 +696,7 @@ fn encode_atlas_batch_with(
 ) -> Result<Vec<EncodedTerrainAtlas>> {
     let inputs: Vec<_> = atlases
         .into_par_iter()
-        .map(|atlas| (atlas.size as u32, mip_chain(atlas.size, atlas.rgba)))
+        .map(|atlas| (atlas.size as u32, linear_mip_chain(atlas.size, atlas.rgba)))
         .collect();
     let mut gpu_results: Vec<Option<Result<EncodedTexture>>> =
         (0..inputs.len()).map(|_| None).collect();
@@ -721,7 +732,7 @@ fn encode_atlas_batch_with(
             let gpu_result = gpu_result.map(|result| {
                 result.and_then(|encoded| {
                     let metadata =
-                        crate::texture::inspect_ktx2(&encoded.bytes, TextureEncoding::ColorSrgb)?;
+                        crate::texture::inspect_ktx2(&encoded.bytes, TextureEncoding::DataLinear)?;
                     ensure!(
                         metadata.width == size
                             && metadata.height == size
@@ -749,7 +760,7 @@ fn encode_atlas_batch_with(
                 size,
                 size,
                 &levels,
-                TextureEncoding::ColorSrgb,
+                TextureEncoding::DataLinear,
             )?;
             Ok(EncodedTerrainAtlas {
                 bytes,
@@ -758,6 +769,20 @@ fn encode_atlas_batch_with(
             })
         })
         .collect()
+}
+
+fn encode_linear_atlas(size: usize, rgba: Vec<u8>) -> Result<Vec<u8>> {
+    ensure!(
+        rgba.len() == size * size * 4,
+        "atlas has {} bytes, expected {size}x{size} RGBA8",
+        rgba.len()
+    );
+    TextureConverter::encode_rgba_mips(
+        size as u32,
+        size as u32,
+        &linear_mip_chain(size, rgba),
+        TextureEncoding::DataLinear,
+    )
 }
 
 /// Publishes a square sRGB RGBA8 image as a terrain LOD atlas is published: the given base level
@@ -774,23 +799,49 @@ pub fn encode_srgb_atlas(size: usize, rgba: Vec<u8>) -> Result<Vec<u8>> {
     TextureConverter::encode_rgba_mips(
         size as u32,
         size as u32,
-        &mip_chain(size, rgba),
+        &srgb_mip_chain(size, rgba),
         TextureEncoding::ColorSrgb,
     )
 }
 
-fn mip_chain(size: usize, rgba: Vec<u8>) -> Vec<Vec<u8>> {
+fn linear_mip_chain(size: usize, rgba: Vec<u8>) -> Vec<Vec<u8>> {
+    mip_chain_with(size, rgba, downsample_linear_rgba)
+}
+
+fn srgb_mip_chain(size: usize, rgba: Vec<u8>) -> Vec<Vec<u8>> {
+    mip_chain_with(size, rgba, downsample_srgb_rgba)
+}
+
+fn mip_chain_with(
+    size: usize,
+    rgba: Vec<u8>,
+    downsample: fn(&[u8], usize, usize) -> Vec<u8>,
+) -> Vec<Vec<u8>> {
     let mut levels = Vec::with_capacity(3);
     levels.push(rgba);
     for _ in 1..3 {
         let previous = levels.last().expect("base atlas mip exists");
         let side = (size >> (levels.len() - 1)).max(1);
-        levels.push(downsample_srgb_rgba(previous, side, side));
+        levels.push(downsample(previous, side, side));
     }
     levels
 }
 
+fn downsample_linear_rgba(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
+    downsample_rgba_with(rgba, width, height, byte_to_normalized, normalized_to_byte)
+}
+
 fn downsample_srgb_rgba(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
+    downsample_rgba_with(rgba, width, height, srgb_to_linear, linear_to_srgb)
+}
+
+fn downsample_rgba_with(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    decode: fn(u8) -> f32,
+    encode: fn(f32) -> u8,
+) -> Vec<u8> {
     let next_width = width / 2;
     let next_height = height / 2;
     let mut output = vec![0; next_width * next_height * 4];
@@ -806,10 +857,10 @@ fn downsample_srgb_rgba(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
             for channel in 0..3 {
                 let linear = samples
                     .iter()
-                    .map(|&offset| srgb_to_linear(rgba[offset + channel]))
+                    .map(|&offset| decode(rgba[offset + channel]))
                     .sum::<f32>()
                     * 0.25;
-                output[destination + channel] = linear_to_srgb(linear);
+                output[destination + channel] = encode(linear);
             }
             let alpha = samples
                 .iter()
@@ -859,7 +910,7 @@ mod tests {
         assert_eq!(reader.header().level_count, 3);
         assert_eq!(
             reader.transfer_function(),
-            Some(ktx2::TransferFunction::SRGB)
+            Some(ktx2::TransferFunction::Linear)
         );
     }
 
@@ -867,7 +918,7 @@ mod tests {
     fn gpu_atlas_layout_error_falls_back_before_publication() {
         let levels = vec![[23, 45, 67, 255].repeat(64), [23, 45, 67, 255].repeat(16)];
         let wrong_mips =
-            TextureConverter::encode_rgba_mips(8, 8, &levels, TextureEncoding::ColorSrgb).unwrap();
+            TextureConverter::encode_rgba_mips(8, 8, &levels, TextureEncoding::DataLinear).unwrap();
         let expected = tiny_atlas([23, 45, 67, 255]).encode().unwrap();
         let encoded = encode_atlas_batch_with(
             vec![tiny_atlas([23, 45, 67, 255])],
@@ -1051,12 +1102,12 @@ mod tests {
         let atlas = bake();
         let size = atlas.size;
         let tile_side = atlas.tile_side;
-        let levels = mip_chain(size, atlas.rgba.clone());
+        let levels = linear_mip_chain(size, atlas.rgba.clone());
         let cpu = TextureConverter::encode_rgba_mips(
             size as u32,
             size as u32,
             &levels,
-            TextureEncoding::ColorSrgb,
+            TextureEncoding::DataLinear,
         )
         .unwrap();
         let encoded = TerrainAtlas::encode_batch(vec![bake()], Some(&gpu), 1).unwrap();
@@ -1066,7 +1117,7 @@ mod tests {
         assert_eq!(reader.header().level_count, 3);
         assert_eq!(
             reader.transfer_function(),
-            Some(ktx2::TransferFunction::SRGB)
+            Some(ktx2::TransferFunction::Linear)
         );
         for (mip, expected) in levels.iter().enumerate() {
             let cpu_rgba = decode_atlas_mip(&cpu, mip);
@@ -1249,7 +1300,7 @@ mod tests {
             let sources: Vec<_> = pool.install(|| {
                 prepared
                     .par_iter_mut()
-                    .map(|(_, atlas)| mip_chain(atlas.size, std::mem::take(&mut atlas.rgba)))
+                    .map(|(_, atlas)| linear_mip_chain(atlas.size, std::mem::take(&mut atlas.rgba)))
                     .collect()
             });
             mip_seconds += start.elapsed().as_secs_f64();
@@ -1264,7 +1315,7 @@ mod tests {
                             atlas.size as u32,
                             atlas.size as u32,
                             levels,
-                            TextureEncoding::ColorSrgb,
+                            TextureEncoding::DataLinear,
                         )
                         .unwrap()
                     })
@@ -1289,7 +1340,11 @@ mod tests {
             gpu_prepare_seconds += start.elapsed().as_secs_f64();
             let start = Instant::now();
             let gpu_bytes: Vec<_> = gpu
-                .encode_prepared_batch(gpu_inputs, TextureEncoding::ColorSrgb, (workers / 2).max(1))
+                .encode_prepared_batch(
+                    gpu_inputs,
+                    TextureEncoding::DataLinear,
+                    (workers / 2).max(1),
+                )
                 .into_iter()
                 .map(|result| result.unwrap().bytes)
                 .collect();
@@ -1362,7 +1417,7 @@ mod tests {
                     }
                     let quality_ok = gpu_rmse <= cpu_rmse * rgb_quality_limit + 1.0;
                     let gutters_ok = f64::from(gpu_gutter_error) <= f64::from(cpu_gutter_error) * rgb_quality_limit + 4.0;
-                    let shape = crate::texture::inspect_ktx2(&gpu_bytes[index], TextureEncoding::ColorSrgb).unwrap();
+                    let shape = crate::texture::inspect_ktx2(&gpu_bytes[index], TextureEncoding::DataLinear).unwrap();
                     assert_eq!((shape.width, shape.height, shape.levels, shape.faces), (atlas.size as u32, atlas.size as u32, 3, 1));
                     chunk_accepted &= quality_ok && gutters_ok && alpha_changed == 0 && padding_changed == 0;
                     mips.push(serde_json::json!({
@@ -1524,8 +1579,8 @@ mod tests {
             let atlas = TerrainAtlas::bake(tier, &[&source], &textures)
                 .unwrap_or_else(|error| panic!("zero overlay atlas at {tier:?}: {error:#}"));
             for (x, expected) in [
-                (GUTTER, [255, 137, 137, 255]),
-                (atlas.tile_side - GUTTER - 1, [255, 225, 225, 255]),
+                (GUTTER, [255, 64, 64, 255]),
+                (atlas.tile_side - GUTTER - 1, [255, 191, 191, 255]),
             ] {
                 let offset = (GUTTER * atlas.size + x) * 4;
                 assert_eq!(&atlas.rgba[offset..offset + 4], &expected);
@@ -2051,11 +2106,7 @@ mod tests {
         let atlas = TerrainAtlas::bake(LodTier::Tier4, &[&painted], &textures).unwrap();
         let painted = atlas_corner(&atlas);
         assert_ne!(painted, [255, 0, 0], "Dirt02 must not be painted");
-        for (channel, expected) in [0, 120, 200]
-            .map(|byte| linear_to_srgb(srgb_to_linear(byte)))
-            .iter()
-            .enumerate()
-        {
+        for (channel, expected) in [0, 120, 200].iter().enumerate() {
             assert!(
                 painted[channel].abs_diff(*expected) <= 1,
                 "channel {channel}: painted {}, expected {expected} from the configured default",
@@ -2065,20 +2116,41 @@ mod tests {
     }
 
     #[test]
-    fn lod_v9_blends_diffuse_in_linear_light_and_tints_once() {
+    fn lod_v9_blends_raw_diffuse_and_tints_without_srgb_round_trip() {
         let mut source = cell(vec![layer(1, true, 0.0), layer(2, false, 0.5)]);
         source.vertex_colors.fill(128);
         let atlas = TerrainAtlas::bake(LodTier::Tier4, &[&source], &textures()).unwrap();
         let offset = (GUTTER * atlas.size + GUTTER) * 4;
-        let expected = linear_to_srgb(0.5 * 128.0 / 255.0);
+        let expected = normalized_to_byte(0.5 * 128.0 / 255.0);
         assert_eq!(
             &atlas.rgba[offset..offset + 4],
             &[expected, 0, expected, 255]
         );
-        assert!(
-            expected > 128,
-            "sRGB encoding must happen after linear blending"
-        );
+        assert_eq!(expected, 64);
+
+        // Regression test for #1090 (cell 0x183a vclr[0].r = 184, diffuse byte 128).
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE landscape_textures(id INTEGER, texture_set_id INTEGER); CREATE TABLE texture_sets(id INTEGER, diffuse_path TEXT); INSERT INTO landscape_textures VALUES (1, 1); INSERT INTO texture_sets VALUES (1, 'textures/mid.dds');",
+        ).unwrap();
+        let vfs = tempfile::tempdir().unwrap();
+        std::fs::create_dir(vfs.path().join("textures")).unwrap();
+        std::fs::write(
+            vfs.path().join("textures/mid.dds"),
+            solid_dds([128, 128, 128]),
+        )
+        .unwrap();
+        let mut mid = cell(vec![layer(1, true, 0.0)]);
+        mid.vertex_colors.fill(184);
+        let textures = TerrainTextures::load(
+            &connection,
+            vfs.path(),
+            std::slice::from_ref(&mid),
+            &LoadedDefault::generated_white(),
+        )
+        .unwrap();
+        let atlas = TerrainAtlas::bake(LodTier::Tier4, &[&mid], &textures).unwrap();
+        assert_eq!(atlas_corner(&atlas), [92, 92, 92]);
     }
 
     #[test]
@@ -2189,7 +2261,7 @@ mod tests {
             tiles_axis,
             rgba,
         };
-        let mips = mip_chain(atlas.size, atlas.rgba.clone());
+        let mips = linear_mip_chain(atlas.size, atlas.rgba.clone());
         assert_eq!(mips.len(), 3);
 
         for (mip, rgba) in mips.iter().enumerate() {
@@ -2209,6 +2281,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn atlas_mips_average_raw_linear_bytes_directly() {
+        let rgba = [
+            0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+        ];
+        let mip = downsample_linear_rgba(&rgba, 2, 2);
+        assert_eq!(mip, [128, 128, 128, 255]);
     }
 
     #[test]

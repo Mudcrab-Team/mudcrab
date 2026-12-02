@@ -412,8 +412,9 @@ to LOD build/fingerprint identity; ordinary producer 24 bytes retain their prove
 - LOD-V9: terrain LOD carries baked diffuse albedo from winning LAND
   BTXT/ATXT/VTXT layers and current canonical DDS inputs. Match near terrain's
   shared `LAND_TEXTURE_REPEATS_PER_CELL` (24), ordered six-layer limit, bilinear opacity grids,
-  normalized overlay sum, linear-light diffuse blending and linear VCLR tint.
-  Bake tint once; embedded sRGB KTX2 atlas, mip chain and padded quadrant UVs
+  normalized overlay sum, raw-texel diffuse blending (`byte / 255.0`), and raw `LAND.VCLR`
+  tint (`SPEC-1 §1`).
+  Bake tint once; embedded linear (`DataLinear`) KTX2 atlas, mip chain and padded quadrant UVs
   belong to payload checksum. Missing/invalid material inputs skip world's
   LOD with explicit diagnostic, never substitute invented ground colors.
   Metadata-only rebuild resolves current archived/loose terrain DDS inputs;
@@ -427,7 +428,7 @@ to LOD build/fingerprint identity; ordinary producer 24 bytes retain their prove
   Nonlinear edge fixtures verify source equality and tier/cell agreement.
 - LOD-V11: padded atlas sampling cannot include neighboring tiles or unused
   atlas space at any emitted mip. With two-pixel gutters and fixed GLB UVs,
-  emit levels 0..2 only, from linear-light aligned box downsampling. Smaller
+  emit levels 0..2 only, from linear aligned box downsampling. Smaller
   globally generated mips violate tile isolation; distant aliasing remains
   a visual acceptance concern, not proof of full normal/material parity.
 
@@ -454,6 +455,7 @@ LOD-B11|2026-09-30|native schema-16 config included Zstd settings absent in LOD 
 LOD-B12|2026-09-30|changed malformed source could leave its old staged output published outside the manifest|LOD-V8
 LOD-B13|2026-09-30|coarse quadrant edges omitted intermediate full terrain heights and opened visible cracks|LOD-V10
 LOD-B14|2026-09-30|globally generated atlas mips outgrew tile gutters and could sample adjacent or unused tiles|LOD-V11
+LOD-B15|2026-12-02|self-built terrain LOD baked sRGB-decoded diffuse multiplied by raw VCLR tint and re-encoded sRGB while `skyrim` loaded chunk albedo as UNORM (#1090)|LOD-V9, LOD-V11
 
 ## Owned blocking compilation
 
