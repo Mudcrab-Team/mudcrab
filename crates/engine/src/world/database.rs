@@ -574,6 +574,8 @@ pub struct AssetCatalog {
     water_flow: std::collections::HashMap<u32, String>,
     water_colors: std::collections::HashMap<u32, WaterColors>,
     water_noise: std::collections::HashMap<u32, WaterNoise>,
+    water_colors_schema_present: bool,
+    partial_waters: std::collections::HashSet<u32>,
     /// The cells whose pack holds a per-cell flow map (RF-WATER-036), read from the pack's
     /// `textures/water/<plugin>/` folder when the catalog opens.
     water_flow_maps: std::collections::HashSet<(i32, i32)>,
@@ -663,66 +665,124 @@ impl AssetCatalog {
                 .unwrap_or(0)
                 > 0
         };
-        let opacity_column = if has_column("opacity") {
-            "COALESCE(opacity,50)"
-        } else {
-            "50"
-        };
+        let has_color_columns = [
+            "shallow_color",
+            "deep_color",
+            "reflection_color",
+            "fresnel",
+            "reflectivity",
+        ]
+        .into_iter()
+        .all(&has_column);
+        let has_opacity_column = has_column("opacity");
         let record_column = if has_column("data") { "data" } else { "NULL" };
-        let water_colors_query = format!(
-            "SELECT id,shallow_color,deep_color,reflection_color,fresnel,reflectivity,{opacity_column},{record_column} FROM waters \
-             WHERE shallow_color IS NOT NULL AND deep_color IS NOT NULL \
-             AND reflection_color IS NOT NULL AND fresnel IS NOT NULL AND reflectivity IS NOT NULL"
-        );
-        let water_rows: Vec<(u32, WaterColors, Option<WaterNoise>)> = connection
-            .prepare(&water_colors_query)
-            .ok()
-            .and_then(|mut statement| {
-                statement
-                    .query_map([], |row| {
-                        let parsed = row
-                            .get::<_, Option<Vec<u8>>>(7)?
-                            .and_then(|record| parse_water_record(&record));
-                        let fog = parsed
-                            .as_ref()
-                            .and_then(|record| water_fog_from_dnam(&record.dnam));
-                        let reflection_magnitude = parsed.as_ref().and_then(|record| {
-                            dnam_float(&record.dnam, WATER_DNAM_REFLECTION_MAGNITUDE)
-                        });
-                        let noise = parsed.as_ref().and_then(water_noise_from_record);
-                        Ok((
-                            row.get::<_, u32>(0)?,
-                            WaterColors {
-                                shallow: unpack_color(row.get::<_, u32>(1)?),
-                                deep: unpack_color(row.get::<_, u32>(2)?),
-                                reflection: unpack_color(row.get::<_, u32>(3)?),
-                                fresnel: row.get::<_, f32>(4)?,
-                                reflectivity: row.get::<_, f32>(5)?,
-                                opacity: row.get::<_, i64>(6)?.clamp(0, 100) as u8,
-                                fog,
-                                reflection_magnitude,
-                                fnam: parsed.as_ref().and_then(|record| record.flags),
-                                underwater_fog: parsed.as_ref().and_then(|record| {
-                                    Some([
-                                        dnam_float(&record.dnam, WATER_DNAM_UNDERWATER_FOG_NEAR)?,
-                                        dnam_float(&record.dnam, WATER_DNAM_UNDERWATER_FOG_FAR)?,
-                                    ])
-                                }),
-                            },
-                            noise,
-                        ))
-                    })
-                    .ok()
-                    .map(|rows| rows.filter_map(std::result::Result::ok).collect())
-            })
-            .unwrap_or_default();
         let mut water_colors = std::collections::HashMap::new();
         let mut water_noise = std::collections::HashMap::new();
-        for (id, colors, noise) in water_rows {
-            water_colors.insert(id, colors);
-            if let Some(noise) = noise {
-                water_noise.insert(id, noise);
+        let mut partial_waters = std::collections::HashSet::new();
+        if has_color_columns {
+            if !has_opacity_column {
+                bevy::log::warn!(
+                    "World database `waters` table lacks `opacity` column (legacy schema); using DefaultWater opacity"
+                );
             }
+            let opacity_column = if has_opacity_column {
+                "opacity"
+            } else {
+                "NULL"
+            };
+            let water_colors_query = format!(
+                "SELECT id,shallow_color,deep_color,reflection_color,fresnel,reflectivity,{opacity_column},{record_column} FROM waters"
+            );
+            let mut statement = connection.prepare(&water_colors_query)?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, Option<u32>>(1)?,
+                    row.get::<_, Option<u32>>(2)?,
+                    row.get::<_, Option<u32>>(3)?,
+                    row.get::<_, Option<f32>>(4)?,
+                    row.get::<_, Option<f32>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<Vec<u8>>>(7)?,
+                ))
+            })?;
+            for row_result in rows {
+                let (id, shallow, deep, reflection, fresnel, reflectivity, opacity, record) =
+                    match row_result {
+                        Ok(row) => row,
+                        Err(error) => {
+                            bevy::log::warn!(
+                                %error,
+                                "Skipping unreadable `waters` row in world database"
+                            );
+                            continue;
+                        }
+                    };
+                let effective_opacity = match (has_opacity_column, opacity) {
+                    (true, Some(value)) => Some(value),
+                    (true, None) => None,
+                    // retail-default: DefaultWater (0x00000018) WATR.ANAM = 50; legacy DB pre-opacity column
+                    (false, _) => Some(i64::from(crate::render::DEFAULT_WATER_OPACITY)),
+                };
+                let (
+                    Some(shallow),
+                    Some(deep),
+                    Some(reflection),
+                    Some(fresnel),
+                    Some(reflectivity),
+                    Some(opacity),
+                ) = (
+                    shallow,
+                    deep,
+                    reflection,
+                    fresnel,
+                    reflectivity,
+                    effective_opacity,
+                )
+                else {
+                    bevy::log::warn!(
+                        form_id = format_args!("{id:08X}"),
+                        "Partial `waters` row is missing colour, factor, or opacity data; omitting entry instead of substituting DefaultWater"
+                    );
+                    partial_waters.insert(id);
+                    continue;
+                };
+                let parsed = record.as_deref().and_then(parse_water_record);
+                let fog = parsed
+                    .as_ref()
+                    .and_then(|record| water_fog_from_dnam(&record.dnam));
+                let reflection_magnitude = parsed
+                    .as_ref()
+                    .and_then(|record| dnam_float(&record.dnam, WATER_DNAM_REFLECTION_MAGNITUDE));
+                let noise = parsed.as_ref().and_then(water_noise_from_record);
+                water_colors.insert(
+                    id,
+                    WaterColors {
+                        shallow: unpack_color(shallow),
+                        deep: unpack_color(deep),
+                        reflection: unpack_color(reflection),
+                        fresnel,
+                        reflectivity,
+                        opacity: opacity.clamp(0, 100) as u8,
+                        fog,
+                        reflection_magnitude,
+                        fnam: parsed.as_ref().and_then(|record| record.flags),
+                        underwater_fog: parsed.as_ref().and_then(|record| {
+                            Some([
+                                dnam_float(&record.dnam, WATER_DNAM_UNDERWATER_FOG_NEAR)?,
+                                dnam_float(&record.dnam, WATER_DNAM_UNDERWATER_FOG_FAR)?,
+                            ])
+                        }),
+                    },
+                );
+                if let Some(noise) = noise {
+                    water_noise.insert(id, noise);
+                }
+            }
+        } else {
+            bevy::log::warn!(
+                "World database `waters` table lacks water colour columns (legacy schema); falling back to DefaultWater styling"
+            );
         }
         let has_default_land: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='terrain_default_texture')",
@@ -774,6 +834,8 @@ impl AssetCatalog {
             water_flow,
             water_colors,
             water_noise,
+            water_colors_schema_present: has_color_columns,
+            partial_waters,
             water_flow_maps: path.parent().map(read_flow_map_cells).unwrap_or_default(),
         })
     }
@@ -819,6 +881,14 @@ impl AssetCatalog {
 
     pub fn water_colors(&self, form_id: u32) -> Option<WaterColors> {
         self.water_colors.get(&form_id).copied()
+    }
+
+    pub fn has_water_colors_schema(&self) -> bool {
+        self.water_colors_schema_present
+    }
+
+    pub fn is_partial_water(&self, form_id: u32) -> bool {
+        self.partial_waters.contains(&form_id)
     }
 }
 
@@ -1705,9 +1775,9 @@ fn is_canonical_sha256(value: &str) -> bool {
 /// indices below are the same whichever tables a database has.
 const REFERENCE_COLUMNS: &str = "r.id,r.cell_id,r.base_form_id,s.model_path,r.pos_x,r.pos_y,r.pos_z,\
      r.rot_x,r.rot_y,r.rot_z,r.scale,\
-     COALESCE(s.bounds_min_x,-64),COALESCE(s.bounds_min_y,-64),COALESCE(s.bounds_min_z,-64),\
-     COALESCE(s.bounds_max_x,64),COALESCE(s.bounds_max_y,64),COALESCE(s.bounds_max_z,64),\
-     COALESCE(s.bounds_valid,0)";
+     s.bounds_min_x,s.bounds_min_y,s.bounds_min_z,\
+     s.bounds_max_x,s.bounds_max_y,s.bounds_max_z,\
+     s.bounds_valid";
 
 const REFERENCE_JOIN: &str = " LEFT JOIN statics s ON s.id=r.base_form_id";
 
@@ -2697,6 +2767,22 @@ fn map_reference(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ReferenceRow, Ini
     let emittance_day_parts = map_emittance_day_parts(row)?;
     let base_flags: Option<u32> = row.get(STATIC_FLAGS_INDEX)?;
     let enable_inputs = map_enable_inputs(row, REFERENCE_ENABLE_START)?;
+    let valid_flag: Option<i32> = row.get(17)?;
+    let raw_bounds = (
+        row.get::<_, Option<f32>>(11)?,
+        row.get::<_, Option<f32>>(12)?,
+        row.get::<_, Option<f32>>(13)?,
+        row.get::<_, Option<f32>>(14)?,
+        row.get::<_, Option<f32>>(15)?,
+        row.get::<_, Option<f32>>(16)?,
+    );
+    let bounds = match (valid_flag == Some(1), raw_bounds) {
+        (true, (Some(min_x), Some(min_y), Some(min_z), Some(max_x), Some(max_y), Some(max_z))) => {
+            Some(([min_x, min_y, min_z], [max_x, max_y, max_z]))
+        }
+        _ => None,
+    };
+    let (bounds_min, bounds_max) = bounds.unwrap_or_default();
     Ok((
         ReferenceRow {
             form_id: row.get(0)?,
@@ -2715,9 +2801,9 @@ fn map_reference(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ReferenceRow, Ini
             position: [row.get(4)?, row.get(5)?, row.get(6)?],
             rotation: [row.get(7)?, row.get(8)?, row.get(9)?],
             scale: row.get(10)?,
-            bounds_min: [row.get(11)?, row.get(12)?, row.get(13)?],
-            bounds_max: [row.get(14)?, row.get(15)?, row.get(16)?],
-            bounds_valid: row.get(17)?,
+            bounds_min,
+            bounds_max,
+            bounds_valid: bounds.is_some(),
             light,
             light_radius_override: row.get(24)?,
             door,
@@ -4230,6 +4316,8 @@ pub(crate) mod tests {
         // same shape a database converted before this change has; the catalog must tolerate it
         // rather than fail to open.
         assert_eq!(catalog.water_colors(9), None);
+        assert!(!catalog.has_water_colors_schema());
+        assert!(!catalog.is_partial_water(9));
     }
 
     #[test]
@@ -4282,16 +4370,35 @@ pub(crate) mod tests {
                 underwater_fog: None,
             })
         );
-        // A waters row with no ANAM reads as DefaultWater's 50, and an out-of-range one clamps
-        // rather than wrapping to a shifted alpha.
-        assert_eq!(
-            catalog.water_colors(19).map(|colors| colors.opacity),
-            Some(50)
-        );
+        // A row missing opacity when the `opacity` column exists is a partial/broken `WATR` row
+        // rather than silently taking `50`. An out-of-range opacity still clamps.
+        assert!(catalog.has_water_colors_schema());
+        assert_eq!(catalog.water_colors(19), None);
+        assert!(catalog.is_partial_water(19));
         assert_eq!(
             catalog.water_colors(20).map(|colors| colors.opacity),
             Some(100)
         );
+    }
+
+    #[test]
+    fn load_cell_leaves_null_statics_bounds_invalid() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.db");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE statics(id INTEGER PRIMARY KEY,editor_id TEXT,model_path TEXT,flags INTEGER NOT NULL,full_name TEXT,bounds_min_x REAL,bounds_min_y REAL,bounds_min_z REAL,bounds_max_x REAL,bounds_max_y REAL,bounds_max_z REAL,bounds_valid INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE \"references\"(id INTEGER PRIMARY KEY,cell_id INTEGER NOT NULL,base_form_id INTEGER NOT NULL,is_exterior INTEGER NOT NULL DEFAULT 0,pos_x REAL NOT NULL,pos_y REAL NOT NULL,pos_z REAL NOT NULL,rot_x REAL NOT NULL,rot_y REAL NOT NULL,rot_z REAL NOT NULL,scale REAL NOT NULL);
+                 INSERT INTO statics(id,model_path,flags,bounds_valid) VALUES (10,'meshes/rock.nif',0,0);
+                 INSERT INTO \"references\"(id,cell_id,base_form_id,is_exterior,pos_x,pos_y,pos_z,rot_x,rot_y,rot_z,scale) VALUES (100,1,10,0,0,0,0,0,0,0,1);",
+            )
+            .unwrap();
+        let payload = load_cell(&connection, 1, CellKey::Interior(1)).unwrap();
+        assert_eq!(payload.references.len(), 1);
+        assert!(!payload.references[0].bounds_valid);
+        assert_eq!(payload.references[0].bounds_min, [0.0; 3]);
+        assert_eq!(payload.references[0].bounds_max, [0.0; 3]);
     }
 
     #[test]

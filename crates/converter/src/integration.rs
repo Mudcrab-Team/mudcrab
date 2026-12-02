@@ -213,7 +213,7 @@ fn refresh_model_bounds(
         } else {
             transaction
                 .prepare_cached(
-                    "UPDATE statics SET bounds_valid=0 WHERE id=?1 AND bounds_valid<>0",
+                    "UPDATE statics SET bounds_min_x=NULL,bounds_min_y=NULL,bounds_min_z=NULL,bounds_max_x=NULL,bounds_max_y=NULL,bounds_max_z=NULL,bounds_valid=0 WHERE id=?1 AND bounds_valid<>0",
                 )?
                 .execute([id])?;
             report.cleared_base_forms += 1;
@@ -305,7 +305,7 @@ pub fn finalize_world_database_with_sources(
     )?;
     if has_bounds_valid {
         transaction.execute(
-            "UPDATE statics SET bounds_valid=0 WHERE bounds_valid<>0",
+            "UPDATE statics SET bounds_min_x=NULL,bounds_min_y=NULL,bounds_min_z=NULL,bounds_max_x=NULL,bounds_max_y=NULL,bounds_max_z=NULL,bounds_valid=0 WHERE bounds_valid<>0",
             [],
         )?;
     }

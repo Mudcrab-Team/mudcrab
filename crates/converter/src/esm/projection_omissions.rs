@@ -68,6 +68,8 @@ pub enum OmissionCategory {
     EmittanceRegionNoWeather,
     /// An `XEMI` target `REGN` whose weather has no Effect Lighting colours.
     EmittanceWeatherNoLighting,
+    /// A `CELL`'s `XCLW` held a Skyrim `no water` sentinel (non-finite or `>= 1e7`), so `water_height` was omitted as `NULL`.
+    CellWaterHeightMarker,
     /// An `XEMI` target that is neither a `LIGH` nor a `REGN`.
     EmittanceTargetWrongType,
 }
@@ -92,6 +94,7 @@ impl OmissionCategory {
             Self::OccluderUnusableLinks => "occluder_unusable_links",
             Self::LightingTemplateUnusableData => "lighting_template_unusable_data",
             Self::RaceUnreadableAuthoring => "race_unreadable_authoring",
+            Self::CellWaterHeightMarker => "cell_water_height_marker",
             Self::EmittanceTargetAbsent => "emittance_target_absent",
             Self::EmittanceLightUnusableData => "emittance_light_unusable_data",
             Self::EmittanceRegionNoWeather => "emittance_region_no_weather",
@@ -109,7 +112,9 @@ impl OmissionCategory {
     /// race stay data loss until retail evidence shows they are authored absences (unverified).
     pub fn severity(self) -> Severity {
         match self {
-            Self::LandMissingHeights | Self::WorldspaceMissingEditorId => Severity::Omitted,
+            Self::LandMissingHeights
+            | Self::WorldspaceMissingEditorId
+            | Self::CellWaterHeightMarker => Severity::Omitted,
             Self::LightMissingData
             | Self::LightShortData
             | Self::GrassUnusableData

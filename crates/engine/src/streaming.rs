@@ -725,6 +725,7 @@ pub struct StreamingMetrics {
     pub dynamic_clutter_clamped: u64,
     pub water_surfaces_validated: u64,
     pub water_validation_failures: u64,
+    pub missing_water_type_lookups: u64,
     pub terrain_water_fixture_validated: bool,
     pub transform_instances_validated: u64,
     pub transform_nodes_validated: u64,
@@ -1661,6 +1662,7 @@ fn collect_cells(
                     terrain,
                     merged,
                     &mut streaming.next_model_sequence,
+                    &mut metrics,
                     &mut profiler,
                     profile.decodes_colour_srgb(),
                 );
@@ -1891,6 +1893,7 @@ fn spawn_cell(
     mut terrain: Option<TerrainSnapshot>,
     merged: Option<MergedSpawn>,
     model_sequence: &mut u64,
+    metrics: &mut StreamingMetrics,
     profiler: &mut ProfilingState,
     colour_srgb: bool,
 ) -> Result<Entity, String> {
@@ -2095,9 +2098,25 @@ fn spawn_cell(
             }
             if let Some(surface) = FlatWater::from_terrain(&terrain) {
                 let water_mesh = meshes.add(Plane3d::default().mesh().size(CELL_SIZE, CELL_SIZE));
-                let water_colors = surface
-                    .water_type_form_id
-                    .and_then(|form_id| catalog.water_colors(form_id));
+                let water_colors = surface.water_type_form_id.and_then(|form_id| {
+                    let found = catalog.water_colors(form_id);
+                    if found.is_none() && catalog.has_water_colors_schema() {
+                        metrics.missing_water_type_lookups =
+                            metrics.missing_water_type_lookups.saturating_add(1);
+                        let reason = if catalog.is_partial_water(form_id) {
+                            "partial waters row missing required colour, factor, or opacity data"
+                        } else {
+                            "water type FormID missing from waters table"
+                        };
+                        warn!(
+                            cell = format_args!("{:08X}", payload.cell_id),
+                            water_id = format_args!("{form_id:08X}"),
+                            reason,
+                            "Water surface type lookup failed; falling back to DefaultWater styling"
+                        );
+                    }
+                    found
+                });
                 let flow_normal = surface
                     .water_type_form_id
                     .and_then(|form_id| catalog.water_flow(form_id))
@@ -6259,6 +6278,119 @@ mod tests {
     }
 
     #[test]
+    fn spawn_cell_counts_missing_and_partial_water_type_lookups() {
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("world.db");
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE texture_sets(id INTEGER PRIMARY KEY,diffuse_path TEXT);
+                 CREATE TABLE landscape_textures(id INTEGER PRIMARY KEY,texture_set_id INTEGER);
+                 CREATE TABLE waters(id INTEGER PRIMARY KEY,opacity INTEGER,shallow_color INTEGER,deep_color INTEGER,reflection_color INTEGER,fresnel REAL,reflectivity REAL,flow_normal_path TEXT,data BLOB);
+                 INSERT INTO waters VALUES (10,40,1,2,3,0.1,0.8,NULL,NULL);
+                 INSERT INTO waters VALUES (11,NULL,1,2,3,0.1,0.8,NULL,NULL);",
+            )
+            .unwrap();
+        drop(connection);
+        let catalog = AssetCatalog::open(&db_path).unwrap();
+        assert!(catalog.has_water_colors_schema());
+        assert!(catalog.water_colors(10).is_some());
+        assert!(catalog.is_partial_water(11));
+
+        let mut app = model_app();
+        app.insert_resource(catalog)
+            .init_resource::<ActorCatalog>()
+            .init_asset::<TerrainMaterial>()
+            .init_asset::<WaterMaterial>()
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(WaterReflectionTexture(Handle::default()));
+        let mut cases = Some(vec![
+            (1u32, Some(10u32)),
+            (2u32, Some(11u32)),
+            (3u32, Some(999u32)),
+        ]);
+        app.add_systems(
+            Update,
+            move |mut commands: Commands,
+                  asset_server: Res<AssetServer>,
+                  catalog: Res<AssetCatalog>,
+                  actor_catalog: Res<ActorCatalog>,
+                  reflection: Res<WaterReflectionTexture>,
+                  mut meshes: ResMut<Assets<Mesh>>,
+                  mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
+                  mut water_materials: ResMut<Assets<WaterMaterial>>,
+                  mut metrics: ResMut<StreamingMetrics>,
+                  mut profiler: ResMut<ProfilingState>| {
+                let Some(list) = cases.as_mut() else {
+                    return;
+                };
+                if list.is_empty() {
+                    return;
+                }
+                let (cell_id, water_type_form_id) = list.remove(0);
+                let mut terrain = terrain_fixture(cell_id, 0.0);
+                terrain.layers.clear();
+                terrain.water_height = Some(0.0);
+                terrain.water_type_form_id = water_type_form_id;
+                spawn_cell(
+                    &mut commands,
+                    &asset_server,
+                    &catalog,
+                    &actor_catalog,
+                    &reflection,
+                    &mut meshes,
+                    &mut terrain_materials,
+                    &mut water_materials,
+                    IVec2::ZERO,
+                    false,
+                    false,
+                    false,
+                    false,
+                    CellPayload {
+                        generation: 1,
+                        key: CellKey::Exterior {
+                            worldspace_id: 60,
+                            grid_x: 0,
+                            grid_y: 0,
+                        },
+                        cell_id,
+                        references: Vec::new(),
+                        land_hide_flags: 0,
+                    },
+                    Some(terrain),
+                    None,
+                    &mut 0,
+                    &mut metrics,
+                    &mut profiler,
+                    true,
+                )
+                .expect("spawn cell");
+            },
+        );
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<StreamingMetrics>()
+                .missing_water_type_lookups,
+            0
+        );
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<StreamingMetrics>()
+                .missing_water_type_lookups,
+            1
+        );
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<StreamingMetrics>()
+                .missing_water_type_lookups,
+            2
+        );
+    }
+
+    #[test]
     fn a_waters_colours_carry_the_weathers_multiplier_the_sun_colour_and_the_interior_flag() {
         // RF-SHADER-007: Shallow, Deep and Reflection colours times the Water Multiplier, applied
         // to all three (the deep one as the base colour).
@@ -7586,6 +7718,7 @@ mod tests {
                       mut meshes: ResMut<Assets<Mesh>>,
                       mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
                       mut water_materials: ResMut<Assets<WaterMaterial>>,
+                      mut metrics: ResMut<StreamingMetrics>,
                       mut profiler: ResMut<ProfilingState>| {
                     let Some(terrain) = pending.take() else {
                         return;
@@ -7614,6 +7747,7 @@ mod tests {
                         Some(terrain),
                         None,
                         &mut 0,
+                        &mut metrics,
                         &mut profiler,
                         true,
                     )
@@ -7772,6 +7906,7 @@ mod tests {
                       mut meshes: ResMut<Assets<Mesh>>,
                       mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
                       mut water_materials: ResMut<Assets<WaterMaterial>>,
+                      mut metrics: ResMut<StreamingMetrics>,
                       mut profiler: ResMut<ProfilingState>| {
                     let Some((payload, terrain)) = pending.take() else {
                         return;
@@ -7794,6 +7929,7 @@ mod tests {
                         Some(terrain),
                         None,
                         &mut 0,
+                        &mut metrics,
                         &mut profiler,
                         true,
                     )
@@ -10453,6 +10589,7 @@ mod tests {
         mut meshes: ResMut<Assets<Mesh>>,
         mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
         mut water_materials: ResMut<Assets<WaterMaterial>>,
+        mut metrics: ResMut<StreamingMetrics>,
         mut profiler: ResMut<ProfilingState>,
     ) {
         if *spawned {
@@ -10497,7 +10634,7 @@ mod tests {
                     base_is_marker: false,
                     model_path: Some("meshes\\furniture\\creatureexit\\wispambush.nif".to_owned()),
                     position: [0.0, 0.0, 0.0],
-                    rotation: [0.0; 3],
+                    rotation: [0.0, 0.0, 0.0],
                     scale: 1.0,
                     bounds_min: [0.0; 3],
                     bounds_max: [0.0; 3],
@@ -10513,6 +10650,7 @@ mod tests {
             Some(terrain),
             None,
             &mut 0,
+            &mut metrics,
             &mut profiler,
             true,
         )
@@ -11587,11 +11725,14 @@ mod tests {
         mut meshes: ResMut<Assets<Mesh>>,
         mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
         mut water_materials: ResMut<Assets<WaterMaterial>>,
+        mut metrics: Option<ResMut<StreamingMetrics>>,
         mut profiler: ResMut<ProfilingState>,
     ) {
         if root.0.is_some() {
             return;
         }
+        let mut fallback_metrics = StreamingMetrics::default();
+        let metrics = metrics.as_deref_mut().unwrap_or(&mut fallback_metrics);
         root.0 = Some(
             spawn_cell(
                 &mut commands,
@@ -11617,6 +11758,7 @@ mod tests {
                 None,
                 None,
                 &mut 0,
+                metrics,
                 &mut profiler,
                 true,
             )
