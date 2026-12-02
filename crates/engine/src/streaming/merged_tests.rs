@@ -837,6 +837,8 @@ fn a_merged_cell_spawns_one_terrain_entity_with_one_collider() {
 
 #[test]
 fn a_merged_cell_activates_lowering_rect_once_drawn() {
+    use crate::swap_bridge::SwapPrepared;
+    use bevy::camera::visibility::VisibleMeshEntities;
     use shared::lod::LodTier;
     let mut app = App::new();
     app.insert_resource(EngineConfig {
@@ -856,10 +858,13 @@ fn a_merged_cell_activates_lowering_rect_once_drawn() {
             .chain(),
     );
     let world = app.world_mut();
-    world.spawn((
-        StreamingCamera,
-        Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
-    ));
+    let camera = world
+        .spawn((
+            StreamingCamera,
+            Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
+            VisibleMeshEntities::default(),
+        ))
+        .id();
     let tiles: Vec<Entity> = (0..4u8)
         .map(|quadrant| {
             world
@@ -887,13 +892,13 @@ fn a_merged_cell_activates_lowering_rect_once_drawn() {
         app.world().resource::<lod::LodStreaming>().overlap_rect,
         crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT
     );
-    // Even while `SwapWaiting` remains present (e.g., behind the camera), `TerrainSurfaceReady`
-    // immediately lowers LOD land across its cell while LOD tiles stay visible.
+    // Without SwapPrepared (still waiting GPU upload), SwapWaiting holds LOD un-lowered even when culled.
     let merged = app
         .world_mut()
         .spawn((
             TerrainPatch,
             MergedTerrainCoverage { grid: IVec2::ZERO },
+            TerrainSurfaceReady,
             SwapWaiting,
         ))
         .id();
@@ -901,16 +906,45 @@ fn a_merged_cell_activates_lowering_rect_once_drawn() {
     assert_eq!(
         app.world().resource::<lod::LodStreaming>().overlap_rect,
         crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
-        "an unready merged cell keeps LOD un-lowered"
+        "an unprepared merged cell keeps LOD un-lowered"
+    );
+    // Once SwapPrepared is present: while in view (`VisibleMeshEntities`), it STILL waits for SwapWaiting
+    // to clear (SwapDrawn); while culled (omitted from `VisibleMeshEntities`), lowering can activate.
+    app.world_mut().entity_mut(merged).insert(SwapPrepared {
+        stand_in: None,
+        since: 1,
+    });
+    app.world_mut()
+        .entity_mut(camera)
+        .insert(VisibleMeshEntities {
+            entities: vec![merged],
+        });
+    app.update();
+    assert_eq!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
+        "a visible merged cell still waiting for SwapDrawn keeps LOD un-lowered"
     );
     app.world_mut()
-        .entity_mut(merged)
-        .insert(TerrainSurfaceReady);
+        .entity_mut(camera)
+        .insert(VisibleMeshEntities::default());
     app.update();
     assert_ne!(
         app.world().resource::<lod::LodStreaming>().overlap_rect,
         crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
-        "one ready merged cell lowers LOD land across its cell even with SwapWaiting set"
+        "a culled GPU-prepared merged cell allows LOD lowering"
+    );
+    app.world_mut()
+        .entity_mut(camera)
+        .insert(VisibleMeshEntities {
+            entities: vec![merged],
+        });
+    app.world_mut().entity_mut(merged).remove::<SwapWaiting>();
+    app.update();
+    assert_ne!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
+        "one drawn merged cell lowers LOD land across its cell"
     );
     for tile in &tiles {
         assert_eq!(

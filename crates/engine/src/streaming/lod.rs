@@ -6,6 +6,7 @@ use super::{
 use crate::{
     config::{EngineConfig, LOD_LAND_DROP_AMOUNT, TerrainLodDistances},
     profiling::ProfilingState,
+    swap_bridge::{SwapDrawn, SwapPrepared, SwapWaiting},
     terrain_lod_noise::{
         LandNoise, LandNoiseMaterials, NoisyTerrainLodMaterial, TerrainLodSettings,
     },
@@ -18,6 +19,7 @@ use crate::{
 };
 use bevy::{
     asset::{AssetLoadError, LoadState, RecursiveDependencyLoadState, io::AssetReaderError},
+    camera::visibility::VisibleMeshEntities,
     gltf::{GltfAssetLabel, GltfMaterialName},
     light::{NotShadowCaster, NotShadowReceiver},
     math::DVec2,
@@ -1517,8 +1519,22 @@ pub(super) struct HiddenTerrainState<'w, 's> {
 }
 
 type AddedLodSurfaceFilter = (Added<TerrainSurfaceReady>, Without<super::TerrainPatch>);
-type NearTerrainQuadrantItem<'a> = (&'a TerrainCoverage, Has<TerrainSurfaceReady>);
-type NearMergedTerrainItem<'a> = (&'a MergedTerrainCoverage, Has<TerrainSurfaceReady>);
+type NearTerrainQuadrantItem<'a> = (
+    Entity,
+    &'a TerrainCoverage,
+    Has<TerrainSurfaceReady>,
+    Has<SwapWaiting>,
+    Has<SwapPrepared>,
+    Has<SwapDrawn>,
+);
+type NearMergedTerrainItem<'a> = (
+    Entity,
+    &'a MergedTerrainCoverage,
+    Has<TerrainSurfaceReady>,
+    Has<SwapWaiting>,
+    Has<SwapPrepared>,
+    Has<SwapDrawn>,
+);
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update_terrain_lod_visibility(
@@ -2101,28 +2117,44 @@ fn compute_overlap_cell_bounds(
     if radius < 0 || !cell_allows_edge(centre) {
         return None;
     }
-    let any_ready = (-radius..=radius)
-        .any(|dy| (-radius..=radius).any(|dx| cell_ready(centre + IVec2::new(dx, dy))));
-    if !any_ready {
-        return None;
-    }
     let mut min_x = centre.x;
-    while min_x > centre.x - radius && cell_allows_edge(IVec2::new(min_x - 1, centre.y)) {
-        min_x -= 1;
-    }
     let mut max_x = centre.x;
-    while max_x < centre.x + radius && cell_allows_edge(IVec2::new(max_x + 1, centre.y)) {
-        max_x += 1;
-    }
     let mut min_y = centre.y;
-    while min_y > centre.y - radius && cell_allows_edge(IVec2::new(centre.x, min_y - 1)) {
-        min_y -= 1;
-    }
     let mut max_y = centre.y;
-    while max_y < centre.y + radius && cell_allows_edge(IVec2::new(centre.x, max_y + 1)) {
-        max_y += 1;
+    // Grow each side only when every enclosed cell along that edge (including diagonal corners)
+    // is ready or has no land, so LOD is never lowered under an unloaded corner cell.
+    loop {
+        let mut grew = false;
+        if min_x > centre.x - radius
+            && (min_y..=max_y).all(|y| cell_allows_edge(IVec2::new(min_x - 1, y)))
+        {
+            min_x -= 1;
+            grew = true;
+        }
+        if max_x < centre.x + radius
+            && (min_y..=max_y).all(|y| cell_allows_edge(IVec2::new(max_x + 1, y)))
+        {
+            max_x += 1;
+            grew = true;
+        }
+        if min_y > centre.y - radius
+            && (min_x..=max_x).all(|x| cell_allows_edge(IVec2::new(x, min_y - 1)))
+        {
+            min_y -= 1;
+            grew = true;
+        }
+        if max_y < centre.y + radius
+            && (min_x..=max_x).all(|x| cell_allows_edge(IVec2::new(x, max_y + 1)))
+        {
+            max_y += 1;
+            grew = true;
+        }
+        if !grew {
+            break;
+        }
     }
-    Some((IVec2::new(min_x, min_y), IVec2::new(max_x, max_y)))
+    let any_ready = (min_y..=max_y).any(|y| (min_x..=max_x).any(|x| cell_ready(IVec2::new(x, y))));
+    any_ready.then_some((IVec2::new(min_x, min_y), IVec2::new(max_x, max_y)))
 }
 
 /// Converts inclusive cell bounds to the render-origin-relative `(centre.xy, half_extents.zw - 15)`
@@ -2144,7 +2176,7 @@ pub(super) fn update_terrain_lod_overlap(
     origin: Res<RenderOrigin>,
     space: Option<Res<ActiveSpace>>,
     full_streaming: Option<Res<StreamingWorld>>,
-    camera: Query<&Transform, With<StreamingCamera>>,
+    camera: Query<(&Transform, Option<&VisibleMeshEntities>), With<StreamingCamera>>,
     quadrant_patches: Query<NearTerrainQuadrantItem, With<super::TerrainPatch>>,
     merged_patches: Query<NearMergedTerrainItem, With<super::TerrainPatch>>,
     hidden_terrain: Query<&HiddenTerrainQuadrants>,
@@ -2154,6 +2186,8 @@ pub(super) fn update_terrain_lod_overlap(
     let interior = space
         .as_deref()
         .is_some_and(|space| space.interior.is_some());
+    // silent-ok: test worlds and pre-camera frames have no StreamingCamera yet
+    let camera_entry = camera.single().ok();
     let centre = if config.stream_radius < 0 || interior {
         None
     } else {
@@ -2161,8 +2195,7 @@ pub(super) fn update_terrain_lod_overlap(
             .as_deref()
             .and_then(|streaming| streaming.planned_center)
             .or_else(|| {
-                // silent-ok: test worlds and pre-camera frames have no StreamingCamera yet
-                camera.single().ok().map(|cam| {
+                camera_entry.map(|(cam, _)| {
                     streaming_center(config.acceptance_screenshot.is_some(), origin.0, cam)
                 })
             })
@@ -2170,14 +2203,45 @@ pub(super) fn update_terrain_lod_overlap(
     let overlap_rect = if let Some(centre) = centre {
         let worldspace_id =
             lod_worldspace(config.stream_radius, space.as_deref(), config.worldspace_id);
+        let any_waiting_prepared = quadrant_patches
+            .iter()
+            .any(|(_, _, ready, waiting, prepared, drawn)| ready && waiting && prepared && !drawn)
+            || merged_patches
+                .iter()
+                .any(|(_, _, ready, waiting, prepared, drawn)| {
+                    ready && waiting && prepared && !drawn
+                });
+        let visible_entities: Option<HashSet<Entity>> = any_waiting_prepared
+            .then(|| {
+                camera_entry
+                    .and_then(|(_, visible)| visible)
+                    .map(|visible| visible.entities.iter().copied().collect())
+            })
+            .flatten();
+        // Visible near patches must wait for SwapDrawn / SwapWaiting removal before lowering LOD
+        // underneath them; frustum-culled patches only need GPU assets prepared (SwapPrepared)
+        // since early lowering inside a culled cell is outside the camera frustum.
+        let drawable_for_overlap =
+            |entity: Entity, ready: bool, waiting: bool, prepared: bool, drawn: bool| -> bool {
+                if !ready {
+                    return false;
+                }
+                if !waiting || drawn {
+                    return true;
+                }
+                prepared
+                    && !visible_entities
+                        .as_ref()
+                        .is_some_and(|set| set.contains(&entity))
+            };
         let mut has_terrain = HashSet::new();
         let mut quadrant_mask: HashMap<IVec2, u8> = HashMap::new();
-        for (coverage, ready) in &quadrant_patches {
+        for (entity, coverage, ready, waiting, prepared, drawn) in &quadrant_patches {
             if coverage.tier.is_some() || coverage.quadrant >= 4 {
                 continue;
             }
             has_terrain.insert(coverage.grid);
-            if ready {
+            if drawable_for_overlap(entity, ready, waiting, prepared, drawn) {
                 *quadrant_mask.entry(coverage.grid).or_default() |= 1 << coverage.quadrant;
             }
         }
@@ -2189,9 +2253,9 @@ pub(super) fn update_terrain_lod_overlap(
             }
         }
         let mut merged_ready = HashSet::new();
-        for (coverage, ready) in &merged_patches {
+        for (entity, coverage, ready, waiting, prepared, drawn) in &merged_patches {
             has_terrain.insert(coverage.grid);
-            if ready {
+            if drawable_for_overlap(entity, ready, waiting, prepared, drawn) {
                 merged_ready.insert(coverage.grid);
             }
         }
@@ -3862,10 +3926,13 @@ mod tests {
         .insert_resource(LodStreaming::default())
         .add_systems(Update, update_terrain_lod_overlap);
         let world = app.world_mut();
-        world.spawn((
-            StreamingCamera,
-            Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
-        ));
+        let camera = world
+            .spawn((
+                StreamingCamera,
+                Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
+                VisibleMeshEntities::default(),
+            ))
+            .id();
         let mut centre_patches = Vec::new();
         for quadrant in 0..4 {
             centre_patches.push(
@@ -3878,12 +3945,50 @@ mod tests {
                             tier: None,
                         },
                         TerrainSurfaceReady,
-                        crate::swap_bridge::SwapWaiting,
+                        SwapWaiting,
                     ))
                     .id(),
             );
         }
-        // Only the centre cell is ready while (-1, 0), (1, 0), (0, -1), (0, 1) are still loading.
+        // Waiting patches without SwapPrepared keep LOD un-lowered even when culled.
+        app.update();
+        assert_eq!(
+            app.world().resource::<LodStreaming>().overlap_rect,
+            TerrainLodSettings::EMPTY_RECT
+        );
+
+        // Once GPU resources are prepared (SwapPrepared) on culled centre quadrants, lowering activates.
+        for &patch in &centre_patches {
+            app.world_mut().entity_mut(patch).insert(SwapPrepared {
+                stand_in: None,
+                since: 1,
+            });
+        }
+        app.update();
+        assert_eq!(
+            app.world().resource::<LodStreaming>().overlap_rect,
+            Vec4::new(
+                0.5 * CELL_SIZE,
+                0.5 * CELL_SIZE,
+                0.5 * CELL_SIZE - 15.0,
+                0.5 * CELL_SIZE - 15.0
+            )
+        );
+
+        // If a prepared+waiting quadrant IS in view (in VisibleMeshEntities), lowering holds off until SwapWaiting clears.
+        app.world_mut()
+            .entity_mut(camera)
+            .insert(VisibleMeshEntities {
+                entities: vec![centre_patches[0]],
+            });
+        app.update();
+        assert_eq!(
+            app.world().resource::<LodStreaming>().overlap_rect,
+            TerrainLodSettings::EMPTY_RECT
+        );
+        app.world_mut()
+            .entity_mut(centre_patches[0])
+            .remove::<SwapWaiting>();
         app.update();
         assert_eq!(
             app.world().resource::<LodStreaming>().overlap_rect,
@@ -3927,6 +4032,29 @@ mod tests {
             app.world().resource::<LodStreaming>().overlap_rect,
             TerrainLodSettings::EMPTY_RECT
         );
+    }
+
+    #[test]
+    fn terrain_overlap_excludes_unready_diagonal_corner_cells() {
+        let bounds = compute_overlap_cell_bounds(
+            IVec2::ZERO,
+            1,
+            |cell| matches!((cell.x, cell.y), (0, 0) | (1, 0) | (0, 1)),
+            |cell| matches!((cell.x, cell.y), (0, 0) | (1, 0) | (0, 1)),
+        );
+        // (1, 0) and (0, 1) are ready while diagonal (1, 1) is still loading: the rectangle
+        // must not enclose (1, 1) and instead grows only where the full edge is ready.
+        assert_eq!(bounds, Some((IVec2::ZERO, IVec2::new(1, 0))));
+
+        // Once the diagonal corner (1, 1) finishes loading, all four cells in [0..=1] x [0..=1]
+        // qualify and the rectangle expands over the full 2x2 quadrant corner.
+        let full_quad = compute_overlap_cell_bounds(
+            IVec2::ZERO,
+            1,
+            |cell| matches!((cell.x, cell.y), (0, 0) | (1, 0) | (0, 1) | (1, 1)),
+            |cell| matches!((cell.x, cell.y), (0, 0) | (1, 0) | (0, 1) | (1, 1)),
+        );
+        assert_eq!(full_quad, Some((IVec2::ZERO, IVec2::new(1, 1))));
     }
 
     #[test]
