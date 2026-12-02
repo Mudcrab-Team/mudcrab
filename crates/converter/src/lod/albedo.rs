@@ -871,7 +871,13 @@ fn downsample_rgba_with(
                 .iter()
                 .map(|&offset| u16::from(rgba[offset + 3]))
                 .sum::<u16>();
-            output[destination + 3] = u8::try_from((alpha + 2) / 4).unwrap_or(255);
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "alpha is the sum of four u8 values so (alpha + 2) / 4 <= 255"
+            )]
+            {
+                output[destination + 3] = ((alpha + 2) / 4) as u8;
+            }
         }
     }
     output
