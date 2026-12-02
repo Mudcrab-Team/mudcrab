@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boundary_ratchet  # noqa: E402
@@ -911,13 +912,14 @@ class BoundaryRatchetTests(unittest.TestCase):
             (root / "crates" / "l0_rules" / "Cargo.toml").write_text(cargo_text, encoding="utf-8")
             ws_deps = boundary_ratchet._extract_workspace_deps(root)
             fb_deps = boundary_ratchet._fallback_extract_cargo_deps(cargo_text, ws_deps)
-            self.assertEqual(set(fb_deps), {"bevy", "bevy_ecs", "wgpu-core", "bevy_render"})
+            self.assertCountEqual(fb_deps, ["bevy", "bevy_ecs", "wgpu-core", "bevy_render", "bevy"])
             cfg_path = root / "tools/boundary_ratchet/config.json"
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             cfg["crates"]["l0_rules"] = "crates/l0_rules"
             cfg["l0_crates"] = ["l0_rules"]
             cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
-            errs = boundary_ratchet.check_crate_manifests(root, cfg)
+            with mock.patch.object(boundary_ratchet, "tomllib", None):
+                errs = boundary_ratchet.check_crate_manifests(root, cfg)
             self.assertEqual(len(errs), 5)
 
     def test_coderabbit_second_pass_edge_cases(self):
@@ -964,6 +966,171 @@ class BoundaryRatchetTests(unittest.TestCase):
             self.assertEqual(counts.get("sys_b|sys_a|foreign_field_reach|StateA.count"), 1)
             # entity.insert(Local { count: if c.active ... }) must NOT report CompA write
             self.assertNotIn("sys_b|sys_a|foreign_write|CompA", counts)
+
+    def test_let_else_and_if_let_filter_scoping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::StateA;\n"
+                "pub struct Local { pub count: u32 }\n"
+                "pub fn f_let_else(app: &App) -> Option<u32> {\n"
+                "    let Some(config) = app.world().get_resource::<StateA>() else {\n"
+                "        return None;\n"
+                "    };\n"
+                "    Some(config.count)\n"
+                "}\n"
+                "pub fn f_filter_else(clock: Option<&StateA>) -> Option<u32> {\n"
+                "    let Some(clock) = clock.filter(|c| c.count != 0) else {\n"
+                "        return None;\n"
+                "    };\n"
+                "    Some(clock.count)\n"
+                "}\n"
+                "pub fn f_if_let_no_leak(world: &World, flag: bool, x: Local) -> u32 {\n"
+                "    if let Some(x) = world.get_resource::<StateA>().filter(|_| flag == true) {\n"
+                "        let _ = x.count;\n"
+                "    }\n"
+                "    let _y = 1;\n"
+                "    x.count\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            counts, _, _ = boundary_ratchet.scan_tree(root, cfg)
+            # f_let_else: config.count (1)
+            # f_filter_else: c.count (1) + clock.count (1) -> note `|c|` is untyped, only `clock` is StateA!
+            # f_if_let_no_leak: inner x.count (1), outer x.count MUST NOT be counted (0)
+            self.assertEqual(counts.get("sys_b|sys_a|foreign_field_reach|StateA.count"), 3)
+
+    def test_infer_expr_struct_and_self_rebind_reject_projections_and_wrappers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::StateA;\n"
+                "pub struct Local { pub count: u32 }\n"
+                "pub fn f(world: &mut World, s: Option<StateA>, s2: Option<StateA>, s3: Option<StateA>) {\n"
+                "    let other = build_other(world.resource::<StateA>());\n"
+                "    let _ = other.count;\n"
+                "    world.insert_resource(other);\n"
+                "    let mapped = world.get_resource::<StateA>().map(|x| Local { count: x.count }).unwrap();\n"
+                "    let _ = mapped.count;\n"
+                "    let nested = Local { count: world.resource::<StateA>().count };\n"
+                "    let _ = nested.count;\n"
+                "    let s = s?.child;\n"
+                "    let _ = s.count;\n"
+                "    let s2 = s2.as_ref().map(|x| make_child(x));\n"
+                "    let _ = s2.count;\n"
+                "    let s3 = s3.unwrap().child;\n"
+                "    let _ = s3.count;\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            counts, _, _ = boundary_ratchet.scan_tree(root, cfg)
+            self.assertNotIn("sys_b|sys_a|foreign_write|StateA", counts)
+            # Only the direct `.count` inside `mapped`'s closure (`x.count` if inferred? No, untyped `|x|`!)
+            # and `world.resource::<StateA>().count`? None of `other.count`, `mapped.count`,
+            # `nested.count`, `s.count`, `s2.count`, `s3.count` should emit `StateA.count`.
+            self.assertNotIn("sys_b|sys_a|foreign_field_reach|StateA.count", counts)
+
+    def test_trait_impl_on_foreign_type_and_duplicate_dep_alias_across_sections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::StateA;\n"
+                "pub trait LocalTrait { fn check(&self, count: u32); }\n"
+                "impl LocalTrait for StateA {\n"
+                "    fn check(&self, count: u32) { let _ = count; }\n"
+                "}\n",
+            )
+            (root / "crates" / "l0_rules" / "src").mkdir(parents=True)
+            (root / "crates" / "l0_rules" / "Cargo.toml").write_text(
+                '[package]\nname = "l0_rules"\n'
+                '[dependencies]\nbackend = { package = "bevy", version = "0.19" }\n'
+                '[build-dependencies]\nbackend = "1.0"\n',
+                encoding="utf-8",
+            )
+            cfg_path = root / "tools/boundary_ratchet/config.json"
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            cfg["crates"]["l0_rules"] = "crates/l0_rules"
+            cfg["l0_crates"] = ["l0_rules"]
+            cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            loaded = boundary_ratchet.load_config(cfg_path)
+            counts, _, errs = boundary_ratchet.scan_tree(root, loaded)
+            self.assertNotIn("sys_b|sys_a|foreign_field_reach|StateA.count", counts)
+            self.assertTrue(any("bevy" in e for e in errs))
+
+    def test_coderabbit_third_pass_edge_cases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_a.rs",
+                "pub mod api;\n"
+                "pub mod Group {\n"
+                "    #[derive(Resource)]\n"
+                "    pub struct State { pub count: u32 }\n"
+                "}\n"
+                "mod inner;\n"
+                "pub use inner::PromotedPublic;\n"
+                "pub(crate) use inner::CrateOnlyExport;\n"
+                "#[derive(Resource)]\n"
+                "pub struct StateA { pub count: u32 }\n"
+                "pub(crate) fn secret_a() {}\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_a/api.rs",
+                "pub use super::StateA as PublicState;\n"
+                "pub fn public_fn() {}\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_c.rs",
+                "#[derive(Resource)]\n"
+                "pub struct PublicState { pub count: u32 }\n"
+                "pub use crate::sys_a::api::PublicState as NamedOverride;\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "// #[path = \"decoy.rs\"]\n"
+                "#[allow(dead_code)] // #[path = \"decoy.rs\"]\n"
+                "#[path = \"sys_b/real_child.rs\"] mod child;\n"
+                "// include!(\"ignored_note.rs\");\n"
+                "use crate::sys_a::api::PublicState;\n"
+                "pub fn f(mut s: ResMut<PublicState>, mut g: ResMut<crate::sys_a::Group::State>) {\n"
+                "    let _ = (&mut s, &mut g);\n"
+                "}\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b/real_child.rs",
+                "use crate::sys_a::StateA;\n"
+                "pub fn rc(mut s: ResMut<StateA>) { let _ = &mut s; }\n",
+            )
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b/ignored_note.rs",
+                "use crate::sys_a::StateA;\n"
+                "pub fn ig(mut s: ResMut<StateA>) { let _ = &mut s; }\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            _, by_mod = boundary_ratchet.discover_modules(root, cfg)
+            self.assertIn("sys_b::child", by_mod)
+            self.assertNotIn("sys_b::ignored_note", by_mod)
+            counts, _, _ = boundary_ratchet.scan_tree(root, cfg)
+            # PublicState from sys_a::api (1) + StateA from real_child (1) = 2 StateA writes
+            self.assertEqual(counts.get("sys_b|sys_a|foreign_write|StateA"), 2)
+            # Group::State = 1 State write
+            self.assertEqual(counts.get("sys_b|sys_a|foreign_write|State"), 1)
 
 
 if __name__ == "__main__":

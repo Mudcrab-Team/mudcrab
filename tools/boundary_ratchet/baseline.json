@@ -315,7 +315,7 @@
     "materials_terrain|grass|non_pub_reach|grass_render::sanitize_grass_primitives": 1,
     "materials_terrain|render_passes|non_pub_reach|render::retail_terrain_surface": 1,
     "materials_terrain|render_passes|non_pub_reach|render::terrain_layer_sampler": 4,
-    "materials_terrain|streaming|foreign_field_reach|StreamingMetrics.terrain_merge_state": 3,
+    "materials_terrain|streaming|foreign_field_reach|StreamingMetrics.terrain_merge_state": 2,
     "materials_terrain|streaming|foreign_write|StreamingMetrics": 1,
     "materials_terrain|streaming|non_pub_reach|build_terrain_quadrant_mesh": 1,
     "materials_terrain|streaming|non_pub_reach|streaming::lod_object_material::ObjectAtlas": 1,
@@ -482,6 +482,8 @@
     "metrics_profiling|streaming|non_pub_reach|streaming_trace::StreamingTrace": 1,
     "metrics_profiling|streaming|non_pub_reach|visibility_optimization::StructuralHierarchyNode": 1,
     "metrics_profiling|streaming|non_pub_reach|window_center": 1,
+    "papyrus|config|foreign_field_reach|EngineConfig.assets_dir": 2,
+    "papyrus|config|foreign_field_reach|EngineConfig.papyrus_scripts": 1,
     "papyrus|doors|non_pub_reach|door_crossing::ray_hits_door": 1,
     "papyrus|world|non_pub_reach|world::enable_state::INITIALLY_DISABLED": 1,
     "physics|app|non_pub_reach|StreamingBenchmarkPhase": 1,
@@ -555,7 +557,7 @@
     "render_passes|config|foreign_field_reach|EngineConfig.light_lod_start_fade": 1,
     "render_passes|config|foreign_field_reach|EngineConfig.lights": 2,
     "render_passes|config|foreign_field_reach|EngineConfig.matched_route": 1,
-    "render_passes|config|foreign_field_reach|EngineConfig.retail_hdr": 3,
+    "render_passes|config|foreign_field_reach|EngineConfig.retail_hdr": 1,
     "render_passes|config|foreign_field_reach|EngineConfig.shots": 2,
     "render_passes|config|foreign_field_reach|EngineConfig.sun_position": 1,
     "render_passes|config|foreign_field_reach|EngineConfig.sun_settings_overrides": 1,
@@ -838,7 +840,7 @@
     "streaming|render_passes|foreign_field_reach|DeferredPointLight.dynamics": 1,
     "streaming|render_passes|foreign_field_reach|DeferredPointLight.light": 1,
     "streaming|render_passes|foreign_field_reach|DeferredPointLight.marker": 1,
-    "streaming|render_passes|foreign_field_reach|GameClock.hour": 3,
+    "streaming|render_passes|foreign_field_reach|GameClock.hour": 4,
     "streaming|render_passes|foreign_field_reach|GameClock.timescale": 2,
     "streaming|render_passes|foreign_field_reach|SkyrimLight.cell_id": 1,
     "streaming|render_passes|foreign_field_reach|SkyrimLight.form_id": 1,
@@ -959,5 +961,5 @@
     "world|streaming|non_pub_reach|creation_to_bevy": 2,
     "world|streaming|non_pub_reach|streaming::lod::verify_payload_hash": 2
   },
-  "revision": 3
+  "revision": 4
 }

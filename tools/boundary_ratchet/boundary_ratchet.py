@@ -474,10 +474,18 @@ def parse_mod_decls(raw_src: str, clean_src: str | None = None) -> list[dict[str
     inline_stack: list[dict[str, object]] = []
 
     for line, raw_line in zip(masked.splitlines(), raw_src.splitlines()):
+        while True:
+            s = line.strip()
+            if not s.startswith("#["):
+                break
+            rel_idx = line.find("#[")
+            close_idx = find_matching_bracket(line, rel_idx + 1)
+            pending_clean_attrs.append(line[rel_idx : close_idx + 1])
+            pending_raw_attrs.append(raw_line[rel_idx : close_idx + 1])
+            line = line[close_idx + 1 :]
+            raw_line = raw_line[close_idx + 1 :]
         s = line.strip()
-        if s.startswith("#["):
-            pending_clean_attrs.append(s)
-            pending_raw_attrs.append(raw_line.strip())
+        if not s:
             continue
 
         m = MOD_DECL_RE.match(line)
@@ -643,12 +651,18 @@ def discover_modules(root: Path, config: dict) -> tuple[list[ModuleFile], dict[s
                         mf.is_test_only or bool(child["is_test"]),
                     )
 
-                if "include!" in parsed.raw:
-                    for inc_m in re.finditer(r'\binclude!\s*\(\s*"([^"]+\.rs)"\s*\)', parsed.raw):
-                        inc_rel = inc_m.group(1)
+                if "include!" in parsed.clean:
+                    for inc_m in re.finditer(r"\binclude\s*!\s*\(", parsed.clean):
+                        open_p = inc_m.end() - 1
+                        close_p = find_matching_bracket(parsed.clean, open_p)
+                        raw_arg = parsed.raw[open_p + 1 : close_p]
+                        str_m = re.match(r'^\s*"([^"]+\.rs)"\s*$', raw_arg)
+                        if not str_m:
+                            continue
+                        inc_rel = str_m.group(1)
                         inc_path = (resolved_p.parent / inc_rel).resolve()
                         if inc_path.is_file() and inc_path not in visited:
-                            inc_line = parsed.raw[: inc_m.start()].count("\n") + 1
+                            inc_line = line_of_offset(parsed.starts, inc_m.start())
                             walk(
                                 inc_path,
                                 f"{modpath}::{inc_path.stem}",
@@ -807,6 +821,7 @@ def resolve_segments(
     crate_names: Iterable[str],
     is_bin_root: bool,
     crate_name: str = "engine",
+    normalize_type: bool = True,
 ) -> tuple[str, str, str] | None:
     """Resolve `crate::` / `super::` / `self::` / `<crate>::` segments.
 
@@ -856,7 +871,7 @@ def resolve_segments(
     if rest[-1] == "*":
         return (crate_prefix, "::".join(rest[:-1]), "*")
     # Normalize Type::assoc_fn or Enum::Variant to Type/Enum
-    if len(rest) >= 3 and rest[-2] and rest[-2][0].isupper():
+    if normalize_type and len(rest) >= 3 and rest[-2] and rest[-2][0].isupper():
         rest = rest[:-1]
     item = rest[-1]
     target_modpath = "::".join(rest[:-1])
@@ -1137,7 +1152,7 @@ def _resolve_glob_targets(
             continue
         sub = _resolve_glob_targets(cat, glob_mod, item, visited_mods)
         for omod, oitem, sub_vis in sub:
-            comb_vis = "pub" if (glob_vis == "pub" and sub_vis == "pub") else glob_vis
+            comb_vis = sub_vis if glob_vis == "pub" else glob_vis
             out.append((omod, oitem, comb_vis))
     return out
 
@@ -1270,8 +1285,11 @@ METHOD_MUT_RE = re.compile(
 INSERT_RES_RE = re.compile(r"\.\s*insert_resource\s*\(")
 INSERT_ENT_RE = re.compile(r"\.\s*(?:insert|insert_if_new|try_insert)\s*\(")
 LIT_HEAD_RE = re.compile(rf"\b({TYPE_PATH_PAT})\s*\{{")
-RESOURCE_GET_RE = re.compile(
-    rf"\.\s*(?:resource|get_resource|get_resource_mut|resource_mut)\s*::\s*<\s*({TYPE_PATH_PAT})\s*>"
+RESOURCE_CALL_START_RE = re.compile(
+    rf"^\s*(?:&\s*(?:mut\s+)?)?(?:\*?\s*[A-Za-z_][A-Za-z0-9_]*"
+    rf"(?:\s*\.\s*[a-z_][a-z0-9_]*(?:\s*\(\s*\))?)*)"
+    rf"\s*\.\s*(?:resource|get_resource|get_resource_mut|resource_mut)"
+    rf"\s*::\s*<\s*({TYPE_PATH_PAT})\s*>\s*\(\s*\)"
 )
 CONSTRUCTOR_CALL_RE = re.compile(
     rf"^\s*(?:&(?:\s*mut\s+)?)?({TYPE_PATH_PAT})::(?:default|new)\s*\("
@@ -1283,6 +1301,122 @@ LET_ELSE_SOME_RE = re.compile(
     r"\blet\s+Some\s*\(\s*(?:mut\s+)?([a-z_][a-z0-9_]*)\s*\)\s*="
 )
 CLOSURE_START_RE = re.compile(r"(?:^|[=(,\s{!])(?:move\s+)?\|")
+
+ZERO_ARG_IDENTITY_METHODS = frozenset({
+    "clone",
+    "cloned",
+    "copied",
+    "as_ref",
+    "as_mut",
+    "as_deref",
+    "as_deref_mut",
+    "unwrap",
+    "unwrap_or_default",
+    "into_inner",
+    "ok",
+})
+ONE_ARG_IDENTITY_METHODS = frozenset({
+    "expect",
+    "ok_or",
+    "ok_or_else",
+    "unwrap_or",
+    "unwrap_or_else",
+    "filter",
+})
+_METHOD_NAME_RE = re.compile(r"[a-z_][a-z0-9_]*")
+_TRAILING_TOKEN_RE = re.compile(r"(->|\b[a-z_][a-z0-9_]*)\s*$")
+
+
+def _find_matching_paren(text: str, open_idx: int) -> int | None:
+    depth = 0
+    for i in range(open_idx, len(text)):
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+    return None
+
+
+def _consume_identity_suffixes(text: str, pos: int) -> bool:
+    """Return True iff `text[pos:]` consists solely of identity-preserving suffixes."""
+    n = len(text)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    while pos < n:
+        if text[pos] == "?":
+            pos += 1
+        elif text[pos] == ".":
+            pos += 1
+            while pos < n and text[pos].isspace():
+                pos += 1
+            mm = _METHOD_NAME_RE.match(text, pos)
+            if not mm:
+                return False
+            mname = mm.group(0)
+            pos = mm.end()
+            while pos < n and text[pos].isspace():
+                pos += 1
+            if pos >= n or text[pos] != "(":
+                return False
+            close_idx = _find_matching_paren(text, pos)
+            if close_idx is None:
+                return False
+            if mname in ZERO_ARG_IDENTITY_METHODS:
+                if text[pos + 1 : close_idx].strip():
+                    return False
+            elif mname not in ONE_ARG_IDENTITY_METHODS:
+                return False
+            pos = close_idx + 1
+        else:
+            return False
+        while pos < n and text[pos].isspace():
+            pos += 1
+    return True
+
+
+def _preceding_keyword(text: str, start: int) -> str:
+    """Return the token immediately before `text[:start]` without slicing the whole prefix."""
+    i = start
+    while i > 0 and text[i - 1].isspace():
+        i -= 1
+    lo = max(0, i - 32)
+    m = _TRAILING_TOKEN_RE.search(text, lo, i)
+    return m.group(1) if m else ""
+
+
+def _find_top_level_else(text: str) -> int | None:
+    """Return the offset of top-level `else` in `let ... else { ... }` or None."""
+    paren = bracket = brace = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            bracket = max(0, bracket - 1)
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            brace = max(0, brace - 1)
+        elif (
+            paren == 0
+            and bracket == 0
+            and brace == 0
+            and text.startswith("else", i)
+            and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == "_"))
+            and (i + 4 >= n or not (text[i + 4].isalnum() or text[i + 4] == "_"))
+        ):
+            return i
+        i += 1
+    return None
 
 
 def normalize_type_expr(type_expr: str) -> str:
@@ -1321,7 +1455,9 @@ def _resolve_type_segments(
     if "::" not in type_expr:
         return imported_structs.get(type_expr)
     segs = [s.strip() for s in type_expr.split("::") if s.strip()]
-    resolved = resolve_segments(segs, file_modpath, crate_names, is_bin_root, crate_name=crate_name)
+    resolved = resolve_segments(
+        segs, file_modpath, crate_names, is_bin_root, crate_name=crate_name, normalize_type=False
+    )
     if resolved is not None and resolved[0] == "crate":
         _, dmod, ditem = resolved
         omod, oitem, _, _ = follow_reexports(cat, dmod, ditem, config)
@@ -1388,15 +1524,15 @@ def _collect_glob_structs(
     if modpath in visited:
         return
     visited.add(modpath)
-    for (sm, sn), sinfo in cat.structs.items():
-        if sm == modpath:
-            imported_structs[sn] = sinfo
+    for glob_mod, _, _, _ in cat.glob_reexports.get(modpath, []):
+        _collect_glob_structs(cat, glob_mod, imported_structs, visited, config)
     for rexported, (dmod, ditem, _, _, _) in cat.reexports_by_mod.get(modpath, {}).items():
         omod, oitem, _, _ = follow_reexports(cat, dmod, ditem, config)
         if (omod, oitem) in cat.structs:
             imported_structs[rexported] = cat.structs[(omod, oitem)]
-    for glob_mod, _, _, _ in cat.glob_reexports.get(modpath, []):
-        _collect_glob_structs(cat, glob_mod, imported_structs, visited, config)
+    for (sm, sn), sinfo in cat.structs.items():
+        if sm == modpath:
+            imported_structs[sn] = sinfo
 
 
 def _top_level_brace_text(body: str) -> str:
@@ -1544,7 +1680,7 @@ def _scan_to_body_brace(code: str, start: int) -> int | None:
     return None
 
 
-def _scan_let_end(code: str, start: int) -> int | None:
+def _scan_let_end(code: str, start: int, *, has_eq: bool = False) -> int | None:
     """Return the `;` offset ending a `let` statement at depth 0, or None if block-header."""
     paren = bracket = brace = 0
     i = start
@@ -1561,13 +1697,7 @@ def _scan_let_end(code: str, start: int) -> int | None:
             bracket = max(0, bracket - 1)
         elif ch == "{":
             if paren == 0 and bracket == 0 and brace == 0:
-                # Could be `Struct { ... }` in RHS or `if let ... {`
-                j = i - 1
-                while j >= start and code[j].isspace():
-                    j -= 1
-                # If preceded by `=`, `return`, etc. or an identifier that starts a struct literal,
-                # wait: in `let s = StateA { count: 1 };`, `=` appeared before `{`.
-                if "=" not in code[start:i]:
+                if not has_eq and "=" not in code[start:i]:
                     return None
             brace += 1
         elif ch == "}":
@@ -1741,7 +1871,7 @@ def scan_module(
             # Record imported foreign structs for non-test field/write analysis
             if line_no not in t_lines and not mf.is_test_only:
                 if (orig_mod, orig_item) in cat.structs:
-                    local_name = alias or orig_item
+                    local_name = alias or (orig_item if item == "self" else item)
                     imported_structs_by_mod[modp][local_name] = cat.structs[(orig_mod, orig_item)]
                 elif orig_item == "*":
                     _collect_glob_structs(cat, orig_mod, imported_structs_by_mod[modp], set(), config)
@@ -1850,30 +1980,27 @@ def scan_module(
 
     def infer_expr_struct(rhs: str, offset: int) -> StructInfo | None:
         _, cur_sys, _ = resolve_at(offset, "")
-        rm = RESOURCE_GET_RE.search(rhs)
-        if rm:
+        s = rhs.strip()
+        rm = RESOURCE_CALL_START_RE.match(s)
+        if rm and _consume_identity_suffixes(s, rm.end()):
             _, _, sinfo = resolve_at(offset, rm.group(1))
             return sinfo if sinfo is not None and sinfo.system != cur_sys else None
-        cm = CONSTRUCTOR_CALL_RE.match(rhs)
+        cm = CONSTRUCTOR_CALL_RE.match(s)
         if cm:
             _, _, sinfo = resolve_at(offset, cm.group(1))
             return sinfo if sinfo is not None and sinfo.system != cur_sys else None
-        lm = LIT_HEAD_RE.match(rhs.lstrip())
+        lm = LIT_HEAD_RE.match(s)
         if lm:
             _, _, sinfo = resolve_at(offset, lm.group(1))
             return sinfo if sinfo is not None and sinfo.system != cur_sys else None
         return None
 
     def is_self_rebind(vname: str, rhs: str) -> bool:
-        return bool(
-            re.match(
-                rf"^(?:&(?:\s*mut\s+)?\s*\*?\s*)?{re.escape(vname)}"
-                rf"(?:\?|\.(?:as_ref|as_mut|as_deref|as_deref_mut|clone|cloned|copied|"
-                rf"into_inner|unwrap|unwrap_or|unwrap_or_else|unwrap_or_default|ok|"
-                rf"ok_or|ok_or_else|expect)\b|\s*$)",
-                rhs.strip(),
-            )
-        )
+        s = rhs.strip()
+        prefix_m = re.match(rf"^(?:&(?:\s*mut\s+)?\s*\*?\s*)?{re.escape(vname)}\b", s)
+        if not prefix_m:
+            return False
+        return _consume_identity_suffixes(s, prefix_m.end())
 
     # Build lexical scope events for variable bindings (parameters, closures, `let`, `for`, `{ ... }`)
     pending_scope_at: dict[int, dict[str, StructInfo | None]] = defaultdict(dict)
@@ -2017,13 +2144,17 @@ def scan_module(
             pending_scope_at[body_brace][vname] = None
 
     for lm in LET_ELSE_SOME_RE.finditer(prod_code):
+        if _preceding_keyword(prod_code, lm.start()) in ("if", "while"):
+            continue
         vname = lm.group(1)
         if vname in reserved_var_names:
             continue
-        semi_off = _scan_let_end(prod_code, lm.end())
+        semi_off = _scan_let_end(prod_code, lm.end(), has_eq=True)
         if semi_off is None:
             continue
-        rhs = prod_code[lm.end() : semi_off]
+        raw_rhs = prod_code[lm.end() : semi_off]
+        else_idx = _find_top_level_else(raw_rhs)
+        rhs = raw_rhs[:else_idx] if else_idx is not None else raw_rhs
         inferred = infer_expr_struct(rhs, lm.start())
         if inferred is not None:
             events.append((semi_off + 1, 0, ("bind", vname, inferred)))
@@ -2156,7 +2287,7 @@ def scan_module(
 
     # Struct literals/patterns (`Type { field }` or `mod::Type { field }`)
     for m in LIT_HEAD_RE.finditer(prod_code):
-        if prod_code[: m.start()].rstrip().endswith("->"):
+        if _preceding_keyword(prod_code, m.start()) in ("->", "impl", "for"):
             continue
         type_expr = m.group(1)
         line_no = line_of_offset(starts, m.start())
@@ -2239,9 +2370,12 @@ def _extract_toml_str_field(text: str, field_name: str) -> str | None:
     return None
 
 
-def _fallback_parse_dep_entries(text: str, *, workspace_mode: bool = False) -> dict[str, tuple[str | None, bool]]:
-    """Parse TOML dependency tables into `{dep_alias: (package_override, is_workspace)}`."""
-    entries: dict[str, tuple[str | None, bool]] = {}
+def _fallback_parse_dep_entries(
+    text: str, *, workspace_mode: bool = False
+) -> list[tuple[str, str | None, bool]]:
+    """Parse TOML dependency tables into `[(dep_alias, package_override, is_workspace)]`."""
+    entries: dict[tuple[int, str], tuple[str | None, bool]] = {}
+    section_id = 0
     mode: str | None = None
     single_alias: str | None = None
     buf = ""
@@ -2256,14 +2390,16 @@ def _fallback_parse_dep_entries(text: str, *, workspace_mode: bool = False) -> d
         )
 
     def record(alias: str, pkg: str | None, is_ws: bool) -> None:
-        prev_pkg, prev_ws = entries.get(alias, (None, False))
-        entries[alias] = (pkg or prev_pkg, is_ws or prev_ws)
+        key = (section_id, alias)
+        prev_pkg, prev_ws = entries.get(key, (None, False))
+        entries[key] = (pkg or prev_pkg, is_ws or prev_ws)
 
     for raw_line in text.splitlines():
         line = _strip_toml_comment(raw_line).strip()
         if not line:
             continue
         if brace_depth == 0 and line.startswith("[") and not line.startswith("[["):
+            section_id += 1
             hm = dep_section_re.match(line)
             if hm:
                 if hm.group(1):
@@ -2312,16 +2448,16 @@ def _fallback_parse_dep_entries(text: str, *, workspace_mode: bool = False) -> d
                 pkg = _extract_toml_str_field(rhs, "package")
                 is_ws = bool(re.search(r"\bworkspace\s*=\s*true\b", rhs))
                 record(alias, pkg, is_ws)
-    return entries
+    return [(alias, pkg, is_ws) for (_, alias), (pkg, is_ws) in entries.items()]
 
 
 def _resolve_dep_entries(
-    entries: dict[str, tuple[str | None, bool]],
+    entries: list[tuple[str, str | None, bool]],
     workspace_deps: dict[str, str] | None = None,
 ) -> list[str]:
     deps: list[str] = []
     ws = workspace_deps or {}
-    for alias, (pkg, is_ws) in entries.items():
+    for alias, pkg, is_ws in entries:
         if pkg:
             deps.append(pkg)
         elif is_ws and alias in ws:
@@ -2349,7 +2485,7 @@ def _extract_workspace_deps(root: Path) -> dict[str, str]:
                     out[str(key)] = str(key)
         return out
     parsed = _fallback_parse_dep_entries(text, workspace_mode=True)
-    return {alias: (pkg or alias) for alias, (pkg, _) in parsed.items()}
+    return {alias: (pkg or alias) for alias, pkg, _ in parsed}
 
 
 def _fallback_extract_cargo_deps(text: str, workspace_deps: dict[str, str] | None = None) -> list[str]:
@@ -2361,7 +2497,7 @@ def _fallback_extract_cargo_deps(text: str, workspace_deps: dict[str, str] | Non
 def _extract_cargo_deps(text: str, workspace_deps: dict[str, str] | None = None) -> list[str]:
     if tomllib is not None:
         data = tomllib.loads(text)
-        entries: dict[str, tuple[str | None, bool]] = {}
+        entries: list[tuple[str, str | None, bool]] = []
 
         def collect(table: object) -> None:
             if not isinstance(table, dict):
@@ -2371,9 +2507,9 @@ def _extract_cargo_deps(text: str, workspace_deps: dict[str, str] | None = None)
                 if isinstance(spec, dict):
                     pkg = spec.get("package") if isinstance(spec.get("package"), str) else None
                     is_ws = spec.get("workspace") is True
-                    entries[alias] = (pkg, is_ws)
+                    entries.append((alias, pkg, is_ws))
                 else:
-                    entries[alias] = (None, False)
+                    entries.append((alias, None, False))
 
         for section in ("dependencies", "dev-dependencies", "build-dependencies"):
             collect(data.get(section))
