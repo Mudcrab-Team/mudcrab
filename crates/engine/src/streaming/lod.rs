@@ -88,17 +88,19 @@ impl LodStreaming {
         &self,
         overlays: &'a Query<&TerrainLodOverlay>,
         worldspace: u32,
+        environment: Option<&EnvironmentCatalog>,
         centre: IVec2,
         cell: IVec2,
         distances: &TerrainLodDistances,
     ) -> Option<(&'a Handle<Image>, IVec2, f32)> {
+        let lod_worldspace = lod_data_worldspace(worldspace, environment)?;
         // stand-in(#939): The seam pairing is inferred. Query the loaded LOD tree at the
         // land cell centre using Mudcrab's tier selector before full-detail visibility hides it.
         let wanted = distances.terrain_tier(centre, cell, self.grid_origin)?;
         let origin = LodOrigin::new(self.grid_origin.x, self.grid_origin.y);
         for tier in LodTier::ALL.into_iter().filter(|tier| *tier >= wanted) {
             let anchor = origin.chunk_for_cell(tier, cell.x, cell.y);
-            let key = ChunkKey::new(worldspace, tier, anchor);
+            let key = ChunkKey::new(lod_worldspace, tier, anchor);
             if let Some(LodChunkStatus::Ready { root, .. }) = self.chunks.get(&key) {
                 let Ok(atlas) = overlays.get(*root) else {
                     continue;
@@ -2265,7 +2267,7 @@ mod tests {
         let mut state = SystemState::<Query<&TerrainLodOverlay>>::new(&mut world);
         let overlays = state.get(&world).expect("the overlay query is valid");
         assert_eq!(
-            streaming.near_terrain_overlay(&overlays, worldspace, centre, cell, &distances),
+            streaming.near_terrain_overlay(&overlays, worldspace, None, centre, cell, &distances),
             Some((&coarse_atlas, centre, 8.0))
         );
 
@@ -2274,8 +2276,36 @@ mod tests {
             .insert(TerrainLodOverlay(fine_atlas.clone()));
         let overlays = state.get(&world).expect("the overlay query is valid");
         assert_eq!(
-            streaming.near_terrain_overlay(&overlays, worldspace, centre, cell, &distances),
+            streaming.near_terrain_overlay(&overlays, worldspace, None, centre, cell, &distances),
             Some((&fine_atlas, cell, 4.0))
+        );
+
+        let catalog = EnvironmentCatalog::with_worldspace_lod_for_tests([
+            (worldspace, None, Some(0), Some(1.0)),
+            (107119, Some(worldspace), Some(0x7f), Some(0.25)),
+            (93553, Some(worldspace), Some(0x44), Some(0.25)),
+        ]);
+        assert_eq!(
+            streaming.near_terrain_overlay(
+                &overlays,
+                107119,
+                Some(&catalog),
+                centre,
+                cell,
+                &distances
+            ),
+            Some((&fine_atlas, cell, 4.0))
+        );
+        assert_eq!(
+            streaming.near_terrain_overlay(
+                &overlays,
+                93553,
+                Some(&catalog),
+                centre,
+                cell,
+                &distances
+            ),
+            None
         );
     }
 
