@@ -518,13 +518,68 @@ struct Thresholds {
 /// The run's fingerprint, the render-world probe, the loaded assets and the `--route` file's runner,
 /// grouped so that `collect_and_finish` stays within Bevy's system-parameter limit.
 #[derive(SystemParam)]
-struct MeasurementInputs<'w> {
+struct MeasurementInputs<'w, 's> {
     capture: Res<'w, AcceptanceCapture>,
     fingerprint: Option<Res<'w, RunFingerprint>>,
     render_measurement_probe: Option<Res<'w, RenderMeasurementProbe>>,
     meshes: Res<'w, Assets<Mesh>>,
     images: Res<'w, Assets<Image>>,
+    lod_object_cells: Query<
+        'w,
+        's,
+        (Option<&'static Mesh3d>, Option<&'static Children>),
+        With<crate::streaming::lod_objects::LodObjectCell>,
+    >,
+    mesh_handles: Query<'w, 's, &'static Mesh3d>,
     file_route: Option<Res<'w, RouteRunner>>,
+}
+
+/// Measure CPU vertex and index residency for cell-tagged tier-4 object LOD segments.
+///
+/// Bevy's glTF loader creates one `Mesh` per segment primitive, so each unique `AssetId<Mesh>`
+/// referenced by a `LodObjectCell` entity (or its child primitive entity) uploads its full
+/// vertex attribute range independently to GPU buffers.
+fn record_tier4_object_lod_gauges(profiler: &mut ProfilingState, measurements: &MeasurementInputs) {
+    let mut unique_meshes = std::collections::HashSet::new();
+    for (mesh, children) in &measurements.lod_object_cells {
+        if let Some(handle) = mesh {
+            unique_meshes.insert(handle.id());
+        }
+        if let Some(children) = children {
+            for &child in children {
+                if let Ok(child_mesh) = measurements.mesh_handles.get(child) {
+                    unique_meshes.insert(child_mesh.id());
+                }
+            }
+        }
+    }
+    let mut vertex_count = 0u64;
+    let mut vertex_bytes = 0u64;
+    let mut index_bytes = 0u64;
+    for id in &unique_meshes {
+        let Some(mesh) = measurements.meshes.get(*id) else {
+            continue;
+        };
+        vertex_count = vertex_count.saturating_add(mesh.count_vertices() as u64);
+        if let Ok(attributes) = mesh.try_attributes() {
+            vertex_bytes = vertex_bytes.saturating_add(
+                attributes
+                    .map(|(attribute, values)| values.len() as u64 * attribute.format.size())
+                    .sum::<u64>(),
+            );
+        }
+        if let Ok(indices) = mesh.try_indices() {
+            let elem_bytes = match indices {
+                bevy::mesh::Indices::U16(_) => 2u64,
+                bevy::mesh::Indices::U32(_) => 4u64,
+            };
+            index_bytes = index_bytes.saturating_add(indices.len() as u64 * elem_bytes);
+        }
+    }
+    profiler.set_gauge("lod/tier4_cell_segment_meshes", unique_meshes.len() as f64);
+    profiler.set_gauge("lod/tier4_cell_segment_vertices", vertex_count as f64);
+    profiler.set_gauge("lod/tier4_cell_segment_vertex_bytes", vertex_bytes as f64);
+    profiler.set_gauge("lod/tier4_cell_segment_index_bytes", index_bytes as f64);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -740,6 +795,7 @@ fn collect_and_finish(
     let entity_count = diagnostic_value(&diagnostics, &EntityCountDiagnosticsPlugin::ENTITY_COUNT)
         .map(|value| value as u64);
     let scene = profiler.scene_report(entity_count, renderer_fingerprint);
+    record_tier4_object_lod_gauges(&mut profiler, &measurements);
     let cpu = profiler.cpu_report();
     let system_snapshot = system.map(|value| SystemSnapshot {
         os: value.os.clone(),

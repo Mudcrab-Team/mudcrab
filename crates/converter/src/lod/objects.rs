@@ -37,8 +37,9 @@ use shared::lod::{
 use std::path::Path;
 
 /// Explicit producer revision of the object chunk compiler. Terrain chunk reuse is unaffected.
-/// Version 6 keeps the authored basis for sampling the object normal atlas.
-pub const OBJECT_COMPILER_VERSION: u32 = 6;
+/// Version 6 kept the authored basis for sampling the object normal atlas; version 7 compacts
+/// tier-4 segment vertex ranges so each `object_cell_*` mesh uploads only its referenced vertices.
+pub const OBJECT_COMPILER_VERSION: u32 = 7;
 
 /// Alpha-test reference of the retail object LOD material: 128 of 255, discard strictly below.
 pub const ALPHA_CUTOFF: f64 = 128.0 / 255.0;
@@ -363,85 +364,78 @@ fn compile_with_atlas(
             "object chunk {key:?}: shape at block {} is empty",
             shape.block_index
         );
-        let vertex_start = streams.positions.len() / 3;
-        let index_start = streams.indices.len();
-        let normal_start = optional_stream_start(
-            shape,
-            streams.normals.len(),
-            |vertex| vertex.normal.is_some(),
-            "NORMAL",
-        )?;
-        let basis_start = optional_stream_start(
-            shape,
-            streams.atlas_red_axes.len(),
-            |vertex| vertex.atlas_basis.is_some(),
-            "atlas basis",
-        )?;
-        let color_start = optional_stream_start(
-            shape,
-            streams.colors.len(),
-            |vertex| vertex.color.is_some(),
-            "COLOR_0",
-        )?;
-        for vertex in &shape.vertices {
-            let moved = transform(shape, vertex.position, true);
-            let local = [
-                moved[0] - block_origin[0],
-                moved[1] - block_origin[1],
-                moved[2] - block_origin[2],
-            ];
-            ensure!(
-                local.iter().all(|value| value.is_finite()),
-                "object chunk {key:?}: a vertex is not finite after the shape transform"
-            );
-            for axis in 0..3 {
-                min[axis] = min[axis].min(local[axis] + block_origin[axis]);
-                max[axis] = max[axis].max(local[axis] + block_origin[axis]);
-            }
-            streams.positions.extend(local);
-            let uv = vertex.uv.ok_or(MissingObjectUv(shape.block_index))?;
-            streams.uvs.extend(uv);
-            if let Some(normal) = vertex.normal {
-                streams.normals.extend(transform(shape, normal, false));
-            }
-            if let Some([red, green]) = vertex.atlas_basis {
-                let red = transform(shape, red, false);
-                let green = transform(shape, green, false);
-                if !red.into_iter().chain(green).all(f32::is_finite) {
-                    return Err(NonfiniteObjectBasis {
-                        block_index: shape.block_index,
-                        vertex_count: shape.vertices.len(),
-                    }
-                    .into());
-                }
-                streams.atlas_red_axes.extend(red);
-                streams.atlas_green_axes.extend(green);
-            }
-            if let Some(color) = vertex.color {
-                streams
-                    .colors
-                    .extend(color.map(|byte| f32::from(byte) / 255.0));
-            }
-        }
-        for triangle in &shape.triangles {
-            streams.indices.extend(triangle.map(u32::from));
-        }
+        let transformed = transform_shape(key, shape, block_origin)?;
         triangles += shape.triangles.len();
-        let ranges = if key.tier == LodTier::Tier4 {
-            segment_ranges(shape)?
-        } else {
-            vec![(0, 0..shape.triangles.len() * 3)]
-        };
-        for (slot, range) in ranges {
-            let cell = if key.tier == LodTier::Tier4 {
-                Some(segment_cell((cell_x, cell_y), slot).ok_or_else(|| {
+        if key.tier == LodTier::Tier4 {
+            let ranges = segment_ranges(shape)?;
+            let mut remap = vec![u32::MAX; shape.vertices.len()];
+            let mut used = Vec::new();
+            for (slot, range) in ranges {
+                let cell = segment_cell((cell_x, cell_y), slot).ok_or_else(|| {
                     color_eyre::eyre::eyre!(
                         "object chunk {key:?}: slot {slot} has no cell in its block"
                     )
-                })?)
-            } else {
-                None
-            };
+                })?;
+                let (vertex_start, normal_start, basis_start, color_start) =
+                    transformed.stream_starts(&streams);
+                let index_start = streams.indices.len();
+                used.clear();
+                for triangle in &shape.triangles[range.start / 3..range.end / 3] {
+                    for &old in triangle {
+                        let old_index = usize::from(old);
+                        ensure!(
+                            old_index < shape.vertices.len(),
+                            "object chunk {key:?}: shape at block {} references vertex {old_index} out of {}",
+                            shape.block_index,
+                            shape.vertices.len()
+                        );
+                        if remap[old_index] == u32::MAX {
+                            remap[old_index] = 0;
+                            used.push(old_index);
+                        }
+                    }
+                }
+                used.sort_unstable();
+                for (new_index, &old_index) in used.iter().enumerate() {
+                    remap[old_index] = u32::try_from(new_index)?;
+                    transformed.push_vertex(
+                        &mut streams,
+                        old_index,
+                        block_origin,
+                        &mut min,
+                        &mut max,
+                    );
+                }
+                for triangle in &shape.triangles[range.start / 3..range.end / 3] {
+                    for &old in triangle {
+                        streams.indices.push(remap[usize::from(old)]);
+                    }
+                }
+                for &old_index in &used {
+                    remap[old_index] = u32::MAX;
+                }
+                pieces.push(Piece {
+                    shape: shape_index,
+                    vertex_start,
+                    vertex_count: used.len(),
+                    normal_start,
+                    basis_start,
+                    color_start,
+                    index_start,
+                    index_count: range.len(),
+                    cell: Some(cell),
+                });
+            }
+        } else {
+            let (vertex_start, normal_start, basis_start, color_start) =
+                transformed.stream_starts(&streams);
+            let index_start = streams.indices.len();
+            for index in 0..shape.vertices.len() {
+                transformed.push_vertex(&mut streams, index, block_origin, &mut min, &mut max);
+            }
+            for triangle in &shape.triangles {
+                streams.indices.extend(triangle.map(u32::from));
+            }
             pieces.push(Piece {
                 shape: shape_index,
                 vertex_start,
@@ -449,9 +443,9 @@ fn compile_with_atlas(
                 normal_start,
                 basis_start,
                 color_start,
-                index_start: index_start + range.start,
-                index_count: range.len(),
-                cell,
+                index_start,
+                index_count: shape.triangles.len() * 3,
+                cell: None,
             });
         }
     }
@@ -475,12 +469,127 @@ fn compile_with_atlas(
     })
 }
 
-fn optional_stream_start(
+struct TransformedShape {
+    positions: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    normals: Option<Vec<[f32; 3]>>,
+    atlas_red_axes: Option<Vec<[f32; 3]>>,
+    atlas_green_axes: Option<Vec<[f32; 3]>>,
+    colors: Option<Vec<[f32; 4]>>,
+}
+
+impl TransformedShape {
+    fn stream_starts(
+        &self,
+        streams: &Streams,
+    ) -> (usize, Option<usize>, Option<usize>, Option<usize>) {
+        (
+            streams.positions.len() / 3,
+            self.normals.as_ref().map(|_| streams.normals.len()),
+            self.atlas_red_axes
+                .as_ref()
+                .map(|_| streams.atlas_red_axes.len()),
+            self.colors.as_ref().map(|_| streams.colors.len()),
+        )
+    }
+
+    fn push_vertex(
+        &self,
+        streams: &mut Streams,
+        index: usize,
+        block_origin: [f32; 3],
+        min: &mut [f32; 3],
+        max: &mut [f32; 3],
+    ) {
+        let local = self.positions[index];
+        for axis in 0..3 {
+            min[axis] = min[axis].min(local[axis] + block_origin[axis]);
+            max[axis] = max[axis].max(local[axis] + block_origin[axis]);
+        }
+        streams.positions.extend(local);
+        streams.uvs.extend(self.uvs[index]);
+        if let Some(normals) = &self.normals {
+            streams.normals.extend(normals[index]);
+        }
+        if let (Some(reds), Some(greens)) = (&self.atlas_red_axes, &self.atlas_green_axes) {
+            streams.atlas_red_axes.extend(reds[index]);
+            streams.atlas_green_axes.extend(greens[index]);
+        }
+        if let Some(colors) = &self.colors {
+            streams.colors.extend(colors[index]);
+        }
+    }
+}
+
+fn transform_shape(
+    key: ChunkKey,
     shape: &ObjectLodShape,
-    start: usize,
+    block_origin: [f32; 3],
+) -> Result<TransformedShape> {
+    let has_normals = optional_stream_present(shape, |vertex| vertex.normal.is_some(), "NORMAL")?;
+    let has_basis =
+        optional_stream_present(shape, |vertex| vertex.atlas_basis.is_some(), "atlas basis")?;
+    let has_colors = optional_stream_present(shape, |vertex| vertex.color.is_some(), "COLOR_0")?;
+    let mut positions = Vec::with_capacity(shape.vertices.len());
+    let mut uvs = Vec::with_capacity(shape.vertices.len());
+    let mut normals = has_normals.then(|| Vec::with_capacity(shape.vertices.len()));
+    let mut atlas_red_axes = has_basis.then(|| Vec::with_capacity(shape.vertices.len()));
+    let mut atlas_green_axes = has_basis.then(|| Vec::with_capacity(shape.vertices.len()));
+    let mut colors = has_colors.then(|| Vec::with_capacity(shape.vertices.len()));
+
+    for vertex in &shape.vertices {
+        let moved = transform(shape, vertex.position, true);
+        let local = [
+            moved[0] - block_origin[0],
+            moved[1] - block_origin[1],
+            moved[2] - block_origin[2],
+        ];
+        ensure!(
+            local.iter().all(|value| value.is_finite()),
+            "object chunk {key:?}: a vertex is not finite after the shape transform"
+        );
+        positions.push(local);
+        uvs.push(vertex.uv.ok_or(MissingObjectUv(shape.block_index))?);
+        if let (Some(normals_out), Some(normal)) = (&mut normals, vertex.normal) {
+            normals_out.push(transform(shape, normal, false));
+        }
+        if let (Some(reds_out), Some(greens_out), Some([red, green])) = (
+            &mut atlas_red_axes,
+            &mut atlas_green_axes,
+            vertex.atlas_basis,
+        ) {
+            let red = transform(shape, red, false);
+            let green = transform(shape, green, false);
+            if !red.into_iter().chain(green).all(f32::is_finite) {
+                return Err(NonfiniteObjectBasis {
+                    block_index: shape.block_index,
+                    vertex_count: shape.vertices.len(),
+                }
+                .into());
+            }
+            reds_out.push(red);
+            greens_out.push(green);
+        }
+        if let (Some(colors_out), Some(color)) = (&mut colors, vertex.color) {
+            colors_out.push(color.map(|byte| f32::from(byte) / 255.0));
+        }
+    }
+
+    Ok(TransformedShape {
+        positions,
+        uvs,
+        normals,
+        atlas_red_axes,
+        atlas_green_axes,
+        colors,
+    })
+}
+
+fn optional_stream_present(
+    shape: &ObjectLodShape,
     present: impl Fn(&super::retail::bto::ObjectLodVertex) -> bool,
     name: &str,
-) -> Result<Option<usize>> {
+) -> Result<bool> {
     let count = shape
         .vertices
         .iter()
@@ -491,7 +600,7 @@ fn optional_stream_start(
         "shape block {} has an incomplete {name} stream",
         shape.block_index
     );
-    Ok((count > 0).then_some(start))
+    Ok(count > 0)
 }
 
 fn emit_object_glb(
@@ -2025,7 +2134,7 @@ mod tests {
 
     #[test]
     fn compiler_version_includes_the_object_atlas_basis() {
-        assert_eq!(OBJECT_COMPILER_VERSION, 6);
+        assert_eq!(OBJECT_COMPILER_VERSION, 7);
         let mut shape = shape(1, [0.0; 3]);
         for vertex in &mut shape.vertices {
             vertex.atlas_basis = Some([[0.75, 0.0, 0.0], [0.0, 0.25, 0.0]]);
@@ -2037,6 +2146,133 @@ mod tests {
         let attributes = &json["meshes"][0]["primitives"][0]["attributes"];
         assert!(attributes[shared::lod::OBJECT_ATLAS_RED].is_u64());
         assert!(attributes[shared::lod::OBJECT_ATLAS_GREEN].is_u64());
+    }
+
+    #[test]
+    fn tier_four_compacts_segment_vertices_and_preserves_geometry() {
+        let tier4 = ChunkKey::new(60, LodTier::Tier4, ChunkAnchor::new(24, 20));
+        let make_vertex = |idx: usize| ObjectLodVertex {
+            position: [idx as f32 * 10.0, idx as f32 * 5.0, idx as f32],
+            atlas_basis: Some([
+                [0.5 + idx as f32 * 0.01, 0.0, 0.0],
+                [0.0, 0.25 + idx as f32 * 0.01, 0.0],
+            ]),
+            normal: Some([0.0, 0.0, 1.0]),
+            uv: Some([idx as f32 * 0.1, 1.0 - idx as f32 * 0.1]),
+            color: Some([(idx as u8).saturating_mul(20), 128, 64, 255]),
+        };
+        let mut s = shape(1, [0.0; 3]);
+        s.large_reference = true;
+        s.vertices = (0..8).map(make_vertex).collect();
+        s.triangles = vec![[0, 1, 2], [2, 3, 4], [4, 5, 2], [6, 7, 5]];
+        s.segments = vec![
+            ObjectLodSegment {
+                flag: 0,
+                start_index: 0,
+                num_primitives: 1,
+            },
+            ObjectLodSegment {
+                flag: 0,
+                start_index: 3,
+                num_primitives: 0,
+            },
+            ObjectLodSegment {
+                flag: 0,
+                start_index: 3,
+                num_primitives: 2,
+            },
+            ObjectLodSegment {
+                flag: 0,
+                start_index: 9,
+                num_primitives: 1,
+            },
+        ];
+
+        let chunk = compile_object_chunk(tier4, ORIGIN, &block(vec![s.clone()]), &atlas()).unwrap();
+        validate_object_glb(&chunk.glb).unwrap();
+        assert_eq!(chunk.cell_pieces, 3);
+        assert_eq!(chunk.triangles, 4);
+        // 3 + 4 + 3 unique segment vertices instead of 3 * 8 = 24 duplicated vertices.
+        assert_eq!(chunk.vertices, 10);
+
+        let document = json_of(&chunk.glb);
+        let views = document["bufferViews"].as_array().unwrap();
+        let accessors = document["accessors"].as_array().unwrap();
+        let bin = binary(&chunk.glb);
+
+        let read_vec = |accessor_idx: usize, comps: usize| -> Vec<Vec<f32>> {
+            let acc = &accessors[accessor_idx];
+            let view = &views[acc["bufferView"].as_u64().unwrap() as usize];
+            let start = view["byteOffset"].as_u64().unwrap() as usize
+                + acc["byteOffset"].as_u64().unwrap() as usize;
+            let count = acc["count"].as_u64().unwrap() as usize;
+            let all = floats(&bin[start..start + count * comps * 4]);
+            all.chunks_exact(comps).map(|c| c.to_vec()).collect()
+        };
+
+        let expected_segment_counts = [3usize, 4usize, 3usize];
+        let expected_segment_tris: Vec<&[[u16; 3]]> =
+            vec![&s.triangles[0..1], &s.triangles[1..3], &s.triangles[3..4]];
+        for (piece_idx, (&exp_vcount, exp_tris)) in expected_segment_counts
+            .iter()
+            .zip(expected_segment_tris)
+            .enumerate()
+        {
+            let prim = &document["meshes"][piece_idx]["primitives"][0];
+            let attrs = &prim["attributes"];
+            assert_eq!(
+                accessors[attrs["POSITION"].as_u64().unwrap() as usize]["count"],
+                exp_vcount
+            );
+            assert_eq!(
+                accessors[attrs["TEXCOORD_0"].as_u64().unwrap() as usize]["count"],
+                exp_vcount
+            );
+            assert_eq!(
+                accessors[attrs["NORMAL"].as_u64().unwrap() as usize]["count"],
+                exp_vcount
+            );
+
+            let pos = read_vec(attrs["POSITION"].as_u64().unwrap() as usize, 3);
+            let uv = read_vec(attrs["TEXCOORD_0"].as_u64().unwrap() as usize, 2);
+            let red = read_vec(
+                attrs[shared::lod::OBJECT_ATLAS_RED].as_u64().unwrap() as usize,
+                3,
+            );
+            let col = read_vec(attrs["COLOR_0"].as_u64().unwrap() as usize, 4);
+
+            let idx_acc = &accessors[prim["indices"].as_u64().unwrap() as usize];
+            let idx_view = &views[idx_acc["bufferView"].as_u64().unwrap() as usize];
+            let idx_start = idx_view["byteOffset"].as_u64().unwrap() as usize
+                + idx_acc["byteOffset"].as_u64().unwrap() as usize;
+            let idx_count = idx_acc["count"].as_u64().unwrap() as usize;
+            let indices: Vec<usize> = bin[idx_start..idx_start + idx_count * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c) as usize)
+                .collect();
+
+            let block_origin = [0.0f32, -16.0 * 4096.0, 0.0];
+            for (tri_i, exp_tri) in exp_tris.iter().enumerate() {
+                for corner in 0..3 {
+                    let got_idx = indices[tri_i * 3 + corner];
+                    let orig_v = &s.vertices[usize::from(exp_tri[corner])];
+                    let exp_pos = [
+                        orig_v.position[0] * s.scale + s.translation[0] - block_origin[0],
+                        orig_v.position[1] * s.scale + s.translation[1] - block_origin[1],
+                        orig_v.position[2] * s.scale + s.translation[2] - block_origin[2],
+                    ];
+                    assert_eq!(pos[got_idx], exp_pos);
+                    assert_eq!(uv[got_idx], orig_v.uv.unwrap());
+                    assert_eq!(red[got_idx], orig_v.atlas_basis.unwrap()[0]);
+                    assert_eq!(
+                        col[got_idx],
+                        orig_v.color.unwrap().map(|b| f32::from(b) / 255.0).to_vec()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

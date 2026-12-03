@@ -160,6 +160,9 @@ fn audit_mesh_residency(
 
     let started = Instant::now();
     let mut counts = AuditCounts::default();
+    let mut seen_meshes = std::collections::HashSet::new();
+    let mut resident_allocated_vertices = 0u64;
+    let mut resident_allocated_vertex_bytes = 0u64;
     let mut samples = 0;
     for &entity in gpu_instances.keys() {
         counts.instances += 1;
@@ -201,6 +204,14 @@ fn audit_mesh_residency(
             }
         };
         counts.resident += 1;
+        if let Some(vertex_range) = vertex_range.as_ref()
+            && seen_meshes.insert(asset_id)
+        {
+            let allocated = u64::from(vertex_range.end.saturating_sub(vertex_range.start));
+            resident_allocated_vertices = resident_allocated_vertices.saturating_add(allocated);
+            resident_allocated_vertex_bytes = resident_allocated_vertex_bytes
+                .saturating_add(allocated.saturating_mul(mesh.layout.0.layout().array_stride));
+        }
         let uniform_index = instances
             .render_mesh_queue_data(entity)
             .map(|data| data.current_uniform_index.0);
@@ -252,6 +263,9 @@ fn audit_mesh_residency(
         index_unavailable = counts.index_unavailable,
         empty_indexed = counts.empty_indexed,
         resident = counts.resident,
+        resident_unique_meshes = seen_meshes.len(),
+        resident_allocated_vertices,
+        resident_allocated_vertex_bytes,
         uniform_missing = counts.uniform_missing,
         vertex_offset_mismatch = counts.vertex_offset_mismatch,
         index_offset_mismatch = counts.index_offset_mismatch,
