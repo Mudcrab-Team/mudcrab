@@ -194,8 +194,20 @@ Engine spans and Samply say a frame is slow and where its CPU time goes by stage
 Bevy system, with the engine's own phases nested inside, build with the opt-in `tracy` feature:
 
 ```bash
-cargo run --profile quick -p engine --features tracy
+cargo run --profile quick -p engine --bin engine --features tracy -- --assets <pack>
+# or, for a synthetic capture with no game data:
+cargo run --profile quick -p engine --bin engine --features tracy -- --benchmark-only
 ```
+
+The package has two binaries (`engine`, `world-inspect`), so `--bin engine` is required.
+
+The `tracy` build connects to the profiler on this computer only (`tracy-client`'s
+`only-localhost`), so span data, which includes the assets path, is not broadcast to the LAN.
+
+Tracy also creates a GPU timing context when Bevy's render diagnostics start. That code writes a
+timestamp without checking `TIMESTAMP_QUERY` support, so on a device that lacks it (or under
+`WGPU_SETTINGS_PRIO=webgpu`) the engine fails at startup. Add `--no-render-diagnostics` for a
+CPU-only capture on such a device.
 
 Then start the Tracy profiler GUI and connect. The build bundles **Tracy 0.14.0**
 (`tracy-client` 0.18.5 in `Cargo.lock`); the GUI must be the same 0.14 release or it refuses the
@@ -209,8 +221,9 @@ it measures.
   and percentiles from an unprofiled run, as above.
 - Only Linux has been tried so far; Windows and macOS are untested. On macOS, Metal System Trace
   (see above) remains the tool for GPU timelines.
-- RenderDoc (Windows, Linux) and PIX (Windows) need no engine support: launch or attach to the
-  engine, capture one frame of a settled scene, and inspect its draws and passes.
+- RenderDoc (Windows, Linux) and PIX (Windows) need no engine support: *launch* the engine from
+  the tool (its hook must be in place before the device is created; attaching to a running engine
+  captures no frames), capture one frame of a settled scene, and inspect its draws and passes.
 
 ## Check mesh preparation and missing terrain
 

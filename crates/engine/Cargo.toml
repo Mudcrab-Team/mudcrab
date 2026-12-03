@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 collision-measure = []
 # Opt-in Tracy zones: Bevy's per-system spans plus `perf_span!`. See docs/contributing/native-profiling.md.
-tracy = ["bevy/trace_tracy"]
+tracy = ["bevy/trace_tracy", "dep:tracy-client"]
 
 [dependencies]
 shared = { path = "../shared" }
@@ -33,6 +33,8 @@ libc = "0.2"
 regex = "1.12"
 time = { version = "0.3.55", features = ["formatting"] }
 tracing = "0.1.44"
+# Enabled only through `tracy`: `only-localhost` keeps the profiler off the LAN (no broadcast, loopback only).
+tracy-client = { version = "0.18.5", default-features = false, features = ["enable", "only-localhost"], optional = true }
 url = "2.5.8"
 uuid = { version = "1.23.3", features = ["v4"] }
 zip = { version = "9", default-features = false }

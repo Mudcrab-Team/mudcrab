@@ -197,6 +197,12 @@ impl<S: Subscriber> Layer<S> for ReportLogLayer {
         if !matches!(*metadata.level(), Level::INFO | Level::WARN | Level::ERROR) {
             return;
         }
+        // Bevy logs a `tracy.frame_mark` INFO event every frame in `tracy` builds. It carries no
+        // diagnostic value and would flood the bounded ring.
+        #[cfg(feature = "tracy")]
+        if metadata.fields().field("tracy.frame_mark").is_some() {
+            return;
+        }
         // Inspect names before any values are formatted. Sensitive fields omit
         // the whole event, including its message, rather than merely hiding a key.
         if !allowed_target(metadata.target())
