@@ -18,6 +18,7 @@ use crate::{
 use bevy::{
     asset::{AssetLoadError, LoadState, RecursiveDependencyLoadState, io::AssetReaderError},
     gltf::{GltfAssetLabel, GltfMaterialName},
+    light::{NotShadowCaster, NotShadowReceiver},
     mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
     prelude::*,
     tasks::{IoTaskPool, Task, block_on},
@@ -269,6 +270,47 @@ impl LodChunkFailure {
         Self {
             class: LodChunkFailureClass::Terminal,
             reason: reason.into(),
+        }
+    }
+}
+
+/// LOD land neither receives nor casts the sun shadow (`RF-SHADER-013`, `RF-SHADER-014`): the
+/// tested retail LOD lighting shaders declare no shadow mask, and the base-game LOD properties
+/// clear the cast bit (public skyrim_decomp finding, section 4:
+/// <https://github.com/Mudcrab-Team/skyrim_decomp/blob/main/findings/sun-shadows-retail-facts.md>).
+/// Near terrain, including the LOD-edge blend, still receives shadows and is not touched here.
+///
+/// Point and spot lights still light LOD land, but the same markers also take LOD out of their
+/// shadows. The source for this part is
+/// <https://github.com/Mudcrab-Team/skyrim_decomp/blob/main/findings/spec-shadows-retail-facts.md>
+/// (transfer status UNREVIEWED). On the receiving side, retail applies shadow point lights through
+/// the same mask that the tested LOD shaders do not declare (section 9). For casting, a clear cast
+/// bit is not the reason: retail local lights draw such a geometry normally when it is in their
+/// caster list (section 5.3). The expected reason is the list itself. A local light takes its own
+/// restricted list or else the world object root, and LOD hangs under a separate LOD root (sections
+/// 5.1 and 5.2). This casting part is not confirmed: the local list rule has one verification run,
+/// it is inferred that every LOD block mesh hangs under the LOD root, and the contents of the
+/// restricted lists are unverified.
+///
+/// LOD land never casts, even with `[Display] bDrawLandShadows=1`: that setting is retail's cast
+/// bit for near land only (`RF-SHADER-011`), and no traced code or data gives LOD land a cast bit.
+///
+/// A LOD chunk's quadrant node carries [`TerrainCoverage`] and its single primitive child
+/// carries the mesh, which draws until the chunk is batched. The loader attaches the markers to
+/// that child once, when it validates the chunk and gives the node its coverage, so nothing scans
+/// the world for LOD meshes afterwards. Generated batches and their fallbacks receive them in
+/// `terrain_batching::spawn_render_mesh`.
+fn unshadow_lod_primitives(
+    node: Entity,
+    children: &Query<&Children>,
+    mesh_handles: &Query<&Mesh3d>,
+    commands: &mut Commands,
+) {
+    for child in children.get(node).into_iter().flat_map(|c| c.iter()) {
+        if mesh_handles.contains(child) {
+            commands
+                .entity(child)
+                .insert((NotShadowCaster, NotShadowReceiver));
         }
     }
 }
@@ -967,6 +1009,7 @@ pub(super) fn track_lod_readiness(
             commands
                 .entity(*patch)
                 .insert((*coverage, TerrainSurfaceReady, Visibility::Hidden));
+            unshadow_lod_primitives(*patch, &children, &mesh_handles, &mut commands);
         }
         if let Some(overlay) = overlay {
             commands.entity(entity).insert(overlay);
@@ -4194,5 +4237,66 @@ mod tests {
         ));
         seam.run();
         assert_eq!(seam.visibility(lod[0]), Visibility::Hidden);
+    }
+}
+
+#[cfg(test)]
+mod shadow_policy_tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// Runs the loader's marking for `node` in a world.
+    fn unshadow(world: &mut World, node: Entity) {
+        world
+            .run_system_once(
+                move |children: Query<&Children>,
+                      mesh_handles: Query<&Mesh3d>,
+                      mut commands: Commands| {
+                    unshadow_lod_primitives(node, &children, &mesh_handles, &mut commands);
+                },
+            )
+            .unwrap();
+    }
+
+    fn unshadowed(world: &World, entity: Entity) -> bool {
+        let entity = world.entity(entity);
+        entity.contains::<NotShadowCaster>() && entity.contains::<NotShadowReceiver>()
+    }
+
+    /// `RF-SHADER-013` and `RF-SHADER-014`, in the real layout: a quadrant node with a coverage
+    /// and a primitive child with the mesh. The child loses both shadows; the node and anything
+    /// that is not a mesh child are not touched.
+    #[test]
+    fn the_lod_primitive_child_neither_receives_nor_casts() {
+        let mut world = World::new();
+        let node = world
+            .spawn(TerrainCoverage {
+                grid: IVec2::ZERO,
+                quadrant: 0,
+                tier: Some(LodTier::Tier8),
+            })
+            .id();
+        let primitive = world.spawn((Mesh3d(Handle::default()), ChildOf(node))).id();
+        let other_child = world.spawn(ChildOf(node)).id();
+        // A mesh under a different node (a building, or near terrain) is not touched.
+        let other_node = world.spawn_empty().id();
+        let elsewhere = world
+            .spawn((Mesh3d(Handle::default()), ChildOf(other_node)))
+            .id();
+        unshadow(&mut world, node);
+        assert!(unshadowed(&world, primitive));
+        assert!(!world.entity(other_child).contains::<NotShadowCaster>());
+        assert!(!world.entity(node).contains::<NotShadowCaster>());
+        assert!(!world.entity(elsewhere).contains::<NotShadowCaster>());
+        assert!(!world.entity(elsewhere).contains::<NotShadowReceiver>());
+    }
+
+    /// A node without children is fine.
+    #[test]
+    fn a_node_without_children_is_a_no_op() {
+        let mut world = World::new();
+        let node = world.spawn_empty().id();
+        unshadow(&mut world, node);
+        assert!(!world.entity(node).contains::<NotShadowCaster>());
     }
 }

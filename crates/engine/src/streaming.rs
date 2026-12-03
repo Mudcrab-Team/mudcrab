@@ -87,6 +87,12 @@ fn commit_budget_exceeded(elapsed_micros: u64, budget_micros: u64) -> bool {
 
 pub struct StreamingPlugin;
 
+/// Object LOD shadow exclusion observer (`lod_objects::unshadow_object_chunk`). Extracted as a
+/// standalone helper so unit tests can register the same observer as [`StreamingPlugin`].
+pub(crate) fn register_lod_shadow_policy(app: &mut App) {
+    app.add_observer(lod_objects::unshadow_object_chunk);
+}
+
 /// The `Update` chain of the streamer. It plans the cell window around the camera and checks the
 /// resident cells against the camera in the same frame. A system that moves the camera in
 /// `Update` must be ordered against the whole chain: between the plan and the check, one move of
@@ -254,6 +260,7 @@ impl Plugin for StreamingPlugin {
                     end_scene_spawn_batch.after(SceneSpawnerSystems::WorldInstanceSpawn),
                 ),
             );
+        register_lod_shadow_policy(app);
         // The world-ready scan walks the whole stream window every frame and only feeds the pacing
         // report, so an ordinary play session installs none of it.
         if app
