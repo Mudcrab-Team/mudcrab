@@ -8,6 +8,8 @@
 
 /// Name the rest of the enclosing block as a Tracy zone (see the module docs).
 #[cfg(feature = "tracy")]
+#[macro_export]
+#[doc(hidden)]
 macro_rules! perf_span {
     ($name:literal) => {
         let _perf_span_guard = ::bevy::log::info_span!($name).entered();
@@ -16,11 +18,13 @@ macro_rules! perf_span {
 
 /// Name the rest of the enclosing block as a Tracy zone (see the module docs).
 #[cfg(not(feature = "tracy"))]
+#[macro_export]
+#[doc(hidden)]
 macro_rules! perf_span {
     ($name:literal) => {};
 }
 
-pub(crate) use perf_span;
+pub use crate::perf_span;
 
 #[cfg(test)]
 mod tests {
