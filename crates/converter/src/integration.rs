@@ -203,6 +203,7 @@ fn refresh_model_bounds(
         return Ok(report);
     }
     transaction.execute(CREATE_MODEL_SPHERES, [])?;
+    let clear_null = statics_bounds_nullable(&transaction)?;
     for (id, bounds) in affected {
         transaction
             .prepare_cached("DELETE FROM room_model_bounds WHERE base_form_id=?1")?
@@ -211,17 +212,31 @@ fn refresh_model_bounds(
             write_model_bounds(&transaction, id, bounds)?;
             report.updated_base_forms += 1;
         } else {
-            transaction
-                .prepare_cached(
-                    "UPDATE statics SET bounds_min_x=NULL,bounds_min_y=NULL,bounds_min_z=NULL,bounds_max_x=NULL,bounds_max_y=NULL,bounds_max_z=NULL,bounds_valid=0 WHERE id=?1 AND bounds_valid<>0",
-                )?
-                .execute([id])?;
+            let sql = if clear_null {
+                "UPDATE statics SET bounds_min_x=NULL,bounds_min_y=NULL,bounds_min_z=NULL,bounds_max_x=NULL,bounds_max_y=NULL,bounds_max_z=NULL,bounds_valid=0 WHERE id=?1 AND bounds_valid<>0"
+            } else {
+                "UPDATE statics SET bounds_valid=0 WHERE id=?1 AND bounds_valid<>0"
+            };
+            transaction.prepare_cached(sql)?.execute([id])?;
             report.cleared_base_forms += 1;
         }
     }
     crate::esm::rooms::refresh_overlap_rows(&transaction)?;
     transaction.commit()?;
     Ok(report)
+}
+
+/// Returns `true` when every `statics.bounds_*` column accepts `NULL` values (new schema), or
+/// `false` on older schema-9 packs whose bounds columns are declared `NOT NULL`.
+fn statics_bounds_nullable(connection: &Connection) -> Result<bool> {
+    let has_not_null: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('statics') \
+         WHERE name IN ('bounds_min_x','bounds_min_y','bounds_min_z','bounds_max_x','bounds_max_y','bounds_max_z') \
+         AND \"notnull\" <> 0)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(!has_not_null)
 }
 
 pub fn finalize_world_database(staging: &Path) -> Result<Option<IntegrationReport>> {
@@ -304,10 +319,12 @@ pub fn finalize_world_database_with_sources(
         |row| row.get(0),
     )?;
     if has_bounds_valid {
-        transaction.execute(
-            "UPDATE statics SET bounds_min_x=NULL,bounds_min_y=NULL,bounds_min_z=NULL,bounds_max_x=NULL,bounds_max_y=NULL,bounds_max_z=NULL,bounds_valid=0 WHERE bounds_valid<>0",
-            [],
-        )?;
+        let sql = if statics_bounds_nullable(&transaction)? {
+            "UPDATE statics SET bounds_min_x=NULL,bounds_min_y=NULL,bounds_min_z=NULL,bounds_max_x=NULL,bounds_max_y=NULL,bounds_max_z=NULL,bounds_valid=0 WHERE bounds_valid<>0"
+        } else {
+            "UPDATE statics SET bounds_valid=0 WHERE bounds_valid<>0"
+        };
+        transaction.execute(sql, [])?;
     }
     for (form_id, model_path, record_type, plugin) in static_models {
         let key = match converted_key(&model_path, "meshes", "glb") {
@@ -1707,5 +1724,87 @@ mod tests {
             crate::esm::rooms::add_overlap_rows(&mut connection).unwrap(),
             0
         );
+    }
+
+    /// Older schema-9 packs declare `statics.bounds_*` as `NOT NULL DEFAULT -64` / `64`. Both
+    /// finalization (used by `repair`) and native bounds refresh must invalidate stale boxes by
+    /// clearing `bounds_valid = 0` without attempting to write `NULL` into `NOT NULL` columns.
+    #[test]
+    fn old_pack_not_null_bounds_columns_clear_bounds_valid_without_constraint_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("skyrim_world.db");
+        let connection = Connection::open(&database).unwrap();
+        crate::esm::exporter::create_tables(&connection).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE statics;
+                 CREATE TABLE statics(
+                     id INTEGER PRIMARY KEY,
+                     editor_id TEXT,
+                     model_path TEXT,
+                     flags INTEGER NOT NULL,
+                     full_name TEXT,
+                     bounds_min_x REAL NOT NULL DEFAULT -64,
+                     bounds_min_y REAL NOT NULL DEFAULT -64,
+                     bounds_min_z REAL NOT NULL DEFAULT -64,
+                     bounds_max_x REAL NOT NULL DEFAULT 64,
+                     bounds_max_y REAL NOT NULL DEFAULT 64,
+                     bounds_max_z REAL NOT NULL DEFAULT 64,
+                     bounds_valid INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO statics(id,model_path,flags,bounds_valid) VALUES(1,'test/unbounded.nif',0,1);",
+            )
+            .unwrap();
+        drop(connection);
+        empty_cache(directory.path());
+
+        let report = finalize_world_database(directory.path()).unwrap().unwrap();
+        assert!(report.passed);
+        assert_eq!(report.bounds_updated, 0);
+        let connection = Connection::open(&database).unwrap();
+        let (bounds_valid, bounds_min_x): (i32, f32) = connection
+            .query_row(
+                "SELECT bounds_valid, bounds_min_x FROM statics WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bounds_valid, 0);
+        assert_eq!(bounds_min_x.to_bits(), (-64.0f32).to_bits());
+
+        // Mark `bounds_valid = 1` again and write a valid GLB without POSITION bounds so
+        // `refresh_native_model_bounds` enters its `bounds = None` clearing path on the old DDL.
+        connection
+            .execute("UPDATE statics SET bounds_valid=1 WHERE id=1", [])
+            .unwrap();
+        drop(connection);
+        let mesh_path = directory.path().join("meshes/test/unbounded.glb");
+        fs::create_dir_all(mesh_path.parent().unwrap()).unwrap();
+        let mut json = br#"{"asset":{"version":"2.0"}}"#.to_vec();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let total = 20 + json.len();
+        let mut glb = b"glTF".to_vec();
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&u32::try_from(total).unwrap().to_le_bytes());
+        glb.extend_from_slice(&u32::try_from(json.len()).unwrap().to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json);
+        fs::write(mesh_path, glb).unwrap();
+
+        let refreshed = refresh_native_model_bounds(
+            directory.path(),
+            &[String::from("meshes/test/unbounded.glb")],
+        )
+        .unwrap();
+        assert_eq!(refreshed.cleared_base_forms, 1);
+        let connection = Connection::open(&database).unwrap();
+        let bounds_valid: i32 = connection
+            .query_row("SELECT bounds_valid FROM statics WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(bounds_valid, 0);
     }
 }

@@ -449,7 +449,7 @@ CREATE TABLE IF NOT EXISTS cell_environment (  -- one row per CELL
     owner_id INTEGER,            -- XOWN -> FACT, NPC_ or ACHR
     owner_rank INTEGER,          -- XRNK, the faction rank that owns it
     water_id INTEGER,            -- XCWT -> WATR
-    water_height REAL            -- XCLW; NULL when absent, not finite, or sentinel >= 1e7
+    water_height REAL            -- XCLW; NULL when absent, not finite, or abs >= 1e7 (such as FLT_MAX unset)
 );
 CREATE TABLE IF NOT EXISTS cell_regions (      -- XCLR, one row per region
     cell_id INTEGER NOT NULL,

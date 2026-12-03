@@ -68,7 +68,7 @@ pub enum OmissionCategory {
     EmittanceRegionNoWeather,
     /// An `XEMI` target `REGN` whose weather has no Effect Lighting colours.
     EmittanceWeatherNoLighting,
-    /// A `CELL`'s `XCLW` held a Skyrim `no water` sentinel (non-finite or `>= 1e7`), so `water_height` was omitted as `NULL`.
+    /// A `CELL`'s `XCLW` held an unset or out-of-range marker (non-finite or `abs >= 1e7`, such as `FLT_MAX`), so `water_height` was omitted as `NULL`.
     CellWaterHeightMarker,
     /// An `XEMI` target that is neither a `LIGH` nor a `REGN`.
     EmittanceTargetWrongType,

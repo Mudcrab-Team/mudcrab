@@ -742,7 +742,7 @@ impl AssetCatalog {
                 else {
                     bevy::log::warn!(
                         form_id = format_args!("{id:08X}"),
-                        "Partial `waters` row is missing colour, factor, or opacity data; omitting entry instead of substituting DefaultWater"
+                        "Partial `waters` row is missing colour, factor, or opacity data; omitting row from `water_colors` (callers fall back to DefaultWater styling)"
                     );
                     partial_waters.insert(id);
                     continue;

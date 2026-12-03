@@ -211,6 +211,14 @@ pub fn apply(assets: &Path, source: PlacementSource<'_>) -> Result<PlacementEdit
         )?;
         fresh_cells.insert(id);
     }
+    for (category, details) in &cell_omissions.categories {
+        for sample in &details.samples {
+            eprintln!(
+                "warning: {name}: cell {:08X}: {category}: {} ({} omissions in category)",
+                sample.form_id, sample.reason, details.count
+            );
+        }
+    }
     let mut cells = fresh_cells.clone();
     let mut changed = HashSet::new();
     let mut unavailable_link_targets = Vec::new();

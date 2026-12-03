@@ -2248,11 +2248,11 @@ pub(super) fn project_cell(
     Ok((grid_x, grid_y, record.worldspace_form_id))
 }
 
-/// Sentinel limit for exported world-height `REAL` scalars (`XCLW` `2_147_483_648.0`, `4_294_953_216.0`, `FLT_MAX`).
-const WATER_HEIGHT_MAGNITUDE_LIMIT: f64 = 1.0e9;
+/// Magnitude ceiling for `REAL` columns across non-virtual base tables (guards against float sentinels).
+const REAL_MAGNITUDE_LIMIT: f64 = 1.0e9;
 
-/// Finite/`f32::MAX` ceiling for general `REAL` columns across all base tables.
-const GENERAL_REAL_MAGNITUDE_LIMIT: f64 = 1.0e38;
+/// Named `(table, column)` exceptions exempt from `REAL_MAGNITUDE_LIMIT` (checked only for finiteness).
+const REAL_MAGNITUDE_EXCEPTIONS: &[(&str, &str)] = &[];
 
 fn quote_sqlite_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -2299,23 +2299,34 @@ pub fn validate_real_column_ranges(conn: &Connection) -> Result<()> {
             .collect::<Result<Vec<_>>>()?;
 
         for col in real_columns {
-            let limit = if table == "cell_environment" && col == "water_height" {
-                WATER_HEIGHT_MAGNITUDE_LIMIT
-            } else {
-                GENERAL_REAL_MAGNITUDE_LIMIT
-            };
             let quoted_col = quote_sqlite_identifier(&col);
-            let check_sql = format!(
-                "SELECT EXISTS(SELECT 1 FROM {quoted_table} WHERE {quoted_col} IS NOT NULL AND (typeof({quoted_col}) NOT IN ('real', 'integer') OR abs({quoted_col}) >= ?1))"
-            );
-            let bad: bool = conn.query_row(&check_sql, [limit], |row| row.get(0))?;
+            let is_exception = REAL_MAGNITUDE_EXCEPTIONS
+                .iter()
+                .any(|&(ex_table, ex_col)| ex_table == table && ex_col == col);
+            let (bad, detail) = if is_exception {
+                let check_sql = format!(
+                    "SELECT EXISTS(SELECT 1 FROM {quoted_table} WHERE {quoted_col} IS NOT NULL AND (typeof({quoted_col}) NOT IN ('real', 'integer') OR ({quoted_col} - {quoted_col}) <> 0))"
+                );
+                let flagged: bool = conn.query_row(&check_sql, [], |row| row.get(0))?;
+                (flagged, "non-finite REAL value".to_owned())
+            } else {
+                let check_sql = format!(
+                    "SELECT EXISTS(SELECT 1 FROM {quoted_table} WHERE {quoted_col} IS NOT NULL AND (typeof({quoted_col}) NOT IN ('real', 'integer') OR abs({quoted_col}) >= ?1))"
+                );
+                let flagged: bool =
+                    conn.query_row(&check_sql, [REAL_MAGNITUDE_LIMIT], |row| row.get(0))?;
+                (
+                    flagged,
+                    format!("out-of-range REAL value (>= {REAL_MAGNITUDE_LIMIT})"),
+                )
+            };
             if bad {
                 return Err(rusqlite::Error::FromSqlConversionFailure(
                     0,
                     rusqlite::types::Type::Real,
                     Box::new(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
-                        format!("{table}.{col} contains out-of-range REAL value (>= {limit})"),
+                        format!("{table}.{col} contains {detail}"),
                     )),
                 ));
             }
@@ -6863,5 +6874,18 @@ mod tests {
         .unwrap();
         let err = validate_real_column_ranges(&conn).unwrap_err();
         assert!(err.to_string().contains("cell_environment.water_height"));
+
+        conn.execute(
+            "UPDATE cell_environment SET water_height = NULL WHERE cell_id = 10",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO lights(id, radius, color_r, color_g, color_b, flags, falloff) VALUES (20, 2000000000.0, 255, 255, 255, 0, 1.0)",
+            [],
+        )
+        .unwrap();
+        let err = validate_real_column_ranges(&conn).unwrap_err();
+        assert!(err.to_string().contains("lights.radius"));
     }
 }
