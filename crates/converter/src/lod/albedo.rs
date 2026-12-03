@@ -800,11 +800,11 @@ fn encode_linear_atlas(size: usize, rgba: Vec<u8>) -> Result<Vec<u8>> {
     encode_atlas(size, rgba, TextureEncoding::DataLinear)
 }
 
-/// Publishes a square sRGB RGBA8 image as a terrain LOD atlas is published: the given base level
-/// and the two smaller levels derived from it, each texel the linear-light mean of the four it
-/// covers, encoded as a colour KTX2.
+/// Publishes a square sRGB RGBA8 image as a colour KTX2 atlas: the given base level and the two
+/// smaller levels derived from it, each texel the linear-light mean of the four it covers.
 ///
-/// Public so a GPU probe can sample exactly the levels a compiled chunk carries.
+/// Retained as a public helper for `examples/material_texel_probe.rs` (testing the sRGB mip
+/// filter); compiled self-built terrain LOD chunks now publish `DataLinear` atlases instead.
 pub fn encode_srgb_atlas(size: usize, rgba: Vec<u8>) -> Result<Vec<u8>> {
     encode_atlas(size, rgba, TextureEncoding::ColorSrgb)
 }

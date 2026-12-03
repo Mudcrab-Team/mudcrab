@@ -415,7 +415,9 @@ to LOD build/fingerprint identity; ordinary producer 24 bytes retain their prove
   normalized overlay sum, raw-texel diffuse blending (`byte / 255.0`), and raw `LAND.VCLR`
   tint (`SPEC-1 §1`).
   Bake tint once; embedded linear (`DataLinear`) KTX2 atlas, mip chain and padded quadrant UVs
-  belong to payload checksum. Missing/invalid material inputs skip world's
+  belong to payload checksum (this causes self-built LOD chunks under the legacy `mudcrab` visual
+  profile to sample `linear(diffuse * VCLR)` instead of `linear(diffuse) * VCLR`, accepted as
+  tracked in `#1199` because the `mudcrab` profile is planned for removal). Missing/invalid material inputs skip world's
   LOD with explicit diagnostic, never substitute invented ground colors.
   Metadata-only rebuild resolves current archived/loose terrain DDS inputs;
   retained texture source hashes must agree before baking.
