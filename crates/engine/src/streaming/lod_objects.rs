@@ -824,7 +824,7 @@ pub(super) fn update_lod_objects(
     {
         return;
     }
-    let to_spawn: Vec<_> = objects
+    let mut to_spawn: Vec<_> = objects
         .chunks
         .iter()
         .filter(|chunk| {
@@ -832,9 +832,15 @@ pub(super) fn update_lod_objects(
                 && !objects.roots.contains_key(&chunk.key)
                 && !objects.failed_scenes.contains(&chunk.key)
         })
-        .take(budget.remaining)
         .cloned()
         .collect();
+    prioritize_object_chunks(
+        &mut to_spawn,
+        Some(camera),
+        &config.terrain_lod,
+        OBJECT_LOD_NAMA,
+    );
+    to_spawn.truncate(budget.remaining);
     for chunk in to_spawn {
         budget.remaining -= 1;
         budget.commits = budget.commits.saturating_add(1);
@@ -1633,6 +1639,7 @@ mod tests {
                 PendingModel {
                     handle: Handle::default(),
                     sequence: 0,
+                    cell: None,
                 },
             ))
             .id();
@@ -1746,6 +1753,7 @@ mod tests {
                 PendingModel {
                     handle: Handle::default(),
                     sequence: 0,
+                    cell: None,
                 },
             ))
             .id();

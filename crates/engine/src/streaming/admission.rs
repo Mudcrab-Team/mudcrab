@@ -2,7 +2,7 @@
 //! dependency requests, decode memory, GPU residency, or frame duration.
 
 use bevy::{prelude::*, world_serialization::WorldAsset};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Caller supplies a canonical converted path within the one active asset pack.
 /// Identity fields prevent stale pack/chunk demand from reusing another record.
@@ -53,6 +53,9 @@ struct Record {
 #[derive(Resource, Default)]
 pub(crate) struct SceneAdmission {
     records: BTreeMap<SceneKey, Record>,
+    loading_keys: BTreeSet<SceneKey>,
+    queued_keys: BTreeSet<SceneKey>,
+    total_subscribers: usize,
     next_sequence: u64,
     dispatched_total: u64,
     completed_total: u64,
@@ -79,15 +82,19 @@ pub(crate) struct AdmissionStats {
 impl SceneAdmission {
     /// Call with the complete live full-cell AND LOD subscriber set each frame.
     /// Loading jobs survive subscriber removal until explicit terminal status.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn reconcile_demands(&mut self, demands: impl IntoIterator<Item = SceneDemand>) {
+        self.total_subscribers = 0;
         for record in self.records.values_mut() {
             record.subscribers.clear();
             record.priority = u64::MAX;
         }
         for demand in demands {
+            let key = demand.key;
             let sequence = self.next_sequence;
-            let record = self.records.entry(demand.key).or_insert_with(|| {
+            let record = self.records.entry(key.clone()).or_insert_with(|| {
                 self.next_sequence = self.next_sequence.saturating_add(1);
+                self.queued_keys.insert(key.clone());
                 Record {
                     subscribers: HashSet::new(),
                     priority: u64::MAX,
@@ -95,7 +102,9 @@ impl SceneAdmission {
                     job: Job::Queued,
                 }
             });
-            record.subscribers.insert(demand.subscriber);
+            if record.subscribers.insert(demand.subscriber) {
+                self.total_subscribers += 1;
+            }
             record.priority = record.priority.min(demand.priority);
             if matches!(record.job, Job::Queued)
                 && let Some(handle) = demand.existing_handle
@@ -105,6 +114,8 @@ impl SceneAdmission {
                     handle,
                     status: SceneJobStatus::Loading,
                 };
+                self.queued_keys.remove(&key);
+                self.loading_keys.insert(key);
                 self.active_jobs += 1;
             }
         }
@@ -112,18 +123,120 @@ impl SceneAdmission {
         self.peak_active = self.peak_active.max(self.active_jobs());
     }
 
+    /// Incrementally add or update one live subscriber demand without scanning existing records.
+    /// Returns the asset ID if an already-live handle was newly adopted into an active job slot.
+    pub fn add_demand(&mut self, demand: SceneDemand) -> Option<AssetId<WorldAsset>> {
+        let key = demand.key;
+        let sequence = self.next_sequence;
+        let record = self.records.entry(key.clone()).or_insert_with(|| {
+            self.next_sequence = self.next_sequence.saturating_add(1);
+            self.queued_keys.insert(key.clone());
+            Record {
+                subscribers: HashSet::new(),
+                priority: u64::MAX,
+                sequence,
+                job: Job::Queued,
+            }
+        });
+        if record.subscribers.insert(demand.subscriber) {
+            self.total_subscribers += 1;
+        }
+        record.priority = record.priority.min(demand.priority);
+        if matches!(record.job, Job::Queued)
+            && let Some(handle) = demand.existing_handle
+        {
+            let id = handle.id();
+            record.job = Job::Dispatched {
+                handle,
+                status: SceneJobStatus::Loading,
+            };
+            self.queued_keys.remove(&key);
+            self.loading_keys.insert(key);
+            self.active_jobs += 1;
+            self.peak_active = self.peak_active.max(self.active_jobs());
+            return Some(id);
+        }
+        None
+    }
+
+    /// Incrementally remove one subscriber from `key`. If `prune_unowned_terminal` is false,
+    /// unowned non-loading records remain in place until `prune_unowned_keys` is called so
+    /// explicit failure-retry checks can still observe the prior failed handle.
+    pub fn remove_subscriber(&mut self, key: &SceneKey, subscriber: Entity, prune_terminal: bool) {
+        let Some(record) = self.records.get_mut(key) else {
+            return;
+        };
+        if record.subscribers.remove(&subscriber) {
+            self.total_subscribers = self.total_subscribers.saturating_sub(1);
+        }
+        if prune_terminal
+            && record.subscribers.is_empty()
+            && !matches!(
+                record.job,
+                Job::Dispatched {
+                    status: SceneJobStatus::Loading,
+                    ..
+                }
+            )
+        {
+            self.records.remove(key);
+            self.queued_keys.remove(key);
+            self.loading_keys.remove(key);
+        }
+    }
+
+    /// Prune only the specified keys if they now have no subscribers and are not loading.
+    pub fn prune_unowned_keys(&mut self, keys: impl IntoIterator<Item = SceneKey>) {
+        for key in keys {
+            let remove = self.records.get(&key).is_some_and(|record| {
+                record.subscribers.is_empty()
+                    && !matches!(
+                        record.job,
+                        Job::Dispatched {
+                            status: SceneJobStatus::Loading,
+                            ..
+                        }
+                    )
+            });
+            if remove {
+                self.records.remove(&key);
+                self.queued_keys.remove(&key);
+                self.loading_keys.remove(&key);
+            }
+        }
+    }
+
+    pub fn set_queued_priority(&mut self, key: &SceneKey, min_priority: u64) {
+        if let Some(record) = self.records.get_mut(key)
+            && matches!(record.job, Job::Queued)
+        {
+            record.priority = min_priority;
+        }
+    }
+
+    pub fn queued_record_order(&self, key: &SceneKey) -> Option<(u64, u64)> {
+        let record = self.records.get(key)?;
+        if matches!(record.job, Job::Queued) && !record.subscribers.is_empty() {
+            Some((record.priority, record.sequence))
+        } else {
+            None
+        }
+    }
+
     /// A snapshot of candidates; caller must dispatch each once before asking again.
     /// Zero keeps the unlimited immediate-loading policy. Existing adopted loads
     /// can already exceed a newly lowered cap; no further dispatch is then allowed.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn queued_keys(&self, max_scene_loads: usize) -> Vec<SceneKey> {
         let available = self.available_slots(max_scene_loads);
         let mut queued: Vec<_> = self
-            .records
+            .queued_keys
             .iter()
-            .filter(|(_, record)| {
-                matches!(record.job, Job::Queued) && !record.subscribers.is_empty()
+            .filter_map(|key| {
+                let record = self.records.get(key)?;
+                (matches!(record.job, Job::Queued) && !record.subscribers.is_empty())
+                    .then(|| (record.priority, record.sequence, key.clone()))
             })
-            .map(|(key, record)| (record.priority, record.sequence, key.clone()))
             .collect();
         queued.sort();
         queued
@@ -146,6 +259,8 @@ impl SceneAdmission {
             handle,
             status: SceneJobStatus::Loading,
         };
+        self.queued_keys.remove(key);
+        self.loading_keys.insert(key.clone());
         self.dispatched_total = self.dispatched_total.saturating_add(1);
         self.active_jobs += 1;
         self.peak_active = self.peak_active.max(self.active_jobs());
@@ -162,9 +277,12 @@ impl SceneAdmission {
     /// Root polls only outstanding jobs using exact IDs. Returned handles are
     /// temporary strong references; the registry itself retains the loading job.
     pub fn jobs(&self) -> Vec<(SceneKey, Handle<WorldAsset>)> {
-        self.records
+        if self.active_jobs == 0 {
+            return Vec::new();
+        }
+        self.loading_keys
             .iter()
-            .filter_map(|(key, record)| match &record.job {
+            .filter_map(|key| match &self.records.get(key)?.job {
                 Job::Dispatched {
                     handle,
                     status: SceneJobStatus::Loading,
@@ -187,6 +305,7 @@ impl SceneAdmission {
             *current = status;
             if status != SceneJobStatus::Loading {
                 self.active_jobs -= 1;
+                self.loading_keys.remove(key);
             }
             match status {
                 SceneJobStatus::Ready => {
@@ -210,7 +329,12 @@ impl SceneAdmission {
                 }
             )
         {
+            self.total_subscribers = self
+                .total_subscribers
+                .saturating_sub(record.subscribers.len());
             self.records.remove(key);
+            self.queued_keys.remove(key);
+            self.loading_keys.remove(key);
         }
     }
 
@@ -240,7 +364,13 @@ impl SceneAdmission {
             ) && record.subscribers.is_disjoint(live_subscribers)
         });
         if removable {
-            self.records.remove(key);
+            if let Some(removed) = self.records.remove(key) {
+                self.total_subscribers = self
+                    .total_subscribers
+                    .saturating_sub(removed.subscribers.len());
+            }
+            self.queued_keys.remove(key);
+            self.loading_keys.remove(key);
         }
         removable
     }
@@ -250,6 +380,7 @@ impl SceneAdmission {
     }
 
     /// Weak IDs include loading orphans, so byte reservations survive owner loss.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn tracked_jobs(&self) -> Vec<(SceneKey, AssetId<WorldAsset>)> {
         self.records
             .iter()
@@ -261,10 +392,7 @@ impl SceneAdmission {
     }
 
     pub fn queued_jobs(&self) -> usize {
-        self.records
-            .values()
-            .filter(|record| matches!(record.job, Job::Queued))
-            .count()
+        self.queued_keys.len()
     }
 
     pub fn available_slots(&self, max_scene_loads: usize) -> usize {
@@ -276,29 +404,31 @@ impl SceneAdmission {
     }
 
     pub fn stats(&self) -> AdmissionStats {
+        let orphan_active_jobs = if self.active_jobs == 0 {
+            0
+        } else {
+            self.loading_keys
+                .iter()
+                .filter(|key| {
+                    self.records.get(key).is_some_and(|record| {
+                        record.subscribers.is_empty()
+                            && matches!(
+                                record.job,
+                                Job::Dispatched {
+                                    status: SceneJobStatus::Loading,
+                                    ..
+                                }
+                            )
+                    })
+                })
+                .count()
+        };
         AdmissionStats {
             active_jobs: self.active_jobs(),
             queued_jobs: self.queued_jobs(),
             records: self.records.len(),
-            subscribers: self
-                .records
-                .values()
-                .map(|record| record.subscribers.len())
-                .sum(),
-            orphan_active_jobs: self
-                .records
-                .values()
-                .filter(|record| {
-                    record.subscribers.is_empty()
-                        && matches!(
-                            record.job,
-                            Job::Dispatched {
-                                status: SceneJobStatus::Loading,
-                                ..
-                            }
-                        )
-                })
-                .count(),
+            subscribers: self.total_subscribers,
+            orphan_active_jobs,
             dispatched_total: self.dispatched_total,
             completed_total: self.completed_total,
             failed_total: self.failed_total,
@@ -307,16 +437,22 @@ impl SceneAdmission {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn prune_unowned_terminal(&mut self) {
-        self.records.retain(|_, record| {
-            !record.subscribers.is_empty()
+        self.records.retain(|key, record| {
+            let keep = !record.subscribers.is_empty()
                 || matches!(
                     record.job,
                     Job::Dispatched {
                         status: SceneJobStatus::Loading,
                         ..
                     }
-                )
+                );
+            if !keep {
+                self.queued_keys.remove(key);
+                self.loading_keys.remove(key);
+            }
+            keep
         });
     }
 }

@@ -2818,7 +2818,7 @@ mod tests {
         use shared::lod::{ChunkAnchor, ChunkKey, LodOrigin};
         let mut app = test_app();
         app.insert_resource(EngineConfig {
-            prioritize_streaming: true,
+            max_streaming_backlog: 64,
             max_commit_micros_per_frame: 1_000_000,
             ..default()
         })

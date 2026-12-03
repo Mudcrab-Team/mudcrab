@@ -300,6 +300,7 @@ fn rejected_cell_enqueue_stays_retryable_and_its_unused_reservation_is_reclaimed
             generation: 99,
             key: CellKey::Interior(99),
             queued_at: Instant::now(),
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
         .unwrap();
     app.world_mut()
@@ -897,9 +898,12 @@ fn disabled_controls_leave_catalog_and_loader_state_unused() {
     let (mut app, directory) = fixture(false);
     let broken = directory.path().join("invalid-costs.json");
     std::fs::write(&broken, b"not JSON").unwrap();
-    app.world_mut()
-        .resource_mut::<EngineConfig>()
-        .streaming_costs = Some(broken);
+    {
+        let mut config = app.world_mut().resource_mut::<EngineConfig>();
+        config.prioritize_streaming = false;
+        config.max_scene_loads = 0;
+        config.streaming_costs = Some(broken);
+    }
     let mut runtime = StreamingRuntime::from_world(app.world_mut());
     assert!(!runtime.enabled);
     assert!(!runtime.catalog_loaded);
@@ -1766,6 +1770,7 @@ fn unfit_deferred_cell_does_not_block_affordable_cells_or_fresh_stale_responses(
             generation: 1,
             key: CellKey::Interior(999),
             queued_at: Instant::now(),
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
         .unwrap();
 
@@ -2562,5 +2567,52 @@ fn a_current_held_response_keeps_its_slot_and_replays_once_when_setup_ends() {
     assert_eq!(
         metrics.stale_responses, 1,
         "the replay is not counted stale"
+    );
+}
+
+#[test]
+fn dropped_loading_cell_cancels_database_load_and_discards_late_response_before_spawn() {
+    use crate::streaming::{collect_cells, plan_cells};
+    use bevy::ecs::system::RunSystemOnce;
+    use std::sync::atomic::Ordering;
+
+    let (mut app, _dir, requests, responses) = cell_pipeline_fixture(4);
+    app.world_mut().run_system_once(plan_cells).unwrap();
+    let DatabaseRequest::Load {
+        generation,
+        key,
+        cancelled,
+        ..
+    } = requests
+        .try_recv()
+        .expect("expected initial cell load request")
+    else {
+        panic!("expected DatabaseRequest::Load");
+    };
+    assert!(!cancelled.load(Ordering::Acquire));
+
+    // Move camera outside the unload window before the DB worker runs this request.
+    let mut cameras = app
+        .world_mut()
+        .query_filtered::<&mut Transform, With<StreamingCamera>>();
+    cameras.single_mut(app.world_mut()).unwrap().translation.x = 50.0 * CELL_SIZE;
+
+    app.world_mut().run_system_once(plan_cells).unwrap();
+    assert!(
+        cancelled.load(Ordering::Acquire),
+        "leaving the streaming window must mark queued DB work cancelled"
+    );
+
+    // Even if a late response completes anyway, collect_cells must discard it before spawn.
+    responses.send(returned_cell(generation, key)).unwrap();
+    app.world_mut().run_system_once(collect_cells).unwrap();
+    let metrics = app.world().resource::<StreamingMetrics>();
+    assert_eq!(metrics.stale_responses, 1);
+    assert!(
+        !matches!(
+            app.world().resource::<StreamingWorld>().cells.get(&key),
+            Some(CellStatus::Resident { .. })
+        ),
+        "discarded cell must not become resident"
     );
 }

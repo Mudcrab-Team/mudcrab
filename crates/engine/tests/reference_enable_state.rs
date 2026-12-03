@@ -137,6 +137,7 @@ fn load_cell(database: &WorldDatabase, generation: u64, key: CellKey) -> CellPay
             generation,
             key,
             queued_at: Instant::now(),
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
         .unwrap();
 

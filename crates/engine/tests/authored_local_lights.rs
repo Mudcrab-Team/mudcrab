@@ -100,6 +100,7 @@ fn consume(records: &HashMap<u32, RawRecord>, legacy: bool) -> LightEvaluation {
             generation: 1,
             key,
             queued_at: Instant::now(),
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
