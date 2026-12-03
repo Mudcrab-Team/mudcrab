@@ -470,7 +470,7 @@ LOD-B15|2026-12-02|self-built terrain LOD baked sRGB-decoded diffuse multiplied 
 - **Flagged review gaps (`5` worldspaces, `43` `LAND` cells)**:
   - `SolitudeWorld` (`21`), `RiftenWorld` (`12`), `WhiterunWorld` (`7`), `WindhelmWorld` (`2`), and `WindhelmPitWorldspace` (`1`): each sets `WRLD.PNAM` bit `0x02` (`Use LOD Data`) with a non-zero `parent_world` (and also sets `Small World`), has no `lodsettings/<world>.lod` or `.btr` blocks, and stays `review_gap` (`no_lodsettings_uses_parent_lod`) while parent-world terrain LOD inheritance remains open (`#1038`).
 - **Unexplained gap (`1` worldspace, `337` `LAND` cells)**:
-  - `DLC01Boneyard` (`0x0200528D`, `337` `LAND` cells, `no_lodsettings_missing`): `WRLD.DATA` does not set `Small World` (`data_flags = 2`), `parent_flags = 4` sets only `Use Map Data` (`0x04`) with `Use LOD Data` (`0x02`) unset and `parent_world = Tamriel`, and archives ship no `lodsettings/dlc01boneyard.lod` and no `meshes/terrain/dlc01boneyard/` blocks; why no terrain LOD origin or `.btr` exists remains open for triage.
+  - `DLC01Boneyard` (`0x0200528D`, `337` `LAND` cells, `no_lodsettings_missing`): `WRLD.DATA` does not set `Small World` (`data_flags = 2`), `parent_flags = 4` sets only `Use Map Data` (`0x04`) with `Use LOD Data` (`0x02`) unset and `parent_world = Tamriel`, and archives ship no `lodsettings/dlc01boneyard.lod` and no `meshes/terrain/dlc01boneyard/` blocks; why no terrain LOD origin or `.btr` exists remains open for triage (`#1204`).
 
 ## Owned blocking compilation
 

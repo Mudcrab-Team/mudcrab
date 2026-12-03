@@ -1515,18 +1515,20 @@ fn build_terrain_world_coverage(
                         TerrainGapDisposition::ReviewGap,
                         Some("no_lodsettings_uses_parent_lod"),
                     ),
+                    // Unknown parent flags stay unknown: Small World must not accept a world
+                    // that might inherit parent LOD.
+                    Some(false) if facts.uses_parent_lod.is_none() => (
+                        TerrainGapDisposition::UnexplainedGap,
+                        Some("worldspace_flags_unknown"),
+                    ),
                     Some(false) if facts.small_world == Some(true) => (
                         TerrainGapDisposition::AcceptableGap,
                         Some("no_lodsettings_small_world"),
                     ),
-                    Some(false)
-                        if facts.uses_parent_lod.is_none() || facts.small_world.is_none() =>
-                    {
-                        (
-                            TerrainGapDisposition::UnexplainedGap,
-                            Some("worldspace_flags_unknown"),
-                        )
-                    }
+                    Some(false) if facts.small_world.is_none() => (
+                        TerrainGapDisposition::UnexplainedGap,
+                        Some("worldspace_flags_unknown"),
+                    ),
                     Some(false) => (
                         TerrainGapDisposition::UnexplainedGap,
                         Some("no_lodsettings_missing"),
@@ -4558,24 +4560,42 @@ mod tests {
     #[test]
     fn terrain_world_coverage_marks_missing_flags_and_missing_land_tables_unknown() {
         let data = full_data();
-        let pack_dir = pack_with(&[(1, "NullFlags"), (2, "MissingEnvRow")]);
+        let pack_dir = pack_with(&[
+            (1, "NullFlags"),
+            (2, "MissingEnvRow"),
+            (3, "SmallNullParentFlags"),
+        ]);
         {
             let connection = Connection::open(pack_dir.path().join("skyrim_world.db")).unwrap();
             connection
                 .execute_batch(
-                    "UPDATE worldspaces SET lod_origin_x=NULL, lod_origin_y=NULL, parent_world=10 WHERE id IN (1, 2);
-                     INSERT INTO worldspace_environment(worldspace_id, data_flags, parent_flags) VALUES (1, NULL, NULL);
-                     INSERT INTO cells(id, worldspace_id, grid_x, grid_y, flags, data) VALUES (10, 1, 0, 0, 0, X''), (20, 2, 0, 0, 0, X'');
-                     INSERT INTO land(cell_id, heightmap) VALUES (10, X'00'), (20, X'00');",
+                    "UPDATE worldspaces SET lod_origin_x=NULL, lod_origin_y=NULL, parent_world=10 WHERE id IN (1, 2, 3);
+                     INSERT INTO worldspace_environment(worldspace_id, data_flags, parent_flags) VALUES (1, NULL, NULL), (3, 1, NULL);
+                     INSERT INTO cells(id, worldspace_id, grid_x, grid_y, flags, data) VALUES (10, 1, 0, 0, 0, X''), (20, 2, 0, 0, 0, X''), (30, 3, 0, 0, 0, X'');
+                     INSERT INTO land(cell_id, heightmap) VALUES (10, X'00'), (20, X'00'), (30, X'00');",
                 )
                 .unwrap();
         }
         let report = check(data.path(), pack_dir.path());
+        assert_eq!(report.terrain_coverage.worldspaces.len(), 3);
         for row in &report.terrain_coverage.worldspaces {
-            assert_eq!(row.small_world, None, "{}", row.editor_id);
+            // Small World is known for one row; its parent flags are still unknown, so it must
+            // not become an acceptable Small World gap.
+            let small_world = (row.editor_id == "SmallNullParentFlags").then_some(true);
+            assert_eq!(row.small_world, small_world, "{}", row.editor_id);
             assert_eq!(row.uses_parent_lod, None, "{}", row.editor_id);
-            assert_eq!(row.disposition, TerrainGapDisposition::UnexplainedGap);
-            assert_eq!(row.reason, Some("worldspace_flags_unknown"));
+            assert_eq!(
+                row.disposition,
+                TerrainGapDisposition::UnexplainedGap,
+                "{}",
+                row.editor_id
+            );
+            assert_eq!(
+                row.reason,
+                Some("worldspace_flags_unknown"),
+                "{}",
+                row.editor_id
+            );
         }
 
         // Drop `land` and `worldspace_environment`: unknown LAND counts and unknown flags must not
@@ -4589,7 +4609,7 @@ mod tests {
         let dropped_report = check(data.path(), pack_dir.path());
         assert_eq!(
             dropped_report.terrain_coverage.totals.unknown_land_worlds,
-            2
+            3
         );
         assert_eq!(dropped_report.terrain_coverage.totals.without_land_cells, 0);
         for row in &dropped_report.terrain_coverage.worldspaces {
