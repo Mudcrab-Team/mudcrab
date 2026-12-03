@@ -109,13 +109,15 @@
         "test_support",
         "bevy_source",
         "vendored_bevy_patches",
-        "vendored_morph_shader"
+        "vendored_morph_shader",
+        "vendored_shadow_shader"
       ],
       "paths": [
         "crates/engine/src/test_support.rs",
         "crates/engine/src/bevy_source.rs",
         "crates/engine/src/vendored_bevy_patches.rs",
-        "crates/engine/src/vendored_morph_shader.rs"
+        "crates/engine/src/vendored_morph_shader.rs",
+        "crates/engine/src/vendored_shadow_shader.rs"
       ],
       "api": [],
       "enforce_api": false,
@@ -266,7 +268,8 @@
         "weather_sky",
         "lights",
         "light_dynamics",
-        "emittance"
+        "emittance",
+        "sun_shadow_fade"
       ],
       "paths": [
         "crates/engine/src/render.rs",
@@ -296,7 +299,8 @@
         "crates/engine/src/lights.rs",
         "crates/engine/src/light_dynamics.rs",
         "crates/engine/src/light_dynamics",
-        "crates/engine/src/emittance.rs"
+        "crates/engine/src/emittance.rs",
+        "crates/engine/src/sun_shadow_fade.rs"
       ],
       "api": [],
       "enforce_api": false,
