@@ -401,20 +401,56 @@ struct WorldWaterDefaults {
 const WRLD_PNAM_USE_LAND_DATA: u16 = 0x1;
 const WRLD_PNAM_USE_WATER_DATA: u16 = 0x8;
 
+enum ResolvedWorldField<T> {
+    Value(Option<T>),
+    MissingParent(u32),
+    Cycle,
+}
+
 fn resolve_world_water_field<T>(
     worlds: &HashMap<u32, WorldWaterDefaults>,
     mut world: u32,
     flag: u16,
     get: impl Fn(&WorldWaterDefaults) -> Option<T>,
-) -> Option<T> {
+) -> ResolvedWorldField<T> {
     for _ in 0..=worlds.len() {
-        let entry = worlds.get(&world)?;
+        let Some(entry) = worlds.get(&world) else {
+            return ResolvedWorldField::MissingParent(world);
+        };
         if !matches!(entry.parent_flags, Some(flags) if flags & flag != 0) {
-            return get(entry);
+            return ResolvedWorldField::Value(get(entry));
         }
-        world = entry.parent_world?;
+        let Some(parent) = entry.parent_world else {
+            return ResolvedWorldField::MissingParent(0);
+        };
+        world = parent;
     }
-    None
+    ResolvedWorldField::Cycle
+}
+
+fn resolve_world_water_field_warn<T>(
+    worlds: &HashMap<u32, WorldWaterDefaults>,
+    id: u32,
+    flag: u16,
+    label: &str,
+    get: impl Fn(&WorldWaterDefaults) -> Option<T>,
+    warnings: &mut Vec<String>,
+) -> Option<T> {
+    match resolve_world_water_field(worlds, id, flag, get) {
+        ResolvedWorldField::Value(value) => value,
+        ResolvedWorldField::MissingParent(parent) => {
+            warnings.push(format!(
+                "WRLD {id:08X} PNAM {label} references missing parent {parent:08X}; no default inherited"
+            ));
+            None
+        }
+        ResolvedWorldField::Cycle => {
+            warnings.push(format!(
+                "WRLD {id:08X} PNAM {label} has an inheritance cycle; no default inherited"
+            ));
+            None
+        }
+    }
 }
 
 /// Each cell's water height and water type, as the game resolves them.
@@ -429,7 +465,17 @@ fn resolve_world_water_field<T>(
 /// cell had no water: 10,630 of Tamriel's 11,187 exterior cells, including the open sea. A cell
 /// whose terrain stays above the default draws no surface anyway (the engine only spawns water
 /// below it).
-fn water_by_cell(records: &HashMap<u32, RawRecord>) -> HashMap<u32, (Option<f32>, Option<u32>)> {
+type CellWaterMap = HashMap<u32, (Option<f32>, Option<u32>)>;
+
+fn water_by_cell(records: &HashMap<u32, RawRecord>) -> CellWaterMap {
+    let (water, warnings) = water_by_cell_with_warnings(records);
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+    water
+}
+
+fn water_by_cell_with_warnings(records: &HashMap<u32, RawRecord>) -> (CellWaterMap, Vec<String>) {
     let worlds: HashMap<u32, WorldWaterDefaults> = records
         .values()
         .filter(|record| &record.record_type == b"WRLD" && !record.is_deleted())
@@ -457,20 +503,32 @@ fn water_by_cell(records: &HashMap<u32, RawRecord>) -> HashMap<u32, (Option<f32>
             )
         })
         .collect();
-    let defaults: HashMap<u32, (Option<f32>, Option<u32>)> = worlds
-        .keys()
-        .map(|&id| {
-            let height = resolve_world_water_field(&worlds, id, WRLD_PNAM_USE_LAND_DATA, |entry| {
-                entry.default_water_height
-            });
-            let water_type =
-                resolve_world_water_field(&worlds, id, WRLD_PNAM_USE_WATER_DATA, |entry| {
-                    entry.water_type_form_id
-                });
+    let mut world_ids: Vec<u32> = worlds.keys().copied().collect();
+    world_ids.sort_unstable();
+    let mut warnings = Vec::new();
+    let defaults: HashMap<u32, (Option<f32>, Option<u32>)> = world_ids
+        .into_iter()
+        .map(|id| {
+            let height = resolve_world_water_field_warn(
+                &worlds,
+                id,
+                WRLD_PNAM_USE_LAND_DATA,
+                "water height (bit 0x1)",
+                |entry| entry.default_water_height,
+                &mut warnings,
+            );
+            let water_type = resolve_world_water_field_warn(
+                &worlds,
+                id,
+                WRLD_PNAM_USE_WATER_DATA,
+                "water type (bit 0x8)",
+                |entry| entry.water_type_form_id,
+                &mut warnings,
+            );
             (id, (height, water_type))
         })
         .collect();
-    records
+    let by_cell = records
         .values()
         .filter(|record| &record.record_type == b"CELL")
         .map(|record| {
@@ -490,7 +548,8 @@ fn water_by_cell(records: &HashMap<u32, RawRecord>) -> HashMap<u32, (Option<f32>
             let water_type = view.get_form_id(b"XCWT").or(default.1);
             (record.form_id, (height, water_type))
         })
-        .collect()
+        .collect();
+    (by_cell, warnings)
 }
 
 /// A worldspace's default water height, or `None` for the markers some worldspaces use to
@@ -2008,13 +2067,24 @@ mod tests {
         .map(|record| (record.form_id, record))
         .collect();
 
-        let water = water_by_cell(&records);
+        let (water, warnings) = water_by_cell_with_warnings(&records);
         assert_eq!(water[&0x200], (Some(-14000.0), Some(0x18)));
         assert_eq!(water[&0x201], (Some(-14000.0), Some(0x77)));
         assert_eq!(water[&0x202], (Some(0.0), Some(0x18)));
         assert_eq!(water[&0x203], (Some(-14000.0), Some(0x18)));
         assert_eq!(water[&0x204], (None, None));
         assert_eq!(water[&0x205], (None, None));
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("00000104") && w.contains("cycle"))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("00000105") && w.contains("00000999"))
+        );
     }
 
     #[test]

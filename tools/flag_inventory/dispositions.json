@@ -40606,14 +40606,10 @@
         {
           "anchor": "const WRLD_PNAM_USE_LAND_DATA: u16 = 0x1;",
           "path": "crates/converter/src/esm/cell_cache.rs"
-        },
-        {
-          "anchor": "pub fn worldspace_default_water_height(&self, worldspace: u32) -> Option<f32> {",
-          "path": "crates/engine/src/world/environment.rs"
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "cell_cache and EnvironmentCatalog follow parent_world along PNAM bit 0x1 for DNAM land and default water height."
+      "reason": "Converter cell_cache follows parent_world along PNAM bit 0x1 for DNAM default water height; WRLD DNAM default_land_height has no runtime consumer (#1079)."
     },
     "WRLD.PNAM.use_lod_data": {
       "disposition": "respected",
@@ -40670,14 +40666,10 @@
         {
           "anchor": "const WRLD_PNAM_USE_WATER_DATA: u16 = 0x8;",
           "path": "crates/converter/src/esm/cell_cache.rs"
-        },
-        {
-          "anchor": "pub fn worldspace_water(&self, worldspace: u32) -> Option<u32> {",
-          "path": "crates/engine/src/world/environment.rs"
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "cell_cache and EnvironmentCatalog follow parent_world along PNAM bit 0x8 for NAM2 water type."
+      "reason": "Converter cell_cache follows parent_world along PNAM bit 0x8 for NAM2 water type."
     },
     "WRLD.RecordHeader.bit12": {
       "disposition": "dropped",

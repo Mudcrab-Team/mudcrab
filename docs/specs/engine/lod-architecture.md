@@ -101,6 +101,11 @@ The query and keep radius of a tier is its parent's split distance plus the
 parent's cells: 17 / 33 / 92 cells at the defaults
 (`TerrainLodDistances::reach_cells`).
 
+Child worldspaces whose `WRLD PNAM` bit `0x02` (`Use LOD Data`) is set inherit
+their `parent_world` terrain and object LOD chunks and grid origin via
+`EnvironmentCatalog::worldspace_lod` (`lod_data_worldspace`). A missing parent
+or inheritance cycle logs once and disables LOD for that worldspace.
+
 ### Object LOD at run time
 
 The converter publishes object chunks (retail `.bto` imports) as separate files listed in the
@@ -111,8 +116,10 @@ object path (`streaming/lod_objects.rs`) works as follows.
 - **Rule (RF-LOD-004, RF-LOD-005).** A block is dropped when its box distance is at or beyond
   `fBlockMaximumDistance`, checked at every visited block and never scaled. Otherwise a level-16
   block splits under `fBlockLevel1Distance` x sqrt(NAMA) and a level-8 block under
-  `fBlockLevel0Distance` x sqrt(NAMA). NAMA is 1.0 for every worldspace until the pack carries
-  the WRLD value (retail uses 0.25 for Whiterun, Markarth, Windhelm and Alftand).
+  `fBlockLevel0Distance` x sqrt(NAMA). `NAMA` is read from the active worldspace's `WRLD NAMA`
+  (falling back to `1.0` when absent or invalid; retail uses `0.25` for Whiterun, Markarth,
+  Windhelm and Alftand), while block selection follows `WRLD PNAM` bit `0x02` to the parent
+  worldspace when set.
 - **Tiers (RF-LOD-004).** The engine measures squared XY distance from the continuous camera
   position to the block rectangle. It uses strict comparisons at the default distances of 60,000,
   90,000 and 250,000 world units (the Ultra preset, #949). Movement within a cell can change the selected tier.

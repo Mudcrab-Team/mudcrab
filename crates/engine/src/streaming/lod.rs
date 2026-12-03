@@ -28,6 +28,7 @@ use shared::lod::{ChunkKey, LodOrigin, LodTier, TERRAIN_QUADRANT_INDEX_COUNT, no
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -308,7 +309,24 @@ pub(super) fn lod_data_worldspace(
     if environment.worldspace(active).is_none() {
         return Some(active);
     }
-    environment.worldspace_lod(active)
+    let resolved = environment.worldspace_lod(active);
+    if resolved.is_none() {
+        warn_unresolved_lod_parent_once(active);
+    }
+    resolved
+}
+
+fn warn_unresolved_lod_parent_once(worldspace: u32) {
+    static WARNED: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+    let set = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = set.lock()
+        && guard.insert(worldspace)
+    {
+        warn!(
+            worldspace = format_args!("{worldspace:08X}"),
+            "WRLD PNAM bit 0x2 inheritance failed due to a missing parent worldspace or cycle; LOD is disabled for this worldspace"
+        );
+    }
 }
 
 /// Whether a resident chunk stays: it must belong to the streamed worldspace and lie within its
@@ -2307,6 +2325,13 @@ mod tests {
             ),
             None
         );
+
+        let broken = EnvironmentCatalog::with_worldspace_lod_for_tests([
+            (201, Some(9999), Some(0x02), Some(1.0)),
+            (202, Some(202), Some(0x02), Some(1.0)),
+        ]);
+        assert_eq!(lod_data_worldspace(201, Some(&broken)), None);
+        assert_eq!(lod_data_worldspace(202, Some(&broken)), None);
     }
 
     /// A quadrant mesh the way the `.btr` importer writes it: any vertex count, a reference
