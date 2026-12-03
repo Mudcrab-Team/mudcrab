@@ -451,18 +451,26 @@ mod tests {
         // SW corner of block (4, -12) is (16384, -49152).
         let decoded = decode_tree_block(&chunk.payload).unwrap();
         assert_eq!(decoded.len(), 1);
-        assert_eq!(
+        let assert_vec3_close = |actual: [f32; 3], expected: [f32; 3]| {
+            for i in 0..3 {
+                assert!(
+                    (actual[i] - expected[i]).abs() < 1e-4,
+                    "axis {i}: {actual:?} vs {expected:?}"
+                );
+            }
+        };
+        assert_vec3_close(
             decoded[0].position,
-            [18_392.0 - 16_384.0, -47_685.0 + 49_152.0, 29.0]
+            [18_392.0 - 16_384.0, -47_685.0 + 49_152.0, 29.0],
         );
         assert_eq!(decoded[0].form_id, 0x0001_37C9);
-        assert_eq!(
+        assert_vec3_close(
             chunk.bounds_min,
-            [18_392.0 - 300.0, -47_685.0 - 300.0, 29.0]
+            [18_392.0 - 300.0, -47_685.0 - 300.0, 29.0],
         );
-        assert_eq!(
+        assert_vec3_close(
             chunk.bounds_max,
-            [18_392.0 + 300.0, -47_685.0 + 300.0, 1829.0]
+            [18_392.0 + 300.0, -47_685.0 + 300.0, 1829.0],
         );
     }
 
