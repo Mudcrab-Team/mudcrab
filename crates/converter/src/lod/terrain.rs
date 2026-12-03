@@ -611,7 +611,14 @@ fn emit_chunk_glb(
             "doubleSided": true,
         }],
     });
-    let mut json_bytes = serde_json::to_vec(&json)?;
+    assemble_glb(&json, &binary)
+}
+
+/// Wraps a glTF JSON document and its single binary buffer into a GLB container: the 12-byte
+/// header, the JSON chunk padded with spaces to four bytes, then the binary chunk. Shared by the
+/// terrain and object LOD compilers so both write the same container.
+pub(super) fn assemble_glb(json: &serde_json::Value, binary: &[u8]) -> Result<Vec<u8>> {
+    let mut json_bytes = serde_json::to_vec(json)?;
     while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');
     }
@@ -625,7 +632,7 @@ fn emit_chunk_glb(
     glb.extend_from_slice(&json_bytes);
     glb.extend_from_slice(&(binary.len() as u32).to_le_bytes());
     glb.extend_from_slice(b"BIN\x00");
-    glb.extend_from_slice(&binary);
+    glb.extend_from_slice(binary);
     Ok(glb)
 }
 
@@ -642,13 +649,13 @@ fn cell_bounds(positions: &[f32], start_vertex: usize) -> ([f32; 3], [f32; 3]) {
     (min, max)
 }
 
-fn f32_slice_bytes(values: &[f32]) -> &[u8] {
+pub(super) fn f32_slice_bytes(values: &[f32]) -> &[u8] {
     // SAFETY: `f32` is `repr(Rust)` but plain-old-data with no padding; a
     // shared slice reborrow as bytes reads exactly the values' storage.
     unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 4) }
 }
 
-fn pad_to_4(bytes: &mut Vec<u8>) {
+pub(super) fn pad_to_4(bytes: &mut Vec<u8>) {
     while !bytes.len().is_multiple_of(4) {
         bytes.push(0);
     }
@@ -706,7 +713,7 @@ pub(crate) fn validate_terrain_glb(bytes: &[u8]) -> Result<()> {
         .as_array()
         .ok_or_else(|| color_eyre::eyre::eyre!("GLB buffers are missing"))?;
     color_eyre::eyre::ensure!(
-        buffers.len() == 1,
+        buffers.len() == 1 && buffers[0].get("uri").is_none(),
         "terrain GLB must use one embedded buffer"
     );
     let declared_buffer_length = json_usize(&buffers[0]["byteLength"], "buffer byteLength")?;
@@ -739,6 +746,12 @@ pub(crate) fn validate_terrain_glb(bytes: &[u8]) -> Result<()> {
         view_ranges.push((offset, length));
     }
 
+    // A chunk from the .btr importer has its own contract.
+    if asset.get("generator").and_then(|value| value.as_str())
+        == Some(super::retail_terrain::GENERATOR)
+    {
+        return super::retail_terrain::validate_glb(&json, &bytes[binary_start..binary_end]);
+    }
     let accessors = json["accessors"]
         .as_array()
         .ok_or_else(|| color_eyre::eyre::eyre!("GLB accessors are missing"))?;
@@ -820,7 +833,8 @@ pub(crate) fn validate_terrain_glb(bytes: &[u8]) -> Result<()> {
         .get(5)
         .ok_or_else(|| color_eyre::eyre::eyre!("terrain albedo bufferView is missing"))?;
     let image = &bytes[binary_start + image_offset..binary_start + image_offset + image_length];
-    let metadata = crate::texture::inspect_ktx2(image, crate::texture::TextureEncoding::ColorSrgb)?;
+    let metadata =
+        crate::texture::inspect_ktx2(image, crate::texture::TextureEncoding::DataLinear)?;
     color_eyre::eyre::ensure!(
         metadata.width <= 1024
             && metadata.height == metadata.width
@@ -1157,6 +1171,16 @@ pub(crate) fn publish_chunk(
         content_hash == crate::cache::hash_bytes(&chunk.glb),
         "terrain payload changed while being written: {relative}"
     );
+    index_chunk(connection, chunk, &content_hash)
+}
+
+/// Inserts or replaces the database entries for a verified terrain chunk.
+pub(crate) fn index_chunk(
+    connection: &Connection,
+    chunk: &TerrainChunk,
+    content_hash: &str,
+) -> Result<()> {
+    let relative = chunk_payload_path(chunk.key);
     let source_cells = chunk
         .cells
         .iter()
@@ -1277,7 +1301,8 @@ impl TerrainCellCache {
         Ok(Self { bytes, index })
     }
     pub fn cells(&self, cell_ids: &HashMap<u32, (i32, i32)>) -> Result<Vec<TerrainCellInput>> {
-        // Safety: owned immutable aligned bytes were validated in `read`.
+        // SAFETY: `read` validated these exact bytes with `rkyv::access`, and they are owned,
+        // aligned and never mutated afterwards.
         let archived = unsafe { rkyv::access_unchecked::<shared::ArchivedCellCache>(&self.bytes) };
         let mut cells = Vec::new();
         for (&cell_id, &(grid_x, grid_y)) in cell_ids {

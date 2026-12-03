@@ -1,4 +1,6 @@
-//! Going through a load door: look at one, press E, fade to black, arrive at the other side.
+//! Going through a load door: look at one, press E, fade to black, arrive at the other side. An
+//! automatic door (`DOOR.FNAM` 0x02) needs no key: touching it starts the crossing. An
+//! inaccessible reference (header flag 0x100) is never a load door (`crate::doors::load_door`).
 //!
 //! One state machine per crossing, with a single crossing at a time:
 //!
@@ -18,10 +20,11 @@
 //!    WALK also waits for safe capsule placement and grounded, motionless controller output.
 //! 4. **Fade in** (0.25 s). WALK keeps its settled pose; NOCLIP is placed on the landing point again.
 //!
-//! The player's walking and noclip systems pause for the whole crossing ([`no_door_crossing`]): nothing under
-//! the landing point has collision until its cell is ready, so a WALK body would fall (and WASD
-//! would move it) while the screen is black.
-//! Only input-free WALK physics runs once the landing assets have settled, still behind black.
+//! Player input and noclip motion stay blocked throughout the crossing ([`no_door_crossing`]).
+//! The unsafe-door guard holds WALK until the landing assets settle; then input-free placement
+//! and gravity run behind black, even when a live menu owns input.
+//! Virtual pause defers stage/space changes, rollback and teleport commits. Asset readiness and
+//! render settling still progress, so a ready landing can commit on the first unpaused update.
 //!
 //! There is no preload: the fade simply holds until the destination is resident and uploaded.
 
@@ -74,6 +77,10 @@ const SETTLE_FRAMES: u32 = 2;
 
 pub struct DoorCrossingPlugin;
 
+/// Door transitions and their queued scene switches must precede scene environment consumers.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DoorCrossingSet;
+
 impl Plugin for DoorCrossingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DoorCrossing>()
@@ -81,7 +88,7 @@ impl Plugin for DoorCrossingPlugin {
             .add_message::<TeleportPlayer>()
             .add_systems(Startup, spawn_fade_overlay)
             // After the streaming chain in `Update`, so the pending counts are this frame's.
-            .add_systems(PostUpdate, drive_door_crossing);
+            .add_systems(PostUpdate, drive_door_crossing.in_set(DoorCrossingSet));
     }
 }
 
@@ -194,11 +201,23 @@ struct Crossing {
 #[derive(Resource, Default, Debug)]
 pub struct DoorCrossing {
     active: Option<Crossing>,
+    /// Automatic doors that must not start a crossing again until the player has stood clear of
+    /// them: the door just used and the door the player arrived at, both of which the player
+    /// touches when a crossing ends (a failed landing puts the player back at the source door).
+    /// A door leaves the set the first frame it exists and is not touched.
+    suppressed: HashSet<u32>,
 }
 
 impl DoorCrossing {
     pub fn is_active(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Whether the crossing currently holds a full-black screen waiting on the destination.
+    pub(crate) fn is_black_screen(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|active| matches!(active.stage, Stage::Landing { .. }))
     }
 
     /// Permit placement and gravity only after the destination's assets have settled behind black.
@@ -262,9 +281,7 @@ impl WalkLanding<'_, '_> {
         }
         self.hold.as_ref().is_some_and(|hold| !hold.is_active())
             && self.player.single().is_ok_and(|(state, output)| {
-                state.grounded
-                    && state.vertical_velocity == 0.0
-                    && state.horizontal_velocity == Vec3::ZERO
+                state.horizontal_velocity == Vec3::ZERO
                     && output.grounded
                     && output.effective_translation.length_squared() < 1e-6
             })
@@ -290,10 +307,12 @@ impl DoorCrossing {
                 arrival_position: [0.0; 3],
                 arrival_rotation: [0.0; 3],
             },
+            flags: None,
         };
         let space = ActiveSpace::default();
         let target = landing_for(&door, &space, 0);
         Self {
+            suppressed: HashSet::new(),
             active: Some(Crossing {
                 door,
                 target,
@@ -354,7 +373,7 @@ fn describe_destination(key: &CellKey) -> String {
 ///
 /// The bounds are the converter's model-space box; the ray is taken into the door's local space
 /// so a rotated or scaled door is tested as the oriented box it is.
-fn ray_hits_door(
+pub(crate) fn ray_hits_door(
     origin: Vec3,
     direction: Vec3,
     door: &GlobalTransform,
@@ -393,6 +412,145 @@ fn ray_hits_door(
         }
     }
     Some(near)
+}
+
+/// Current-frame render-space transform of a door, computed from live [`Transform`]s along its
+/// [`ChildOf`] chain. [`drive_door_crossing`] runs before [`TransformSystems::Propagate`], so a
+/// door's cached [`GlobalTransform`] lags by a frame after a render-origin rebase and sits at
+/// [`GlobalTransform::IDENTITY`] on the frame the cell spawns.
+fn current_door_transform(
+    local: &Transform,
+    parent: Option<&ChildOf>,
+    ancestors: &Query<(&Transform, Option<&ChildOf>)>,
+) -> GlobalTransform {
+    let mut world = local.compute_affine();
+    let mut parent = parent.map(ChildOf::parent);
+    for _ in 0..64 {
+        let Some(parent_entity) = parent else {
+            break;
+        };
+        let Ok((parent_transform, grandparent)) = ancestors.get(parent_entity) else {
+            break;
+        };
+        world = parent_transform.compute_affine() * world;
+        parent = grandparent.map(ChildOf::parent);
+    }
+    GlobalTransform::from(world)
+}
+
+/// Whether the player's capsule touches a door: some point of the capsule's axis segment is within
+/// the capsule radius, plus [`DOOR_BLOCKER_SLACK`] (the door's own collider and frame sit at its
+/// bounds, so a player stopped by them still touches), of the door's oriented bounds.
+///
+/// `feet` is the player's feet in render space. Distance is minimized continuously along the
+/// capsule axis segment `[bottom, top]` in world space by splitting `[0, 1]` at the local-space
+/// planes where each coordinate crosses `bounds.min` or `bounds.max`. Using the door's converted
+/// model bounds for the automatic trigger volume is unverified against SkyrimSE.exe's trigger
+/// routine (`AutoLoadMarker01.nif` bounds are `[-700, 700]`).
+pub(crate) fn capsule_touches_door(
+    feet: Vec3,
+    tuning: &MovementTuning,
+    door: &GlobalTransform,
+    bounds: &ExpectedModelBounds,
+) -> bool {
+    let affine = door.affine();
+    let inverse = affine.inverse();
+    // As in `ray_hits_door`: a singular affine has no inverse, and such a door is not touchable.
+    if !inverse.is_finite() {
+        return false;
+    }
+    let reach = tuning.capsule_radius + DOOR_BLOCKER_SLACK;
+    let reach_sq = reach * reach;
+    let bottom = feet + Vec3::Y * tuning.capsule_radius;
+    let top = feet + Vec3::Y * (tuning.capsule_standing_height - tuning.capsule_radius).max(0.0);
+    let a = inverse.transform_point3(bottom);
+    let d = inverse.transform_point3(top) - a;
+
+    // Collect breakpoints in (0, 1) where the local axis crosses any face of `bounds`.
+    let mut ts = [0.0f32; 8];
+    ts[0] = 0.0;
+    ts[1] = 1.0;
+    let mut len = 2usize;
+    for axis in 0..3 {
+        let step = d[axis];
+        if step.abs() < 1e-9 {
+            continue;
+        }
+        for plane in [bounds.min[axis], bounds.max[axis]] {
+            let t = (plane - a[axis]) / step;
+            if t > 0.0 && t < 1.0 {
+                ts[len] = t;
+                len += 1;
+            }
+        }
+    }
+    ts[..len].sort_by(f32::total_cmp);
+
+    // On each sub-interval the clamped box point is linear in t, so the world-space separation
+    // vector `w(t) = wu + t * wv` is linear too and its squared length has a closed-form minimum.
+    for pair in ts[..len].windows(2) {
+        let (t0, t1) = (pair[0], pair[1]);
+        let mid = a + d * (0.5 * (t0 + t1));
+        let mut u = Vec3::ZERO;
+        let mut v = Vec3::ZERO;
+        for axis in 0..3 {
+            if mid[axis] < bounds.min[axis] {
+                u[axis] = bounds.min[axis] - a[axis];
+                v[axis] = -d[axis];
+            } else if mid[axis] > bounds.max[axis] {
+                u[axis] = bounds.max[axis] - a[axis];
+                v[axis] = -d[axis];
+            }
+        }
+        let wu = affine.transform_vector3(u);
+        let wv = affine.transform_vector3(v);
+        let denom = wv.length_squared();
+        let t_best = if denom > 0.0 {
+            (-wu.dot(wv) / denom).clamp(t0, t1)
+        } else {
+            t0
+        };
+        if (wu + wv * t_best).length_squared() <= reach_sq {
+            return true;
+        }
+    }
+    false
+}
+
+/// The automatic door the player touches, if any. Doors in `suppressed` that are not touched leave
+/// it, so a door the player has stepped away from works again; a touched suppressed door is skipped.
+fn automatic_door_touched<'a>(
+    doors: &'a Query<(
+        &LoadDoor,
+        &Transform,
+        Option<&ChildOf>,
+        Option<&ExpectedModelBounds>,
+    )>,
+    ancestors: &Query<(&Transform, Option<&ChildOf>)>,
+    feet: Vec3,
+    tuning: &MovementTuning,
+    suppressed: &mut HashSet<u32>,
+) -> Option<&'a LoadDoor> {
+    let mut touched: Option<(&LoadDoor, f32)> = None;
+    for (door, local, parent, bounds) in doors.iter() {
+        if !door.is_automatic() {
+            continue;
+        }
+        let transform = current_door_transform(local, parent, ancestors);
+        let bounds = bounds.copied().unwrap_or_else(fallback_bounds);
+        if !capsule_touches_door(feet, tuning, &transform, &bounds) {
+            suppressed.remove(&door.ref_id);
+            continue;
+        }
+        if suppressed.contains(&door.ref_id) {
+            continue;
+        }
+        let distance = transform.translation().distance(feet);
+        if touched.is_none_or(|(_, nearest)| distance < nearest) {
+            touched = Some((door, distance));
+        }
+    }
+    touched.map(|(door, _)| door)
 }
 
 /// Whether a collider the camera ray met first hides a door `door_distance` away: it must be
@@ -466,8 +624,8 @@ fn switch_space(world: &mut World, landing: Landing) {
     });
 }
 
-/// Places the player on `landing` again as the fade-in starts. The walking systems paused during
-/// the crossing, so this only undoes anything else that moved the body or the camera while black.
+/// Re-place NOCLIP or a failed-return recovery on `landing` as the fade-in starts, undoing
+/// other movement while black. A successful WALK landing keeps its settled pose instead.
 fn place_again(commands: &mut Commands, landing: &Landing) {
     let landing = *landing;
     commands.queue(move |world: &mut World| {
@@ -683,11 +841,23 @@ fn set_alpha(overlay: &mut Query<&mut BackgroundColor, With<FadeOverlay>>, alpha
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Where the player's feet are, for the return point of a crossing. In WALK it comes from the body:
+/// the shown camera carries the follow spring's lag (RF-CAM-001), so it can sit off the body by
+/// more than a stair rise. In NOCLIP the camera is authoritative. The camera sits an eye height
+/// above the body, and the body a capsule half-extent above the feet.
+fn crossing_feet(walking: bool, body: Option<Vec3>, camera: Vec3, tuning: &MovementTuning) -> Vec3 {
+    let (body_offset, _) = body_and_camera_for_feet(tuning, Vec3::ZERO);
+    match (walking, body) {
+        (true, Some(body)) => body - body_offset,
+        _ => camera - Vec3::Y * tuning.eye_height - body_offset,
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drive_door_crossing(
     keyboard: Res<ButtonInput<KeyCode>>,
     capture: Res<CursorCapture>,
-    time: Res<Time>,
+    time: Res<Time<Virtual>>,
     config: Res<crate::config::EngineConfig>,
     tuning: Res<MovementTuning>,
     space: Res<ActiveSpace>,
@@ -695,8 +865,20 @@ fn drive_door_crossing(
     camera_space: Res<CameraSpace>,
     streaming: Res<StreamingWorld>,
     camera: Query<&Transform, With<StreamingCamera>>,
-    doors: Query<(&LoadDoor, &GlobalTransform, Option<&ExpectedModelBounds>)>,
-    (physics, player): (ReadRapierContext, Query<Entity, With<PlayerBody>>),
+    (doors, ancestors): (
+        Query<(
+            &LoadDoor,
+            &Transform,
+            Option<&ChildOf>,
+            Option<&ExpectedModelBounds>,
+        )>,
+        Query<(&Transform, Option<&ChildOf>)>,
+    ),
+    (physics, player, mode): (
+        ReadRapierContext,
+        Query<(Entity, &Transform), With<PlayerBody>>,
+        Res<crate::physics::MoveMode>,
+    ),
     mut crossing: ResMut<DoorCrossing>,
     mut overlay: Query<&mut BackgroundColor, With<FadeOverlay>>,
     (mut budget, landing_assets, pending_under, walk_landing): (
@@ -707,46 +889,69 @@ fn drive_door_crossing(
     ),
     mut commands: Commands,
 ) {
-    let delta = time.delta_secs();
+    let delta = if time.is_paused() {
+        0.0
+    } else {
+        time.delta_secs()
+    };
     let Some(active) = crossing.active.as_mut() else {
-        // Idle: E at a door starts a crossing.
-        if !keyboard.just_pressed(KeyCode::KeyE) || *capture != CursorCapture::Captured {
+        if time.is_paused() {
             return;
         }
+        // Idle: E at a door starts a crossing.
+        // An automatic door starts one when the player touches it, with no key.
         let Ok(view) = camera.single() else {
             return;
         };
-        let direction = view.forward().as_vec3();
-        let Some((door, distance)) = doors
-            .iter()
-            .filter_map(|(door, transform, bounds)| {
-                let bounds = bounds.copied().unwrap_or_else(fallback_bounds);
-                ray_hits_door(view.translation, direction, transform, &bounds, DOOR_REACH)
-                    .map(|distance| (door, distance))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-        else {
-            return;
-        };
-        // The same camera-ray test the tankard grab uses: a door behind a wall is not reachable.
-        // Without a physics world (a run with no colliders) nothing can block.
-        if let Ok(physics) = physics.single() {
-            let filter = match player.single() {
-                Ok(player) => QueryFilter::default().exclude_rigid_body(player),
-                Err(_) => QueryFilter::default(),
-            };
-            let nearest = physics
-                .cast_ray(view.translation, direction, DOOR_REACH, true, filter)
-                .map(|(_, distance)| distance);
-            if door_view_blocked(nearest, distance) {
-                return;
+        let feet = crossing_feet(
+            *mode == crate::physics::MoveMode::Walk,
+            player.single().ok().map(|(_, body)| body.translation),
+            view.translation,
+            &tuning,
+        );
+        let door = match automatic_door_touched(
+            &doors,
+            &ancestors,
+            feet,
+            &tuning,
+            &mut crossing.suppressed,
+        ) {
+            Some(door) => door,
+            None => {
+                if !keyboard.just_pressed(KeyCode::KeyE) || *capture != CursorCapture::Captured {
+                    return;
+                }
+                let direction = view.forward().as_vec3();
+                let Some((door, distance)) = doors
+                    .iter()
+                    .filter_map(|(door, local, parent, bounds)| {
+                        let transform = current_door_transform(local, parent, &ancestors);
+                        let bounds = bounds.copied().unwrap_or_else(fallback_bounds);
+                        ray_hits_door(view.translation, direction, &transform, &bounds, DOOR_REACH)
+                            .map(|distance| (door, distance))
+                    })
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                else {
+                    return;
+                };
+                // The same camera-ray test the tankard grab uses: a door behind a wall is not
+                // reachable. Without a physics world (a run with no colliders) nothing can block.
+                if let Ok(physics) = physics.single() {
+                    let filter = match player.single() {
+                        Ok((player, _)) => QueryFilter::default().exclude_rigid_body(player),
+                        Err(_) => QueryFilter::default(),
+                    };
+                    let nearest = physics
+                        .cast_ray(view.translation, direction, DOOR_REACH, true, filter)
+                        .map(|(_, distance)| distance);
+                    if door_view_blocked(nearest, distance) {
+                        return;
+                    }
+                }
+                door
             }
-        }
+        };
         let (yaw, _, _) = view.rotation.to_euler(EulerRot::YXZ);
-        // The camera sits an eye height above the body, and the body a capsule half-extent above
-        // the feet.
-        let (body_offset, _) = body_and_camera_for_feet(&tuning, Vec3::ZERO);
-        let feet = view.translation - Vec3::Y * tuning.eye_height - body_offset;
         let restore = Restore {
             space: *space,
             camera_space: *camera_space,
@@ -759,6 +964,11 @@ fn drive_door_crossing(
             yaw,
         };
         let target = landing_for(door, &space, config.worldspace_id);
+        // The player stands at both ends of the crossing until they step away from them.
+        crossing.suppressed.insert(door.ref_id);
+        crossing
+            .suppressed
+            .insert(door.destination.destination_ref_id);
         debug!(
             door = format_args!("{:08X}", door.ref_id),
             "door crossing started"
@@ -776,6 +986,9 @@ fn drive_door_crossing(
     active.since_press += delta;
     match active.stage {
         Stage::FadeOut { elapsed } => {
+            if time.is_paused() {
+                return;
+            }
             let elapsed = elapsed + delta;
             set_alpha(&mut overlay, elapsed / FADE_SECONDS);
             if elapsed >= FADE_SECONDS {
@@ -804,6 +1017,31 @@ fn drive_door_crossing(
             } else {
                 active.target
             };
+            // Only the landing cell's own work counts: other cells of a stream window may stay
+            // busy for a long time without affecting what the player sees.
+            let root = streaming.resident_root(landing.key);
+            let pending = root.map_or(0, |root| pending_under.count(root));
+            let report = root.map(|root| landing_assets.inspect_under(root));
+            let loaded = report
+                .as_ref()
+                .is_some_and(|report| pending == 0 && report.waiting == 0);
+            // Once loaded, a few more frames let extraction and preparation upload with the budget
+            // still lifted: the fade-in starts on the SETTLE_FRAMES-th loaded frame.
+            let ready_frames = if loaded {
+                ready_frames.saturating_add(1)
+            } else {
+                0
+            };
+            // Extraction/uploads and load failure discovery keep progressing while paused.
+            // Store service readiness, but defer every world-changing branch until resumed.
+            if time.is_paused() {
+                active.stage = Stage::Landing {
+                    waited,
+                    restoring,
+                    ready_frames,
+                };
+                return;
+            }
             if streaming.is_failed(landing.key) {
                 if restoring {
                     warn!(
@@ -839,17 +1077,7 @@ fn drive_door_crossing(
                 }
                 return;
             }
-            // Only the landing cell's own work counts: other cells of a stream window may stay
-            // busy for a long time without affecting what the player sees.
-            let root = streaming.resident_root(landing.key);
-            let pending = root.map_or(0, |root| pending_under.count(root));
-            let report = root.map(|root| landing_assets.inspect_under(root));
-            let loaded = report
-                .as_ref()
-                .is_some_and(|report| pending == 0 && report.waiting == 0);
-            // Once loaded, a few more frames let extraction and preparation upload with the budget
-            // still lifted: the fade-in starts on the SETTLE_FRAMES-th loaded frame.
-            let ready_frames = if loaded { ready_frames + 1 } else { 0 };
+
             let ready = ready_frames >= SETTLE_FRAMES && walk_landing.ready();
             if !ready && waited >= LANDING_TIMEOUT_SECONDS && !restoring {
                 warn!(
@@ -920,6 +1148,9 @@ fn drive_door_crossing(
             }
         }
         Stage::FadeIn { elapsed, recovery } => {
+            if time.is_paused() {
+                return;
+            }
             let elapsed = elapsed + delta;
             set_alpha(&mut overlay, 1.0 - elapsed / FADE_SECONDS);
             if elapsed >= FADE_SECONDS {
@@ -962,6 +1193,7 @@ mod tests {
         LoadDoor {
             ref_id: 0x10,
             destination,
+            flags: None,
         }
     }
 
@@ -990,6 +1222,16 @@ mod tests {
     /// whose bounds are a 100-unit cube, and one resident old-space cell.
     fn app_with(door: LoadDoor) -> (App, Entity) {
         app_with_extra(door, |_| {})
+    }
+
+    fn app_with_environment(
+        door: LoadDoor,
+        environment: crate::world::environment::EnvironmentCatalog,
+    ) -> (App, Entity) {
+        app_with_extra(door, |app| {
+            app.insert_resource(environment)
+                .add_plugins(crate::world::environment::interior::InteriorEnvironmentPlugin);
+        })
     }
 
     fn app_with_extra(door: LoadDoor, extra: impl FnOnce(&mut App)) -> (App, Entity) {
@@ -1122,6 +1364,158 @@ mod tests {
         floor.id()
     }
 
+    /// Real Update teleport consumption must stay ordered before the PostUpdate landing commit.
+    #[test]
+    fn pause704_integrated_focus_pause_across_door_stages() {
+        let mut app = walking_app(interior_door(), false);
+        let window = app
+            .world_mut()
+            .spawn((Window::default(), bevy::window::PrimaryWindow))
+            .id();
+        press_e(&mut app);
+        assert!(matches!(
+            app.world()
+                .resource::<DoorCrossing>()
+                .active
+                .as_ref()
+                .unwrap()
+                .stage,
+            Stage::FadeOut { .. }
+        ));
+        let fading_out = app.world().resource::<DoorCrossing>().active.clone();
+        app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
+        for _ in 0..4 {
+            app.update();
+        }
+        assert!(app.world().resource::<Time<Virtual>>().is_paused());
+        assert_eq!(app.world().resource::<DoorCrossing>().active, fading_out);
+        assert_eq!(
+            *app.world().resource::<ActiveSpace>(),
+            ActiveSpace::default()
+        );
+        app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
+        run_until_black(&mut app);
+        // switch_space just ran in PostUpdate; the real teleport consumer has not run yet.
+        let landing = current_landing(&app);
+        let body_before = player_position(&mut app);
+        let camera_before = app
+            .world_mut()
+            .query_filtered::<&Transform, With<StreamingCamera>>()
+            .single(app.world())
+            .unwrap()
+            .translation;
+        assert_eq!(
+            camera_before,
+            body_and_camera_for_feet(app.world().resource::<MovementTuning>(), landing.position).1
+        );
+        let budget_before = app.world().resource::<RenderAssetBytesPerFrame>().max_bytes;
+        app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
+        app.update(); // Pause starts on the frame immediately after FadeOut completed.
+        register_floor(&mut app, landing, false, false); // Streaming finishes while paused.
+        for _ in 0..10 {
+            app.update();
+        } // Teleport message expires; the consumer must retain it.
+        assert_eq!(player_position(&mut app), body_before);
+        assert_eq!(
+            app.world_mut()
+                .query_filtered::<&Transform, With<StreamingCamera>>()
+                .single(app.world())
+                .unwrap()
+                .translation,
+            camera_before
+        );
+        assert_eq!(
+            app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
+            budget_before
+        );
+        assert!(
+            matches!(app.world().resource::<DoorCrossing>().active.as_ref().unwrap().stage,
+            Stage::Landing { restoring: false, ready_frames, .. } if ready_frames >= SETTLE_FRAMES)
+        );
+        app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
+        app.update();
+        assert!(!app.world().resource::<Time<Virtual>>().is_paused());
+        assert_eq!(
+            player_position(&mut app),
+            body_and_camera_for_feet(app.world().resource::<MovementTuning>(), landing.position).0
+        );
+        for _ in 0..80 {
+            if matches!(
+                app.world()
+                    .resource::<DoorCrossing>()
+                    .active
+                    .as_ref()
+                    .unwrap()
+                    .stage,
+                Stage::FadeIn { .. }
+            ) {
+                break;
+            }
+            app.update();
+        }
+        let fading_in = app.world().resource::<DoorCrossing>().active.clone();
+        assert!(matches!(
+            fading_in.as_ref().unwrap().stage,
+            Stage::FadeIn { .. }
+        ));
+        let settled = player_position(&mut app);
+        app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
+        for _ in 0..10 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<DoorCrossing>().active, fading_in);
+        assert_eq!(player_position(&mut app), settled);
+        app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
+        for _ in 0..20 {
+            app.update();
+        }
+        assert!(!app.world().resource::<DoorCrossing>().is_active());
+        assert_eq!(app.world().resource::<ActiveSpace>().interior, Some(77));
+    }
+
+    /// Paused E input cannot queue a crossing for a later unpaused frame.
+    #[test]
+    fn pause704_activate_is_ignored_while_paused() {
+        let (mut app, _) = app_with_extra(interior_door(), |app| {
+            app.init_resource::<ButtonInput<MouseButton>>()
+                .add_message::<bevy::input::mouse::MouseMotion>()
+                .add_plugins(crate::physics::PlayerControlsPlugin);
+        });
+        app.world_mut().resource_mut::<Time<Virtual>>().pause();
+        press_e(&mut app);
+        assert!(!app.world().resource::<DoorCrossing>().is_active());
+        app.world_mut().resource_mut::<Time<Virtual>>().unpause();
+        app.update();
+        assert!(!app.world().resource::<DoorCrossing>().is_active());
+        app.insert_resource(CursorCapture::Captured);
+        press_e(&mut app);
+        assert!(app.world().resource::<DoorCrossing>().is_active());
+    }
+
+    /// A live menu cannot prevent safe WALK placement behind a door's black hold.
+    #[test]
+    fn pause704_live_menu_allows_walk_door_landing_to_finish() {
+        let mut app = walking_app(interior_door(), false);
+        press_e(&mut app);
+        run_until_black(&mut app);
+        let landing = current_landing(&app);
+        register_floor(&mut app, landing, false, false);
+        app.insert_resource(crate::console::ConsoleState {
+            open: true,
+            ..default()
+        });
+        app.insert_resource(CursorCapture::Released);
+        for _ in 0..80 {
+            app.update();
+        }
+        assert!(
+            !app.world().resource::<DoorCrossing>().is_active(),
+            "live menu stalled WALK landing"
+        );
+        assert!(app.world().resource::<crate::console::ConsoleState>().open);
+        assert_eq!(app.world().resource::<ActiveSpace>().interior, Some(77));
+    }
+
     #[test]
     fn walk_arrival_settles_before_visibility_for_destinations_and_rollbacks() {
         use bevy_rapier3d::prelude::ColliderDisabled;
@@ -1193,14 +1587,11 @@ mod tests {
                         .run_system_once(
                             move |mut physics: bevy_rapier3d::prelude::WriteRapierContext| {
                                 let mut context = physics.single_mut().unwrap();
-                                for entity in [body, floor] {
-                                    let handle =
-                                        context.entity2body().get(&entity).copied().unwrap();
-                                    let body =
-                                        context.rigidbody_set.bodies.get_mut(handle).unwrap();
-                                    body.set_translation(body.translation() - displacement, false);
-                                }
-                                context.propagate_modified_body_positions_to_colliders();
+                                crate::physics::rebase_rapier_bodies(
+                                    &mut context,
+                                    [body, floor],
+                                    displacement,
+                                );
                             },
                         )
                         .unwrap();
@@ -1272,6 +1663,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_return_point_comes_from_the_body_in_walk_and_from_the_camera_in_noclip() {
+        let tuning = MovementTuning::default();
+        let feet = Vec3::new(120.0, 40.0, -300.0);
+        let (body, camera) = body_and_camera_for_feet(&tuning, feet);
+        // The shown camera lags the eye by a stair rise and sits a little to the side.
+        let lagged = camera + Vec3::new(2.0, -18.0, 1.0);
+        let walking = crossing_feet(true, Some(body), lagged, &tuning);
+        assert!(
+            walking.abs_diff_eq(feet, 1.0e-3),
+            "WALK return point {walking:?} is not the body's feet {feet:?}"
+        );
+        let flying = crossing_feet(false, Some(body), camera, &tuning);
+        assert!(
+            flying.abs_diff_eq(feet, 1.0e-3),
+            "NOCLIP uses the camera: {flying:?}"
+        );
+        // WALK without a body falls back to the camera.
+        assert!(crossing_feet(true, None, camera, &tuning).abs_diff_eq(feet, 1.0e-3));
     }
 
     #[test]
@@ -1412,6 +1824,503 @@ mod tests {
         assert!(app.world().resource::<DoorCrossing>().is_active());
     }
 
+    fn with_flags(mut door: LoadDoor, flags: u8) -> LoadDoor {
+        door.flags = Some(crate::doors::DoorFlags(flags));
+        door
+    }
+
+    fn move_camera(app: &mut App, translation: Vec3) {
+        let mut query = app
+            .world_mut()
+            .query_filtered::<&mut Transform, With<StreamingCamera>>();
+        query.single_mut(app.world_mut()).unwrap().translation = translation;
+    }
+
+    /// The camera that puts the player's capsule against the test door (a 100-unit cube centred
+    /// 150 units ahead of the origin), and one that leaves it well clear.
+    const TOUCHING: Vec3 = Vec3::new(0.0, 0.0, -80.0);
+
+    #[test]
+    fn touching_an_automatic_door_starts_a_crossing_without_e() {
+        let (mut app, _) = app_with(with_flags(
+            interior_door(),
+            crate::doors::DOOR_FLAG_AUTOMATIC,
+        ));
+        app.update();
+        assert!(!app.world().resource::<DoorCrossing>().is_active());
+        move_camera(&mut app, TOUCHING);
+        app.update();
+        assert!(app.world().resource::<DoorCrossing>().is_active());
+        run_until_black(&mut app);
+        assert_eq!(
+            app.world().resource::<ActiveSpace>().interior,
+            Some(77),
+            "the automatic crossing lands in the destination"
+        );
+    }
+
+    #[test]
+    fn touching_a_plain_hidden_or_unflagged_door_starts_nothing() {
+        let hidden_only = crate::doors::DOOR_FLAG_HIDDEN;
+        for flags in [
+            None,
+            Some(0x00),
+            Some(hidden_only),
+            Some(0x08 | 0x10 | 0x20),
+        ] {
+            let door = match flags {
+                Some(flags) => with_flags(interior_door(), flags),
+                None => interior_door(),
+            };
+            let (mut app, _) = app_with(door);
+            move_camera(&mut app, TOUCHING);
+            for _ in 0..3 {
+                app.update();
+            }
+            assert!(
+                !app.world().resource::<DoorCrossing>().is_active(),
+                "flags {flags:?} are not automatic"
+            );
+            // E still crosses a door that is not automatic, hidden or not: Hidden omits the door
+            // from the local map (<https://ck.uesp.net/wiki/Door>) and leaves E activation active.
+            let mut query = app
+                .world_mut()
+                .query_filtered::<&mut Transform, With<StreamingCamera>>();
+            query.single_mut(app.world_mut()).unwrap().translation = Vec3::ZERO;
+            press_e(&mut app);
+            assert!(app.world().resource::<DoorCrossing>().is_active());
+        }
+    }
+
+    #[test]
+    fn touching_an_automatic_door_while_paused_starts_nothing() {
+        let (mut app, _) = app_with(with_flags(
+            interior_door(),
+            crate::doors::DOOR_FLAG_AUTOMATIC,
+        ));
+        app.world_mut().resource_mut::<Time<Virtual>>().pause();
+        move_camera(&mut app, TOUCHING);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert!(!app.world().resource::<DoorCrossing>().is_active());
+    }
+
+    #[test]
+    fn an_automatic_door_the_player_has_not_stepped_clear_of_does_not_fire_again() {
+        let (mut app, _) = app_with(with_flags(
+            interior_door(),
+            crate::doors::DOOR_FLAG_AUTOMATIC,
+        ));
+        app.world_mut()
+            .resource_mut::<DoorCrossing>()
+            .suppressed
+            .insert(0x10);
+        move_camera(&mut app, TOUCHING);
+        for _ in 0..3 {
+            app.update();
+        }
+        assert!(
+            !app.world().resource::<DoorCrossing>().is_active(),
+            "a suppressed door stays quiet while it is touched"
+        );
+        move_camera(&mut app, Vec3::new(0.0, 0.0, 300.0));
+        app.update();
+        assert!(app.world().resource::<DoorCrossing>().suppressed.is_empty());
+        move_camera(&mut app, TOUCHING);
+        app.update();
+        assert!(app.world().resource::<DoorCrossing>().is_active());
+    }
+
+    #[test]
+    fn a_crossing_suppresses_the_door_it_used_and_the_one_it_arrives_at() {
+        let (mut app, _) = app_with(interior_door());
+        press_e(&mut app);
+        let crossing = app.world().resource::<DoorCrossing>();
+        assert!(crossing.is_active());
+        assert_eq!(crossing.suppressed, HashSet::from([0x10, 0x20]));
+    }
+
+    fn cube(half: f32) -> ExpectedModelBounds {
+        ExpectedModelBounds::new(Vec3::splat(-half), Vec3::splat(half)).unwrap()
+    }
+
+    #[test]
+    fn the_capsule_touches_a_door_within_its_radius_and_the_collider_slack() {
+        let tuning = MovementTuning::default();
+        let door = GlobalTransform::default();
+        let bounds = cube(50.0);
+        let reach = tuning.capsule_radius + DOOR_BLOCKER_SLACK;
+        let at = |x: f32| capsule_touches_door(Vec3::new(x, 0.0, 0.0), &tuning, &door, &bounds);
+        assert!(at(0.0), "standing inside the bounds");
+        assert!(at(50.0 + reach - 1.0));
+        assert!(!at(50.0 + reach + 1.0));
+        assert!(!at(-(50.0 + reach + 1.0)));
+        // Above the door: the capsule's axis starts a radius above the feet.
+        let above = Vec3::new(0.0, 50.0 + reach + 1.0, 0.0);
+        assert!(!capsule_touches_door(above, &tuning, &door, &bounds));
+        // A capsule standing on the door's floor and as tall as a person still reaches a high box.
+        let below = Vec3::new(0.0, -200.0, 0.0);
+        assert!(!capsule_touches_door(below, &tuning, &door, &bounds));
+    }
+
+    #[test]
+    fn the_touch_test_follows_the_door_rotation_and_rejects_singular_doors() {
+        let tuning = MovementTuning::default();
+        let bounds = ExpectedModelBounds::new(
+            Vec3::new(-10.0, -50.0, -100.0),
+            Vec3::new(10.0, 50.0, 100.0),
+        )
+        .unwrap();
+        // Turned a quarter about Y, the long axis (local Z) lies along world X.
+        let turned = GlobalTransform::from(Transform::from_rotation(Quat::from_rotation_y(
+            std::f32::consts::FRAC_PI_2,
+        )));
+        let along_x = Vec3::new(90.0, 0.0, 0.0);
+        let along_z = Vec3::new(0.0, 0.0, 90.0);
+        assert!(capsule_touches_door(along_x, &tuning, &turned, &bounds));
+        assert!(!capsule_touches_door(along_z, &tuning, &turned, &bounds));
+        let singular = GlobalTransform::from(Transform::from_scale(Vec3::ZERO));
+        assert!(!capsule_touches_door(
+            Vec3::ZERO,
+            &tuning,
+            &singular,
+            &bounds
+        ));
+    }
+
+    #[test]
+    fn capsule_touches_door_exact_segment_matches_mid_axis_reach() {
+        let tuning = MovementTuning::default();
+        let reach = tuning.capsule_radius + DOOR_BLOCKER_SLACK;
+        let bottom_y = tuning.capsule_radius;
+        let top_y = (tuning.capsule_standing_height - tuning.capsule_radius).max(0.0);
+        // Quarter-way along the axis sits midway between the old bottom and center samples.
+        let quarter_y = bottom_y + 0.25 * (top_y - bottom_y);
+        let door = GlobalTransform::from(Transform::from_xyz(0.0, quarter_y, 0.0));
+        let thin = ExpectedModelBounds::new(Vec3::splat(-0.5), Vec3::splat(0.5)).unwrap();
+        assert!(
+            capsule_touches_door(
+                Vec3::new(0.5 + reach - 0.5, 0.0, 0.0),
+                &tuning,
+                &door,
+                &thin
+            ),
+            "a thin box within reach anywhere along the continuous capsule segment touches"
+        );
+        assert!(
+            !capsule_touches_door(
+                Vec3::new(0.5 + reach + 0.5, 0.0, 0.0),
+                &tuning,
+                &door,
+                &thin
+            ),
+            "just outside exact segment reach does not touch"
+        );
+    }
+
+    #[test]
+    fn a_rebase_while_standing_inside_a_suppressed_automatic_door_does_not_retrigger() {
+        #[derive(Resource, Default)]
+        struct PendingRebase(bool);
+        #[derive(Component)]
+        struct TestCellRoot;
+
+        fn apply_rebase(
+            mut pending: ResMut<PendingRebase>,
+            mut origin: ResMut<RenderOrigin>,
+            mut camera: Query<&mut Transform, (With<StreamingCamera>, Without<TestCellRoot>)>,
+            mut roots: Query<&mut Transform, With<TestCellRoot>>,
+        ) {
+            if !std::mem::take(&mut pending.0) {
+                return;
+            }
+            origin.0.x += 1;
+            let shift = Vec3::new(CELL_SIZE, 0.0, 0.0);
+            for mut cam in &mut camera {
+                cam.translation -= shift;
+            }
+            for mut root in &mut roots {
+                root.translation -= shift;
+            }
+        }
+
+        let (mut app, _) = app_with_extra(interior_door(), |app| {
+            app.init_resource::<PendingRebase>()
+                .add_systems(Update, apply_rebase)
+                .configure_sets(
+                    PostUpdate,
+                    DoorCrossingSet.before(TransformSystems::Propagate),
+                );
+        });
+        let root = app
+            .world_mut()
+            .spawn((TestCellRoot, Transform::IDENTITY, GlobalTransform::IDENTITY))
+            .id();
+        app.world_mut().spawn((
+            with_flags(
+                LoadDoor {
+                    ref_id: 0x90,
+                    ..interior_door()
+                },
+                crate::doors::DOOR_FLAG_AUTOMATIC,
+            ),
+            cube(700.0),
+            Transform::from_xyz(0.0, 0.0, -150.0),
+            GlobalTransform::default(),
+            ChildOf(root),
+        ));
+        app.world_mut()
+            .resource_mut::<DoorCrossing>()
+            .suppressed
+            .insert(0x90);
+        move_camera(&mut app, TOUCHING);
+        app.update();
+        assert!(!app.world().resource::<DoorCrossing>().is_active());
+        assert!(
+            app.world()
+                .resource::<DoorCrossing>()
+                .suppressed
+                .contains(&0x90)
+        );
+
+        // Rebase in Update before PostUpdate / TransformSystems::Propagate: GlobalTransform lags
+        // by a frame while Transform is already shifted. The door must stay suppressed.
+        app.world_mut().resource_mut::<PendingRebase>().0 = true;
+        for _ in 0..3 {
+            app.update();
+            assert!(
+                !app.world().resource::<DoorCrossing>().is_active(),
+                "rebasing inside a suppressed automatic door must not clear suppression or loop"
+            );
+            assert!(
+                app.world()
+                    .resource::<DoorCrossing>()
+                    .suppressed
+                    .contains(&0x90)
+            );
+        }
+
+        // Stepping clear of the rebased door lifts suppression; stepping back in triggers it.
+        move_camera(&mut app, Vec3::new(-CELL_SIZE + 1500.0, 0.0, 0.0));
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<DoorCrossing>()
+                .suppressed
+                .contains(&0x90)
+        );
+        move_camera(&mut app, Vec3::new(-CELL_SIZE, 0.0, -80.0));
+        app.update();
+        assert!(app.world().resource::<DoorCrossing>().is_active());
+    }
+
+    #[test]
+    fn a_newly_spawned_distant_automatic_door_does_not_false_trigger_at_origin() {
+        #[derive(Resource, Default)]
+        struct SpawnDistantDoor(bool);
+
+        fn spawn_in_update(mut flag: ResMut<SpawnDistantDoor>, mut commands: Commands) {
+            if !std::mem::take(&mut flag.0) {
+                return;
+            }
+            let root = commands
+                .spawn((
+                    Transform::from_xyz(CELL_SIZE, 0.0, 0.0),
+                    GlobalTransform::IDENTITY,
+                ))
+                .id();
+            commands.spawn((
+                with_flags(
+                    LoadDoor {
+                        ref_id: 0x91,
+                        ..interior_door()
+                    },
+                    crate::doors::DOOR_FLAG_AUTOMATIC,
+                ),
+                cube(700.0),
+                Transform::IDENTITY,
+                GlobalTransform::IDENTITY,
+                ChildOf(root),
+            ));
+        }
+
+        let (mut app, _) = app_with_extra(interior_door(), |app| {
+            app.init_resource::<SpawnDistantDoor>()
+                .add_systems(Update, spawn_in_update)
+                .configure_sets(
+                    PostUpdate,
+                    DoorCrossingSet.before(TransformSystems::Propagate),
+                );
+        });
+        move_camera(&mut app, Vec3::ZERO);
+        app.world_mut().resource_mut::<SpawnDistantDoor>().0 = true;
+        for _ in 0..3 {
+            app.update();
+            assert!(
+                !app.world().resource::<DoorCrossing>().is_active(),
+                "a distant automatic door spawned this frame must not false-trigger at the origin"
+            );
+        }
+    }
+
+    #[test]
+    fn an_automatic_crossing_through_fade_in_suppresses_the_destination_automatic_door() {
+        let (mut app, _) = app_with_extra(
+            with_flags(interior_door(), crate::doors::DOOR_FLAG_AUTOMATIC),
+            |app| {
+                app.configure_sets(
+                    PostUpdate,
+                    DoorCrossingSet.before(TransformSystems::Propagate),
+                );
+            },
+        );
+        move_camera(&mut app, TOUCHING);
+        app.update();
+        assert!(app.world().resource::<DoorCrossing>().is_active());
+        run_until_black(&mut app);
+        assert_eq!(app.world().resource::<ActiveSpace>().interior, Some(77));
+
+        // Register the destination interior cell with its own automatic return door at the landing.
+        let arrival = creation_to_bevy(Vec3::new(100.0, 200.0, 300.0));
+        let dest_root = app
+            .world_mut()
+            .spawn((Transform::IDENTITY, GlobalTransform::IDENTITY))
+            .id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .set_resident_for_test(CellKey::Interior(77), dest_root);
+        let return_door = with_flags(
+            LoadDoor {
+                ref_id: 0x20,
+                destination: DoorDestination {
+                    destination_ref_id: 0x10,
+                    interior_cell_id: None,
+                    worldspace_id: Some(60),
+                    arrival_position: [0.0, 0.0, 0.0],
+                    arrival_rotation: [0.0, 0.0, 0.0],
+                },
+                flags: None,
+            },
+            crate::doors::DOOR_FLAG_AUTOMATIC,
+        );
+        app.world_mut().spawn((
+            return_door,
+            cube(700.0),
+            Transform::from_translation(arrival),
+            GlobalTransform::IDENTITY,
+            ChildOf(dest_root),
+        ));
+
+        // Finish Landing (SETTLE_FRAMES) and FadeIn, then sit inside the arrival door.
+        for _ in 0..20 {
+            app.update();
+        }
+        assert!(
+            !app.world().resource::<DoorCrossing>().is_active(),
+            "standing inside the destination automatic door after FadeIn must not bounce back"
+        );
+        assert_eq!(app.world().resource::<ActiveSpace>().interior, Some(77));
+        assert!(
+            app.world()
+                .resource::<DoorCrossing>()
+                .suppressed
+                .contains(&0x20)
+        );
+
+        // Step clear of the destination door, then step back in to cross back.
+        move_camera(&mut app, arrival + Vec3::new(1500.0, 0.0, 0.0));
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<DoorCrossing>()
+                .suppressed
+                .contains(&0x20)
+        );
+        move_camera(&mut app, arrival);
+        app.update();
+        assert!(app.world().resource::<DoorCrossing>().is_active());
+    }
+
+    #[test]
+    fn a_failed_automatic_crossing_rollback_keeps_the_source_door_suppressed() {
+        let (mut app, _) = app_with_extra(
+            with_flags(interior_door(), crate::doors::DOOR_FLAG_AUTOMATIC),
+            |app| {
+                app.configure_sets(
+                    PostUpdate,
+                    DoorCrossingSet.before(TransformSystems::Propagate),
+                );
+            },
+        );
+        move_camera(&mut app, TOUCHING);
+        app.update();
+        assert!(app.world().resource::<DoorCrossing>().is_active());
+        run_until_black(&mut app);
+
+        // Fail the destination cell so the crossing rolls back to the starting space.
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .set_failed_for_test(CellKey::Interior(77));
+        app.update();
+        let restore_key = current_landing(&app).key;
+        let restored_root = app
+            .world_mut()
+            .spawn((Transform::IDENTITY, GlobalTransform::IDENTITY))
+            .id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .set_resident_for_test(restore_key, restored_root);
+
+        for _ in 0..20 {
+            app.update();
+        }
+        assert!(
+            !app.world().resource::<DoorCrossing>().is_active(),
+            "rolling back onto the automatic source door must not start a retry loop"
+        );
+        assert_eq!(app.world().resource::<ActiveSpace>().interior, None);
+        assert!(
+            app.world()
+                .resource::<DoorCrossing>()
+                .suppressed
+                .contains(&0x10)
+        );
+
+        // Stepping clear clears suppression so the door can be used again.
+        move_camera(&mut app, Vec3::new(0.0, 0.0, 300.0));
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<DoorCrossing>()
+                .suppressed
+                .contains(&0x10)
+        );
+        move_camera(&mut app, TOUCHING);
+        app.update();
+        assert!(app.world().resource::<DoorCrossing>().is_active());
+    }
+
+    #[test]
+    fn walking_into_an_automatic_door_starts_a_crossing_without_e() {
+        let mut app = walking_app(
+            with_flags(interior_door(), crate::doors::DOOR_FLAG_AUTOMATIC),
+            false,
+        );
+        // Move the walking body against the door while leaving the camera far away so the test
+        // proves MoveMode::Walk reads the player body rather than the camera.
+        move_camera(&mut app, Vec3::new(0.0, 0.0, 500.0));
+        let tuning = app.world().resource::<MovementTuning>().clone();
+        let (body_offset, _) = body_and_camera_for_feet(&tuning, Vec3::ZERO);
+        let mut bodies = app
+            .world_mut()
+            .query_filtered::<&mut Transform, With<PlayerBody>>();
+        bodies.single_mut(app.world_mut()).unwrap().translation =
+            Vec3::new(0.0, 0.0, -80.0) + body_offset;
+        app.update();
+        assert!(app.world().resource::<DoorCrossing>().is_active());
+    }
+
     #[test]
     fn the_space_switches_at_full_black_and_the_old_cells_go_the_same_frame() {
         let (mut app, old_root) = app_with(interior_door());
@@ -1440,6 +2349,83 @@ mod tests {
             teleports[0].position,
             creation_to_bevy(Vec3::new(100.0, 200.0, 300.0))
         );
+    }
+
+    #[test]
+    fn crossing_and_timed_out_landing_switch_scene_environment_in_the_scene_switch_frame() {
+        check_crossing_switches_scene_environment(false);
+    }
+
+    #[test]
+    fn crossing_and_failed_cell_switch_scene_environment_in_the_scene_switch_frame() {
+        check_crossing_switches_scene_environment(true);
+    }
+
+    fn check_crossing_switches_scene_environment(fail_destination: bool) {
+        use crate::world::environment::{EnvironmentCatalog, interior::SceneEnvironment};
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO cell_environment(cell_id,data_flags) VALUES(77,1);
+             INSERT INTO cell_lighting(cell_id,xcll_size,inherit_flags,
+                ambient_r,ambient_g,ambient_b,directional_r,directional_g,directional_b,
+                directional_rotation_xy,directional_rotation_z,directional_fade)
+             VALUES(77,92,0,10,20,30,40,50,60,90,30,0.5);",
+            )
+            .unwrap();
+        let (mut app, _) = app_with_environment(
+            interior_door(),
+            EnvironmentCatalog::from_connection(&connection),
+        );
+        let exterior_rotation = Quat::from_rotation_y(0.4);
+        let sun = app
+            .world_mut()
+            .spawn((
+                DirectionalLight::default(),
+                crate::world::environment::interior::WorldSun,
+                Transform::from_rotation(exterior_rotation),
+            ))
+            .id();
+        press_e(&mut app);
+        let mut saw_interior = false;
+        let mut saw_restore = false;
+        for _ in 0..300 {
+            app.update();
+            let cell = app.world().resource::<ActiveSpace>().interior;
+            let scene = app.world().resource::<SceneEnvironment>();
+            assert_eq!(
+                scene.interior.as_ref().map(|lighting| lighting.cell_id),
+                cell
+            );
+            if cell.is_some() {
+                saw_interior = true;
+                assert_eq!(
+                    scene.interior.as_ref().unwrap().lighting.directional,
+                    Some([40, 50, 60])
+                );
+                // RF-LIGHT-CPU-012: rotation XY 90, Z 30. Creation travel = (cos90 cos30,
+                // -sin90 cos30, sin30) = (0, -0.8660254, 0.5). Engine (x, z, -y) =
+                // (0, 0.5, 0.8660254).
+                let rays = app.world().get::<Transform>(sun).unwrap().rotation * Vec3::NEG_Z;
+                assert!(rays.distance(Vec3::new(0.0, 0.5, 0.866_025_4)) < 1.0e-5);
+                if fail_destination {
+                    app.world_mut()
+                        .resource_mut::<StreamingWorld>()
+                        .set_failed_for_test(CellKey::Interior(77));
+                }
+            } else if saw_interior {
+                // The real failure or timeout path queues the exterior restoration.
+                saw_restore = true;
+                assert!(scene.show_sky && scene.use_sky_lighting);
+                assert_eq!(
+                    app.world().get::<Transform>(sun).unwrap().rotation,
+                    exterior_rotation
+                );
+                break;
+            }
+        }
+        assert!(saw_interior && saw_restore);
     }
 
     #[test]
@@ -1752,6 +2738,7 @@ mod tests {
                     true,
                     true,
                     1.0,
+                    false,
                 ),
             });
         let mesh = app
@@ -1882,6 +2869,69 @@ mod tests {
         assert!(app.world().resource::<DoorCrossing>().needs_recovery());
         assert!(!app.world_mut().run_system_once(no_door_crossing).unwrap());
         assert_eq!(budget(&app), configured_budget());
+    }
+
+    /// Async success/failure can arrive behind a paused menu; neither may commit a landing.
+    #[test]
+    fn pause704_loading_progress_defers_landing_and_rollback_commits() {
+        for failed in [false, true] {
+            let (mut app, _) = app_with(interior_door());
+            press_e(&mut app);
+            run_until_black(&mut app);
+            app.world_mut().resource_mut::<Time<Virtual>>().pause();
+            let teleports = app.world().resource::<Teleports>().0.len();
+            if failed {
+                app.world_mut()
+                    .resource_mut::<StreamingWorld>()
+                    .set_failed_for_test(CellKey::Interior(77));
+            } else {
+                let root = app.world_mut().spawn_empty().id();
+                app.world_mut()
+                    .resource_mut::<StreamingWorld>()
+                    .set_resident_for_test(CellKey::Interior(77), root);
+            }
+            for _ in 0..6 {
+                app.update();
+            }
+            let active = app
+                .world()
+                .resource::<DoorCrossing>()
+                .active
+                .as_ref()
+                .unwrap();
+            assert!(
+                matches!(
+                    active.stage,
+                    Stage::Landing {
+                        restoring: false,
+                        ..
+                    }
+                ),
+                "paused landing must not commit success or rollback: {:?}",
+                active.stage
+            );
+            assert_eq!(app.world().resource::<ActiveSpace>().interior, Some(77));
+            assert_eq!(app.world().resource::<Teleports>().0.len(), teleports);
+            app.world_mut().resource_mut::<Time<Virtual>>().unpause();
+            app.update();
+            let active = app
+                .world()
+                .resource::<DoorCrossing>()
+                .active
+                .as_ref()
+                .unwrap();
+            assert!(if failed {
+                matches!(
+                    active.stage,
+                    Stage::Landing {
+                        restoring: true,
+                        ..
+                    }
+                )
+            } else {
+                matches!(active.stage, Stage::FadeIn { .. })
+            });
+        }
     }
 
     #[test]

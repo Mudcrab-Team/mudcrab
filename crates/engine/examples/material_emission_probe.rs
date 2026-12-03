@@ -94,11 +94,13 @@ fn fixtures(output: &std::path::Path, legacy: bool) -> PathBuf {
                 uv_scale: [1.0; 2],
                 texture_clamp_mode: 3,
                 tint_color: None,
+                environment_map_scale: None,
                 shader_family: NifShaderFamily::Lighting,
                 lighting_shader_type: Some(LightingShaderType::Default),
                 shader_block: index as u32,
                 texture_set_block: None,
                 alpha_property_block: None,
+                alpha_property: None,
                 shader_flags_1: 1 << 22, // Own_Emit: does not imply Glow_Map.
                 shader_flags_2: if *glow { 1 << 6 } else { 0 },
                 base_color: [0.0, 0.0, 0.0, 1.0],

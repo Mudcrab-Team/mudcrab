@@ -39,6 +39,10 @@ def png(width=2, height=1, compressed=None, color=2, depth=8):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_command_pins_grass_off(self):
+        args = RUNNER.parse_args(["--engine", "engine", "--assets", "assets", "--output", "output"])
+        self.assertIn("--no-grass", RUNNER.engine_command(args, Path("output"), 16, "test"))
+
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -224,6 +228,18 @@ class ValidationTests(unittest.TestCase):
         result = self.validate()
         self.assertTrue(result["functional_checks_passed"], result["failures"])
         self.assertEqual(result["retry_accounting"]["last"]["canceled_total"], 1)
+
+    def test_lost_device_is_recorded_apart_from_other_engine_failures(self):
+        self.manifest["exit_code"] = RUNNER.EXIT_DEVICE_LOST
+        result = self.validate()
+        self.assertFalse(result["functional_checks_passed"])
+        self.assertTrue(result["device_lost"])
+        self.assertTrue(any("GPU device lost" in message for message in result["failures"]), result["failures"])
+        self.assertNotIn("engine did not complete successfully", result["failures"])
+        self.manifest["exit_code"] = 1
+        result = self.validate()
+        self.assertFalse(result["device_lost"])
+        self.assertIn("engine did not complete successfully", result["failures"])
 
     def test_missing_artifacts_and_raw_errors_fail(self):
         (self.root / "profile/metadata.json").unlink()

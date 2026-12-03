@@ -10,12 +10,17 @@
 //! `meshes/actors/character/composed/default/{sex}/body.glb` when that file exists and falls back
 //! to the catalog's authored `body` part otherwise.
 
+use super::actor_scale::{ActorHeightQuery, NpcHeightInputs, has_records_table};
 use crate::actor_skin_tone::ActorSkinTone;
 use crate::actors::{
-    Actor, ActorHead, ActorHeadSource, ActorPart, ActorParts, ActorResolution, ActorSex, ActorSlot,
-    ActorSpawnDiagnostic, ActorSpawnSkip, composed_body_scene,
+    Actor, ActorHead, ActorHeadSource, ActorOutfit, ActorPart, ActorParts, ActorResolution,
+    ActorSex, ActorSlot, ActorSpawnDiagnostic, ActorSpawnSkip, composed_body_scene,
+};
+use crate::movement_speeds::{
+    ActorMovementCatalog, ActorMovementSpeeds, NpcSpeedTable, check_movement_prerequisites,
 };
 use bevy::prelude::*;
+use retail_rules::scale::NpcHeights;
 use rusqlite::{Connection, OpenFlags};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -35,6 +40,11 @@ pub struct ActorModel {
     pub skin_tone: Option<ActorSkinTone>,
     /// `NPC_/NAM7` (`weight`), the 0..100 body weight; absent from older databases.
     pub weight: Option<f32>,
+    /// The race heights for the actor's sex and `NPC_/NAM6`, from the `records` table, already
+    /// guarded (see `world::actor_scale`). Placement passes them to
+    /// `retail_rules::scale::placed_reference_scale`. The default has a factor of 1.0, which is
+    /// what a database without such records gives.
+    pub heights: NpcHeights,
 }
 
 impl ActorModel {
@@ -87,6 +97,12 @@ pub struct ActorSpawnPlan {
     pub weight: Option<f32>,
     /// The composed body when it exists, otherwise the catalog's `body` part, converted.
     pub scene_path: String,
+    /// The worn default outfit. Only an actor drawn with the shared composed humanoid body has
+    /// one: its parts are skinned to that skeleton and hide its body regions by name.
+    pub outfit: Option<ActorOutfit>,
+    /// Walk and run speed from the actor's race movement types and `NPC_.ACBS` speed
+    /// multiplier. `None` when the records do not resolve (#1065, #1066).
+    pub movement: Option<ActorMovementSpeeds>,
 }
 
 impl ActorSpawnPlan {
@@ -97,10 +113,13 @@ impl ActorSpawnPlan {
     }
 }
 
-#[derive(Resource, Debug, Clone, Default)]
+#[derive(Resource, Debug, Clone, Default, PartialEq)]
 pub struct ActorCatalog {
     models: HashMap<u32, ActorModel>,
     assets_root: Option<PathBuf>,
+    idle_catalog: shared::actor_idle_catalog::ActorIdleCatalog,
+    outfits: shared::actor_outfits::ActorOutfitCatalog,
+    movement: ActorMovementCatalog,
 }
 
 impl ActorCatalog {
@@ -133,6 +152,61 @@ impl ActorCatalog {
     }
 
     fn read(connection: &Connection, assets_root: Option<PathBuf>) -> Self {
+        let mut idle_catalog = assets_root
+            .as_ref()
+            .and_then(|root| {
+                let path = root.join(shared::actor_idle_catalog::PATH);
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(error) => {
+                        warn!("actors: cannot read idle catalog: {error}");
+                        return None;
+                    }
+                };
+                let parsed =
+                    serde_json::from_slice::<shared::actor_idle_catalog::ActorIdleCatalog>(&bytes);
+                match parsed {
+                    Ok(catalog) => match catalog.validate() {
+                        Ok(()) => Some(catalog),
+                        Err(error) => {
+                            warn!("actors: invalid idle catalog: {error}");
+                            None
+                        }
+                    },
+                    Err(error) => {
+                        warn!("actors: invalid idle catalog: {error}");
+                        None
+                    }
+                }
+            })
+            .unwrap_or_default();
+        let outfits = assets_root
+            .as_deref()
+            .map(Self::read_outfits)
+            .unwrap_or_default();
+        let mut race_sources = HashMap::new();
+        if let Ok(mut statement) = connection
+            .prepare("SELECT race_id,sex,skeleton_nif,project_hkx FROM race_animation_sources")
+            && let Ok(rows) = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
+        {
+            for (race, sex, skeleton, project) in rows.flatten() {
+                race_sources.insert((race, sex), (skeleton, project));
+            }
+        }
+        idle_catalog.bindings.retain(|row| {
+            let valid = race_sources.get(&(row.race_id,row.sex.clone()))
+                .is_some_and(|(skeleton,project)| skeleton == &row.race_skeleton_nif && project == &row.project);
+            if !valid { warn!(race_id=row.race_id, body=%row.body_scene, "actors: idle catalog disagrees with current race authoring; binding omitted"); }
+            valid
+        });
         let mut models = HashMap::new();
         // The skin tone and weight columns arrived after the table, without a schema bump: a
         // database converted before them is read without those values.
@@ -201,6 +275,7 @@ impl ActorCatalog {
                     parts: Vec::new(),
                     skin_tone,
                     weight,
+                    heights: NpcHeights::default(),
                 }))
             }) {
                 Ok(rows) => {
@@ -246,6 +321,9 @@ impl ActorCatalog {
                     return Self {
                         models: HashMap::new(),
                         assets_root,
+                        idle_catalog,
+                        outfits,
+                        movement: ActorMovementCatalog::default(),
                     };
                 }
             },
@@ -254,6 +332,9 @@ impl ActorCatalog {
                 return Self {
                     models: HashMap::new(),
                     assets_root,
+                    idle_catalog,
+                    outfits,
+                    movement: ActorMovementCatalog::default(),
                 };
             }
         }
@@ -262,10 +343,110 @@ impl ActorCatalog {
             model.parts.sort_by_key(|part| part.slot.index());
         }
 
+        let queries: Vec<_> = models
+            .values()
+            .map(|model| ActorHeightQuery {
+                npc_id: model.base_form_id,
+                race_id: model.race_id,
+                female: model.sex == ActorSex::Female,
+            })
+            .collect();
+        let resolved_actors: Vec<_> = models
+            .values()
+            .filter(|model| model.resolution.is_resolved())
+            .map(|model| (model.base_form_id, model.race_id))
+            .collect();
+        let (heights, movement) =
+            read_actor_heights_and_movement(connection, &queries, &resolved_actors);
+        for model in models.values_mut() {
+            if let Some(heights) = heights.get(&model.base_form_id) {
+                model.heights = *heights;
+            }
+        }
+
         Self {
             models,
             assets_root,
+            idle_catalog,
+            outfits,
+            movement,
         }
+    }
+
+    /// The optional worn-outfit sidecar. A pack without it, or with an unreadable or invalid one,
+    /// spawns actors in their skin exactly as before.
+    fn read_outfits(root: &Path) -> shared::actor_outfits::ActorOutfitCatalog {
+        let path = root.join(shared::actor_outfits::PATH);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Default::default();
+            }
+            Err(error) => {
+                warn!("actors: cannot read outfit catalog: {error}");
+                return Default::default();
+            }
+        };
+        match serde_json::from_slice::<shared::actor_outfits::ActorOutfitCatalog>(&bytes) {
+            Ok(catalog) => match catalog.validate() {
+                Ok(()) => catalog,
+                Err(error) => {
+                    warn!("actors: invalid outfit catalog: {error}");
+                    Default::default()
+                }
+            },
+            Err(error) => {
+                warn!("actors: invalid outfit catalog: {error}");
+                Default::default()
+            }
+        }
+    }
+
+    /// Full race, sex, and converted-body identity must agree with the producer's binding.
+    pub fn idle_scene(&self, plan: &ActorSpawnPlan) -> Option<&str> {
+        let row = self.idle_catalog.find(
+            plan.actor.race_id,
+            plan.actor.sex.as_str(),
+            &plan.scene_path,
+        )?;
+        self.assets_root
+            .as_ref()?
+            .join(&row.scene)
+            .is_file()
+            .then_some(row.scene.as_str())
+    }
+
+    /// The explicit cow/chicken contract for packs without a generic idle catalog binding.
+    /// Like [`Self::idle_scene`], it requires the published clip, so an older pack stays silent.
+    pub fn legacy_creature_idle_scene(&self, plan: &ActorSpawnPlan) -> Option<&'static str> {
+        let profile = shared::creature_idle::for_body_scene(&plan.scene_path)?;
+        self.assets_root
+            .as_ref()?
+            .join(profile.clip_scene)
+            .is_file()
+            .then_some(profile.clip_scene)
+    }
+
+    /// Resolve an authored idle source only inside this exact race/sex/body library.
+    pub fn authored_idle_scene(
+        &self,
+        actor: &Actor,
+        body_scene: &str,
+        source: &str,
+    ) -> Option<&str> {
+        let row = self
+            .idle_catalog
+            .find(actor.race_id, actor.sex.as_str(), body_scene)?;
+        let scene = if row.source == source {
+            &row.scene
+        } else {
+            &row.clips.get(source)?.scene
+        };
+        self.assets_root
+            .as_ref()?
+            .join(scene)
+            .is_file()
+            .then_some(scene.as_str())
     }
 
     /// The catalog row for a base `NPC_` FormID, if this world has one.
@@ -313,7 +494,11 @@ impl ActorCatalog {
             .map(str::to_owned)
             .or_else(|| {
                 model.part(ActorSlot::Body).and_then(|part| {
-                    crate::streaming::converted_model_path(part.model_path.clone())
+                    let canonical =
+                        shared::actor_idle_catalog::canonical_body_path(&part.model_path, "glb")
+                            .ok()?;
+                    // Preserve the existing sky/marker/effect exclusions after normalization.
+                    crate::streaming::converted_model_path(canonical)
                 })
             })
             .ok_or(ActorSpawnDiagnostic {
@@ -325,7 +510,7 @@ impl ActorCatalog {
             .as_deref()
             .zip(model.head_source)
             .and_then(|(path, source)| ActorHead::new(path, source));
-        Ok(ActorSpawnPlan {
+        let mut plan = ActorSpawnPlan {
             actor: Actor::new(
                 model.base_form_id,
                 model.race_id,
@@ -337,8 +522,114 @@ impl ActorCatalog {
             skin_tone: model.skin_tone,
             weight: model.weight,
             scene_path,
-        })
+            outfit: None,
+            movement: self.movement.get(model.base_form_id).copied(),
+        };
+        if plan.uses_composed_body() {
+            plan.outfit = self
+                .outfits
+                .find(model.base_form_id)
+                .map(|outfit| ActorOutfit(outfit.parts.clone()));
+        }
+        Ok(plan)
     }
+}
+
+/// Reads `NPC_` and `RACE` records in a single pass for both height scaling and movement speeds.
+fn read_actor_heights_and_movement(
+    connection: &Connection,
+    queries: &[ActorHeightQuery],
+    resolved_actors: &[(u32, u32)],
+) -> (HashMap<u32, NpcHeights>, ActorMovementCatalog) {
+    if queries.is_empty() && resolved_actors.is_empty() {
+        return (HashMap::new(), ActorMovementCatalog::default());
+    }
+    let has_records = has_records_table(connection);
+    let movement_defaults = if resolved_actors.is_empty() {
+        None
+    } else {
+        check_movement_prerequisites(connection)
+    };
+    if !has_records {
+        return (HashMap::new(), ActorMovementCatalog::default());
+    }
+    let mut statement = match connection.prepare(
+        "SELECT form_id, record_type, data FROM records WHERE record_type IN ('NPC_','RACE')",
+    ) {
+        Ok(statement) => statement,
+        Err(error) => {
+            debug!("actors: cannot read NPC_ and RACE records ({error}); no height scale");
+            if movement_defaults.is_some() {
+                warn!(
+                    "actors: cannot read NPC_ records for movement speeds ({error:#}); no record speeds"
+                );
+            }
+            return (HashMap::new(), ActorMovementCatalog::default());
+        }
+    };
+    let rows = match statement.query_map([], |row| {
+        Ok((
+            row.get::<_, u32>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Vec<u8>>(2)?,
+        ))
+    }) {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn!("actors: failed to query NPC_ and RACE records ({error}); no height scale");
+            if movement_defaults.is_some() {
+                warn!(
+                    "actors: cannot read NPC_ records for movement speeds ({error:#}); no record speeds"
+                );
+            }
+            return (HashMap::new(), ActorMovementCatalog::default());
+        }
+    };
+    let mut height_inputs = NpcHeightInputs::default();
+    let mut speed_table = NpcSpeedTable::default();
+    let mut aligned = rkyv::util::AlignedVec::<16>::new();
+    for row in rows {
+        let (form_id, record_type, data) = match row {
+            Ok(row) => row,
+            Err(error) => {
+                warn!("actors: failed reading NPC_/RACE row ({error}); skipping");
+                if movement_defaults.is_some() {
+                    warn!(
+                        "actors: failed reading NPC_ row for movement speeds ({error}); skipping"
+                    );
+                }
+                continue;
+            }
+        };
+        aligned.clear();
+        aligned.extend_from_slice(&data);
+        let parsed =
+            rkyv::from_bytes::<shared::records::ArchivedRecordData, rkyv::rancor::Error>(&aligned);
+        if record_type == "NPC_" {
+            match &parsed {
+                Ok(record) => height_inputs.insert_npc(form_id, record),
+                Err(_) => debug!("actors: {record_type} {form_id:08X} has an unreadable payload"),
+            }
+            if movement_defaults.is_some() {
+                speed_table.insert_record(form_id, parsed.as_ref());
+            }
+        } else if let Ok(record) = &parsed {
+            height_inputs.insert_race(form_id, record);
+        } else {
+            debug!("actors: {record_type} {form_id:08X} has an unreadable payload");
+        }
+    }
+    let heights = height_inputs.resolve(queries);
+    let movement = match movement_defaults {
+        Some(defaults) => ActorMovementCatalog::resolve_with_table(
+            connection,
+            resolved_actors,
+            &defaults,
+            &speed_table,
+        ),
+        None => ActorMovementCatalog::default(),
+    };
+    (heights, movement)
 }
 
 #[cfg(test)]
@@ -399,6 +690,174 @@ mod tests {
                 params![npc, slot, path],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn spawn_plan_carries_the_actors_record_movement_speeds() {
+        use shared::records::{ArchivedRecordData, ArchivedSubRecord};
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE records (form_id INTEGER PRIMARY KEY, record_type TEXT NOT NULL,
+                    cell_id INTEGER, worldspace_id INTEGER, load_order INTEGER NOT NULL, data BLOB NOT NULL);
+                 CREATE TABLE plugins (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                    priority INTEGER NOT NULL, checksum BLOB NOT NULL);
+                 CREATE TABLE movement_types (id INTEGER PRIMARY KEY, editor_id TEXT NOT NULL,
+                    left_walk REAL NOT NULL, left_run REAL NOT NULL, right_walk REAL NOT NULL,
+                    right_run REAL NOT NULL, forward_walk REAL NOT NULL, forward_run REAL NOT NULL,
+                    back_walk REAL NOT NULL, back_run REAL NOT NULL, load_order INTEGER NOT NULL);
+                 CREATE TABLE race_movement_links (id INTEGER PRIMARY KEY, walk_movt_id INTEGER,
+                    run_movt_id INTEGER, load_order INTEGER NOT NULL);
+                 CREATE TABLE default_objects (key TEXT PRIMARY KEY, form_id INTEGER NOT NULL);
+                 INSERT INTO movement_types VALUES (500,'Test_MT',10,20,10,20,40,200,10,20,0);
+                 INSERT INTO race_movement_links VALUES (13, 500, 500, 0);",
+            )
+            .unwrap();
+        let mut acbs = vec![0_u8; 24];
+        acbs[14..16].copy_from_slice(&150_u16.to_le_bytes());
+        let record = ArchivedRecordData {
+            subrecords: vec![ArchivedSubRecord {
+                tag: *b"ACBS",
+                data: acbs,
+            }],
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&record).unwrap();
+        connection
+            .execute(
+                "INSERT INTO records VALUES (77,'NPC_',NULL,NULL,0,?1)",
+                [bytes.as_slice()],
+            )
+            .unwrap();
+        insert_actor(&connection, 77, 13, "male", "body", None, None);
+        insert_actor(&connection, 78, 13, "male", "body", None, None);
+        insert_actor(&connection, 79, 0, "male", "unresolved", None, None);
+        insert_part(&connection, 77, "body", "Actors/Custom/body.nif");
+        insert_part(&connection, 78, "body", "Actors/Custom/body.nif");
+        let catalog = ActorCatalog::from_connection(&connection);
+        let plan = catalog.spawn_plan(catalog.get(77).unwrap()).unwrap();
+        let speeds = plan.movement.expect("record speeds");
+        assert_eq!((speeds.walk, speeds.run), (60.0, 300.0));
+        assert_eq!(speeds.multiplier.percent(), 150);
+        // An actor with no NPC_ record keeps no speeds and still spawns.
+        let other = catalog.spawn_plan(catalog.get(78).unwrap()).unwrap();
+        assert!(other.movement.is_none());
+        // Unresolved actor_models rows (e.g. LVLN placeholders with race_id=0) are excluded
+        // from the movement catalog so they do not inflate its unresolved warning count.
+        assert_eq!(catalog.movement.resolved_count(), 1);
+        assert_eq!(catalog.movement.unresolved_count(), 1);
+        assert!(
+            catalog
+                .movement
+                .unresolved_reasons()
+                .keys()
+                .all(|reason| !reason.contains("RACE 00000000")),
+            "{:?}",
+            catalog.movement.unresolved_reasons()
+        );
+    }
+
+    #[test]
+    fn idle_catalog_requires_current_typed_race_identity_and_complete_body_key() {
+        use shared::actor_idle_catalog::{ActorIdleBinding, ActorIdleCatalog, PATH, VERSION};
+        let connection = connection();
+        insert_actor(&connection, 77, 13, "female", "body", None, None);
+        insert_part(&connection, 77, "body", "Actors/Custom/body.nif");
+        connection.execute_batch("CREATE TABLE race_animation_sources(race_id INTEGER,sex TEXT,skeleton_nif TEXT,project_hkx TEXT); INSERT INTO race_animation_sources VALUES (13,'female','meshes/custom/skeleton.nif','meshes/custom/project.hkx');").unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let clip = "meshes/actor-idles/clips/idle.glb";
+        std::fs::create_dir_all(directory.path().join("meshes/actor-idles/clips")).unwrap();
+        std::fs::write(directory.path().join(clip), b"clip").unwrap();
+        let variant = "meshes/actor-idles/clips/variant.glb";
+        std::fs::write(directory.path().join(variant), b"clip").unwrap();
+        let row = ActorIdleBinding {
+            race_id: 13,
+            sex: "female".into(),
+            body_scene: "meshes/actors/custom/body.glb".into(),
+            project: "meshes/custom/project.hkx".into(),
+            skeleton: "meshes/custom/rig.hkx".into(),
+            race_skeleton_nif: "meshes/custom/skeleton.nif".into(),
+            source: "meshes/custom/unusually_named_idle.hkx".into(),
+            scene: clip.into(),
+            bound_tracks: 5,
+            moving_bound_tracks: 2,
+            skipped_tracks: Vec::new(),
+            clips: std::collections::BTreeMap::from([(
+                "meshes/custom/breathe.hkx".into(),
+                shared::actor_idle_catalog::ActorIdleClip {
+                    scene: variant.into(),
+                    frame_count: 2,
+                    frames_per_second: 30.0,
+                    motion_frame: Some(1),
+                    bound_tracks: 5,
+                    moving_bound_tracks: 2,
+                    skipped_tracks: Vec::new(),
+                },
+            )]),
+        };
+        let catalog = ActorIdleCatalog {
+            version: VERSION,
+            bindings: vec![row],
+            unresolved: Vec::new(),
+            ..Default::default()
+        };
+        std::fs::write(
+            directory.path().join(PATH),
+            serde_json::to_vec(&catalog).unwrap(),
+        )
+        .unwrap();
+        let read = || ActorCatalog::from_connection_with_assets_root(&connection, directory.path());
+        let loaded = read();
+        let plan = loaded.spawn_plan(loaded.get(77).unwrap()).unwrap();
+        assert_eq!(loaded.idle_scene(&plan), Some(clip));
+        for authored in [
+            r"Actors\\Custom\Body.nif",
+            " ./Actors//Custom/./Body.NIF ",
+            "Data/Meshes/Data/Meshes/Actors/Custom/Body.nif",
+            "Actors/%43ustom/Body.nif",
+        ] {
+            connection
+                .execute(
+                    "UPDATE actor_model_parts SET model_path=?1 WHERE npc_id=77 AND slot='body'",
+                    [authored],
+                )
+                .unwrap();
+            let normalized = read();
+            let normalized_plan = normalized.spawn_plan(normalized.get(77).unwrap()).unwrap();
+            assert_eq!(
+                normalized_plan.scene_path, "meshes/actors/custom/body.glb",
+                "{authored}"
+            );
+            assert_eq!(
+                normalized.idle_scene(&normalized_plan),
+                Some(clip),
+                "{authored}"
+            );
+        }
+        assert_eq!(
+            loaded.authored_idle_scene(&plan.actor, &plan.scene_path, "meshes/custom/breathe.hkx"),
+            Some(variant)
+        );
+        assert!(
+            loaded
+                .authored_idle_scene(&plan.actor, &plan.scene_path, "meshes/other/breathe.hkx")
+                .is_none()
+        );
+        let mut wrong = plan.clone();
+        wrong.actor.race_id = 14;
+        assert!(loaded.idle_scene(&wrong).is_none());
+        wrong = plan.clone();
+        wrong.scene_path = "meshes/actors/different/body.glb".into();
+        assert!(loaded.idle_scene(&wrong).is_none());
+        connection
+            .execute(
+                "UPDATE race_animation_sources SET project_hkx='meshes/custom/replaced.hkx'",
+                [],
+            )
+            .unwrap();
+        assert!(
+            read().idle_scene(&plan).is_none(),
+            "metadata-only RACE changes must reject the old binding"
+        );
     }
 
     fn alvor(connection: &Connection) {
@@ -746,6 +1205,109 @@ mod tests {
         );
     }
 
+    fn write_outfit_catalog(directory: &Path, catalog: &shared::actor_outfits::ActorOutfitCatalog) {
+        std::fs::write(
+            directory.join(shared::actor_outfits::PATH),
+            serde_json::to_vec(catalog).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn blacksmith_outfit(npc: u32) -> shared::actor_outfits::ActorOutfitCatalog {
+        shared::actor_outfits::ActorOutfitCatalog {
+            version: shared::actor_outfits::VERSION,
+            outfits: vec![shared::actor_outfits::ActorOutfit {
+                npc_id: npc,
+                outfit_id: 0x57c4c,
+                parts: vec![shared::actor_outfits::OutfitPart {
+                    armo_id: 0x5b69f,
+                    armature_id: 0x5b6a2,
+                    biped_mask: shared::actor_outfits::BIPED_BODY,
+                    armature_race_id: Some(25),
+                    scene: "meshes/clothes/blacksmith/m/torso_1.glb".into(),
+                }],
+            }],
+            skipped: Default::default(),
+        }
+    }
+
+    fn composed_male_body(directory: &Path) {
+        let composed = directory.join("meshes/actors/character/composed/default/male/body.glb");
+        std::fs::create_dir_all(composed.parent().unwrap()).unwrap();
+        std::fs::write(&composed, b"glTF").unwrap();
+    }
+
+    #[test]
+    fn a_composed_body_actor_carries_its_worn_outfit() {
+        let connection = connection();
+        alvor(&connection);
+        let directory = tempfile::tempdir().unwrap();
+        composed_male_body(directory.path());
+        write_outfit_catalog(directory.path(), &blacksmith_outfit(0x13475));
+        let catalog = ActorCatalog::from_connection_with_assets_root(&connection, directory.path());
+
+        let plan = catalog.spawn_plan(catalog.get(0x13475).unwrap()).unwrap();
+        let outfit = plan.outfit.expect("the worn outfit");
+        assert_eq!(outfit.0.len(), 1);
+        assert_eq!(outfit.0[0].scene, "meshes/clothes/blacksmith/m/torso_1.glb");
+    }
+
+    #[test]
+    fn an_actor_without_an_outfit_row_or_a_composed_body_wears_nothing() {
+        let connection = connection();
+        alvor(&connection);
+        let directory = tempfile::tempdir().unwrap();
+        write_outfit_catalog(directory.path(), &blacksmith_outfit(0x13475));
+        // No composed body: the actor draws its catalog body part, which the outfit does not fit.
+        let catalog = ActorCatalog::from_connection_with_assets_root(&connection, directory.path());
+        let plan = catalog.spawn_plan(catalog.get(0x13475).unwrap()).unwrap();
+        assert!(plan.outfit.is_none());
+
+        // A composed body but a different actor in the catalog: no row, no outfit.
+        composed_male_body(directory.path());
+        write_outfit_catalog(directory.path(), &blacksmith_outfit(0x999));
+        let catalog = ActorCatalog::from_connection_with_assets_root(&connection, directory.path());
+        let plan = catalog.spawn_plan(catalog.get(0x13475).unwrap()).unwrap();
+        assert!(plan.outfit.is_none());
+    }
+
+    #[test]
+    fn a_missing_or_invalid_outfit_catalog_leaves_actors_in_their_skin() {
+        let connection = connection();
+        alvor(&connection);
+        let directory = tempfile::tempdir().unwrap();
+        composed_male_body(directory.path());
+        let plan_outfit = |directory: &Path| {
+            let catalog = ActorCatalog::from_connection_with_assets_root(&connection, directory);
+            catalog
+                .spawn_plan(catalog.get(0x13475).unwrap())
+                .unwrap()
+                .outfit
+        };
+        assert!(
+            plan_outfit(directory.path()).is_none(),
+            "older pack: no file"
+        );
+
+        std::fs::write(
+            directory.path().join(shared::actor_outfits::PATH),
+            b"not json",
+        )
+        .unwrap();
+        assert!(
+            plan_outfit(directory.path()).is_none(),
+            "unreadable catalog"
+        );
+
+        let mut invalid = blacksmith_outfit(0x13475);
+        invalid.outfits[0].parts[0].scene = "Meshes/../escape.glb".into();
+        write_outfit_catalog(directory.path(), &invalid);
+        assert!(
+            plan_outfit(directory.path()).is_none(),
+            "invalid catalog is rejected whole"
+        );
+    }
+
     #[test]
     fn bare_retail_actor_paths_use_the_composed_body() {
         let connection = connection();
@@ -879,5 +1441,153 @@ mod tests {
         model.head_model = None;
         let plan = catalog.spawn_plan(&model).unwrap();
         assert!(plan.head.is_none());
+    }
+
+    #[test]
+    fn single_pass_actor_scan_matches_separate_height_and_movement_reads() {
+        use super::super::actor_scale::read_npc_heights;
+        use shared::records::{ArchivedRecordData, ArchivedSubRecord};
+
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE records (form_id INTEGER PRIMARY KEY, record_type TEXT NOT NULL,
+                    cell_id INTEGER, worldspace_id INTEGER, load_order INTEGER NOT NULL, data BLOB NOT NULL);
+                 CREATE TABLE plugins (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                    priority INTEGER NOT NULL, checksum BLOB NOT NULL);
+                 CREATE TABLE movement_types (id INTEGER PRIMARY KEY, editor_id TEXT NOT NULL,
+                    left_walk REAL NOT NULL, left_run REAL NOT NULL, right_walk REAL NOT NULL,
+                    right_run REAL NOT NULL, forward_walk REAL NOT NULL, forward_run REAL NOT NULL,
+                    back_walk REAL NOT NULL, back_run REAL NOT NULL, load_order INTEGER NOT NULL);
+                 CREATE TABLE race_movement_links (id INTEGER PRIMARY KEY, walk_movt_id INTEGER,
+                    run_movt_id INTEGER, load_order INTEGER NOT NULL);
+                 CREATE TABLE default_objects (key TEXT PRIMARY KEY, form_id INTEGER NOT NULL);
+                 INSERT INTO movement_types VALUES (500,'Test_MT',10,20,10,20,80,300,10,20,0);
+                 INSERT INTO race_movement_links VALUES (13, 500, 500, 0);",
+            )
+            .unwrap();
+
+        let archive = |subs: &[(&[u8; 4], Vec<u8>)]| {
+            let record = ArchivedRecordData {
+                subrecords: subs
+                    .iter()
+                    .map(|(tag, data)| ArchivedSubRecord {
+                        tag: **tag,
+                        data: data.clone(),
+                    })
+                    .collect(),
+            };
+            rkyv::to_bytes::<rkyv::rancor::Error>(&record)
+                .unwrap()
+                .to_vec()
+        };
+
+        let mut race_data = vec![0_u8; 36];
+        race_data[16..20].copy_from_slice(&1.05_f32.to_le_bytes());
+        race_data[20..24].copy_from_slice(&0.95_f32.to_le_bytes());
+        connection
+            .execute(
+                "INSERT INTO records VALUES (13, 'RACE', NULL, NULL, 0, ?1)",
+                params![archive(&[(b"DATA", race_data)])],
+            )
+            .unwrap();
+
+        // Template NPC 0x100: multiplier 125, height 1.2
+        let mut tpl_acbs = vec![0_u8; 24];
+        tpl_acbs[14..16].copy_from_slice(&125_u16.to_le_bytes());
+        connection
+            .execute(
+                "INSERT INTO records VALUES (256, 'NPC_', NULL, NULL, 0, ?1)",
+                params![archive(&[
+                    (b"ACBS", tpl_acbs),
+                    (b"NAM6", 1.2_f32.to_le_bytes().to_vec()),
+                ])],
+            )
+            .unwrap();
+
+        // Actor 0x200: Use Traits (0x01) | Use Stats (0x02) from 0x100
+        let mut actor_acbs = vec![0_u8; 24];
+        actor_acbs[14..16].copy_from_slice(&100_u16.to_le_bytes());
+        actor_acbs[18..20].copy_from_slice(&0x0003_u16.to_le_bytes());
+        connection
+            .execute(
+                "INSERT INTO records VALUES (512, 'NPC_', NULL, NULL, 0, ?1)",
+                params![archive(&[
+                    (b"ACBS", actor_acbs),
+                    (b"TPLT", 256_u32.to_le_bytes().to_vec()),
+                    (b"NAM6", 0.5_f32.to_le_bytes().to_vec()),
+                ])],
+            )
+            .unwrap();
+
+        // Actor 0x201: corrupt archive payload
+        connection
+            .execute(
+                "INSERT INTO records VALUES (513, 'NPC_', NULL, NULL, 0, ?1)",
+                params![vec![1_u8, 2, 3]],
+            )
+            .unwrap();
+
+        for id in [256_u32, 512, 513] {
+            insert_actor(&connection, id, 13, "female", "body", None, None);
+            insert_part(
+                &connection,
+                id,
+                "body",
+                r"Meshes\Actors\Character\Character Assets\FemaleBody_1.nif",
+            );
+        }
+
+        let catalog = ActorCatalog::from_connection(&connection);
+        let queries = [
+            ActorHeightQuery {
+                npc_id: 256,
+                race_id: 13,
+                female: true,
+            },
+            ActorHeightQuery {
+                npc_id: 512,
+                race_id: 13,
+                female: true,
+            },
+            ActorHeightQuery {
+                npc_id: 513,
+                race_id: 13,
+                female: true,
+            },
+        ];
+        let separate_heights = read_npc_heights(&connection, &queries);
+        let separate_movement =
+            ActorMovementCatalog::read(&connection, [(256, 13), (512, 13), (513, 13)]);
+
+        for id in [256_u32, 512, 513] {
+            assert_eq!(catalog.get(id).unwrap().heights, separate_heights[&id]);
+            assert_eq!(
+                catalog.movement.get(id),
+                separate_movement.get(id),
+                "movement speed mismatch for {id}"
+            );
+        }
+        assert_eq!(
+            catalog.movement.resolved_count(),
+            separate_movement.resolved_count()
+        );
+        assert_eq!(
+            catalog.movement.unresolved_count(),
+            separate_movement.unresolved_count()
+        );
+        // `rkyv` error text includes the temporary `AlignedVec` buffer pointer; compare prefixes.
+        let single_reasons: Vec<_> = catalog
+            .movement
+            .unresolved_reasons()
+            .iter()
+            .map(|(reason, count)| (reason.split(" ptr 0x").next().unwrap(), *count))
+            .collect();
+        let separate_reasons: Vec<_> = separate_movement
+            .unresolved_reasons()
+            .iter()
+            .map(|(reason, count)| (reason.split(" ptr 0x").next().unwrap(), *count))
+            .collect();
+        assert_eq!(single_reasons, separate_reasons);
     }
 }

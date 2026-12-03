@@ -39,11 +39,25 @@ pub enum TextureEncoder {
 #[serde(rename_all = "snake_case")]
 pub enum TerrainDefaultTexture {
     /// A generated white diffuse, with no normal map.
-    #[default]
     White,
     /// `[Landscape] sDefaultLandDiffuseTexture` and `sDefaultLandNormalTexture` of a Skyrim.ini
     /// (`terrain_ini`), or the built-in Dirt02 paths without one.
+    #[default]
     SkyrimIni,
+}
+
+/// Where terrain LOD chunks come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TerrainLodSource {
+    /// Import the game's retail terrain LOD (`.btr`, colour map, normal map). The default.
+    /// Missing files are reported and counted; nothing is generated in their place.
+    #[default]
+    Retail,
+    /// Mudcrab's own terrain LOD, built from cell heights and baked land colours. It invents its
+    /// geometry, colour and normals, so it is never the default. It exists for fixtures and for
+    /// comparison, and its output carries `terrain_lod_source: self-built` in `lod-manifest.json`.
+    SelfBuilt,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,18 +96,21 @@ pub struct PipelineConfig {
     /// no LOD, never an assumed origin of zero (GEOM-02).
     #[serde(default)]
     pub lod_origins: BTreeMap<String, [i32; 2]>,
+    /// Where terrain LOD chunks come from. The default `retail` imports the game's own `.btr`
+    /// meshes, colour maps and normal maps; a world without them gets no terrain LOD.
+    #[serde(default)]
+    pub terrain_lod_source: TerrainLodSource,
     /// Skip generated terrain LOD in both conversion routes. Asset byte contracts
     /// are unchanged; generated database/LOD outputs are rebuilt on every run.
     #[serde(default)]
     pub no_lod: bool,
     /// Build the merged-terrain outputs (#215) after the world database and the land textures:
     /// the land texture arrays, one merged mesh per exterior cell and the terrain chunk files.
-    /// Off by default, because the engine half that reads them has not landed, and converted
-    /// asset bytes are unchanged either way; generated terrain outputs are rebuilt every run.
+    /// Off by default; generated merged outputs are rebuilt every run. Publication of ordinary
+    /// default-land images is independent of this flag.
     #[serde(default)]
     pub merged_terrain: bool,
-    /// Where entry 0 of the land texture table comes from; `white` unless a user selects the
-    /// game's own default.
+    /// The null-base terrain default; Skyrim's INI/built-in Dirt02 unless white is selected.
     #[serde(default)]
     pub terrain_default_texture: TerrainDefaultTexture,
     /// The `Skyrim.ini` a `skyrim_ini` default texture is read from. `None` uses the built-in
@@ -133,6 +150,7 @@ pub struct PipelineConfig {
     /// an omitted serialized field retains the legacy CPU recipe.
     #[serde(default)]
     pub lod_texture_encoder: TextureEncoder,
+    /// Script output ABI; full conversion raises saved values to the current emitter ABI.
     pub script_abi_version: u32,
     /// Language of the string tables localized plugins' names are read from, as in Skyrim's
     /// `sLanguage`: `Strings/<plugin>_<language>.STRINGS`.
@@ -189,6 +207,7 @@ impl PipelineConfig {
             skyrim_ccc_file: None,
             skyrim_ini_file: None,
             lod_origins: BTreeMap::new(),
+            terrain_lod_source: TerrainLodSource::default(),
             no_lod: false,
             merged_terrain: false,
             terrain_default_texture: TerrainDefaultTexture::default(),
@@ -210,7 +229,7 @@ impl PipelineConfig {
                 quality: crate::texture_gpu::DEFAULT_QUALITY,
                 batch_mb: crate::texture_gpu::DEFAULT_BATCH_MB,
             },
-            script_abi_version: 1,
+            script_abi_version: crate::script::SCRIPT_ABI_VERSION,
             language: default_language(),
         }
     }
@@ -235,22 +254,16 @@ impl PipelineConfig {
             self.schema_addons.is_empty() || self.record_reader == RecordReader::Inhouse,
             "schema add-ons require --record-reader inhouse"
         );
-        // The merged-terrain settings only mean something to a merged-terrain build, and the
-        // Skyrim.ini only to the skyrim-ini default. Checked here so a programmatic config is held to
-        // the same rules as the command line.
-        let terrain_default = TerrainDefaultTexture::default();
+        // Array downscaling needs merged terrain; default selection applies to every terrain path.
+        // Keep programmatic configuration subject to the same rules as the command line.
         color_eyre::eyre::ensure!(
-            self.merged_terrain
-                || (self.terrain_default_texture == terrain_default
-                    && self.terrain_ini.is_none()
-                    && !self.terrain_allow_downscale),
+            self.merged_terrain || !self.terrain_allow_downscale,
             "merged terrain settings require merged_terrain"
         );
         if let Some(ini) = &self.terrain_ini {
             color_eyre::eyre::ensure!(
-                self.merged_terrain
-                    && self.terrain_default_texture == TerrainDefaultTexture::SkyrimIni,
-                "terrain_ini requires merged_terrain and the skyrim-ini default texture"
+                self.terrain_default_texture == TerrainDefaultTexture::SkyrimIni,
+                "terrain_ini requires the skyrim-ini default texture"
             );
             color_eyre::eyre::ensure!(
                 ini.is_file(),
@@ -303,7 +316,7 @@ impl PipelineConfig {
         // on publish, staging is deleted after it, and the cache is pruned, so
         // none of them may be, hold, or sit inside the game data.
         let data = std::fs::canonicalize(&self.data_dir)?;
-        let mut sources = vec![data.clone()];
+        let mut sources = vec![data];
         if let Some(selection) = &self.mo2 {
             color_eyre::eyre::ensure!(
                 self.plugins_file.is_none(),
@@ -553,8 +566,7 @@ mod tests {
         }
     }
 
-    /// The merged-terrain settings are accepted only with the option, the ini only with the
-    /// skyrim-ini default, and the ini must be a file that exists.
+    /// Only array downscaling needs merged terrain; an INI needs SkyrimIni and an existing file.
     #[test]
     fn terrain_settings_need_the_merged_terrain_option_and_an_existing_ini() {
         let dir = tempfile::tempdir().unwrap();
@@ -570,13 +582,13 @@ mod tests {
         assert!(error.contains("require merged_terrain"), "{error}");
         config.terrain_allow_downscale = false;
         config.terrain_default_texture = TerrainDefaultTexture::SkyrimIni;
-        assert!(config.validate().is_err());
+        config.validate().unwrap();
         config.terrain_default_texture = TerrainDefaultTexture::White;
 
-        // An ini needs the option and the skyrim-ini default; white with an ini is refused.
-        config.terrain_ini = Some(ini.clone());
+        // An ini needs the skyrim-ini default; white with an ini is refused.
+        config.terrain_ini = Some(ini);
         let error = config.validate().unwrap_err().to_string();
-        assert!(error.contains("merged_terrain"), "{error}");
+        assert!(error.contains("skyrim-ini default texture"), "{error}");
         config.merged_terrain = true;
         let error = config.validate().unwrap_err().to_string();
         assert!(error.contains("skyrim-ini default texture"), "{error}");
@@ -589,6 +601,32 @@ mod tests {
         config.terrain_ini = Some(dir.path().to_path_buf());
         let error = config.validate().unwrap_err().to_string();
         assert!(error.contains("not a readable file"), "{error}");
+    }
+
+    /// New and unstamped configs follow Skyrim; explicitly saved white stays white.
+    #[test]
+    fn terrain_default_policy_uses_skyrim_and_preserves_explicit_white() {
+        let config = PipelineConfig::new("Data", "pack");
+        assert_eq!(
+            config.terrain_default_texture,
+            TerrainDefaultTexture::SkyrimIni
+        );
+        let mut serialized = serde_json::to_value(&config).unwrap();
+        serialized
+            .as_object_mut()
+            .unwrap()
+            .remove("terrain_default_texture");
+        let old: PipelineConfig = serde_json::from_value(serialized.clone()).unwrap();
+        assert_eq!(
+            old.terrain_default_texture,
+            TerrainDefaultTexture::SkyrimIni
+        );
+        serialized["terrain_default_texture"] = serde_json::json!("white");
+        let explicit: PipelineConfig = serde_json::from_value(serialized).unwrap();
+        assert_eq!(
+            explicit.terrain_default_texture,
+            TerrainDefaultTexture::White
+        );
     }
 
     /// New and older unstamped configurations use in-house while explicit legacy stays selected.
@@ -777,7 +815,7 @@ mod tests {
             "{error}"
         );
         // The resume folder itself.
-        config.cache_dir = Some(staging.clone());
+        config.cache_dir = Some(staging);
         assert!(config.validate().is_err());
         // Beside it is fine.
         config.cache_dir = Some(directory.path().join("cache"));
@@ -893,7 +931,7 @@ mod tests {
         let mut inside = config.clone();
         inside.output_dir = data.join("modern");
         assert!(inside.validate().is_err());
-        let mut cache = config.clone();
+        let mut cache = config;
         cache.cache_dir = Some(data.join("cache"));
         assert!(cache.validate().is_err());
 

@@ -8,8 +8,8 @@
 //!
 //! Nothing here is interactive: the run poses the camera, waits for the streamer to finish loading
 //! around the pose, takes the screenshot, and exits when the file runs out of shots. The run streams
-//! one worldspace, the one its first exterior shot names; a shot in an interior or in another
-//! worldspace is skipped, and the log says so.
+//! the interiors each pose names and one exterior worldspace, the one its first exterior shot
+//! names. A shot in another exterior worldspace is skipped, and the log says so.
 //!
 //! `shots.log`, next to the images, has one line per shot: its name, how many frames it waited to
 //! settle, whether it settled or the timeout took it, and the image's path - appended as each shot
@@ -133,9 +133,16 @@ impl ShotsFile {
     }
 
     /// Initial window size matching the requested image target. Display scaling may alter the
-    /// window, while the dedicated capture target retains the exact requested dimensions.
+    /// window, while the dedicated capture target retains the exact requested dimensions. This
+    /// is the capture path: it pins the window to physical pixels (scale factor override 1.0).
     pub fn window_resolution(&self) -> WindowResolution {
         WindowResolution::new(self.width, self.height).with_scale_factor_override(1.0)
+    }
+
+    /// Initial window size for an interactive `--start-shot` run. The file's width and height are
+    /// logical points, like the window size presets, so the display scale factor applies to them.
+    pub fn interactive_window_resolution(&self) -> WindowResolution {
+        WindowResolution::new(self.width, self.height)
     }
 
     /// Width over height: the shape of every frame in the file.
@@ -155,6 +162,9 @@ impl ShotsFile {
 /// One camera pose, rendered to `<out>/<name>.png`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Shot {
+    /// Draw grass for this shot; omitted fields preserve normal rendering.
+    #[serde(default = "grass_enabled_by_default")]
+    pub grass: bool,
     /// Output file stem: the engine writes `<out>/<name>.png`.
     pub name: String,
     /// The worldspace of an exterior shot, or `None` when the file leaves it to `--worldspace`.
@@ -180,10 +190,19 @@ pub struct Shot {
     /// `<out>/<name>.stages.json`.
     #[serde(default)]
     pub probes: Vec<crate::hdr_probe::ProbePoint>,
+    /// Consecutive frames to capture after the image. The run writes `<out>/<name>.frames.csv`
+    /// and fails on a solid or flashing frame ([`crate::frame_sequence`]).
+    #[serde(default)]
+    pub sequence: u32,
+}
+
+/// Preserve grass for existing shot files regardless of their names.
+fn grass_enabled_by_default() -> bool {
+    true
 }
 
 impl Shot {
-    /// Whether this is an exterior pose, which is what the streamer holds cells for.
+    /// Whether this is an exterior pose.
     pub fn is_exterior(&self) -> bool {
         self.interior_cell_id.is_none()
     }
@@ -198,6 +217,13 @@ impl Shot {
     }
 
     fn validate(&self) -> Result<(), ShotsError> {
+        if self.sequence > crate::frame_sequence::MAX_FRAMES {
+            return Err(ShotsError(format!(
+                "shot \"{}\": a sequence takes at most {} frames",
+                self.name,
+                crate::frame_sequence::MAX_FRAMES
+            )));
+        }
         let name = &self.name;
         if name.is_empty() {
             return Err(ShotsError(
@@ -346,10 +372,10 @@ pub fn shot_camera_translation(position: [f32; 3], origin: IVec2) -> Vec3 {
 }
 
 /// Why a shot is passed over rather than rendered, or `None` when it can be rendered in a run that
-/// streams `worldspace_id`. The streamer holds the exterior cells of one worldspace per run.
+/// streams `worldspace_id`. Interior poses select their own cell independently of that worldspace.
 pub fn skip_reason(shot: &Shot, worldspace_id: u32) -> Option<String> {
     if !shot.is_exterior() {
-        return Some("interior".to_owned());
+        return None;
     }
     match shot.worldspace_id {
         Some(named) if named != worldspace_id => Some(format!(
@@ -363,7 +389,7 @@ pub fn skip_reason(shot: &Shot, worldspace_id: u32) -> Option<String> {
 // The settle rule
 // ---------------------------------------------------------------------------------------------
 
-/// What the settle rule reads, so that the rule is a pure function of the counts.
+/// What the settle rule reads, including enabled grass work and current failures.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SettleCounts {
     /// Cells submitted to the database but not yet resident.
@@ -387,6 +413,13 @@ pub struct SettleCounts {
     /// view with one of these was drawn from something the engine refused, and a shot of it is
     /// not the reference the run is trying to reproduce. Counted since this shot started settling.
     pub validation_failures: u64,
+    /// Enabled grass is still generating/admitting batches or waiting for their main draws.
+    /// Missing grass metrics also count as pending while grass is enabled.
+    /// Accepted capture receipts record this field as the boolean false.
+    pub grass_pending: bool,
+    /// Current grass pool rejections and renderer/model failures. These are not compared with
+    /// the shot's historical failure baseline: an already-failed grass view cannot settle.
+    pub grass_failures: u64,
     /// The renderer's final path is running and the warm-up has passed.
     pub renderer_ready: bool,
     /// Frames the counts have been quiet for, before this frame.
@@ -402,6 +435,17 @@ pub struct SettleCounts {
     pub pending_batch_selection: usize,
     pub pending_specializations: Option<usize>,
     pub pending_render_transfers: Option<usize>,
+    /// Interior room graphs still being read, and loaded interiors whose
+    /// graph could not be read. Either leaves the view unculled, so it is not the view to photograph.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub pending_room_graphs: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub failed_room_graphs: usize,
+}
+
+/// Omit idle room-graph counters from capture receipts.
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 /// The run-wide failure counters at one moment. They only ever grow, so a shot compares them with
@@ -435,8 +479,27 @@ impl Failures {
 }
 
 impl SettleCounts {
-    /// What the streamer and the renderer say is still pending, with the quiet window so far. The
-    /// failure fields hold only the failures that happened after `baseline`.
+    /// Read enabled grass at observation time. Missing metrics remain pending, and current
+    /// grass failures are never subtracted as history from an earlier shot's baseline.
+    pub(crate) fn read_grass(
+        &mut self,
+        enabled: bool,
+        cpu: Option<&crate::grass::GrassMetrics>,
+        renderer: Option<&crate::grass_render::GrassRenderMetrics>,
+    ) {
+        self.grass_pending = enabled
+            && (!cpu.is_some_and(|metrics| metrics.ready)
+                || !renderer.is_some_and(|metrics| metrics.ready));
+        self.grass_failures = if enabled {
+            cpu.map_or(0, |metrics| metrics.failures)
+                .saturating_add(renderer.map_or(0, |metrics| metrics.failures))
+        } else {
+            0
+        };
+    }
+
+    /// Base streaming/renderer counts, with their failures measured after `baseline`. The capture
+    /// system adds current grass readiness and failures when grass is enabled.
     pub fn read(
         streaming: &StreamingMetrics,
         renderer: &RendererMetrics,
@@ -446,7 +509,7 @@ impl SettleCounts {
     ) -> Self {
         let now = Failures::read(streaming, renderer);
         Self {
-            loading_cells: streaming.loading_cells,
+            loading_cells: streaming.loading_cells + streaming.loading_large_reference_cells,
             active_requests: streaming.active_requests,
             pending_asset_instances: streaming.pending_asset_instances,
             pending_surface_instances: streaming.pending_surface_instances,
@@ -459,12 +522,28 @@ impl SettleCounts {
             validation_failures: now
                 .validation_failures
                 .saturating_sub(baseline.validation_failures),
+            grass_pending: false,
+            grass_failures: 0,
             renderer_ready,
             quiet_frames,
             pending_lod_queries: streaming.pending_lod_queries,
             pending_lod_chunks: streaming.pending_lod_chunks,
             failed_lod_work: now.failed_lod_work.saturating_sub(baseline.failed_lod_work),
             ..default()
+        }
+    }
+
+    /// Only culled shots depend on room graph reads for settling and capture receipts.
+    pub fn with_room_graphs(
+        self,
+        room_culling: Option<&crate::room_culling::RoomCullingState>,
+        no_room_culling: bool,
+    ) -> Self {
+        let room_culling = room_culling.filter(|_| !no_room_culling);
+        Self {
+            pending_room_graphs: room_culling.map_or(0, |state| state.pending_reads()),
+            failed_room_graphs: room_culling.map_or(0, |state| state.failed_reads()),
+            ..self
         }
     }
 
@@ -490,6 +569,10 @@ impl SettleCounts {
             && self.failed_cells == 0
             && self.asset_load_failures == 0
             && self.validation_failures == 0
+            && !self.grass_pending
+            && self.grass_failures == 0
+            && self.pending_room_graphs == 0
+            && self.failed_room_graphs == 0
             && self.renderer_ready
     }
 
@@ -498,7 +581,7 @@ impl SettleCounts {
         format!(
             "loading_cells={} active_requests={} pending_assets={} pending_surfaces={} \
              arming={} retiring={} failed_cells={} asset_load_failures={} validation_failures={} \
-             renderer_ready={}",
+             grass_pending={} grass_failures={} renderer_ready={}",
             self.loading_cells,
             self.active_requests,
             self.pending_asset_instances,
@@ -508,9 +591,11 @@ impl SettleCounts {
             self.failed_cells,
             self.asset_load_failures,
             self.validation_failures,
+            self.grass_pending,
+            self.grass_failures,
             self.renderer_ready
         ) + &format!(
-            " lod_queries={} lod_chunks={} lod_failures={} terrain_transfers={} batch_cpu={} initial_uploads={} selection_uploads={} specializations={:?} render_transfers={:?}",
+            " lod_queries={} lod_chunks={} lod_failures={} terrain_transfers={} batch_cpu={} initial_uploads={} selection_uploads={} specializations={:?} render_transfers={:?} room_graphs={} room_graph_failures={}",
             self.pending_lod_queries,
             self.pending_lod_chunks,
             self.failed_lod_work,
@@ -519,7 +604,9 @@ impl SettleCounts {
             self.pending_batch_initial,
             self.pending_batch_selection,
             self.pending_specializations,
-            self.pending_render_transfers
+            self.pending_render_transfers,
+            self.pending_room_graphs,
+            self.failed_room_graphs
         )
     }
 }
@@ -559,7 +646,8 @@ pub(crate) struct ShotOutputImage(pub Handle<Image>);
 
 impl Plugin for ShotsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Assets<Image>>();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<crate::streaming::ActiveSpace>();
         let image = app
             .world_mut()
             .resource_mut::<Assets<Image>>()
@@ -570,11 +658,70 @@ impl Plugin for ShotsPlugin {
                 None,
             ));
         // In `Update`, so the pose is in the camera's `Transform` before `PostUpdate` reads it
-        // (the sky dome follows the camera there, and transforms propagate).
+        // (the sky dome follows the camera there, and transforms propagate). Before the
+        // streamer, so a new pose is planned in the frame it is set.
         app.insert_resource(self.run.clone())
             .insert_resource(ShotOutputImage(image))
-            .add_systems(Update, run_shots);
+            .add_systems(
+                Update,
+                (select_shot_space, run_shots)
+                    .chain()
+                    .before(crate::streaming::StreamingSystems),
+            );
     }
+}
+
+/// The types of the systems that [`ShotsPlugin`] adds, for the schedule order test.
+#[cfg(test)]
+pub(crate) fn shot_system_types() -> [std::any::TypeId; 2] {
+    use bevy::ecs::system::System;
+    [
+        IntoSystem::into_system(select_shot_space).system_type(),
+        IntoSystem::into_system(run_shots).system_type(),
+    ]
+}
+
+/// Selects a pose's space before moving its camera. As with a load-door crossing, old cells
+/// must disappear together so interiors sharing the same coordinates cannot draw each other.
+fn select_shot_space(world: &mut World) {
+    use crate::{sky::CameraSpace, streaming::ActiveSpace};
+
+    let run = world.resource::<ShotsRun>();
+    if run.phase != Phase::Move {
+        return;
+    }
+    let Some(shot) = run.file.shots.get(run.shot) else {
+        return;
+    };
+    if skip_reason(shot, run.worldspace_id).is_some() {
+        return;
+    }
+    let target = ActiveSpace {
+        worldspace_id: Some(run.worldspace_id),
+        interior: shot.interior_cell_id,
+    };
+    let current = world.resource::<ActiveSpace>();
+    if current.interior == target.interior
+        && current.exterior_worldspace(run.worldspace_id) == run.worldspace_id
+    {
+        return;
+    }
+    // Interior roots use absolute Creation coordinates. Resetting the origin also keeps capture
+    // receipts and probe positions in that same coordinate system.
+    let origin = if shot.is_exterior() {
+        let (x, y) = shot.grid();
+        IVec2::new(x, y)
+    } else {
+        IVec2::ZERO
+    };
+    crate::streaming::unload_all_cells_now(world);
+    *world.resource_mut::<ActiveSpace>() = target;
+    world.resource_mut::<RenderOrigin>().0 = origin;
+    world.insert_resource(if target.interior.is_some() {
+        CameraSpace::Interior
+    } else {
+        CameraSpace::Exterior
+    });
 }
 
 /// The state of a `--shots` run: what to render, where it goes, and how far it has got.
@@ -605,6 +752,8 @@ pub struct ShotsRun {
     probes: Option<crate::hdr_probe::ProbeTicket>,
     /// Stage 4 per probe and the profile, taken from the captured image by its observer.
     stage_output: Option<StageOutput>,
+    /// The consecutive frames of the current shot.
+    sequence: crate::frame_sequence::Sequence,
     directory_made: bool,
     /// The render target's size when the last screenshot was requested.
     window_size: Option<(u32, u32)>,
@@ -628,11 +777,18 @@ enum Phase {
     Settle,
     /// The screenshot has been asked for; wait for it on disk.
     Capture,
+    /// Capture the shot's consecutive frames, one request each frame.
+    Sequence,
     /// Write the log and exit.
     Done,
 }
 
 impl ShotsRun {
+    /// ON/OFF capture pairs keep placement and suppress only grass draws.
+    pub(crate) fn grass_draws_off(&self) -> bool {
+        self.file.shots.get(self.shot).is_some_and(|s| !s.grass)
+    }
+
     pub fn new(file: ShotsFile, output_dir: PathBuf, worldspace_id: u32) -> Self {
         Self {
             file,
@@ -651,6 +807,7 @@ impl ShotsRun {
             capture: None,
             probes: None,
             stage_output: None,
+            sequence: Default::default(),
             directory_made: false,
             window_size: None,
             log_started: false,
@@ -682,6 +839,21 @@ impl ShotsRun {
     fn discard_previous_outputs(&self, shot: &Shot) -> Result<(), String> {
         discard_previous_shot(&self.shot_path(shot))?;
         discard_previous_shot(&self.stages_path(shot))
+    }
+
+    /// Clear run-wide counts before settlement writes; per-capture cleanup never removes them.
+    fn prepare_output_directory(&mut self) -> Result<(), String> {
+        if !self.directory_made {
+            fs::create_dir_all(&self.output_dir).map_err(|error| {
+                format!(
+                    "could not make the output directory {}: {error}",
+                    self.output_dir.display()
+                )
+            })?;
+            discard_previous_shot(&self.output_dir.join("grass-counts.jsonl"))?;
+            self.directory_made = true;
+        }
+        Ok(())
     }
 
     pub fn log_path(&self) -> PathBuf {
@@ -787,7 +959,96 @@ impl ShotsRun {
     }
 }
 
+/// Capture evidence from the actual resident worker batches, deduplicated by species.
+/// Frustum counts refer to projected roots, not occlusion-tested pixels or primitive draws.
+fn grass_capture_counts(
+    run: &ShotsRun,
+    batches: &Query<&crate::grass::GrassBatch>,
+    config: &crate::config::EngineConfig,
+    phase: &str,
+) -> Result<(), String> {
+    let shot = &run.file.shots[run.shot];
+    let (sy, cy) = shot.yaw.to_radians().sin_cos();
+    let (sp, cp) = shot.pitch.to_radians().sin_cos();
+    let tx = (shot.hfov.to_radians() * 0.5).tan();
+    let ty = tx / run.file.aspect();
+    let (start, end) = config.effective_grass_fade();
+    let mut species = std::collections::BTreeMap::<u32, [u64; 5]>::new();
+    for batch in batches {
+        let counts = species.entry(batch.grass_id).or_default();
+        counts[0] += batch.instances.len() as u64;
+        if !run.grass_draws_off() {
+            let local_eye = Vec3::new(
+                shot.position[0] - batch.grid[0] as f32 * 4096.0,
+                shot.position[2],
+                -(shot.position[1] - batch.grid[1] as f32 * 4096.0),
+            );
+            counts[4] += crate::grass::submitted_instance_count(
+                &batch.instances,
+                batch.slot_count,
+                local_eye,
+                start,
+                end,
+                config.grass_enable_fade,
+            ) as u64;
+        }
+        for instance in batch.instances.iter() {
+            let p = [
+                batch.grid[0] as f32 * 4096.0 + f32::from(instance.position[0]) * 4096.0 / 65535.0,
+                batch.grid[1] as f32 * 4096.0 + f32::from(instance.position[1]) * 4096.0 / 65535.0,
+                batch.height_min + f32::from(instance.position[2]) * batch.height_span / 65535.0,
+            ];
+            let [dx, dy, dz] = std::array::from_fn(|i| p[i] - shot.position[i]);
+            let horizontal = dx * sy + dy * cy;
+            let depth = horizontal * cp - dz * sp;
+            let right = dx * cy - dy * sy;
+            let up = horizontal * sp + dz * cp;
+            if depth <= 0.1 || right.abs() > depth * tx || up.abs() > depth * ty {
+                continue;
+            }
+            counts[1] += 1;
+            if depth <= 2100.0 {
+                counts[3] += 1;
+            }
+            let distance = dx.hypot(dy);
+            let fraction = if config.grass_enable_fade {
+                ((end - distance) / (end - start).max(1.0)).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if (instance.candidate_slot() as f32) < fraction * batch.slot_count as f32 {
+                counts[2] += 1;
+            }
+        }
+    }
+    let value = serde_json::json!({"shot": shot.name, "phase": phase, "grass_off": run.grass_draws_off(),
+        "columns": ["spawned_resident", "roots_in_frustum", "fade_kept_roots_in_frustum", "roots_in_first_30m", "submitted_single_primitive_instances"],
+        "visible_after_toggle": !run.grass_draws_off(), "wind_rendered": false, "species": species});
+    let path = run.output_dir.join("grass-counts.jsonl");
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| writeln!(file, "{value}"))
+        .map_err(|error| {
+            format!(
+                "grass count evidence {phase} write to {} failed: {error}",
+                path.display()
+            )
+        })
+}
+
+/// Capture resources, including the opt-in controls and resident species-count query.
+type GrassShotReadiness<'w, 's> = (
+    Res<'w, crate::config::EngineConfig>,
+    Option<Res<'w, crate::grass::GrassMetrics>>,
+    Option<Res<'w, crate::grass_render::GrassRenderMetrics>>,
+    Query<'w, 's, &'static crate::grass::GrassBatch>,
+    Option<Res<'w, crate::grass_render::GrassCaptureControls>>,
+);
+
 #[allow(clippy::too_many_arguments)]
+/// Pose, settle and capture each view, including enabled grass generation and draw readiness.
 fn run_shots(
     mut commands: Commands,
     time: Res<Time>,
@@ -797,13 +1058,16 @@ fn run_shots(
     mut camera: Query<(&mut Transform, &mut Projection), With<StreamingCamera>>,
     streaming: Res<StreamingMetrics>,
     renderer: Res<RendererMetrics>,
+    grass_readiness: GrassShotReadiness<'_, '_>,
     mut exit: MessageWriter<AppExit>,
     profiler: Res<crate::profiling::ProfilingState>,
     uploads: Res<crate::terrain_upload::TerrainMeshUploadReadiness>,
     retries: Res<crate::capture_frame::RetryReadiness>,
     main_frame: Res<bevy::diagnostic::FrameCount>,
     transfers: Res<crate::capture_frame::TransferReadiness>,
+    room_culling: Option<Res<crate::room_culling::RoomCullingState>>,
 ) {
+    let (config, grass, grass_renderer, grass_batches, controls) = grass_readiness;
     // Borrowed once: the shot is taken from the file without cloning it, and the arms below still
     // write the run's other fields, which the borrow checker allows field by field.
     let run = &mut *run;
@@ -817,6 +1081,11 @@ fn run_shots(
         } else {
             AppExit::Success
         });
+        return;
+    }
+    if let Err(message) = run.prepare_output_directory() {
+        run.fail(message);
+        run.enter(Phase::Done);
         return;
     }
     let Ok((mut transform, mut projection)) = camera.single_mut() else {
@@ -845,18 +1114,6 @@ fn run_shots(
                 run.note(line);
                 run.advance();
                 return;
-            }
-            if !run.directory_made {
-                run.directory_made = true;
-                if let Err(error) = fs::create_dir_all(&run.output_dir) {
-                    let message = format!(
-                        "could not make the output directory {}: {error}",
-                        run.output_dir.display()
-                    );
-                    run.fail(message);
-                    run.enter(Phase::Done);
-                    return;
-                }
             }
             place_camera(
                 shot,
@@ -928,6 +1185,9 @@ fn run_shots(
                 .unwrap_or(0.0) as usize;
             counts.pending_specializations = *retries.0.lock().unwrap();
             counts.pending_render_transfers = *transfers.0.lock().unwrap();
+            counts.read_grass(config.grass, grass.as_deref(), grass_renderer.as_deref());
+            let counts =
+                counts.with_room_graphs(room_culling.as_deref(), config.shots_no_room_culling);
             // The window is counted in before it is read, so a view that has been quiet for
             // `SETTLE_QUIET_FRAMES` frames running is photographed on that very frame: the log's
             // `frames=` is then the constant, not one more (the count read here is the previous
@@ -951,6 +1211,14 @@ fn run_shots(
                     );
                 }
                 run.window_size = Some((run.file.width, run.file.height));
+                if controls.as_ref().is_some_and(|c| c.capture)
+                    && let Err(message) =
+                        grass_capture_counts(run, &grass_batches, &config, "settled")
+                {
+                    run.fail(message);
+                    run.advance();
+                    return;
+                }
                 let path = run.shot_path(shot);
                 if let Err(message) = discard_previous_shot(&path) {
                     // The old image would be taken for this shot's, so the shot fails instead.
@@ -1002,12 +1270,24 @@ fn run_shots(
                     }
                     None => {}
                 }
+                if controls.as_ref().is_some_and(|c| c.capture)
+                    && let Err(message) =
+                        grass_capture_counts(run, &grass_batches, &config, "captured")
+                {
+                    run.fail(message);
+                    run.advance();
+                    return;
+                }
                 let path = run.shot_path(shot);
                 let line = run.log_line(shot, &path);
+                let sequence = shot.sequence;
                 run.note(line);
                 if run.transition_capture {
                     run.transition_capture = false;
                     run.start_settle();
+                } else if sequence > 0 {
+                    run.sequence = Default::default();
+                    run.enter(Phase::Sequence);
                 } else {
                     run.advance();
                 }
@@ -1021,8 +1301,69 @@ fn run_shots(
                 run.advance();
             }
         }
+        Phase::Sequence => {
+            place_camera(
+                shot,
+                run.file.aspect(),
+                origin.0,
+                &mut transform,
+                &mut projection,
+            );
+            run.timer += time.delta_secs();
+            let wanted = shot.sequence;
+            if run.sequence.asked < wanted {
+                run.sequence.asked += 1;
+                request_sequence_frame(&mut commands, &run.sequence, &output.0);
+            } else if let Some(result) = run.sequence.finished(wanted) {
+                let path = run.output_dir.join(format!("{}.frames.csv", shot.name));
+                let name = shot.name.clone();
+                match result.and_then(|frames| {
+                    std::fs::write(&path, crate::frame_sequence::csv(&frames))
+                        .map_err(|error| format!("{}: {error}", path.display()))?;
+                    Ok(crate::frame_sequence::faults(&frames))
+                }) {
+                    Ok(faults) if faults.is_empty() => run.note(format!(
+                        "{name} sequence frames={wanted} faults=0 csv={}",
+                        path.display()
+                    )),
+                    Ok(faults) => run.fail(format!(
+                        "shot \"{name}\": {} of {wanted} frames are wrong, first: {}",
+                        faults.len(),
+                        faults[0]
+                    )),
+                    Err(reason) => run.fail(format!("shot \"{name}\": {reason}")),
+                }
+                run.advance();
+            } else if run.timer >= CAPTURE_TIMEOUT_SECONDS + wanted as f32 {
+                let message = format!(
+                    "shot \"{}\": the {wanted} sequence frames did not all arrive",
+                    shot.name
+                );
+                run.fail(message);
+                run.advance();
+            }
+        }
         Phase::Done => {}
     }
+}
+
+/// Asks for one frame of the running sequence; its observer keeps only the statistics.
+fn request_sequence_frame(
+    commands: &mut Commands,
+    sequence: &crate::frame_sequence::Sequence,
+    output: &Handle<Image>,
+) {
+    let frame = sequence.asked;
+    let received = sequence.received.clone();
+    commands.spawn(Screenshot::image(output.clone())).observe(
+        move |trigger: On<ScreenshotCaptured>| {
+            let stats = decode_shot(trigger.image.clone())
+                .map(|image| crate::frame_sequence::FrameStats::of(frame, &image));
+            if let Ok(mut received) = received.lock() {
+                received.push(stats);
+            }
+        },
+    );
 }
 
 /// A serialized runner has one image-target request in flight. Keep the ticket on that
@@ -1098,6 +1439,7 @@ fn request_capture(
                         "requested_rotation_runtime_xyzw": rotation,
                         "requested_vertical_fov_radians": fov,
                         "captured_frame": receipt,
+                        "grass_tuning": receipt.grass_tuning,
                         "settle_counts": counts,
                         "timed_out": run.timed_out,
                         "image": path,
@@ -1121,8 +1463,9 @@ fn request_capture(
     run.enter(Phase::Capture);
 }
 
-/// Why stage 1 has no value yet; removed when P1a observes raw albedo.
-const RAW_ALBEDO_PENDING: &str = "lands with P1a #360";
+/// Why stage 1 has no scene value yet: the format is proven offline, the scene probe needs the
+/// Creation lighting backend that exposes albedo as a named intermediate.
+const RAW_ALBEDO_PENDING: &str = "lands with P1c (#362); format proven by material_texel_probe";
 /// Why stage 2 has no value yet; removed when P1c observes the pre-fog lighting sum.
 const LIT_PRE_FOG_PENDING: &str = "lands with P1c #362";
 
@@ -1288,7 +1631,7 @@ impl ShotsRun {
 /// `image` is taken by value because `Image::try_into_dynamic` consumes it (bevy_image 0.19.0,
 /// `image_texture_conversion.rs:168`); the observer only has a borrow of the event, so it clones,
 /// as Bevy's own `save_to_disk` does (`screenshot.rs:137`).
-fn decode_shot(image: Image) -> Result<image::RgbImage, String> {
+pub(crate) fn decode_shot(image: Image) -> Result<image::RgbImage, String> {
     Ok(image
         .try_into_dynamic()
         .map_err(|error| format!("the captured image could not be understood: {error}"))?
@@ -1485,6 +1828,44 @@ mod tests {
         assert!(difference < 1.0e-5, "{actual:?} != {expected:?}");
     }
 
+    /// Names cannot silently change grass visibility; the explicit field can.
+    #[test]
+    fn grass_visibility_is_explicit_and_counts_are_cleared() {
+        let mut file = reference_file();
+        file.shots[0].name = "fog-off".into();
+        assert!(file.shots[0].grass);
+        let dir = tempfile::tempdir().unwrap();
+        let mut run = ShotsRun::new(file, dir.path().to_owned(), 60);
+        assert!(!run.grass_draws_off());
+        let explicit: Shot = serde_json::from_value(serde_json::json!({
+            "name": "grass-on", "grass": false, "position": [0,0,0],
+            "yaw": 0, "pitch": 0, "hfov": 75
+        }))
+        .unwrap();
+        run.file.shots[0] = explicit;
+        assert!(run.grass_draws_off());
+        let path = dir.path().join("grass-counts.jsonl");
+        fs::write(&path, "stale").unwrap();
+        run.prepare_output_directory().unwrap();
+        assert!(!path.exists());
+        for index in 0..2 {
+            run.shot = index;
+            let mut counts = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            writeln!(counts, "{{\"shot\":{index},\"phase\":\"settled\"}}").unwrap();
+            run.discard_previous_outputs(&run.file.shots[0]).unwrap();
+            writeln!(counts, "{{\"shot\":{index},\"phase\":\"captured\"}}").unwrap();
+            run.prepare_output_directory().unwrap();
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 4);
+        let mut rerun = ShotsRun::new(reference_file(), dir.path().to_owned(), 60);
+        rerun.prepare_output_directory().unwrap();
+        assert!(!path.exists());
+    }
+
     #[test]
     fn a_yaw_turns_clockwise_from_north() {
         // Creation axes as the runtime sees them: north is -Z, east is +X (shared::coordinates).
@@ -1590,6 +1971,20 @@ mod tests {
         let resolution = file.window_resolution();
         let physical = (resolution.physical_width(), resolution.physical_height());
         assert_eq!(physical, (1400, 1050));
+
+        // An interactive start shot uses logical points: no scale override, so a 2.0 display
+        // creates a window with twice the physical pixels.
+        let mut interactive = file.interactive_window_resolution();
+        assert_eq!(interactive.scale_factor_override(), None);
+        interactive.set_scale_factor_and_apply_to_physical_size(2.0);
+        assert_eq!(
+            (interactive.width(), interactive.height()),
+            (1400.0, 1050.0)
+        );
+        assert_eq!(
+            (interactive.physical_width(), interactive.physical_height()),
+            (2800, 2100)
+        );
     }
 
     #[test]
@@ -1944,20 +2339,47 @@ mod tests {
     }
 
     #[test]
-    fn interiors_and_other_worldspaces_are_skipped_with_a_reason() {
+    fn interiors_are_rendered_and_other_exterior_worldspaces_are_skipped() {
         let file = reference_file();
         let exterior = &file.shots[0];
         assert_eq!(skip_reason(exterior, 60), None);
         assert_eq!(skip_reason(exterior, 0x3c), None, "0x3c is 60");
         let other = skip_reason(exterior, 0x0001_EE62).expect("another worldspace is skipped");
         assert!(other.contains("0000003C"), "{other}");
-        assert_eq!(skip_reason(&file.shots[1], 60).as_deref(), Some("interior"));
+        assert_eq!(skip_reason(&file.shots[1], 60), None);
         // A shot that names no worldspace takes the one being streamed.
         let unnamed = Shot {
             worldspace_id: None,
             ..exterior.clone()
         };
         assert_eq!(skip_reason(&unnamed, 0x0001_EE62), None);
+    }
+
+    #[test]
+    fn interior_shots_select_the_cell_and_restore_exterior_coordinates() {
+        use crate::{sky::CameraSpace, streaming::ActiveSpace};
+
+        let mut file = reference_file();
+        file.shots.swap(0, 1);
+        let mut world = World::new();
+        world.insert_resource(ShotsRun::new(file, PathBuf::new(), 60));
+        world.init_resource::<ActiveSpace>();
+        world.insert_resource(RenderOrigin(IVec2::new(20, -11)));
+        world.init_resource::<crate::streaming::StreamingWorld>();
+        world.init_resource::<crate::streaming::TerrainContinuity>();
+        world.init_resource::<StreamingMetrics>();
+        world.init_resource::<crate::profiling::ProfilingState>();
+
+        select_shot_space(&mut world);
+        assert_eq!(world.resource::<ActiveSpace>().interior, Some(355355));
+        assert_eq!(*world.resource::<CameraSpace>(), CameraSpace::Interior);
+        assert_eq!(world.resource::<RenderOrigin>().0, IVec2::ZERO);
+
+        world.resource_mut::<ShotsRun>().shot = 1;
+        select_shot_space(&mut world);
+        assert_eq!(world.resource::<ActiveSpace>().interior, None);
+        assert_eq!(*world.resource::<CameraSpace>(), CameraSpace::Exterior);
+        assert_eq!(world.resource::<RenderOrigin>().0, IVec2::new(18, 19));
     }
 
     #[test]
@@ -2027,6 +2449,14 @@ mod tests {
                 validation_failures: 1,
                 ..ready
             },
+            SettleCounts {
+                grass_pending: true,
+                ..ready
+            },
+            SettleCounts {
+                grass_failures: 1,
+                ..ready
+            },
         ];
         for counts in pending {
             assert!(!counts.is_quiet(), "{counts:?}");
@@ -2080,6 +2510,8 @@ mod tests {
             asset_load_failures: 2,
             validation_failures: 5,
             failed_lod_work: 5,
+            grass_pending: false,
+            grass_failures: 0,
             renderer_ready: true,
             quiet_frames: 7,
             ..default()
@@ -2210,6 +2642,7 @@ mod tests {
         }
     }
 
+    /// A route rebase preserves its frozen capture pose and visits every remaining step.
     #[test]
     fn route_freezes_capture_pose_and_executes_every_step_after_rebase() {
         let (mut file, _) = crate::matched_route::MatchedRoute::parse_for_test(include_str!(
@@ -2221,6 +2654,7 @@ mod tests {
         run.route_checkpoints = Some(BTreeSet::from([0, 2]));
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
+            .init_resource::<crate::config::EngineConfig>()
             .insert_resource(RenderOrigin(IVec2::ZERO))
             .init_resource::<StreamingMetrics>()
             .init_resource::<RendererMetrics>()
@@ -2278,6 +2712,239 @@ mod tests {
         assert!(app.world().resource::<ShotsRun>().failed);
         assert_eq!(app.world().resource::<ShotsRun>().phase, Phase::Done);
         assert!(!output.path().join("route-000002-transition.png").exists());
+    }
+
+    /// Exercise the installed shots system with a posed camera and a ready final renderer.
+    fn g3_shots_app(output: &Path, grass: bool) -> App {
+        let mut file = reference_file();
+        file.shots.truncate(1);
+        let mut time = Time::<()>::default();
+        time.advance_by(std::time::Duration::from_secs(3));
+        time.advance_by(std::time::Duration::from_millis(1));
+        let mut app = App::new();
+        app.insert_resource(crate::config::EngineConfig { grass, ..default() })
+            .insert_resource(time)
+            .insert_resource(bevy::diagnostic::FrameCount::default())
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(StreamingMetrics::default())
+            .init_resource::<crate::profiling::ProfilingState>()
+            .init_resource::<crate::terrain_upload::TerrainMeshUploadReadiness>()
+            .insert_resource(crate::capture_frame::RetryReadiness(std::sync::Arc::new(
+                std::sync::Mutex::new(Some(0)),
+            )))
+            .insert_resource(crate::capture_frame::TransferReadiness(
+                std::sync::Arc::new(std::sync::Mutex::new(Some(0))),
+            ))
+            .insert_resource(RendererMetrics {
+                gpu_preprocessing_active: true,
+                gpu_culling_active: true,
+                indirect_drawing_active: true,
+                occlusion_culling_views: 1,
+                hzb_views: 1,
+                indirect_phase_buffers: 1,
+                indirect_batch_sets: 1,
+                proof_frames: 1,
+                ..default()
+            })
+            .add_message::<AppExit>()
+            .add_plugins(ShotsPlugin {
+                run: ShotsRun::new(file, output.to_owned(), 60),
+            });
+        app.world_mut().spawn((
+            StreamingCamera,
+            Transform::default(),
+            Projection::Perspective(PerspectiveProjection::default()),
+        ));
+        app
+    }
+
+    /// Advance the actual capture system without moving the clock into either timeout.
+    fn g3_shots_frames(app: &mut App, frames: u32) {
+        for _ in 0..frames {
+            app.update();
+        }
+    }
+
+    /// Generation and admitted-but-undrawn batches both restart the real shot's quiet window.
+    #[test]
+    fn g3_shots_wait_for_generation_and_rendered_batches() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = g3_shots_app(directory.path(), true);
+        app.init_resource::<crate::grass::GrassMetrics>()
+            .insert_resource(crate::grass_render::GrassRenderMetrics {
+                ready: true,
+                failures: 0,
+            });
+        g3_shots_frames(&mut app, SETTLE_QUIET_FRAMES + 1);
+        assert_eq!(app.world().resource::<ShotsRun>().phase, Phase::Settle);
+        assert_eq!(app.world().resource::<ShotsRun>().counts.quiet_frames, 0);
+
+        app.world_mut()
+            .resource_mut::<crate::grass::GrassMetrics>()
+            .ready = true;
+        g3_shots_frames(&mut app, SETTLE_QUIET_FRAMES - 1);
+        assert_eq!(app.world().resource::<ShotsRun>().phase, Phase::Settle);
+        app.world_mut()
+            .resource_mut::<crate::grass_render::GrassRenderMetrics>()
+            .ready = false;
+        app.update();
+        assert_eq!(app.world().resource::<ShotsRun>().counts.quiet_frames, 0);
+        g3_shots_frames(&mut app, SETTLE_QUIET_FRAMES);
+        assert_eq!(app.world().resource::<ShotsRun>().phase, Phase::Settle);
+
+        app.world_mut()
+            .resource_mut::<crate::grass_render::GrassRenderMetrics>()
+            .ready = true;
+        g3_shots_frames(&mut app, SETTLE_QUIET_FRAMES - 1);
+        assert_eq!(app.world().resource::<ShotsRun>().phase, Phase::Settle);
+        app.update();
+        assert_eq!(app.world().resource::<ShotsRun>().phase, Phase::Capture);
+        assert!(!app.world().resource::<ShotsRun>().timed_out);
+    }
+
+    /// Missing grass resources cannot pass the installed shots gate when grass is enabled.
+    #[test]
+    fn g3_shots_require_both_enabled_grass_metrics() {
+        for missing in 0..3 {
+            let directory = tempfile::tempdir().unwrap();
+            let mut app = g3_shots_app(directory.path(), true);
+            if missing == 1 {
+                app.insert_resource(crate::grass::GrassMetrics {
+                    ready: true,
+                    ..default()
+                });
+            }
+            if missing == 0 {
+                app.insert_resource(crate::grass_render::GrassRenderMetrics {
+                    ready: true,
+                    failures: 0,
+                });
+            }
+            g3_shots_frames(&mut app, SETTLE_QUIET_FRAMES + 1);
+            assert_eq!(app.world().resource::<ShotsRun>().phase, Phase::Settle);
+        }
+    }
+
+    /// Active pool/model failures fail the real capture run before or after posing the shot.
+    #[test]
+    fn g3_shots_grass_failures_timeout_and_exit_with_error() {
+        for (model_failed, before_pose) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let directory = tempfile::tempdir().unwrap();
+            let mut app = g3_shots_app(directory.path(), true);
+            app.insert_resource(crate::grass::GrassMetrics {
+                ready: true,
+                ..default()
+            })
+            .insert_resource(crate::grass_render::GrassRenderMetrics {
+                ready: true,
+                failures: 0,
+            });
+            if !before_pose {
+                app.update();
+            }
+            app.world_mut()
+                .resource_mut::<crate::grass::GrassMetrics>()
+                .failures = u64::from(!model_failed);
+            app.world_mut()
+                .resource_mut::<crate::grass_render::GrassRenderMetrics>()
+                .failures = u64::from(model_failed);
+            g3_shots_frames(&mut app, SETTLE_QUIET_FRAMES + 1);
+            assert_eq!(app.world().resource::<ShotsRun>().phase, Phase::Settle);
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(SETTLE_TIMEOUT_SECONDS));
+            app.update();
+            let run = app.world().resource::<ShotsRun>();
+            assert_eq!(run.phase, Phase::Capture);
+            assert!(run.timed_out && run.failed);
+            assert!(run.counts.describe().contains("grass_failures=1"));
+
+            // Complete the production observer's result without a GPU readback. The capture
+            // phase must retain the settle failure through logging and the final AppExit.
+            let path = run.shot_path(&run.file.shots[0]);
+            write_shot(&decode_shot(test_image()).unwrap(), &path).unwrap();
+            app.world_mut().resource_mut::<ShotsRun>().capture = Some(Ok(()));
+            app.update();
+            assert_eq!(app.world().resource::<ShotsRun>().phase, Phase::Done);
+            app.update();
+            let exits = app.world().resource::<Messages<AppExit>>();
+            let mut cursor = exits.get_cursor();
+            assert!(cursor.read(exits).any(|exit| exit.is_error()));
+            let log = fs::read_to_string(directory.path().join("shots.log")).unwrap();
+            assert!(log.contains("timed_out"), "{log}");
+        }
+    }
+
+    /// A late settled-count append failure fails the installed shots run.
+    #[test]
+    fn grass_count_evidence_write_failures_fail_settled_shots() {
+        assert_grass_count_write_failure(false);
+    }
+
+    /// A late captured-count append failure fails the installed shots run.
+    #[test]
+    fn grass_count_evidence_write_failures_fail_captured_shots() {
+        assert_grass_count_write_failure(true);
+    }
+
+    /// Obstruct the evidence path after output preparation, in the selected production phase.
+    fn assert_grass_count_write_failure(captured: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = g3_shots_app(directory.path(), false);
+        app.insert_resource(crate::grass_render::GrassCaptureControls { capture: true });
+        app.update();
+        if captured {
+            g3_shots_frames(&mut app, SETTLE_QUIET_FRAMES + 1);
+            assert_eq!(app.world().resource::<ShotsRun>().phase, Phase::Capture);
+            fs::rename(
+                directory.path().join("grass-counts.jsonl"),
+                directory.path().join("settled-counts.jsonl"),
+            )
+            .unwrap();
+            app.world_mut().resource_mut::<ShotsRun>().capture = Some(Ok(()));
+        }
+        fs::create_dir(directory.path().join("grass-counts.jsonl")).unwrap();
+        if captured {
+            app.update();
+        } else {
+            g3_shots_frames(&mut app, SETTLE_QUIET_FRAMES + 1);
+        }
+        assert!(
+            app.world().resource::<ShotsRun>().failed,
+            "count evidence failure must fail the shot: captured={captured}"
+        );
+        assert_eq!(app.world().resource::<ShotsRun>().phase, Phase::Done);
+        app.update();
+        let exits = app.world().resource::<Messages<AppExit>>();
+        let mut cursor = exits.get_cursor();
+        assert!(cursor.read(exits).any(|exit| exit.is_error()));
+        let log = fs::read_to_string(directory.path().join("shots.log")).unwrap();
+        assert!(log.contains("grass count evidence"), "{log}");
+    }
+
+    /// Disabled grass keeps existing shots behavior, regardless of absent or failing resources.
+    #[test]
+    fn g3_shots_disabled_grass_preserves_capture() {
+        for stale_metrics in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let mut app = g3_shots_app(directory.path(), false);
+            if stale_metrics {
+                app.insert_resource(crate::grass::GrassMetrics {
+                    failures: 3,
+                    ..default()
+                })
+                .insert_resource(crate::grass_render::GrassRenderMetrics {
+                    ready: false,
+                    failures: 5,
+                });
+            }
+            g3_shots_frames(&mut app, SETTLE_QUIET_FRAMES + 1);
+            let run = app.world().resource::<ShotsRun>();
+            assert_eq!(run.phase, Phase::Capture);
+            assert!(!run.failed && !run.timed_out);
+        }
     }
 
     /// An image the size a shot's capture arrives at, so the writer can be exercised without a

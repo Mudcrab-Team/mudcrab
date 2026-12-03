@@ -840,6 +840,7 @@ mod tests {
                 },
                 memory_blocked: false,
                 mandatory_collision_pending: collision,
+                loading_phase: false,
             },
         );
         app.world_mut().resource_mut::<StreamingRuntime>().decision = Some(decision);

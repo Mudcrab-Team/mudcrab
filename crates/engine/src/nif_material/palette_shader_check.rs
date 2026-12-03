@@ -336,6 +336,24 @@ fn actual_palette_shaders_compose_with_shadow_discard_enabled_and_disabled() {
             .iter()
             .any(|name| name.contains("effect_color"))
     );
+
+    compose(
+        MAIN,
+        "effect_palette.wgsl",
+        &["VERTEX_UVS_A", "VERTEX_COLORS", "RAW_COLOUR_TEXELS"],
+    )
+    .unwrap_or_else(|error| panic!("raw-texel forward composition failed:\n{error}"));
+    compose(
+        PREPASS,
+        "effect_palette_prepass.wgsl",
+        &[
+            "MAY_DISCARD",
+            "VERTEX_UVS_A",
+            "VERTEX_COLORS",
+            "RAW_COLOUR_TEXELS",
+        ],
+    )
+    .unwrap_or_else(|error| panic!("raw-texel prepass composition failed:\n{error}"));
 }
 
 #[test]
@@ -374,6 +392,33 @@ fn palette_effect_shadow_cutoffs_match_bevy_alpha_modes() {
         AlphaMode::Premultiplied,
         source_fallback,
         0.5
+    ));
+}
+
+/// Offline invisibility proofs follow the engine shader's strict cutoff, including equality.
+#[test]
+fn grass_mask_visibility_matches_runtime_alpha_discard() {
+    for (alpha, cutoff, invisible) in [
+        (0.0, 1.0, true),
+        (0.49, 0.5, true),
+        (0.5, 0.5, false),
+        (0.0, 0.0, false),
+    ] {
+        let material = serde_json::json!({"alphaMode":"MASK","alphaCutoff":cutoff,
+            "pbrMetallicRoughness":{"baseColorFactor":[1.0,1.0,1.0,alpha]}});
+        assert_eq!(
+            shadow_discards(AlphaMode::Mask, [1.0, 1.0, 1.0, alpha], cutoff),
+            invisible
+        );
+        assert_eq!(
+            shared::model_visibility::mask_cannot_render(&material, false),
+            invisible
+        );
+    }
+    assert!(!shared::model_visibility::mask_cannot_render(
+        &serde_json::json!({"alphaMode":"OPAQUE",
+        "pbrMetallicRoughness":{"baseColorFactor":[0,0,0,0]}}),
+        false
     ));
 }
 

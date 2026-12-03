@@ -42,6 +42,15 @@ pub(crate) struct CaptureTicket {
     probes: Option<crate::hdr_probe::ProbeTicket>,
 }
 
+/// The camera's absolute position in Creation units, from its position relative to the render
+/// origin. Reuses the same origin conversion as the pose driver; the origin is an absolute cell
+/// offset.
+pub(crate) fn absolute_creation_position(translation: Vec3, origin: IVec2) -> [f32; 3] {
+    let offset = shot_camera_translation([0.0; 3], origin);
+    let absolute = translation - offset;
+    shared::coordinates::runtime_to_creation_vector(absolute.to_array())
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct CaptureFrame {
     pub main_frame: u32,
@@ -57,6 +66,22 @@ pub(crate) struct CaptureFrame {
     /// Absent only in harnesses that build a world without the engine's startup resources.
     pub visual_profile: Option<crate::visual_profile::VisualProfile>,
     pub grading: Option<CaptureGrade>,
+    /// Tuning values sampled in the same extraction as the photographed frame.
+    pub grass_tuning: Option<serde_json::Value>,
+    pub grass_snow_gate: bool,
+    /// The main view's mesh list before and after room culling. Absent in harnesses without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_culling: Option<crate::room_culling::MainViewMeshes>,
+    /// Actual game clock and toward-sun direction sampled with the captured frame.
+    pub sun: Option<CaptureSun>,
+}
+
+/// Direction is engine +Y-up; absent only in worlds without the sun/clock resources.
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct CaptureSun {
+    pub hour: f64,
+    pub timescale: f64,
+    pub toward_sun_runtime: [f32; 3],
 }
 
 /// Immutable grading evidence sampled with the rendered camera, before readback.
@@ -116,10 +141,16 @@ fn capture_grade_with_overrides(
         .resolve_with_overrides(source, mode, preset, overrides)
         .ok()?;
     let (tonemapping, exposure, compositing) = (tonemapping?, exposure?, compositing?);
-    // A source describes this frame only after its settings reached the camera.
+    // A source describes this frame only after its settings reached the camera. Under `skyrim`
+    // the camera runs no Bevy transform, because retail's tonemap pass is the transform
+    // (`retail_hdr.rs`).
+    let expected_tonemapping = source.profile.display_tonemapping(resolved.tonemapping);
+    // The `skyrim` camera runs at the retail exposure of 1.
+    let expected_exposure = source.profile.scene_exposure_ev100(exposure.ev100);
     if grading.global.post_saturation != resolved.bevy_saturation
         || *post != resolved.post
-        || *tonemapping != resolved.tonemapping
+        || exposure.ev100 != expected_exposure
+        || *tonemapping != expected_tonemapping
         || *compositing != CompositingSpace::Linear
     {
         return None;
@@ -127,6 +158,10 @@ fn capture_grade_with_overrides(
     let grade = resolved.grade;
     let mut evidence = tone.evidence_with_overrides(source, mode, preset, overrides);
     evidence["exposure_ev100"] = exposure.ev100.into();
+    // The resolved Bevy transform is the `mudcrab` one. The camera's own value is the truth.
+    evidence["tonemapping"] = format!("{tonemapping:?}").into();
+    evidence["retail_hdr_chain"] =
+        (source.profile == crate::visual_profile::VisualProfile::Skyrim).into();
     evidence["actual_camera"] = serde_json::json!({
         "tonemapping": format!("{tonemapping:?}"),
         "exposure_ev100": exposure.ev100,
@@ -235,6 +270,7 @@ struct ExtractedCaptures {
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+/// Freeze the rendered frame's pose, appearance and current work, including enabled grass.
 fn extract_capture_frames(
     mut extracted: ResMut<ExtractedCaptures>,
     frame_inputs: Extract<(
@@ -257,6 +293,9 @@ fn extract_capture_frames(
         Res<crate::render::RendererMetrics>,
         Res<crate::profiling::ProfilingState>,
         Res<crate::terrain_upload::TerrainMeshUploadReadiness>,
+        Option<Res<crate::config::EngineConfig>>,
+        Option<Res<crate::grass::GrassMetrics>>,
+        Option<Res<crate::grass_render::GrassRenderMetrics>>,
     )>,
     scene_inputs: Extract<(
         Query<Entity, With<bevy::window::PrimaryWindow>>,
@@ -267,10 +306,26 @@ fn extract_capture_frames(
         Option<Res<SceneVisualPreset>>,
         Option<Res<SceneToneMapSource>>,
         Option<Res<SceneGradeOverrides>>,
+        Option<Res<crate::room_culling::RoomCullingState>>,
         Option<Res<crate::visual_profile::VisualProfile>>,
+        Option<Res<crate::grass_tuning::GrassTuningState>>,
+        Option<Res<crate::sun::GameClock>>,
+        Query<&Transform, With<crate::sun::SunLight>>,
     )>,
 ) {
-    let (frame, origin, camera, tickets, streaming, renderer, profiler, uploads) = &*frame_inputs;
+    let (
+        frame,
+        origin,
+        camera,
+        tickets,
+        streaming,
+        renderer,
+        profiler,
+        uploads,
+        config,
+        grass,
+        grass_renderer,
+    ) = &*frame_inputs;
     let (
         windows,
         surfaces,
@@ -280,7 +335,11 @@ fn extract_capture_frames(
         visual_preset,
         tone_source,
         grade_overrides,
+        room_culling,
         visual_profile,
+        grass_tuning,
+        clock,
+        sun,
     ) = &*scene_inputs;
     extracted.render_frame += 1;
     extracted.captures.clear();
@@ -292,23 +351,39 @@ fn extract_capture_frames(
     else {
         return;
     };
-    // Reuse the same origin conversion as the pose driver; origin is an absolute cell offset.
-    let offset = shot_camera_translation([0.0; 3], origin.0);
-    let absolute = transform.translation - offset;
-    let pose = shared::coordinates::runtime_to_creation_vector(absolute.to_array());
+    let pose = absolute_creation_position(transform.translation, origin.0);
     for ticket in tickets {
         if ticket.receipt().is_some() {
             continue;
         }
-        let work = captured_work(
+        let mut work = captured_work(
             ticket,
             streaming,
             renderer,
             profiler,
             uploads,
             renderer.final_path_active(),
+        )
+        .with_room_graphs(
+            room_culling.as_deref(),
+            config
+                .as_ref()
+                .is_some_and(|config| config.shots_no_room_culling),
+        );
+        work.read_grass(
+            config.as_ref().is_some_and(|config| config.grass),
+            grass.as_deref(),
+            grass_renderer.as_deref(),
         );
         let record = CaptureFrame {
+            sun: clock
+                .as_deref()
+                .zip(sun.single().ok())
+                .map(|(clock, sun)| CaptureSun {
+                    hour: clock.hour,
+                    timescale: clock.timescale,
+                    toward_sun_runtime: sun.back().to_array(),
+                }),
             main_frame: frame.0,
             render_frame: extracted.render_frame,
             camera_creation: pose,
@@ -321,6 +396,8 @@ fn extract_capture_frames(
             pending_specializations: None,
             work,
             visual_profile: visual_profile.as_deref().copied(),
+            grass_tuning: grass_tuning.as_ref().map(|state| state.receipt()),
+            grass_snow_gate: crate::grass::generation::MAJORITY_GRASS_SUPPORT,
             grading: capture_grade_with_overrides(
                 grade_source.as_deref(),
                 tone_source.as_deref(),
@@ -334,6 +411,9 @@ fn extract_capture_frames(
                 grade_overrides.as_deref().copied().unwrap_or_default(),
             ),
             terrain_gauges: profiler.terrain_gauges(),
+            room_culling: room_culling
+                .as_deref()
+                .and_then(|state| state.main_view_meshes),
             terrain_coverage: surfaces
                 .iter()
                 .filter(|(_, visible)| visible.get())
@@ -345,11 +425,12 @@ fn extract_capture_frames(
     }
 }
 
-/// The work one captured receipt carries, read against the baseline frozen when its capture was
+/// Base work for a captured receipt, read against the baseline frozen when its capture was
 /// requested: a failure from an earlier shot is history and cannot reject this receipt, while a
 /// failure after the request - including one between the request and this extraction - still can.
 /// Everything pending is read as it stands, so work that is unavailable rather than absent leaves
 /// the receipt without a claim of readiness.
+/// Extraction adds grass from the same frame with `SettleCounts::read_grass`; its failures stay current.
 fn captured_work(
     ticket: &CaptureTicket,
     streaming: &crate::streaming::StreamingMetrics,
@@ -405,6 +486,217 @@ pub(crate) fn validate_receipt(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Build the real extraction inputs with all non-grass work ready, without a GPU.
+    fn grass_capture_world(
+        enabled: bool,
+        cpu: Option<(bool, u64)>,
+        renderer: Option<(bool, u64)>,
+    ) -> (World, CaptureTicket) {
+        let ticket = CaptureTicket::default();
+        let mut main = bevy::render::MainWorld::default();
+        main.insert_resource(FrameCount(7));
+        main.insert_resource(RenderOrigin(IVec2::ZERO));
+        main.insert_resource(crate::config::EngineConfig {
+            grass: enabled,
+            ..default()
+        });
+        main.insert_resource(crate::streaming::StreamingMetrics::default());
+        main.insert_resource(crate::profiling::ProfilingState::default());
+        main.insert_resource(crate::terrain_upload::TerrainMeshUploadReadiness::default());
+        main.insert_resource(crate::render::RendererMetrics {
+            gpu_preprocessing_active: true,
+            gpu_culling_active: true,
+            indirect_drawing_active: true,
+            occlusion_culling_views: 1,
+            hzb_views: 1,
+            indirect_phase_buffers: 1,
+            indirect_batch_sets: 1,
+            proof_frames: 1,
+            ..default()
+        });
+        if let Some((ready, failures)) = cpu {
+            main.insert_resource(crate::grass::GrassMetrics {
+                ready,
+                failures,
+                ..default()
+            });
+        }
+        if let Some((ready, failures)) = renderer {
+            main.insert_resource(crate::grass_render::GrassRenderMetrics { ready, failures });
+        }
+        main.spawn(bevy::window::PrimaryWindow);
+        main.spawn((
+            StreamingCamera,
+            Transform::default(),
+            Projection::Perspective(PerspectiveProjection::default()),
+        ));
+        main.spawn((Screenshot::primary_window(), ticket.clone()));
+
+        let mut render = World::new();
+        render.insert_resource(main);
+        render.init_resource::<ExtractedCaptures>();
+        render.insert_resource(RetryReadiness(Arc::new(Mutex::new(Some(0)))));
+        render.insert_resource(TransferReadiness(Arc::new(Mutex::new(Some(0)))));
+        let mut extraction = Schedule::new(ExtractSchedule);
+        extraction.add_systems(extract_capture_frames);
+        render.add_schedule(extraction);
+        (render, ticket)
+    }
+
+    /// Finalize the extracted request through the production system and read its ticket.
+    fn finish_grass_capture(render: &mut World, ticket: &CaptureTicket) -> CaptureFrame {
+        use bevy::ecs::system::RunSystemOnce;
+        render.run_system_once(finalize_capture_frames).unwrap();
+        let receipt = validate_receipt(ticket, [0.0; 3]).unwrap();
+        assert_eq!(receipt.main_frame, 7);
+        assert_eq!(receipt.render_frame, 1);
+        assert!(receipt.work.renderer_ready);
+        assert_eq!(receipt.pending_specializations, Some(0));
+        assert_eq!(receipt.work.pending_specializations, Some(0));
+        assert_eq!(receipt.work.pending_render_transfers, Some(0));
+        receipt
+    }
+
+    /// Either missing grass observer leaves the extracted frame pending, including both absent.
+    #[test]
+    fn g3_capture_receipt_missing_grass_metrics_is_pending() {
+        for (cpu, renderer) in [
+            (None, None),
+            (Some((true, 0)), None),
+            (None, Some((true, 0))),
+        ] {
+            let (mut render, ticket) = grass_capture_world(true, cpu, renderer);
+            render.run_schedule(ExtractSchedule);
+            let receipt = finish_grass_capture(&mut render, &ticket);
+            assert!(
+                receipt.work.grass_pending,
+                "missing metrics cpu={cpu:?} renderer={renderer:?}: {}",
+                receipt.work.describe()
+            );
+            assert_eq!(receipt.work.grass_failures, 0);
+            assert!(!receipt.work.is_quiet(), "{}", receipt.work.describe());
+        }
+    }
+
+    /// CPU generation and admitted-but-undrawn grass each prevent a quiet receipt.
+    #[test]
+    fn g3_capture_receipt_waits_for_cpu_and_render_grass() {
+        for (cpu_ready, render_ready) in [(false, true), (true, false), (false, false)] {
+            let (mut render, ticket) =
+                grass_capture_world(true, Some((cpu_ready, 0)), Some((render_ready, 0)));
+            render.run_schedule(ExtractSchedule);
+            let receipt = finish_grass_capture(&mut render, &ticket);
+            assert!(
+                receipt.work.grass_pending,
+                "CPU ready={cpu_ready}, render ready={render_ready}: {}",
+                receipt.work.describe()
+            );
+            assert_eq!(receipt.work.grass_failures, 0);
+            assert!(!receipt.work.is_quiet(), "{}", receipt.work.describe());
+        }
+    }
+
+    /// Both grass observers ready and failure-free allow an otherwise settled frame.
+    #[test]
+    fn g3_capture_receipt_ready_grass_is_quiet() {
+        let (mut render, ticket) = grass_capture_world(true, Some((true, 0)), Some((true, 0)));
+        render.run_schedule(ExtractSchedule);
+        let receipt = finish_grass_capture(&mut render, &ticket);
+        assert!(!receipt.work.grass_pending);
+        assert_eq!(receipt.work.grass_failures, 0);
+        assert!(receipt.work.is_quiet(), "{}", receipt.work.describe());
+    }
+
+    /// Screenshot extraction samples the resource once; later live edits cannot relabel it.
+    #[test]
+    fn capture_receipt_freezes_tuning_resource_at_extraction() {
+        let (mut render, ticket) = grass_capture_world(true, Some((true, 0)), Some((true, 0)));
+        let mut tuning = crate::grass_tuning::GrassTuningState::new(None);
+        tuning.effective.brightness = 0.625;
+        let expected = tuning.receipt();
+        render
+            .resource_mut::<bevy::render::MainWorld>()
+            .insert_resource(tuning);
+        render.run_schedule(ExtractSchedule);
+        render
+            .resource_mut::<bevy::render::MainWorld>()
+            .resource_mut::<crate::grass_tuning::GrassTuningState>()
+            .effective
+            .brightness = 1.75;
+        let receipt = finish_grass_capture(&mut render, &ticket);
+        assert_eq!(receipt.grass_tuning, Some(expected));
+    }
+
+    /// Independent CPU and render failures accumulate even when both report readiness.
+    #[test]
+    fn g3_capture_receipt_sums_grass_failures() {
+        let (mut render, ticket) = grass_capture_world(true, Some((true, 2)), Some((true, 3)));
+        render.run_schedule(ExtractSchedule);
+        let receipt = finish_grass_capture(&mut render, &ticket);
+        assert_eq!(
+            receipt.work.grass_failures,
+            5,
+            "{}",
+            receipt.work.describe()
+        );
+        assert!(!receipt.work.grass_pending);
+        assert!(!receipt.work.is_quiet(), "{}", receipt.work.describe());
+    }
+
+    /// Disabled grass ignores missing observers and stale pending/failure metrics alike.
+    #[test]
+    fn g3_capture_receipt_disabled_grass_ignores_metrics() {
+        for (cpu, renderer) in [(None, None), (Some((false, 2)), Some((false, 3)))] {
+            let (mut render, ticket) = grass_capture_world(false, cpu, renderer);
+            render.run_schedule(ExtractSchedule);
+            let receipt = finish_grass_capture(&mut render, &ticket);
+            assert!(!receipt.work.grass_pending);
+            assert_eq!(receipt.work.grass_failures, 0);
+            assert!(receipt.work.is_quiet(), "{}", receipt.work.describe());
+        }
+    }
+
+    /// Finalization preserves extraction-time grass state despite subsequent main-world updates.
+    #[test]
+    fn g3_capture_receipt_freezes_grass_at_extraction() {
+        for initially_ready in [false, true] {
+            let (cpu_failures, render_failures, expected_failures) = if initially_ready {
+                (0, 0, 0)
+            } else {
+                (2, 3, 5)
+            };
+            let (mut render, ticket) = grass_capture_world(
+                true,
+                Some((initially_ready, cpu_failures)),
+                Some((initially_ready, render_failures)),
+            );
+            render.run_schedule(ExtractSchedule);
+            {
+                let mut main = render.resource_mut::<bevy::render::MainWorld>();
+                main.resource_mut::<FrameCount>().0 = 99;
+                main.insert_resource(crate::grass::GrassMetrics {
+                    ready: !initially_ready,
+                    failures: if initially_ready { 11 } else { 0 },
+                    ..default()
+                });
+                main.insert_resource(crate::grass_render::GrassRenderMetrics {
+                    ready: !initially_ready,
+                    failures: if initially_ready { 13 } else { 0 },
+                });
+            }
+            let receipt = finish_grass_capture(&mut render, &ticket);
+            assert_eq!(receipt.work.grass_pending, !initially_ready);
+            assert_eq!(receipt.work.grass_failures, expected_failures);
+            assert_eq!(
+                receipt.work.is_quiet(),
+                initially_ready,
+                "{}",
+                receipt.work.describe()
+            );
+        }
+    }
+
     #[test]
     fn incomplete_capture_has_no_receipt() {
         assert!(validate_receipt(&CaptureTicket::default(), [0.0; 3]).is_err());
@@ -468,6 +760,71 @@ mod tests {
         );
     }
 
+    /// Under `skyrim` the camera runs no Bevy transform and the exposure is the retail unit
+    /// mapping, so the receipt expects `Tonemapping::None`. `mudcrab` still expects its own.
+    #[test]
+    fn the_skyrim_receipt_expects_the_retail_chain_camera() {
+        use crate::visual_profile::VisualProfile;
+        let tone = SceneToneMapSource::default();
+        let mode = SceneGradeMode::Off;
+        let preset = SceneVisualPreset::CoolGray;
+        let exposure = Exposure {
+            ev100: crate::retail_lighting::UNIT_EXPOSURE_EV100,
+        };
+        let receipt = |profile: VisualProfile, camera_tonemapping: Tonemapping| {
+            let source = SceneGradeSource::default().with_weather(profile, None);
+            let resolved = tone.resolve(&source, mode, preset).unwrap();
+            let mut grading = ColorGrading::default();
+            grading.global.post_saturation = resolved.bevy_saturation;
+            capture_grade(
+                Some(&source),
+                Some(&tone),
+                Some(&mode),
+                Some(&preset),
+                Some(&grading),
+                Some(&resolved.post),
+                Some(&camera_tonemapping),
+                Some(&exposure),
+                Some(&CompositingSpace::Linear),
+            )
+        };
+        let skyrim = receipt(VisualProfile::Skyrim, Tonemapping::None)
+            .expect("a skyrim camera without a Bevy transform matches its source");
+        assert_eq!(skyrim.source["tonemapping"], serde_json::json!("None"));
+        assert_eq!(skyrim.source["retail_hdr_chain"], serde_json::json!(true));
+        assert_eq!(
+            skyrim.source["actual_camera"]["exposure_ev100"],
+            serde_json::json!(crate::retail_lighting::UNIT_EXPOSURE_EV100)
+        );
+        assert!(
+            receipt(VisualProfile::Skyrim, Tonemapping::TonyMcMapface).is_none(),
+            "a skyrim camera that still runs Tony does not match its source"
+        );
+        let source = SceneGradeSource::default().with_weather(VisualProfile::Skyrim, None);
+        let resolved = tone.resolve(&source, mode, preset).unwrap();
+        let mut grading = ColorGrading::default();
+        grading.global.post_saturation = resolved.bevy_saturation;
+        assert!(
+            capture_grade(
+                Some(&source),
+                Some(&tone),
+                Some(&mode),
+                Some(&preset),
+                Some(&grading),
+                Some(&resolved.post),
+                Some(&Tonemapping::None),
+                Some(&Exposure { ev100: 9.7 }),
+                Some(&CompositingSpace::Linear),
+            )
+            .is_none(),
+            "a skyrim camera at another exposure does not match its source"
+        );
+        let mudcrab = receipt(VisualProfile::Mudcrab, Tonemapping::TonyMcMapface)
+            .expect("a mudcrab camera keeps Tony");
+        assert_eq!(mudcrab.source["retail_hdr_chain"], serde_json::json!(false));
+        assert!(receipt(VisualProfile::Mudcrab, Tonemapping::None).is_none());
+    }
+
     #[test]
     fn render_receipt_is_immutable_across_callback_delay() {
         let ticket = CaptureTicket::default();
@@ -478,6 +835,7 @@ mod tests {
         let mut grading = ColorGrading::default();
         grading.global.post_saturation = resolved.bevy_saturation;
         let record = CaptureFrame {
+            sun: None,
             main_frame: 3,
             render_frame: 2,
             camera_creation: [1.0; 3],
@@ -488,7 +846,12 @@ mod tests {
             work: default(),
             terrain_gauges: default(),
             terrain_coverage: default(),
+            room_culling: None,
             visual_profile: None,
+            grass_snow_gate: false,
+            grass_tuning: Some(
+                serde_json::json!({"path": "first.toml", "sha256": "first", "effective": {"brightness": 0.6}}),
+            ),
             grading: capture_grade(
                 Some(&source),
                 None,
@@ -513,6 +876,9 @@ mod tests {
         let mut later = record;
         later.main_frame = 99;
         later.render_frame = 98;
+        later.grass_tuning = Some(
+            serde_json::json!({"path": "later.toml", "sha256": "later", "effective": {"brightness": 1.0}}),
+        );
         later.grading = Some(CaptureGrade {
             color_grade: "record-srgb".into(),
             visual_preset: "vivid".into(),
@@ -527,6 +893,10 @@ mod tests {
         world.run_system_once(finalize_capture_frames).unwrap();
         let captured = validate_receipt(&ticket, [1.0; 3]).unwrap();
         assert_eq!(captured.render_frame, 2);
+        assert_eq!(
+            captured.grass_tuning.unwrap()["effective"]["brightness"],
+            0.6
+        );
         let captured_grade = captured.grading.unwrap();
         assert_eq!(captured_grade.color_grade, "snapshot-srgb");
         assert_eq!(captured_grade.visual_preset, "cool-gray");
@@ -616,7 +986,7 @@ mod tests {
         assert!(!not_ready.is_quiet(), "an unready renderer is not settled");
 
         // Pending LOD work holds the receipt back whatever the failure baseline says.
-        let mut pending_lod = earlier_failures.clone();
+        let mut pending_lod = earlier_failures;
         pending_lod.pending_lod_queries = 1;
         let mut pending =
             captured_work(&ticket, &pending_lod, &renderer, &profiler, &uploads, true);

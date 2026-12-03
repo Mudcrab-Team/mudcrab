@@ -933,10 +933,19 @@ fn archive_only_preserves_complete_facts_and_caches_while_explicit_views_defer()
     let before = native::named(b"ACTI", 0x0100_5600, &[native::subrecord(b"VMAD", &vmad)]);
     let broken_payload = [5u32.to_le_bytes().as_slice(), &[0x78, 0x9c, 0]].concat();
     let broken = native::record(b"STAT", 0x0100_5601, 0x40000, &broken_payload);
+    let shape = b"ArchiveShape";
+    let mut swaps = 1u32.to_le_bytes().to_vec();
+    swaps.extend((shape.len() as u32).to_le_bytes());
+    swaps.extend(shape);
+    swaps.extend(0x0100_5700u32.to_le_bytes());
+    swaps.extend(0u32.to_le_bytes());
     let after = native::named(
         b"STAT",
         0x0100_5602,
-        &[native::subrecord(b"OBND", &[0; 12])],
+        &[
+            native::subrecord(b"OBND", &[0; 12]),
+            native::subrecord(b"MODS", &swaps),
+        ],
     );
     body.extend(before);
     body.extend(broken);
@@ -1007,19 +1016,37 @@ fn archive_only_preserves_complete_facts_and_caches_while_explicit_views_defer()
             full_schema, archive_schema,
             "no SQL object silently omitted"
         );
+        assert_eq!(
+            full_tables["base_texture_swaps"],
+            vec![vec![
+                MoveSqlCell::Integer(0x0100_5602),
+                MoveSqlCell::Integer(0),
+                MoveSqlCell::Text(b"ArchiveShape".to_vec()),
+                MoveSqlCell::Integer(0),
+                // The in-house reader clears links to absent TXST records before projection.
+                MoveSqlCell::Integer(0),
+                MoveSqlCell::Text(b"missing_texture_set".to_vec()),
+            ]],
+            "the full export must preserve the exact material row before testing deferral"
+        );
         let deferred = [
             "worldspaces",
             "cells",
             "references",
+            "large_reference_omissions",
+            "large_references",
             "exterior_spatial",
             "land",
             "statics",
+            "base_texture_swaps",
             "lights",
             "npcs",
             "actor_models",
             "actor_model_parts",
             "movement_types",
             "race_movement_links",
+            "default_objects",
+            "race_animation_sources",
             "movement_game_settings",
             "waters",
             "texture_sets",
@@ -1031,9 +1058,15 @@ fn archive_only_preserves_complete_facts_and_caches_while_explicit_views_defer()
             "script_property_values",
             "room_bounds",
             "room_portals",
+            "room_occluders",
+            "room_occluder_links",
             "room_links",
+            "room_reference_rules",
+            "room_model_bounds",
+            "room_graph_cells",
             "reference_rooms",
             "room_graph_stats",
+            "room_link_anomalies",
             "projection_omission_stats",
             "projection_omission_samples",
             "cell_environment",
@@ -1051,6 +1084,9 @@ fn archive_only_preserves_complete_facts_and_caches_while_explicit_views_defer()
             "reference_linked_refs",
             "reference_activate_parents",
             "reference_details",
+            "reference_light_data",
+            "reference_authored_targets",
+            "reference_authored_changes",
             "door_links",
             "emittance",
         ];
@@ -1175,8 +1211,19 @@ fn archive_only_preserves_complete_facts_and_caches_while_explicit_views_defer()
             .map(|value| value.as_str().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
         assert!(preserved.is_disjoint(&deferred_manifest));
+        assert!(preserved.contains("subset_nonplacement_deletions"));
+        assert_eq!(
+            archive_tables["subset_nonplacement_deletions"],
+            vec![vec![MoveSqlCell::Integer(4)]],
+        );
         // R6 creates add-on provenance even when empty; archive scope must classify it.
         assert!(preserved.contains("inhouse_schema_addons"));
+        assert!(preserved.contains("subset_nonplacement_deletions"));
+        assert_eq!(
+            archive_tables["subset_nonplacement_deletions"],
+            vec![vec![MoveSqlCell::Integer(4)]],
+            "archive retains the deleted LTEX identity"
+        );
         assert!(archive_tables["inhouse_schema_addons"].is_empty());
         assert_eq!(deferred_manifest, deferred.into_iter().collect());
         for table in archive_tables.keys() {

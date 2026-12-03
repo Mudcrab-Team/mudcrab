@@ -114,6 +114,8 @@ static BASIS_INIT: Once = Once::new();
 type EncodedVolumeLevels = Vec<Vec<Vec<u8>>>;
 type EncodedVolume = (EncodedVolumeLevels, Vec<u8>);
 
+// SAFETY: each declaration must match the C signature of the same name in the vendored Basis
+// Universal bridge. A mismatch is undefined behaviour at the call site, so change both together.
 unsafe extern "C" {
     fn opensky_basis_compress_ktx2(
         rgba: *const u8,
@@ -201,6 +203,9 @@ impl TextureConverter {
     ) -> Result<Ktx2Metadata> {
         let file =
             File::open(input).wrap_err_with(|| format!("failed to open {}", input.display()))?;
+        // SAFETY: read-only mapping of a texture input this process does not write while it is mapped.
+        // An outside truncation or in-place rewrite would fault reads of the map; that
+        // risk is accepted here (#633).
         let mmap = unsafe { Mmap::map(&file) }
             .wrap_err_with(|| format!("failed to memory-map {}", input.display()))?;
 
@@ -209,6 +214,30 @@ impl TextureConverter {
         let metadata = inspect_ktx2(&ktx2, encoding)?;
         publish_ktx2_file(output, &ktx2)?;
         Ok(metadata)
+    }
+
+    /// Encodes one RGBA8 image as a UASTC KTX2 with the converter's default quality, with a full
+    /// mip chain when `mips` is true and the single level otherwise. For callers that decode
+    /// the pixels themselves (the retail terrain LOD maps); every other texture goes through
+    /// [`TextureConverter::convert`].
+    pub(crate) fn encode_rgba8(
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        encoding: TextureEncoding,
+        mips: bool,
+    ) -> Result<Vec<u8>> {
+        let bytes = encode_basis_ktx2(
+            width,
+            height,
+            rgba,
+            encoding,
+            mips,
+            ETC1S_QUALITY_DEFAULT,
+            UASTC_LEVEL_DEFAULT,
+        )?;
+        validate_ktx2(&bytes, encoding)?;
+        Ok(bytes)
     }
 
     pub fn convert(dds_bytes: &[u8], encoding: TextureEncoding) -> Result<Vec<u8>> {

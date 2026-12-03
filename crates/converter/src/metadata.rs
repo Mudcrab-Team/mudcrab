@@ -1,31 +1,39 @@
-//! Rebuild world metadata from package-matched plugins without reconverting assets.
+//! Rebuild world metadata from package-matched plugins and verified retained assets.
 //!
 //! Retained models, textures and scripts are verified against the source package's
-//! manifest, not refreshed from current Data. Data supplies checksum-matched plugins,
-//! LOD settings and terrain diffuse inputs. Use normal conversion after asset changes.
+//! manifest, not refreshed from current Data; scripts with a stale ABI or proof
+//! regenerate from checksum-matched Data, with local failures reported as incomplete
+//! publication. Data supplies checksum-matched plugins, LOD settings, optional PC
+//! controls and terrain diffuse inputs. Use normal conversion after asset changes.
 
 use crate::{
     AssetPipeline, PipelineConfig, PipelineReport, ProgressEvent, ProgressStage,
     archive::ArchiveExtractor,
     asset_path::{AssetKind, canonical_asset_path, resolve_asset_uri},
     cache::{
-        BODY_COMPOSE_CONTEXT, BODY_COMPOSE_RECIPE, CONVERTER_SCHEMA_VERSION, ConversionManifest,
-        DEFAULT_GAIT_RECIPE, body_compose_inputs, can_reuse_meshes_for_producer,
-        configuration_hash, default_gait_inputs, hash_bytes, hash_file,
-        retained_configuration_matches_for_reader,
+        BODY_COMPOSE_CONTEXT, BODY_COMPOSE_RECIPE, CONVERTER_SCHEMA_VERSION, CacheEntry,
+        ConversionManifest, DEFAULT_GAIT_RECIPE, body_compose_inputs,
+        can_reuse_meshes_for_producer, configuration_hash, default_gait_inputs, hash_bytes,
+        hash_file, recover_script_abi,
     },
-    esm::{EsmParser, cell_cache::write_cell_cache, exporter::validate_database},
+    esm::{
+        EsmParser,
+        cell_cache::{write_cell_cache, write_preserved_cell_cache},
+        exporter::validate_database,
+        grass_cache::write_grass_cache,
+    },
     integration::finalize_world_database,
     lod::albedo::terrain_diffuse_paths,
-    mesh::{MeshConverter, nif_source_hash, nif_unrepaired_source_hash, prune_glb_texture_bytes},
+    mesh::{MeshConverter, NifSnapshot, prune_glb_texture_bytes, volcanic_normal_cache_suffix},
     pipeline::{
         LodWorkerOwnership, archive_load_order_priority, compile_lod_chunks,
-        conversion_is_complete, discover, installed_archive_owners, non_mo2_archive_is_active,
-        overlay_loose_assets, publish_new_directory, report_projection_omissions,
-        sort_archives_by_load_order, staging_path, validate_artifacts,
+        conversion_is_complete, convert_staged_scripts, discover, installed_archive_owners,
+        non_mo2_archive_is_active, overlay_loose_assets, publish_new_directory,
+        report_projection_omissions, sort_archives_by_load_order, staging_path, validate_artifacts,
         write_streaming_cost_catalog,
     },
     records::addons::RuntimeSchemas,
+    reuse::{Kind, Plan},
 };
 use color_eyre::{
     Result,
@@ -58,6 +66,38 @@ struct MetadataProvenance {
     retained_asset_configuration_hash: String,
     retained_asset_hashes: BTreeMap<String, String>,
     replay_verified_pruned_assets: BTreeSet<String>,
+    /// Grass cells newly baked during this metadata rebuild.
+    grass_baked_cells: usize,
+    /// Unchanged cells reused from the source package's valid grass cache.
+    grass_reused_cells: usize,
+    /// What the rebuild did with each asset kind, and the settings proofs behind it.
+    asset_kinds: BTreeMap<&'static str, KindProvenance>,
+    /// Script ABI of the source pack's combined settings proof, and the one it was rebuilt to.
+    source_script_abi: u32,
+    script_abi: u32,
+    /// Earlier base-schema digest of the source database, accepted by the schema lineage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_schema_lineage: Option<SchemaLineage>,
+}
+
+/// One asset kind's outcome in a metadata rebuild.
+#[derive(Serialize)]
+struct KindProvenance {
+    /// `reused` or `rebuilt`.
+    action: &'static str,
+    /// The settings proof the source manifest recorded, when it recorded one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_proof: Option<String>,
+    /// The settings proof of the published bytes.
+    proof: String,
+}
+
+/// An earlier base schema the source database was decoded with.
+#[derive(Serialize)]
+struct SchemaLineage {
+    sha256: String,
+    produced_by: String,
+    difference: String,
 }
 
 /// Frozen source and original-asset schema facts validated before staging is created.
@@ -66,13 +106,16 @@ struct SourceMetadata<'a> {
     manifest: &'a mut ConversionManifest,
     retained_reader: &'a serde_json::Value,
     retained_schemas: &'a RuntimeSchemas,
+    plan: &'a Plan,
+    source_script_abi: u32,
+    source_lineage: Option<&'a str>,
 }
 
 impl AssetPipeline {
     /// Publishes only to a new, disjoint directory. The source package and its
     /// retained GLB/KTX2/Luau bytes are never modified or relabeled in place.
     /// MO2 source selection is unsupported by this package-matched Data route.
-    /// Reader data-loss warnings keep the rebuilt report and manifest incomplete;
+    /// Reader and grass data-loss warnings keep the rebuilt report and manifest incomplete;
     /// successful compatibility notices do not affect their shared completeness rule.
     pub async fn rebuild_metadata_async(
         mut config: PipelineConfig,
@@ -83,6 +126,16 @@ impl AssetPipeline {
             config.mo2.is_none(),
             "metadata rebuild does not support MO2 selection; use normal conversion"
         );
+        // A saved configuration cannot make rebuilt scripts use an older ABI, and it cannot
+        // name an ABI this converter does not emit: the stamped proof would not describe
+        // the script bytes.
+        ensure!(
+            config.script_abi_version <= crate::script::SCRIPT_ABI_VERSION,
+            "script ABI {} is newer than the ABI {} this converter emits; use a converter that emits it",
+            config.script_abi_version,
+            crate::script::SCRIPT_ABI_VERSION
+        );
+        config.script_abi_version = crate::script::SCRIPT_ABI_VERSION;
         config.validate()?;
         config.freeze_schema_addons()?;
         ensure!(
@@ -105,19 +158,28 @@ impl AssetPipeline {
         let mut manifest: ConversionManifest = serde_json::from_slice(&source_manifest)?;
         let source_reader = source_reader_identity(&source)?;
         let retained_reader = retained_reader_identity(&source, &source_reader)?;
-        let source_schemas = source_reader_schemas(&source, &source_reader)?;
+        let source_lineage = crate::records::schema_lineage::lineage_digest(&source_reader);
+        let source_schemas =
+            source_reader_schemas(&source, &source_reader, source_lineage.as_deref())?;
         ensure!(
             source_schemas.identities() == manifest.schema_addons,
             "source schema add-on manifest differs from its database provenance"
         );
         let retained_schemas = retained_reader_schemas(&source, &retained_reader, &source_schemas)?;
-        let source_settings = settings_for_source_reader(&config, &source_reader, source_schemas)?;
+        let source_settings = settings_for_source_reader_in_lineage(
+            &config,
+            &source_reader,
+            source_schemas,
+            source_lineage.as_deref(),
+        )?;
+        let retained_lineage = crate::records::schema_lineage::lineage_digest(&retained_reader);
         let retained_schema_documents = retained_schemas.addon_bytes().collect::<Vec<_>>();
-        let retained_settings = settings_for_source_reader(
+        let retained_settings = settings_for_source_reader_in_lineage(
             &config,
             &retained_reader,
             RuntimeSchemas::from_addon_bytes(&retained_schema_documents)
                 .map_err(color_eyre::eyre::Error::msg)?,
+            retained_lineage.as_deref(),
         )?;
         // Metadata rebuild copies retained KTX2 bytes verbatim and then stamps the current
         // schema. Only current-producer textures carry the current layout, so an earlier
@@ -153,37 +215,48 @@ impl AssetPipeline {
                 || manifest.retained_asset_configuration_hash.is_some(),
             "missing retained producer configuration; rebuild from verified original assets"
         );
-        ensure!(
-            retained_configuration_matches_for_reader(
-                &source_settings,
-                manifest.schema_version,
-                &manifest.configuration_hash,
-                &source_reader,
-            )?,
-            "retained asset configuration does not match rebuild settings"
-        );
+        // The combined settings proof also binds the script ABI. Recover the ABI it records
+        // instead of requiring the current one: every other setting must still match exactly,
+        // and scripts the current ABI cannot prove are converted again below.
+        let source_script_abi = recover_script_abi(
+            &source_settings,
+            manifest.schema_version,
+            &manifest.configuration_hash,
+            &source_reader,
+            source_lineage.as_deref(),
+        )?
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!("retained asset configuration does not match rebuild settings")
+        })?;
         let retained_configuration = manifest
             .retained_asset_configuration_hash
             .as_deref()
             .unwrap_or(&manifest.configuration_hash);
         ensure!(
-            retained_configuration_matches_for_reader(
+            recover_script_abi(
                 &retained_settings,
                 mesh_schema,
                 retained_configuration,
                 &retained_reader,
-            )?,
+                retained_lineage.as_deref(),
+            )?
+            .is_some(),
             "retained producer configuration does not match rebuild settings"
         );
-        ensure!(
-            manifest.asset_configuration_hashes.get("nif")
-                == Some(&crate::cache::asset_configuration_hash_for_schema(
-                    &config,
-                    mesh_schema,
-                    "nif",
-                )?),
-            "retained mesh settings predate the current mesh output contract; run normal conversion to regenerate models"
-        );
+        // Each asset kind is decided on its own proof. A changed mesh or texture proof still
+        // refuses the rebuild; a stale script ABI rebuilds only the scripts.
+        let plan = Plan::decide(
+            &manifest.asset_configuration_hashes,
+            |kind| {
+                let (schema, key) = match kind {
+                    Kind::Nif => (mesh_schema, "nif"),
+                    Kind::Dds => (CONVERTER_SCHEMA_VERSION, "dds"),
+                    Kind::Pex => (CONVERTER_SCHEMA_VERSION, "pex"),
+                };
+                crate::cache::asset_configuration_hash_for_schema(&config, schema, key)
+            },
+            source_script_abi == config.script_abi_version,
+        )?;
         let plugins = matched_plugins(&source, &config.data_dir)?;
         let staging = staging_path(&config.output_dir);
         fs::create_dir(&staging)?;
@@ -197,6 +270,9 @@ impl AssetPipeline {
                 manifest: &mut manifest,
                 retained_reader: &retained_reader,
                 retained_schemas: &retained_schemas,
+                plan: &plan,
+                source_script_abi,
+                source_lineage: source_lineage.as_deref(),
             },
             &progress_tx,
             Arc::new(LodWorkerOwnership {
@@ -263,7 +339,11 @@ fn retained_reader_identity(
 }
 
 /// Reconstruct current source schemas from the pack rather than requested output add-ons.
-fn source_reader_schemas(source: &Path, identity: &serde_json::Value) -> Result<RuntimeSchemas> {
+fn source_reader_schemas(
+    source: &Path,
+    identity: &serde_json::Value,
+    lineage: Option<&str>,
+) -> Result<RuntimeSchemas> {
     let reader: crate::config::RecordReader = serde_json::from_value(identity["mode"].clone())?;
     if reader == crate::config::RecordReader::Legacy {
         return RuntimeSchemas::from_addon_bytes(&[]).map_err(color_eyre::eyre::Error::msg);
@@ -272,7 +352,7 @@ fn source_reader_schemas(source: &Path, identity: &serde_json::Value) -> Result<
         source.join("skyrim_world.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    crate::records::history::stored_schemas(&conn)
+    crate::records::history::stored_schemas_with_lineage(&conn, lineage)
 }
 
 /// Original asset schemas remain separate from later rebuilt metadata schema snapshots.
@@ -306,10 +386,21 @@ fn retained_reader_schemas(
 }
 
 /// Validate asset settings under their recorded reader without relabeling retained bytes.
+#[cfg(test)]
 fn settings_for_source_reader(
     config: &PipelineConfig,
     identity: &serde_json::Value,
     schemas: RuntimeSchemas,
+) -> Result<PipelineConfig> {
+    settings_for_source_reader_in_lineage(config, identity, schemas, None)
+}
+
+/// As above, also accepting the earlier base-schema digest `lineage` in the recorded identity.
+fn settings_for_source_reader_in_lineage(
+    config: &PipelineConfig,
+    identity: &serde_json::Value,
+    schemas: RuntimeSchemas,
+    lineage: Option<&str>,
 ) -> Result<PipelineConfig> {
     let reader: crate::config::RecordReader = serde_json::from_value(identity["mode"].clone())?;
     // A pack's string-table language changes its database text, never its asset bytes, so a
@@ -318,15 +409,53 @@ fn settings_for_source_reader(
         .as_str()
         .unwrap_or(crate::config::DEFAULT_LANGUAGE)
         .to_owned();
+    // An earlier base schema the lineage trusts differs from the compiled one only in its
+    // recorded digest. Every other identity field is still compared exactly.
+    let with_lineage = |mut candidate: serde_json::Value| {
+        if let Some(earlier) = lineage {
+            candidate["schema_sha256"] = serde_json::json!(earlier);
+        }
+        candidate
+    };
     ensure!(
         identity
             == &crate::esm::inhouse::reader_identity_with_schemas_in_language(
                 reader, &schemas, &language
             )
+            || (lineage.is_some()
+                && reader == crate::config::RecordReader::Inhouse
+                && [
+                    Some(
+                        crate::esm::inhouse::reader_identity_with_schemas_in_language(
+                            reader, &schemas, &language
+                        )
+                    ),
+                    crate::cache::inhouse_adapter10_reader_identity(&schemas),
+                    crate::cache::inhouse_adapter11_reader_identity(&schemas),
+                    crate::cache::inhouse_adapter12_reader_identity(&schemas, &language),
+                    crate::cache::inhouse_adapter14_reader_identity(&schemas, &language),
+                    crate::cache::inhouse_adapter15_reader_identity(&schemas, &language),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|candidate| &with_lineage(candidate) == identity))
             || (reader == crate::config::RecordReader::Inhouse
                 && [
                     crate::cache::inhouse_adapter10_reader_identity(&schemas),
                     crate::cache::inhouse_adapter11_reader_identity(&schemas),
+                    crate::cache::inhouse_adapter12_reader_identity(&schemas, &language),
+                    crate::cache::inhouse_adapter13_reader_identity(&schemas, &language),
+                    crate::cache::inhouse_adapter14_reader_identity(&schemas, &language),
+                    crate::cache::inhouse_adapter15_reader_identity(&schemas, &language),
+                ]
+                .iter()
+                .any(|prior| prior.as_ref() == Some(identity)))
+            || (reader == crate::config::RecordReader::Legacy
+                && schemas.identities().is_empty()
+                && [
+                    crate::cache::legacy_projection4_reader_identity(&language),
+                    crate::cache::legacy_projection5_reader_identity(&language),
+                    crate::cache::legacy_projection6_reader_identity(&language),
                 ]
                 .iter()
                 .any(|prior| prior.as_ref() == Some(identity)))
@@ -373,6 +502,20 @@ fn new_output_path(output: &Path, source: &Path, data: &Path) -> Result<PathBuf>
         "metadata rebuild requires a new output directory: {}",
         output.display()
     );
+    // The lock file and the staging folder would land inside another pack, and a registered
+    // pack is immutable. The converter does not read the pack registry, so refuse any output
+    // folder that sits inside a directory holding a conversion manifest.
+    if let Some(pack) = output
+        .ancestors()
+        .skip(1)
+        .find(|ancestor| ancestor.join("conversion-manifest.json").exists())
+    {
+        bail!(
+            "metadata output {} lies inside the asset pack {}; choose a folder outside every pack",
+            output.display(),
+            pack.display()
+        );
+    }
     Ok(output)
 }
 
@@ -418,6 +561,93 @@ fn matched_plugins(source: &Path, data: &Path) -> Result<(Vec<PathBuf>, Vec<Stri
     Ok((plugins, hashes))
 }
 
+/// Enforce retained source identity for every ordinary LTEX diffuse.
+fn verify_retained_terrain_source(
+    vfs: &Path,
+    relative: &Path,
+    manifest: &ConversionManifest,
+) -> Result<()> {
+    if let Some(entry) = manifest
+        .entries
+        .get(&relative.to_string_lossy().to_string())
+        && vfs.join(relative).is_file()
+    {
+        let raw_hash = hash_file(&vfs.join(relative))?;
+        ensure!(
+            entry
+                .source_hash
+                .split_once(":texture-encoding:")
+                .is_some_and(|(recorded, _)| recorded == raw_hash),
+            "retained terrain texture source differs from current inputs: {}",
+            relative.display()
+        );
+    }
+    Ok(())
+}
+
+/// Discard partial or stale default bytes so publication can select its existing fallback.
+/// Failure to remove a staged file is a publication failure, not damaged input recovery.
+fn discard_default_source(
+    vfs: &Path,
+    relative: &Path,
+    error: &color_eyre::Report,
+    report: &mut PipelineReport,
+) -> Result<()> {
+    match fs::remove_file(vfs.join(relative)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    report.notices.push(format!(
+        "unusable default land source {} omitted: {error:#}",
+        relative.display()
+    ));
+    Ok(())
+}
+
+/// Stage one default-only path without letting a broken override abort metadata publication.
+/// Ordinary terrain paths are excluded by the caller and retain strict overlay/hash checks.
+fn stage_optional_default_source(
+    config: &PipelineConfig,
+    vfs: &Path,
+    relative: &Path,
+    archives: &[PathBuf],
+    files: &[PathBuf],
+    report: &mut PipelineReport,
+) -> Result<()> {
+    let paths = BTreeSet::from([relative.to_owned()]);
+    for archive in archives {
+        if let Err(error) = ArchiveExtractor::extract_runtime_paths(archive, vfs, &paths) {
+            discard_default_source(vfs, relative, &error, report)?;
+        }
+    }
+    let loose: Vec<_> = files
+        .iter()
+        .filter(|path| {
+            if !path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("dds"))
+            {
+                return false;
+            }
+            path.strip_prefix(&config.data_dir)
+                .ok()
+                .and_then(|path| {
+                    canonical_asset_path(&path.to_string_lossy(), AssetKind::Texture, "dds").ok()
+                })
+                .is_some_and(|canonical| Path::new(&canonical) == relative)
+        })
+        .cloned()
+        .collect();
+    if let Err(error) = overlay_loose_assets(&config.data_dir, vfs, &loose) {
+        // A failed winning loose override must not expose a lower-priority archive copy.
+        discard_default_source(vfs, relative, &error, report)?;
+    }
+    // Generated default images are never retained: publication consumes current DDS bytes.
+    // Only ordinary LTEX inputs must match the retained package's texture proofs.
+    Ok(())
+}
+
 /// Rebuild requested metadata while publishing the already verified original asset provenance.
 async fn rebuild_into(
     config: &PipelineConfig,
@@ -433,6 +663,9 @@ async fn rebuild_into(
         manifest,
         retained_reader,
         retained_schemas,
+        plan,
+        source_script_abi,
+        source_lineage,
     } = metadata;
     let (plugins, plugin_hashes) = matched;
     progress_event(
@@ -442,9 +675,45 @@ async fn rebuild_into(
     )
     .await;
     let mut reuse_notices = Vec::new();
-    let (retained, replay_verified_pruned_assets) =
-        copy_verified_assets(source, staging, manifest, &mut reuse_notices)?;
-    let provenance = MetadataProvenance {
+    // Stale scripts are never copied. Their source hashes are what the rebuilt scripts are
+    // checked against, so keep them aside before the retained copy drops them.
+    let rebuild_scripts = plan.rebuilds(Kind::Pex);
+    let old_scripts = if rebuild_scripts {
+        take_script_entries(manifest)
+    } else {
+        BTreeMap::new()
+    };
+    let mesh_schema = manifest
+        .retained_mesh_schema_version
+        .unwrap_or(manifest.schema_version);
+    let mut asset_kinds = BTreeMap::new();
+    for (kind, action) in plan.outcomes() {
+        let schema = if kind == Kind::Nif {
+            mesh_schema
+        } else {
+            CONVERTER_SCHEMA_VERSION
+        };
+        asset_kinds.insert(
+            kind.key(),
+            KindProvenance {
+                action: action.as_str(),
+                source_proof: manifest.asset_configuration_hashes.get(kind.key()).cloned(),
+                proof: crate::cache::asset_configuration_hash_for_schema(
+                    config,
+                    schema,
+                    kind.key(),
+                )?,
+            },
+        );
+    }
+    let (retained, replay_verified_pruned_assets) = copy_verified_assets_with(
+        source,
+        staging,
+        manifest,
+        &mut reuse_notices,
+        !rebuild_scripts,
+    )?;
+    let mut provenance = MetadataProvenance {
         record_reader: crate::esm::inhouse::configured_reader_identity(config)?,
         retained_asset_record_reader: retained_reader.clone(),
         retained_asset_schema_json: retained_schemas.addon_bytes().map(<[u8]>::to_vec).collect(),
@@ -460,6 +729,18 @@ async fn rebuild_into(
             .unwrap_or_else(|| manifest.configuration_hash.clone()),
         retained_asset_hashes: retained.clone(),
         replay_verified_pruned_assets,
+        grass_baked_cells: 0,
+        grass_reused_cells: 0,
+        asset_kinds,
+        source_script_abi,
+        script_abi: config.script_abi_version,
+        source_schema_lineage: source_lineage
+            .and_then(crate::records::schema_lineage::entry_for)
+            .map(|entry| SchemaLineage {
+                sha256: entry.sha256.clone(),
+                produced_by: entry.produced_by.clone(),
+                difference: entry.difference.clone(),
+            }),
     };
     let mut report = PipelineReport {
         load_order: plugins
@@ -529,6 +810,31 @@ async fn rebuild_into(
     for archive in &archives {
         ArchiveExtractor::extract_lod_settings(archive, &vfs)?;
     }
+    // Reingest only the optional controls; verified meshes/textures/scripts remain retained.
+    let control_scratch = tempfile::tempdir_in(staging.parent().unwrap_or(staging))?;
+    let mut control_sources = BTreeMap::new();
+    for (index, archive) in archives.iter().enumerate() {
+        let root = control_scratch.path().join(index.to_string());
+        let provider = archive
+            .strip_prefix(&config.data_dir)
+            .unwrap_or(archive)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        let warnings =
+            match crate::controls::extract_archive(&mut control_sources, archive, &provider, &root)
+            {
+                Ok(warnings) => warnings,
+                Err(warning) => vec![warning],
+            };
+        report.warnings.extend(warnings);
+    }
+    for file in &files {
+        if let Ok(relative) = file.strip_prefix(&config.data_dir) {
+            crate::controls::record_loose(&mut control_sources, relative, file);
+        }
+    }
+    crate::controls::publish(staging, control_sources, &mut report)?;
     let loose: Vec<_> = files
         .iter()
         .filter(|path| {
@@ -538,6 +844,25 @@ async fn rebuild_into(
         .cloned()
         .collect();
     overlay_loose_assets(&config.data_dir, &vfs, &loose)?;
+    if rebuild_scripts {
+        progress_event(
+            progress,
+            ProgressStage::Scripts,
+            "Converting scripts again for the current script ABI",
+        )
+        .await;
+        rebuild_scripts_from_data(
+            config,
+            staging,
+            &files,
+            &archives,
+            &old_scripts,
+            manifest,
+            &mut report,
+            progress,
+        )
+        .await?;
+    }
 
     progress_event(
         progress,
@@ -549,7 +874,7 @@ async fn rebuild_into(
     // Both readers resolve localized names; decode only the selected plugin tables.
     let strings = crate::esm::inhouse::localized_string_paths(plugins, &config.language);
     for archive in &archives {
-        if let Err(error) = ArchiveExtractor::extract_paths(archive, &vfs, &strings) {
+        if let Err(error) = ArchiveExtractor::extract_runtime_paths(archive, &vfs, &strings) {
             eprintln!(
                 "warning: {}: unable to extract localized names: {error}",
                 archive.display()
@@ -568,6 +893,7 @@ async fn rebuild_into(
     manifest.record_data_complete = Some(conversion.warnings.is_empty());
     report.warnings.extend(conversion.warnings);
     report.notices.extend(conversion.notices);
+    report.intended_omissions.extend(conversion.omissions);
     let phases = conversion.phases;
     let merged = conversion.records;
     validate_database(&Connection::open(&database)?)?;
@@ -576,6 +902,7 @@ async fn rebuild_into(
         crate::esm::inhouse::write_terrain_caches(&merged, &database, staging)?;
     } else {
         write_cell_cache(&merged, &staging.join("cell_cache.rkyv"))?;
+        write_preserved_cell_cache(&merged, &staging.join("cell_cache_preserved.rkyv"))?;
     }
     crate::esm::inhouse::write_configured_reader_identity(staging, config)?;
     report.artifacts.push(PathBuf::from("record-reader.json"));
@@ -586,10 +913,10 @@ async fn rebuild_into(
         report
             .artifacts
             .push(PathBuf::from("inhouse-reader-diagnostics.json"));
-        report
-            .artifacts
-            .push(PathBuf::from("cell_cache_preserved.rkyv"));
     }
+    report
+        .artifacts
+        .push(PathBuf::from("cell_cache_preserved.rkyv"));
     // Merged terrain (#215) keeps only the records its stage reads. The LAND each cell keeps is
     // checked here, before the texture, mesh and LOD stages, so a bad load order fails in minutes;
     // the positions are the ones the cell cache above was ordered by.
@@ -606,8 +933,21 @@ async fn rebuild_into(
         None
     };
     let diffuse_paths = terrain_diffuse_paths(&Connection::open(&database)?)?;
+    // Read the freshly rebuilt cache, not the retained source pack's coverage.
+    // A path also named by an LTEX remains required, even if it is a configured default.
+    let default_paths: BTreeSet<_> = if config.terrain_default_texture
+        == crate::config::TerrainDefaultTexture::SkyrimIni
+        && crate::terrain_pipeline::default_land_is_needed(staging)?
+    {
+        crate::terrain_pipeline::default_land_sources(config)?
+            .into_iter()
+            .filter(|path| !diffuse_paths.contains(path))
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
     for archive in &archives {
-        ArchiveExtractor::extract_paths(archive, &vfs, &diffuse_paths)?;
+        ArchiveExtractor::extract_runtime_paths(archive, &vfs, &diffuse_paths)?;
     }
     let loose_diffuse: Vec<_> = files
         .iter()
@@ -625,21 +965,10 @@ async fn rebuild_into(
         .collect();
     overlay_loose_assets(&config.data_dir, &vfs, &loose_diffuse)?;
     for relative in &diffuse_paths {
-        if let Some(entry) = manifest
-            .entries
-            .get(&relative.to_string_lossy().to_string())
-            && vfs.join(relative).is_file()
-        {
-            let raw_hash = hash_file(&vfs.join(relative))?;
-            ensure!(
-                entry
-                    .source_hash
-                    .split_once(":texture-encoding:")
-                    .is_some_and(|(recorded, _)| recorded == raw_hash),
-                "retained terrain texture source differs from current inputs: {}",
-                relative.display()
-            );
-        }
+        verify_retained_terrain_source(&vfs, relative, manifest)?;
+    }
+    for relative in &default_paths {
+        stage_optional_default_source(config, &vfs, relative, &archives, &files, &mut report)?;
     }
     report.artifacts.extend([
         PathBuf::from("skyrim_world.db"),
@@ -658,6 +987,7 @@ async fn rebuild_into(
     )
     .await?;
     report.lod_elapsed_ms = lod_started.elapsed().as_millis();
+    crate::lod::retail_terrain_import::TerrainCheckpoint::remove_from(staging)?;
     // Merged terrain (#215) is rebuilt from the records like the database and the LOD chunks
     // are, so a rebuild with the option on produces it instead of ignoring the option.
     if config.merged_terrain {
@@ -681,19 +1011,45 @@ async fn rebuild_into(
     );
     report_projection_omissions(&mut report, &integration.projection_omissions);
     report.integration = Some(integration);
+    let grass = write_grass_cache(
+        &Connection::open(&database)?,
+        staging,
+        &staging.join("cell_cache_preserved.rkyv"),
+        Some(&source.join("grass_cache.rkyv")),
+        &staging.join("grass_cache.rkyv"),
+    )?;
+    provenance.grass_baked_cells = grass.baked_cells;
+    provenance.grass_reused_cells = grass.reused_cells;
+    // Unavailable geometry only limits the optional obstruction mask.
+    report.notices.extend(grass.notices());
+    let grass_warnings = grass.warnings();
+    if !grass_warnings.is_empty() {
+        // Retained asset repair cannot restore grass data omitted by this rebuild.
+        manifest.record_data_complete = Some(false);
+    }
+    report.warnings.extend(grass_warnings);
+    report.artifacts.push(PathBuf::from("grass_cache.rkyv"));
     report
         .artifacts
         .push(PathBuf::from("integration-report.json"));
-    // Albedo is embedded in new LOD payloads. Retained textures still match
-    // the source manifest; validate copied model dependencies separately. The merged terrain
-    // payloads (#215) are generated here too and are validated the same way.
-    let payloads = report
+    // Validate new LOD, merged terrain and grass payloads. Retained textures
+    // match the source manifest; validate copied model dependencies separately.
+    let rebuilt_artifacts = report
         .artifacts
         .iter()
-        .filter(|path| path.starts_with("lod") || path.starts_with("terrain"))
+        .filter(|path| {
+            path.starts_with("lod")
+                || path.starts_with("terrain")
+                || *path == Path::new("grass_cache.rkyv")
+        })
         .cloned()
         .collect::<Vec<_>>();
-    validate_artifacts(staging, &payloads, &BTreeMap::new(), config.cpu_jobs)?;
+    validate_artifacts(
+        staging,
+        &rebuilt_artifacts,
+        &BTreeMap::new(),
+        config.cpu_jobs,
+    )?;
     for path in retained.keys().filter(|path| path.ends_with(".glb")) {
         for dependency in MeshConverter::glb_texture_dependencies(&staging.join(path))? {
             ensure!(
@@ -715,8 +1071,16 @@ async fn rebuild_into(
     manifest.schema_addons = config.schemas()?.identities().to_vec();
     // No archive extraction cache is copied by this route.
     manifest.archives.clear();
+    report
+        .warnings
+        .extend(crate::extensions::refresh_manifest_with_notices(
+            manifest, staging,
+        )?);
     report.complete = conversion_is_complete(&report);
     manifest.complete = report.complete;
+    crate::cache::merge_intended_omissions(&mut report.intended_omissions);
+    manifest.intended_omissions = report.intended_omissions.clone();
+    crate::cache::record_grass_artifact(manifest, staging)?;
     manifest.save(&staging.join("conversion-manifest.json"))?;
     fs::write(
         staging.join("metadata-source-conversion-manifest.json"),
@@ -863,6 +1227,14 @@ fn publish_derived_output(
 /// Cleanup subtree recognition is intentionally broader and cannot establish provenance.
 pub(crate) fn supported_derived_proof(path: &str, proof: &crate::cache::DerivedOutput) -> bool {
     let mut inputs = BTreeSet::new();
+    if crate::pipeline::authored_actor_idle::supported_proof(path, proof) {
+        inputs.extend(proof.inputs.keys().cloned());
+    }
+    for profile in shared::creature_idle::CREATURE_IDLES {
+        if path == profile.clip_scene && proof.recipe == crate::cache::CREATURE_IDLE_RECIPE {
+            inputs.extend(profile.inputs().map(str::to_owned));
+        }
+    }
     for sex in ["male", "female"] {
         if path == format!("meshes/actors/character/composed/default/{sex}/body.glb")
             && matches!(
@@ -900,11 +1272,24 @@ pub(crate) fn supported_derived_proof(path: &str, proof: &crate::cache::DerivedO
 /// Unproven or unreadable optional derived outputs and strays are omitted with a bounded notice;
 /// metadata retention never invents a producer proof from observed file bytes.
 /// Repair presence bits come from the complete source manifest rather than current Data.
+#[cfg(test)]
 fn copy_verified_assets(
     source: &Path,
     staging: &Path,
     manifest: &mut ConversionManifest,
     notices: &mut Vec<String>,
+) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
+    copy_verified_assets_with(source, staging, manifest, notices, true)
+}
+
+/// As above. With `retain_scripts` false the rebuild converts the scripts again, so no script
+/// entry or helper is expected and the source `scripts` folder is not read.
+fn copy_verified_assets_with(
+    source: &Path,
+    staging: &Path,
+    manifest: &mut ConversionManifest,
+    notices: &mut Vec<String>,
+    retain_scripts: bool,
 ) -> Result<(BTreeMap<String, String>, BTreeSet<String>)> {
     // Reuse requires a complete package with no failed assets. Its successful DDS entries
     // therefore preserve the producer's texture-source presence even without a raw VFS.
@@ -916,6 +1301,10 @@ fn copy_verified_assets(
         .collect();
     let mut expected = BTreeMap::new();
     for entry in manifest.entries.values() {
+        // Grass is regenerated from preserved terrain after model finalization.
+        if entry.output == "grass_cache.rkyv" {
+            continue;
+        }
         let kind = if entry.output.starts_with("meshes/") {
             AssetKind::Mesh
         } else if entry.output.starts_with("textures/") {
@@ -960,16 +1349,21 @@ fn copy_verified_assets(
         derived.insert(path.clone());
     }
     let runtime = "scripts/papyrus_runtime.luau";
-    expected.insert(
-        runtime.into(),
-        (
-            hash_bytes(include_bytes!("../../shared/src/papyrus_runtime.luau")),
-            include_bytes!("../../shared/src/papyrus_runtime.luau").len() as u64,
-        ),
-    );
+    if retain_scripts {
+        expected.insert(
+            runtime.into(),
+            (
+                hash_bytes(include_bytes!("../../shared/src/papyrus_runtime.luau")),
+                include_bytes!("../../shared/src/papyrus_runtime.luau").len() as u64,
+            ),
+        );
+    }
     let mut retained = BTreeMap::new();
     let mut replay = BTreeSet::new();
     for folder in ["meshes", "textures", "scripts"] {
+        if folder == "scripts" && !retain_scripts {
+            continue;
+        }
         let folder = source.join(folder);
         match folder.symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1103,6 +1497,258 @@ fn copy_verified_assets(
     Ok((retained, replay))
 }
 
+/// Removes every script entry from the manifest and returns it by source key.
+fn take_script_entries(manifest: &mut ConversionManifest) -> BTreeMap<String, CacheEntry> {
+    let keys: Vec<String> = manifest
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.output.starts_with("scripts/"))
+        .map(|(key, _)| key.clone())
+        .collect();
+    keys.into_iter()
+        .filter_map(|key| manifest.entries.remove(&key).map(|entry| (key, entry)))
+        .collect()
+}
+
+/// Authenticate winning source keys and hashes before decoding. Only a recorded extraction
+/// failure can explain an unavailable script; every available script must match its producer.
+fn verify_script_sources(
+    recorded: &BTreeMap<String, CacheEntry>,
+    available: &BTreeMap<String, String>,
+    unavailable: &BTreeMap<String, String>,
+) -> Result<()> {
+    let mut differing = recorded
+        .iter()
+        .filter(|(key, entry)| {
+            available.get(*key).map_or_else(
+                || !unavailable.contains_key(*key),
+                |hash| hash != &entry.source_hash,
+            )
+        })
+        .map(|(key, _)| key)
+        .chain(available.keys().filter(|key| !recorded.contains_key(*key)))
+        .chain(
+            unavailable
+                .keys()
+                .filter(|key| !recorded.contains_key(*key)),
+        );
+    if let Some(first) = differing.next() {
+        let count = 1 + differing.count();
+        let first: String = first.chars().take(256).collect();
+        bail!(
+            "script sources in Data differ from the source package ({count} of {} scripts; first: {first}); \
+             run normal conversion to regenerate assets",
+            recorded.len().max(available.len() + unavailable.len())
+        );
+    }
+    Ok(())
+}
+
+/// Identified extraction failures and bounded diagnostics for unusable archive member names.
+#[derive(Default)]
+struct StagedScriptArchives {
+    unavailable: BTreeMap<String, String>,
+    skipped_names: u64,
+    warnings: Vec<String>,
+}
+
+/// Admit archive keys that remain stable through overlay and VFS source authentication.
+fn script_archive_member_key(path: &Path) -> Result<String> {
+    let key = canonical_asset_path(&path.to_string_lossy(), AssetKind::Script, "pex")?;
+    ensure!(
+        canonical_asset_path(&key, AssetKind::Script, "pex")? == key,
+        "script archive member name has an unstable canonical identity"
+    );
+    Ok(key)
+}
+
+/// Overlay complete archive selections, retrying failed batches one script at a time.
+/// Identified failed winners remove lower-priority bytes; unusable names produce local warnings.
+fn stage_script_archives(
+    config: &PipelineConfig,
+    staging: &Path,
+    archives: &[PathBuf],
+) -> Result<StagedScriptArchives> {
+    let vfs = staging.join("vfs");
+    let mut staged = StagedScriptArchives::default();
+    for (index, archive) in archives.iter().enumerate() {
+        let scratch = staging.join(format!(".metadata-script-archive-{index}"));
+        fs::create_dir(&scratch)?;
+        let mut skipped_names = 0u64;
+        let mut first_bad_name = None;
+        let extracted = {
+            let mut usable_key = |path: &Path| -> Result<Option<String>> {
+                match script_archive_member_key(path) {
+                    Ok(key) => Ok(Some(key)),
+                    Err(error) if config.fail_fast => Err(error).wrap_err_with(|| {
+                        format!(
+                            "unusable script member {} in {}",
+                            path.display(),
+                            archive.display()
+                        )
+                    }),
+                    Err(error) => {
+                        skipped_names = skipped_names.saturating_add(1);
+                        if first_bad_name.is_none() {
+                            let name: String = path.to_string_lossy().chars().take(256).collect();
+                            let reason: String = format!("{error:#}").chars().take(256).collect();
+                            first_bad_name = Some(format!("{name}: {reason}"));
+                        }
+                        Ok(None)
+                    }
+                }
+            };
+            let extracted: Vec<PathBuf> =
+                match ArchiveExtractor::extract_script_inputs(archive, &scratch) {
+                    Ok(extracted) => extracted.into_iter().map(|file| file.path).collect(),
+                    Err(error)
+                        if config.fail_fast || error.is::<crate::archive::StagingUnavailable>() =>
+                    {
+                        return Err(error).wrap_err_with(|| {
+                            format!("failed to extract scripts from {}", archive.display())
+                        });
+                    }
+                    Err(_) => {
+                        // A fresh directory gives each retry only its own fully written payload.
+                        fs::remove_dir_all(&scratch)?;
+                        fs::create_dir(&scratch)?;
+                        let selected = ArchiveExtractor::list_runtime_paths(archive)?
+                            .into_iter()
+                            .filter(|path| {
+                                path.extension()
+                                    .is_some_and(|extension| extension.eq_ignore_ascii_case("pex"))
+                            });
+                        let mut extracted = Vec::new();
+                        for path in selected {
+                            let Some(key) = usable_key(&path)? else {
+                                continue;
+                            };
+                            match ArchiveExtractor::extract_runtime_paths(
+                                archive,
+                                &scratch,
+                                &BTreeSet::from([path.clone()]),
+                            ) {
+                                Ok(_) => extracted.push(path),
+                                Err(error) if error.is::<crate::archive::StagingUnavailable>() => {
+                                    return Err(error);
+                                }
+                                Err(error) => {
+                                    let destination = vfs.join(&key);
+                                    match fs::remove_file(&destination) {
+                                        Ok(()) => {}
+                                        Err(error)
+                                            if error.kind() == std::io::ErrorKind::NotFound => {}
+                                        Err(error) => {
+                                            return Err(error)
+                                                .wrap_err("failed to discard overridden script");
+                                        }
+                                    }
+                                    staged.unavailable.insert(
+                                        key.clone(),
+                                        format!(
+                                            "skipped script {key} from {}: {error:#}",
+                                            archive.display()
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        extracted
+                    }
+                };
+            let mut admitted = Vec::new();
+            for path in extracted {
+                if let Some(key) = usable_key(&path)? {
+                    admitted.push((path, key));
+                }
+            }
+            admitted
+        };
+        let files: Vec<_> = extracted
+            .iter()
+            .map(|(path, _)| scratch.join(path))
+            .collect();
+        overlay_loose_assets(&scratch, &vfs, &files)?;
+        for (_, key) in extracted {
+            staged.unavailable.remove(&key);
+        }
+        fs::remove_dir_all(&scratch)?;
+        if let Some(first) = first_bad_name {
+            staged.skipped_names = staged.skipped_names.saturating_add(skipped_names);
+            staged.warnings.push(format!(
+                "skipped {skipped_names} script archive members with unusable names from {} (first: {first})",
+                archive.display()
+            ));
+        }
+    }
+    Ok(staged)
+}
+
+/// Converts the scripts again from the Data scripts for the current script ABI and replaces the
+/// runtime helper. Only the manifest's script entries and script proof change.
+#[allow(clippy::too_many_arguments)]
+async fn rebuild_scripts_from_data(
+    config: &PipelineConfig,
+    staging: &Path,
+    files: &[PathBuf],
+    archives: &[PathBuf],
+    recorded: &BTreeMap<String, CacheEntry>,
+    manifest: &mut ConversionManifest,
+    report: &mut PipelineReport,
+    progress: &Sender<ProgressEvent>,
+) -> Result<()> {
+    let vfs = staging.join("vfs");
+    let staged = stage_script_archives(config, staging, archives)?;
+    let mut unavailable = staged.unavailable;
+    report.skipped = report.skipped.saturating_add(staged.skipped_names);
+    report.warnings.extend(staged.warnings);
+    let loose: Vec<_> = files
+        .iter()
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("pex"))
+        })
+        .cloned()
+        .collect();
+    overlay_loose_assets(&config.data_dir, &vfs, &loose)?;
+    let mut available = BTreeMap::new();
+    for path in discover(&vfs)?.into_iter().filter(|path| {
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pex"))
+    }) {
+        let relative = path.strip_prefix(&vfs)?;
+        let key = canonical_asset_path(&relative.to_string_lossy(), AssetKind::Script, "pex")?;
+        available.insert(key.clone(), hash_file(&path)?);
+        unavailable.remove(&key);
+    }
+    verify_script_sources(recorded, &available, &unavailable)?;
+    for (key, message) in unavailable {
+        manifest.failures.insert(key, message.clone());
+        report.warnings.push(message);
+        report.skipped += 1;
+    }
+    convert_staged_scripts(config, staging, manifest, report, progress).await?;
+    // The helper belongs to the ABI like the scripts do, so it is the current embedded one.
+    let runtime = staging.join("scripts/papyrus_runtime.luau");
+    fs::create_dir_all(runtime.parent().unwrap())?;
+    fs::write(
+        &runtime,
+        include_bytes!("../../shared/src/papyrus_runtime.luau"),
+    )?;
+    report
+        .artifacts
+        .push(PathBuf::from("scripts/papyrus_runtime.luau"));
+    manifest.asset_configuration_hashes.insert(
+        Kind::Pex.key().into(),
+        crate::cache::asset_configuration_hash_for_schema(
+            config,
+            CONVERTER_SCHEMA_VERSION,
+            Kind::Pex.key(),
+        )?,
+    );
+    Ok(())
+}
+
 /// Verifies exact source and pre-prune checksums, then reproduces only historical pruning.
 /// Accepts the original unsuffixed hash or the shared scoped hash for SOURCE's texture snapshot;
 /// never applies repair or refreshes a retained material from current Data.
@@ -1126,19 +1772,30 @@ fn verify_legacy_prune(
         "legacy pruned GLB replay requires raw source NIF {} for {glb}; this runtime package omits the source. Run a normal conversion into a new package, then reuse that package instead",
         nif.display()
     );
-    ensure!(
-        nif_source_hash(&nif, &source_key, source_textures)? == entry.source_hash
-            || nif_unrepaired_source_hash(&nif)? == entry.source_hash,
-        "pruned GLB source checksum mismatch: {glb}"
-    );
+    let suffix = volcanic_normal_cache_suffix(&source_key, source_textures);
+    let expected = suffix
+        .as_deref()
+        .and_then(|suffix| entry.source_hash.strip_suffix(suffix))
+        .unwrap_or(&entry.source_hash);
     let target = staging.join(glb);
-    // Older manifests hashed GLBs before pruning. Prove the exact original
-    // checksum and deterministic postprocess; arbitrary mutations still fail.
-    MeshConverter::convert_nif_to_glb(&nif, &target)?;
+    // Older manifests hashed GLBs before pruning. Replay the exact source
+    // proof before checking the original GLB and deterministic postprocess.
+    MeshConverter::convert_nif_with_local_resolution(
+        &NifSnapshot::read(&nif)?,
+        &target,
+        Some(expected),
+    )?;
+    // A package converted before materials carried `materialValues` recorded the GLB without
+    // them. The retained package keeps those bytes; `derive-material-values` adds the values.
+    if hash_file(&target)? != entry.output_hash
+        && let Some(historical) = crate::mesh::glb_without_material_values(&fs::read(&target)?)?
+    {
+        fs::write(&target, historical)?;
+    }
     ensure!(
         hash_file(&target)? == entry.output_hash
             && fs::metadata(&target)?.len() == entry.output_size,
-        "cannot reproduce original pruned GLB checksum: {glb}"
+        "cannot reproduce original pruned GLB checksum: {glb}. Run a normal conversion into a new package, then reuse that package instead"
     );
     let original = fs::read(&target)?;
     let source_document = source.join(glb);
@@ -1220,7 +1877,7 @@ mod tests {
                     output_hash: hash_bytes(b"proven body"),
                 },
             );
-            // A nonempty destination directory makes both copy and remove_file fail
+            // A nonempty destination directory makes publication and remove_file fail
             // deterministically, without relying on permissions or a timing race.
             let blocked = staging.join(relative);
             fs::create_dir_all(&blocked).unwrap();
@@ -1411,9 +2068,9 @@ mod tests {
             },
         );
         let mut aliases = Vec::new();
-        for mode in 0..3 {
-            for transfer in ["", ".opensky-srgb"] {
-                let alias = format!("textures/shared{transfer}.opensky-wrap{mode}.ktx2");
+        for sampler in shared::texture_aliases::WRAP_TEXTURE_SUFFIXES {
+            for transfer in ["", shared::texture_aliases::SRGB_TEXTURE_SUFFIX] {
+                let alias = format!("textures/shared{transfer}{sampler}.ktx2");
                 fs::write(source.join(&alias), b"verified texture").unwrap();
                 aliases.push(alias);
             }
@@ -1552,7 +2209,7 @@ mod metadata_schema_controls {
             crate::esm::inhouse::configured_reader_identity(&settings).unwrap(),
             identity
         );
-        let mut altered = identity.clone();
+        let mut altered = identity;
         altered["string_table_encoding"] = serde_json::json!("windows-1252");
         assert!(settings_for_source_reader(&config, &altered, schemas()).is_err());
     }
@@ -1560,7 +2217,7 @@ mod metadata_schema_controls {
     /// Known prior adapters retain the exact original schema and reject unproven variants.
     #[test]
     fn adapter10_source_settings_require_original_saved_schema_and_identity() {
-        for adapter in [10, 11] {
+        for adapter in [10, 11, 12, 13, 14, 15] {
             let original = RuntimeSchemas::from_addon_bytes(&[ORIGINAL]).unwrap();
             let mut identity =
                 crate::esm::inhouse::reader_identity_with_schemas(RecordReader::Inhouse, &original);
@@ -1585,7 +2242,7 @@ mod metadata_schema_controls {
                 ORIGINAL
             );
             assert_eq!(identity["adapter_version"], adapter);
-            assert_eq!(crate::esm::inhouse::ADAPTER_VERSION, 12);
+            assert_eq!(crate::esm::inhouse::ADAPTER_VERSION, 16);
             assert!(
                 settings_for_source_reader(
                     &config,
@@ -1595,7 +2252,11 @@ mod metadata_schema_controls {
                 .is_err()
             );
             for (key, value) in [
+                // Rule: a metadata-only migration to adapter 16 accepts retained-asset sources
+                // of adapters 10 to 15 (the loop above) and nothing else. Adapter 8 and any
+                // adapter newer than the producer are unproven and must regenerate assets.
                 ("adapter_version", serde_json::json!(8)),
+                ("adapter_version", serde_json::json!(17)),
                 ("schema_sha256", serde_json::json!("different-schema")),
                 ("schema_addons", serde_json::json!([])),
                 ("language", serde_json::json!("french")),
@@ -1614,6 +2275,93 @@ mod metadata_schema_controls {
                 );
             }
         }
+    }
+
+    #[test]
+    fn adapter12_retains_exact_non_english_source_settings() {
+        let schemas = RuntimeSchemas::from_addon_bytes(&[ORIGINAL]).unwrap();
+        let identity = crate::cache::inhouse_adapter12_reader_identity(&schemas, "french").unwrap();
+        let config = PipelineConfig::new("Data", "output");
+        let recovered = settings_for_source_reader(&config, &identity, schemas).unwrap();
+        assert_eq!(recovered.language, "french");
+        assert_eq!(
+            recovered.schemas().unwrap().addon_bytes().next().unwrap(),
+            ORIGINAL
+        );
+        assert_eq!(identity["adapter_version"], 12);
+        assert_eq!(identity["string_table_encoding"], "utf-8-or-windows-1252");
+    }
+
+    /// Adapter 13 source proofs preserve language and schemas without authorizing altered identities.
+    #[test]
+    fn adapter13_source_settings_preserve_exact_schema_and_language() {
+        for language in ["english", "french"] {
+            let schemas = RuntimeSchemas::from_addon_bytes(&[ORIGINAL]).unwrap();
+            let mut identity = crate::esm::inhouse::reader_identity_with_schemas_in_language(
+                RecordReader::Inhouse,
+                &schemas,
+                language,
+            );
+            identity["adapter_version"] = serde_json::json!(13);
+            let config = PipelineConfig::new("Data", "output");
+            let recovered = settings_for_source_reader(&config, &identity, schemas).unwrap();
+            assert_eq!(recovered.language, language);
+            assert_eq!(
+                recovered.schemas().unwrap().addon_bytes().next().unwrap(),
+                ORIGINAL
+            );
+            assert_ne!(
+                crate::esm::inhouse::configured_reader_identity(&recovered).unwrap(),
+                identity
+            );
+            assert!(
+                settings_for_source_reader(
+                    &config,
+                    &identity,
+                    RuntimeSchemas::from_addon_bytes(&[REQUESTED]).unwrap(),
+                )
+                .is_err()
+            );
+            for (field, value) in [
+                ("adapter_version", serde_json::json!(99)),
+                ("text_encoding", serde_json::json!("utf-8")),
+                ("string_table_encoding", serde_json::json!("unproven")),
+                ("extra", serde_json::json!(true)),
+            ] {
+                let mut altered = identity.clone();
+                altered[field] = value;
+                assert!(
+                    settings_for_source_reader(
+                        &config,
+                        &altered,
+                        RuntimeSchemas::from_addon_bytes(&[ORIGINAL]).unwrap(),
+                    )
+                    .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adapter13_retains_exact_non_english_source_settings() {
+        let schemas = RuntimeSchemas::from_addon_bytes(&[ORIGINAL]).unwrap();
+        let identity = crate::cache::inhouse_adapter13_reader_identity(&schemas, "french").unwrap();
+        let config = PipelineConfig::new("Data", "output");
+        let recovered = settings_for_source_reader(&config, &identity, schemas).unwrap();
+        assert_eq!(recovered.language, "french");
+        assert_eq!(identity["adapter_version"], 13);
+        assert_eq!(identity["string_table_encoding"], "utf-8-or-windows-1252");
+    }
+
+    #[test]
+    fn adapter14_retains_exact_source_settings_after_occlusion_metadata_update() {
+        let schemas = RuntimeSchemas::from_addon_bytes(&[ORIGINAL]).unwrap();
+        let identity = crate::cache::inhouse_adapter14_reader_identity(&schemas, "french").unwrap();
+        let recovered =
+            settings_for_source_reader(&PipelineConfig::new("Data", "output"), &identity, schemas)
+                .unwrap();
+        assert_eq!(recovered.language, "french");
+        assert_eq!(identity["adapter_version"], 14);
     }
 
     /// Missing old stamps remain unversioned; later metadata cannot infer a newer asset reader.
@@ -1673,6 +2421,9 @@ mod metadata_schema_controls {
             serde_json::json!({"mode": "legacy", "projection_version": 1}),
             serde_json::json!({"mode": "legacy", "projection_version": 2}),
             serde_json::json!({"mode": "legacy", "projection_version": 3}),
+            crate::cache::legacy_projection4_reader_identity("english").unwrap(),
+            crate::cache::legacy_projection5_reader_identity("english").unwrap(),
+            crate::cache::legacy_projection6_reader_identity("english").unwrap(),
             crate::esm::inhouse::reader_identity(RecordReader::Legacy),
         ] {
             let settings = settings_for_source_reader(
@@ -1685,7 +2436,8 @@ mod metadata_schema_controls {
         }
         for identity in [
             serde_json::json!({"mode": "legacy", "projection_version": 0}),
-            serde_json::json!({"mode": "legacy", "projection_version": 5}),
+            serde_json::json!({"mode": "legacy", "projection_version": 99}),
+            serde_json::json!({"mode": "legacy", "projection_version": 8}),
             serde_json::json!({"mode": "legacy", "unproven": true}),
         ] {
             assert!(
@@ -1696,6 +2448,46 @@ mod metadata_schema_controls {
                 )
                 .is_err()
             );
+        }
+    }
+
+    /// Projection-four/five source assets retain exact language and encoding identities.
+    #[test]
+    fn legacy_projection_four_source_settings_preserve_language_and_reject_unproven_variants() {
+        for (projection, language) in [(4, "english"), (4, "french"), (5, "english"), (5, "french")]
+        {
+            let config = PipelineConfig::new("Data", "output");
+            let mut identity = serde_json::json!({
+                "mode": "legacy", "projection_version": projection, "language": language,
+                "text_encoding": "windows-1252",
+            });
+            if language == "french" {
+                identity["string_table_encoding"] = serde_json::json!("utf-8-or-windows-1252");
+            }
+            let settings = settings_for_source_reader(
+                &config,
+                &identity,
+                RuntimeSchemas::from_addon_bytes(&[]).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(settings.record_reader, RecordReader::Legacy);
+            assert_eq!(settings.language, language);
+            for (field, value) in [
+                ("projection_version", serde_json::json!(99)),
+                ("text_encoding", serde_json::json!("utf-8")),
+                ("extra", serde_json::json!(true)),
+            ] {
+                let mut altered = identity.clone();
+                altered[field] = value;
+                assert!(
+                    settings_for_source_reader(
+                        &config,
+                        &altered,
+                        RuntimeSchemas::from_addon_bytes(&[]).unwrap(),
+                    )
+                    .is_err()
+                );
+            }
         }
     }
 
@@ -1811,5 +2603,192 @@ mod metadata_schema_controls {
         )
         .unwrap_err();
         assert!(format!("{error}").contains("missing manifest asset meshes/missing.glb"));
+    }
+}
+
+#[cfg(test)]
+mod per_kind_tests {
+    use super::*;
+    use crate::config::RecordReader;
+
+    fn entry(output: &str, source_hash: &str) -> CacheEntry {
+        CacheEntry {
+            source_hash: source_hash.into(),
+            output: output.into(),
+            output_size: 1,
+            output_hash: "0".repeat(64),
+        }
+    }
+
+    fn scripts(items: &[(&str, &str)]) -> BTreeMap<String, CacheEntry> {
+        items
+            .iter()
+            .map(|(name, hash)| {
+                (
+                    format!("scripts/{name}.pex"),
+                    entry(&format!("scripts/{name}.luau"), hash),
+                )
+            })
+            .collect()
+    }
+
+    /// Available script hashes describe raw winning PEX bytes independently of decoding.
+    fn script_hashes(items: &[(&str, &str)]) -> BTreeMap<String, String> {
+        items
+            .iter()
+            .map(|(name, hash)| (format!("scripts/{name}.pex"), (*hash).into()))
+            .collect()
+    }
+
+    /// Rebuilt scripts are accepted only for exactly the recorded sources.
+    #[test]
+    fn rebuilt_scripts_must_match_the_recorded_sources() {
+        let recorded = scripts(&[("a", "h1"), ("b", "h2")]);
+        verify_script_sources(
+            &recorded,
+            &script_hashes(&[("a", "h1"), ("b", "h2")]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        for (label, rebuilt) in [
+            (
+                "changed hash",
+                script_hashes(&[("a", "h1"), ("b", "other")]),
+            ),
+            ("missing script", script_hashes(&[("a", "h1")])),
+            (
+                "extra script",
+                script_hashes(&[("a", "h1"), ("b", "h2"), ("c", "h3")]),
+            ),
+        ] {
+            let error = verify_script_sources(&recorded, &rebuilt, &BTreeMap::new()).unwrap_err();
+            assert!(
+                error.to_string().contains("script sources in Data differ"),
+                "{label}: {error}"
+            );
+        }
+    }
+
+    /// One failed selected archive member permits only that recorded key to be unavailable.
+    #[test]
+    fn metadata_script_recovery_authenticates_each_available_and_unavailable_key() {
+        let recorded = scripts(&[("a", "h1"), ("b", "h2"), ("c", "h3")]);
+        let unavailable =
+            BTreeMap::from([("scripts/b.pex".into(), "archive member failed".into())]);
+        verify_script_sources(
+            &recorded,
+            &script_hashes(&[("a", "h1"), ("c", "h3")]),
+            &unavailable,
+        )
+        .unwrap();
+        for available in [
+            script_hashes(&[("a", "h1")]),
+            script_hashes(&[("a", "changed"), ("c", "h3")]),
+            script_hashes(&[("a", "h1"), ("c", "h3"), ("extra", "h4")]),
+        ] {
+            assert!(verify_script_sources(&recorded, &available, &unavailable).is_err());
+        }
+        let extra_failure =
+            BTreeMap::from([("scripts/extra.pex".into(), "archive member failed".into())]);
+        assert!(
+            verify_script_sources(
+                &recorded,
+                &script_hashes(&[("a", "h1"), ("b", "h2"), ("c", "h3")]),
+                &extra_failure,
+            )
+            .is_err()
+        );
+    }
+
+    /// Script entries leave the manifest and keep their source hashes; others stay.
+    #[test]
+    fn script_entries_are_taken_by_source_key() {
+        let mut manifest = ConversionManifest::default();
+        manifest.entries.extend(scripts(&[("a", "h1")]));
+        manifest
+            .entries
+            .insert("meshes/x.nif".into(), entry("meshes/x.glb", "m"));
+        let taken = take_script_entries(&mut manifest);
+        assert_eq!(taken.keys().collect::<Vec<_>>(), ["scripts/a.pex"]);
+        assert_eq!(taken["scripts/a.pex"].source_hash, "h1");
+        assert_eq!(
+            manifest.entries.keys().collect::<Vec<_>>(),
+            ["meshes/x.nif"]
+        );
+    }
+
+    /// A lineage digest replaces only the recorded schema digest. Any other difference in the
+    /// reader identity still refuses, and without lineage the earlier digest is unknown.
+    #[test]
+    fn lineage_substitutes_only_the_schema_digest() {
+        let schemas = || RuntimeSchemas::from_addon_bytes(&[]).unwrap();
+        let config = PipelineConfig::new("Data", "output");
+        let earlier = "ee7e85d996711c656abcc427fb76496452c7d0e89c1b383abf64a8acd1392d30";
+        let mut identity =
+            crate::esm::inhouse::reader_identity_with_schemas(RecordReader::Inhouse, &schemas());
+        identity["schema_sha256"] = serde_json::json!(earlier);
+        assert!(settings_for_source_reader(&config, &identity, schemas()).is_err());
+        settings_for_source_reader_in_lineage(&config, &identity, schemas(), Some(earlier))
+            .unwrap();
+        let mut other_adapter = identity.clone();
+        other_adapter["adapter_version"] = serde_json::json!(1);
+        assert!(
+            settings_for_source_reader_in_lineage(
+                &config,
+                &other_adapter,
+                schemas(),
+                Some(earlier)
+            )
+            .is_err()
+        );
+        let mut other_diagnostics = identity;
+        other_diagnostics["diagnostics_version"] = serde_json::json!(999);
+        assert!(
+            settings_for_source_reader_in_lineage(
+                &config,
+                &other_diagnostics,
+                schemas(),
+                Some(earlier)
+            )
+            .is_err()
+        );
+    }
+
+    /// The combined proof names its script ABI, and nothing else may differ.
+    #[test]
+    fn script_abi_is_recovered_from_the_combined_proof_only() {
+        let mut config = PipelineConfig::new("Data", "output");
+        config.record_reader = RecordReader::Inhouse;
+        let identity = crate::esm::inhouse::configured_reader_identity(&config).unwrap();
+        for abi in 1..=config.script_abi_version {
+            let mut producer = config.clone();
+            producer.script_abi_version = abi;
+            let recorded = crate::cache::configuration_hash(&producer).unwrap();
+            assert_eq!(
+                recover_script_abi(
+                    &config,
+                    CONVERTER_SCHEMA_VERSION,
+                    &recorded,
+                    &identity,
+                    None
+                )
+                .unwrap(),
+                Some(abi)
+            );
+            // Any other changed setting finds no ABI.
+            let mut changed = config.clone();
+            changed.texture_zstd_level += 1;
+            assert_eq!(
+                recover_script_abi(
+                    &changed,
+                    CONVERTER_SCHEMA_VERSION,
+                    &recorded,
+                    &identity,
+                    None
+                )
+                .unwrap(),
+                None
+            );
+        }
     }
 }

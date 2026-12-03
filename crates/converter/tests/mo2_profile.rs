@@ -367,6 +367,11 @@ async fn irrelevant_profile_changes_reuse_assets() {
     assert_eq!(second.converted, 0);
     assert_eq!(second.cache_hits, first.converted);
     fs::create_dir_all(instance.join("profiles/Other")).unwrap();
+    write(
+        &instance,
+        "profiles/Other/modlist.txt",
+        "+High\n-Disabled\n+Low\n",
+    );
     let mut other = config;
     other.mo2.as_mut().unwrap().profile = "Other".into();
     assert_ne!(hash, configuration_hash(&other).unwrap());
@@ -438,6 +443,46 @@ async fn winning_skeleton_changes_invalidate_dependent_mesh() {
     );
 }
 
+/// A winning PEX content edit rebuilds its script output without changing MO2 identity.
+#[tokio::test]
+async fn script_content_change_rebuilds_output_without_changing_mo2_identity() {
+    let (_dir, config, instance) = fixture();
+    let relative = "scripts/hash-source.pex";
+    let source = instance.join("overwrite").join(relative);
+    write(
+        &instance,
+        "overwrite/scripts/hash-source.pex",
+        dummy_content::pex::minimal("FirstSource").unwrap(),
+    );
+
+    let first = run(config.clone(), Cancellation::new()).await.unwrap();
+    assert!(first.complete, "{first:?}");
+    let manifest_path = config.output_dir.join("conversion-manifest.json");
+    let before = converter::cache::ConversionManifest::load(&manifest_path).unwrap();
+    let original_source_hash = before.entries[relative].source_hash.clone();
+    let original_configuration_hash = configuration_hash(&config).unwrap();
+
+    fs::write(
+        &source,
+        dummy_content::pex::minimal("ChangedSource").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        configuration_hash(&config).unwrap(),
+        original_configuration_hash
+    );
+
+    let second = run(config.clone(), Cancellation::new()).await.unwrap();
+    assert!(second.complete, "{second:?}");
+    assert!(second.converted >= 1, "{second:?}");
+    let after = converter::cache::ConversionManifest::load(&manifest_path).unwrap();
+    assert_ne!(
+        after.entries[relative].source_hash, original_source_hash,
+        "the source proof must include the winning PEX bytes"
+    );
+    assert!(config.output_dir.join("scripts/hash-source.luau").is_file());
+}
+
 /// Verifies conversion reads winning MO2 sources directly without copying them into staging.
 #[tokio::test]
 async fn reads_sources_without_materializing_mo2_inputs() {
@@ -467,6 +512,237 @@ async fn reads_sources_without_materializing_mo2_inputs() {
         fs::read(data.join("meshes/generated.nif")).unwrap(),
         original
     );
+}
+
+/// A default winner lost after ingestion fails the conversion. It neither publishes a
+/// lower-priority copy nor falls back to a generated white texture (#811, SI-23).
+#[tokio::test]
+async fn mo2_no_lod_lost_default_winner_fails_without_white() {
+    let (directory, mut config, instance) = fixture();
+    let winner = instance.join("overwrite/textures/landscape/custombase.dds");
+    let bytes = fs::read(config.data_dir.join("textures/landscape/dirt02.dds")).unwrap();
+    write(
+        &instance,
+        "overwrite/textures/landscape/custombase.dds",
+        &bytes,
+    );
+    let ini = directory.path().join("terrain.ini");
+    fs::write(
+        &ini,
+        "[Landscape]\nsDefaultLandDiffuseTexture=Textures\\Landscape\\CustomBase.dds\n",
+    )
+    .unwrap();
+    config.no_lod = true;
+    config.terrain_ini = Some(ini);
+    config.terrain_default_texture = converter::config::TerrainDefaultTexture::SkyrimIni;
+    let output = config.output_dir.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<converter::ProgressEvent>(1);
+    let inspect = tokio::spawn(async move {
+        let mut removed = false;
+        while let Some(event) = rx.recv().await {
+            if !removed && event.stage == converter::ProgressStage::Scripts {
+                let (staging, _) = converter::config::find_resumable_staging(&output).unwrap();
+                write(
+                    &staging.join("vfs"),
+                    "textures/landscape/custombase.dds",
+                    &bytes,
+                );
+                fs::remove_file(&winner).unwrap();
+                removed = true;
+            }
+        }
+        removed
+    });
+    let failure = AssetPipeline::run_async(config.clone(), tx)
+        .await
+        .expect_err("a lost default winner must fail the conversion");
+    assert!(
+        inspect.await.unwrap(),
+        "fixture must remove the winner after texture ingestion"
+    );
+    let message = format!("{:#}", failure.error);
+    assert!(
+        message.contains("no white texture replaces it"),
+        "{message}"
+    );
+    assert!(
+        !config
+            .output_dir
+            .join("terrain/default-diffuse.ktx2")
+            .exists(),
+        "nothing is published for a failed conversion"
+    );
+}
+
+/// A locked, readable stale DDS must not become the default. The conversion fails; it does
+/// not fall back to a generated white texture (#811, SI-23). Windows only: unrun elsewhere.
+#[cfg(windows)]
+#[tokio::test]
+async fn mo2_no_lod_locked_stale_default_fails_without_white() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (directory, mut config, instance) = fixture();
+    let bytes = fs::read(config.data_dir.join("textures/landscape/dirt02.dds")).unwrap();
+    write(
+        &instance,
+        "overwrite/textures/landscape/custombase.dds",
+        &bytes,
+    );
+    let ini = directory.path().join("terrain.ini");
+    fs::write(
+        &ini,
+        "[Landscape]\nsDefaultLandDiffuseTexture=Textures\\Landscape\\CustomBase.dds\n",
+    )
+    .unwrap();
+    config.no_lod = true;
+    config.terrain_ini = Some(ini);
+    config.terrain_default_texture = converter::config::TerrainDefaultTexture::SkyrimIni;
+    let output = config.output_dir.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<converter::ProgressEvent>(1);
+    let inspect = tokio::spawn(async move {
+        let mut planted = false;
+        let mut locked = None;
+        while let Some(event) = rx.recv().await {
+            if !planted && event.stage == converter::ProgressStage::Scripts {
+                let (staging, _) = converter::config::find_resumable_staging(&output).unwrap();
+                let stale = staging.join("vfs/textures/landscape/custombase.dds");
+                write(
+                    &staging.join("vfs"),
+                    "textures/landscape/custombase.dds",
+                    &bytes,
+                );
+                // FILE_SHARE_READ allows decoding these valid bytes but denies replacement/removal.
+                locked = Some(
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(1)
+                        .open(&stale)
+                        .unwrap(),
+                );
+                assert_eq!(fs::read(&stale).unwrap(), bytes);
+                // ERROR_SHARING_VIOLATION: Rust's ErrorKind mapping varies by toolchain.
+                assert_eq!(
+                    fs::remove_file(&stale).unwrap_err().raw_os_error(),
+                    Some(32)
+                );
+                planted = true;
+            }
+        }
+        // Release before the output directory is published; the stale copy still exists.
+        drop(locked);
+        planted
+    });
+    let result = AssetPipeline::run_async(config.clone(), tx).await;
+    assert!(inspect.await.unwrap());
+    let failure = result.expect_err("a stale default that cannot be replaced fails the conversion");
+    let message = format!("{:#}", failure.error);
+    assert!(message.contains("no white texture"), "{message}");
+    assert!(
+        !config
+            .output_dir
+            .join("terrain/default-diffuse.ktx2")
+            .exists()
+    );
+}
+
+/// Winning loose defaults are converted without LOD, through both record readers.
+#[tokio::test]
+async fn mo2_no_lod_uses_winning_configured_default_images() {
+    use converter::texture::{TextureConverter, TextureEncoding};
+    use dummy_content::{dds, rng::Rng};
+    let (directory, mut config, instance) = fixture();
+    let diffuse = |seed| {
+        dds::generate(
+            &dds::Spec::new(dds::Format::Bc1Unorm, 16, 16),
+            &mut Rng::new(seed),
+        )
+        .unwrap()
+    };
+    let normal = |seed| {
+        dds::generate(
+            &dds::Spec::new(dds::Format::Bc5Unorm, 16, 16),
+            &mut Rng::new(seed),
+        )
+        .unwrap()
+    };
+    let winning = diffuse(29);
+    let winning_normal = normal(31);
+    assert_ne!(winning, diffuse(11));
+    assert_ne!(winning_normal, normal(13));
+    write(
+        &instance,
+        "mods/Low/textures/landscape/custombase.dds",
+        diffuse(11),
+    );
+    write(
+        &instance,
+        "mods/High/textures/landscape/custombase.dds",
+        diffuse(17),
+    );
+    write(
+        &instance,
+        "overwrite/textures/landscape/custombase.dds",
+        &winning,
+    );
+    write(
+        &instance,
+        "mods/Low/textures/landscape/custombase_n.dds",
+        normal(13),
+    );
+    write(
+        &instance,
+        "mods/High/textures/landscape/custombase_n.dds",
+        &winning_normal,
+    );
+    write(
+        &instance,
+        "mods/Disabled/textures/landscape/custombase.dds",
+        b"disabled broken image",
+    );
+    let ini = directory.path().join("terrain.ini");
+    fs::write(&ini,"[Landscape]\nsDefaultLandDiffuseTexture=Textures\\Landscape\\CustomBase.dds\nsDefaultLandNormalTexture=Textures\\Landscape\\CustomBase_N.dds\n").unwrap();
+    config.no_lod = true;
+    config.terrain_default_texture = converter::config::TerrainDefaultTexture::SkyrimIni;
+    config.terrain_ini = Some(ini);
+    let encode = |bytes: &[u8], encoding| {
+        TextureConverter::convert_with_options(
+            bytes,
+            encoding,
+            config.texture_fallback_quality,
+            config.texture_uastc_level,
+            config.texture_zstd_level,
+        )
+        .unwrap()
+    };
+    let expected = encode(&winning, TextureEncoding::ColorSrgb);
+    let expected_normal = encode(&winning_normal, TextureEncoding::NormalLinear);
+    for reader in [
+        converter::config::RecordReader::Legacy,
+        converter::config::RecordReader::Inhouse,
+    ] {
+        config.record_reader = reader;
+        config.output_dir = directory.path().join(format!("default-{reader:?}"));
+        let report = publish(&config).await;
+        assert!(report.complete, "{:?}", report.warnings);
+        assert_eq!(report.lod_chunks, 0);
+        assert_eq!(
+            fs::read(config.output_dir.join("terrain/default-diffuse.ktx2")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            fs::read(config.output_dir.join("terrain/default-normal.ktx2")).unwrap(),
+            expected_normal
+        );
+        let connection = Connection::open(config.output_dir.join("skyrim_world.db")).unwrap();
+        let source: String = connection
+            .query_row(
+                "SELECT source_diffuse FROM terrain_default_texture WHERE id=0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(source, "textures/landscape/custombase.dds");
+    }
 }
 
 /// Game-folder CCC entries beyond the formerly fixed Creations publish without profile entries.
@@ -922,6 +1198,15 @@ async fn missing_and_disabled_master_closures_preserve_profile_publication() {
 async fn final_unicode_profile_master_override_publishes() {
     let (_dir, config, instance) = fixture();
     plugin(&instance.join("mods/Low/CAF\u{c9}.esp"), "Skyrim.esm", 67.0);
+    let owner = instance.join("mods/Low/CAF\u{c9}.esp");
+    let mut owner_bytes = fs::read(&owner).unwrap();
+    owner_bytes.extend(record(
+        b"KYWD",
+        0x0100_0801,
+        0,
+        sub(b"EDID", b"UnicodeOwner\0"),
+    ));
+    fs::write(&owner, owner_bytes).unwrap();
     let header = [sub(b"MAST", b"cAf\xe9.ESP\0"), sub(b"DATA", &[0; 8])].concat();
     let bytes = [
         record(b"TES4", 0, 0, header),
@@ -935,6 +1220,7 @@ async fn final_unicode_profile_master_override_publishes() {
             ]
             .concat(),
         ),
+        record(b"KYWD", 0x801, 0, sub(b"EDID", b"UnicodeOwnerOverride\0")),
     ]
     .concat();
     write(&instance, "overwrite/PATCH.esp", bytes);
@@ -970,8 +1256,16 @@ async fn final_unicode_profile_master_override_publishes() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    // GMST retains the first owner's identity despite overrides from both later plugins.
-    assert!(winning.contains(&(0x0100_0800, 3)), "{winning:?}");
+    // GMST retains Skyrim's identity despite the three later plugins.
+    assert!(winning.contains(&(0x0000_000B, 3)), "{winning:?}");
+    let owner_priority: u32 = conn
+        .query_row(
+            "SELECT load_order FROM records WHERE form_id=?1 AND record_type='KYWD'",
+            [0x0200_0801_u32],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner_priority, 3);
     assert!(
         report
             .notices
@@ -1127,7 +1421,7 @@ async fn resume_rebuilds_input_and_vfs_after_profile_change() {
     write(&staging, "scripts/stale.luau", "stale converted script");
     write(&staging, "textures/stale.ktx2", "stale converted texture");
     write(&instance, "profiles/Default/modlist.txt", "-High\n+Low\n");
-    assert_eq!(original_hash, configuration_hash(&config).unwrap());
+    assert_ne!(original_hash, configuration_hash(&config).unwrap());
     config.resume_staging = Some(staging.clone());
     let report = run(config.clone(), Cancellation::new()).await.unwrap();
     assert!(report.complete && report.skipped == 0, "{report:?}");
@@ -1171,4 +1465,115 @@ async fn refuses_source_overlap_and_conflicting_plugin_selection() {
     let roundtrip: PipelineConfig =
         serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
     assert_eq!(roundtrip.mo2.unwrap().profile, "Default");
+}
+
+/// Case-insensitive profile selection hashes the canonical profile name.
+#[test]
+fn profile_name_case_preserves_configuration_hash() {
+    let (_dir, mut config, _) = fixture();
+    let default_hash = configuration_hash(&config).unwrap();
+    config.mo2.as_mut().unwrap().profile = "default".into();
+    assert_eq!(default_hash, configuration_hash(&config).unwrap());
+}
+
+/// Moving an MO2 instance preserves its path-independent configuration identity.
+#[test]
+fn moving_mo2_instance_preserves_configuration_hash() {
+    let (_dir, mut config, instance) = fixture();
+    let before = configuration_hash(&config).unwrap();
+
+    let moved_root = tempfile::tempdir().unwrap();
+    let moved_data = moved_root.path().join("MovedData");
+    let moved_instance = moved_root.path().join("MovedMO2");
+    fs::rename(&config.data_dir, &moved_data).unwrap();
+    fs::rename(&instance, &moved_instance).unwrap();
+
+    config.data_dir = moved_data;
+    config.mo2.as_mut().unwrap().instance_path = moved_instance.clone();
+
+    let after_move = configuration_hash(&config).unwrap();
+    assert_eq!(before, after_move);
+
+    // Changing enabled mods invalidates the hash.
+    write(
+        &moved_instance,
+        "profiles/Default/modlist.txt",
+        "+Low\n-Disabled\n+High\n",
+    );
+    assert_ne!(after_move, configuration_hash(&config).unwrap());
+}
+
+/// Legacy MO2 manifests with an obsolete combined hash notify before cached assets are rebuilt.
+#[tokio::test]
+async fn legacy_mo2_manifest_mismatch_notifies_before_rebuilding_cached_assets() {
+    let (_dir, config, _) = fixture();
+    let first = run(config.clone(), Cancellation::new()).await.unwrap();
+    assert!(first.complete, "{first:?}");
+
+    let manifest_path = config.output_dir.join("conversion-manifest.json");
+    let mut legacy = converter::cache::ConversionManifest::load(&manifest_path).unwrap();
+    legacy.asset_configuration_hashes.clear();
+    legacy.configuration_hash = "legacy-path-based-mo2-hash".into();
+    legacy.save(&manifest_path).unwrap();
+
+    let resumed = run(config, Cancellation::new()).await.unwrap();
+    assert!(resumed.complete, "{resumed:?}");
+    assert!(resumed.converted > 0, "{resumed:?}");
+    assert!(
+        resumed.notices.iter().any(|notice| {
+            notice.contains("legacy combined configuration hash")
+                && notice.contains("will be rebuilt")
+        }),
+        "{:?}",
+        resumed.notices
+    );
+}
+
+/// Repair explains that an MO2 hash mismatch may stem from an older MO2 identity or enabled-mod change.
+#[tokio::test]
+async fn repair_explains_mo2_hash_mismatch_for_legacy_or_changed_modlist() {
+    let (_dir, config, instance) = fixture();
+    let first = run(config.clone(), Cancellation::new()).await.unwrap();
+    assert!(first.complete, "{first:?}");
+
+    let manifest_path = config.output_dir.join("conversion-manifest.json");
+    let original = converter::cache::ConversionManifest::load(&manifest_path).unwrap();
+
+    let mut legacy = original.clone();
+    legacy.failures.insert(
+        "meshes/synthetic-failure.nif".into(),
+        "synthetic failure for repair configuration check".into(),
+    );
+    legacy.complete = false;
+    legacy.configuration_hash = "legacy-path-based-mo2-hash".into();
+    legacy.save(&manifest_path).unwrap();
+
+    let legacy_error = converter::repair::repair_failed(&config, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        legacy_error.contains("old MO2 identity")
+            && legacy_error.contains("enabled-mod list")
+            && legacy_error.contains("normal conversion"),
+        "{legacy_error}"
+    );
+
+    let mut current = original;
+    current.failures.insert(
+        "meshes/synthetic-failure.nif".into(),
+        "synthetic failure for repair configuration check".into(),
+    );
+    current.complete = false;
+    current.save(&manifest_path).unwrap();
+
+    write(&instance, "profiles/Default/modlist.txt", "+Low\n+High\n");
+    let modlist_error = converter::repair::repair_failed(&config, false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        modlist_error.contains("old MO2 identity")
+            && modlist_error.contains("enabled-mod list")
+            && modlist_error.contains("normal conversion"),
+        "{modlist_error}"
+    );
 }

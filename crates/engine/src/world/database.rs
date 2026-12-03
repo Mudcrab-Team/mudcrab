@@ -1,11 +1,14 @@
+use super::components::CELL_SIZE;
 use super::enable_state::{EnableStateError, EnableStateResolver, InitialEnableInputs};
 use bevy::prelude::Resource;
 use color_eyre::{Result, eyre::WrapErr};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded, unbounded};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use shared::lod::{ChunkAnchor, ChunkKey, LodOrigin, LodTier, chunk_payload_path};
+use shared::lod::{
+    ChunkAnchor, ChunkKey, LodOrigin, LodTier, chunk_payload_path, object_chunk_payload_path,
+};
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
     sync::{
         Arc,
@@ -37,6 +40,17 @@ pub struct ReferenceRow {
     /// New-game enable-state snapshot, including parent chains. All rows remain available;
     /// this bootstrap value does not represent subsequent script/quest/save state.
     pub initially_enabled: bool,
+    /// The enable chain could not be resolved. The ordinary spawn path skips this row.
+    pub enable_state_unresolved: bool,
+    /// The placed reference carries the Multibound flag. Its authored policy, including `NONE`,
+    /// must not be replaced with geometric room membership from an older conversion.
+    pub has_multibound_override: bool,
+    /// A versioned interior room rule initially attaches this reference to a named room.
+    pub named_room_target: bool,
+    /// The winning `ACHR` header's `Starts Dead` flag (`0x200`). Only actor references read it;
+    /// other record types assign that bit another meaning. The engine has no death pose or
+    /// ragdoll, so a corpse keeps its bind pose instead of playing a standing idle.
+    pub starts_dead: bool,
     pub cell_id: u32,
     pub base_form_id: u32,
     /// Authoritative base record type; `statics` also contains movable clutter.
@@ -55,7 +69,7 @@ pub struct ReferenceRow {
     /// a `LIGH`. `None` for every other reference, and for every reference in a database converted
     /// before lights were exported.
     pub light: Option<LightRow>,
-    /// The reference's own light radius (`XRDS`), which wins over [`LightRow::radius`]. `None` when
+    /// The reference's signed light-radius offset (`XRDS`), added to [`LightRow::radius`]. `None` when
     /// the reference carries no override, and in a database converted before the column existed.
     pub light_radius_override: Option<f32>,
     /// The 8-bit sRGB colour the reference's `XEMI` light or region lends its model's
@@ -63,6 +77,9 @@ pub struct ReferenceRow {
     /// when the reference names no source the converter could resolve, and in a database
     /// converted before the `emittance` table existed.
     pub emittance: Option<[u8; 3]>,
+    /// The same source's colour in all four day parts (sunrise, day, sunset, night), which the
+    /// `skyrim` profile mixes by the game hour (`crate::emittance`).
+    pub emittance_day_parts: Option<[[u8; 3]; 4]>,
     /// The reference's `door_links` row, when the database has the table and the reference is a
     /// load door. `None` for every other reference, and for every reference in a database
     /// converted before door links were exported.
@@ -84,6 +101,12 @@ pub struct DoorLinkRow {
     pub arrival_position: [f32; 3],
     /// Arrival rotation in Creation-engine radians (`XTEL` bytes 16..28).
     pub arrival_rotation: [f32; 3],
+    /// The door reference's record header flags (`references.header_flags`). `None` when the
+    /// database has no such column: the flags are then unknown, never read as zero.
+    pub reference_flags: Option<u32>,
+    /// The base `DOOR` record's `FNAM` flags byte, read from `records.data`. `None` when the
+    /// database has no `records.data`, the base record is absent, or it does not decode.
+    pub base_flags: Option<u8>,
 }
 
 /// A `lights` row as the converted database stores it
@@ -96,6 +119,36 @@ pub struct LightRow {
     pub color: [u8; 3],
     /// `DATA`'s flags, uninterpreted; see the flag bits in [`crate::lights`].
     pub flags: u32,
+    /// Authored FNAM; absent/invalid values use a labelled compatibility fallback.
+    pub fade: Option<f32>,
+    /// 0 absent, 1 valid (including zero), 2 invalid; None for older projections.
+    pub fade_status: Option<u8>,
+    /// Authored DATA falloff, retained even where the backend cannot evaluate it.
+    pub falloff: Option<f32>,
+    /// The placing reference's XLIG projection, absent in older packages.
+    pub reference_data: Option<ReferenceLightRow>,
+    /// Placing reference's XRDS state: 0 absent, 1 valid signed offset, 2 malformed.
+    pub radius_status: Option<u8>,
+    /// `DATA` flicker period, raw (`flicker_period`); `None` in an older package.
+    pub flicker_period: Option<f32>,
+    /// `DATA` flicker/pulse intensity amplitude, raw; `None` in an older package.
+    pub flicker_intensity_amplitude: Option<f32>,
+    /// `DATA` flicker/pulse movement amplitude in Creation units, raw; `None` in an older package.
+    pub flicker_movement_amplitude: Option<f32>,
+    /// The placing reference carries the `Never Fades` header flag (`0x10000`). Retail then sets
+    /// the light's distance-fade flag off (`RF-LIGHT-CPU-007`, [retail registry](../../../../docs/research/retail/registry.md)). `false` for an older package
+    /// without reference header flags.
+    pub reference_never_fades: bool,
+}
+
+/// Raw XLIG inputs, not effective multipliers. NULL fields retain malformed/non-finite status.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReferenceLightRow {
+    pub data_size: u32,
+    pub fov_offset: Option<f32>,
+    pub fade_offset: Option<f32>,
+    pub end_distance_cap: Option<f32>,
+    pub shadow_depth_bias: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +157,8 @@ pub struct CellPayload {
     pub key: CellKey,
     pub cell_id: u32,
     pub references: Vec<ReferenceRow>,
+    /// Low nibble of the exterior `CELL` `XCLC` land-hide flags (`bit q` hides quadrant `q`).
+    pub land_hide_flags: u8,
 }
 
 #[derive(Debug)]
@@ -113,12 +168,30 @@ pub enum DatabaseRequest {
         key: CellKey,
         queued_at: Instant,
     },
+    LoadLargeReferences {
+        key: CellKey,
+        omissions: usize,
+        cancelled: Arc<AtomicBool>,
+        reply: Sender<std::result::Result<LargeReferenceRows, String>>,
+    },
     LoadLodChunks {
         generation: u64,
         query: LodChunkQuery,
         queued_at: Instant,
     },
+    /// All object LOD chunks of a worldspace (the additive `lod_object_chunks` table).
+    LoadLodObjectChunks {
+        generation: u64,
+        worldspace_id: u32,
+        queued_at: Instant,
+    },
     Shutdown,
+}
+
+#[derive(Debug)]
+pub struct LargeReferenceRows {
+    pub(crate) references: Vec<ReferenceRow>,
+    pub(crate) missing: usize,
 }
 
 #[derive(Debug)]
@@ -172,7 +245,29 @@ pub struct LodChunkResponse {
     pub query_micros: u64,
     pub queue_wait_micros: u64,
     pub total_request_micros: u64,
-    pub chunk_count: usize,
+    /// Number of chunks the query returned. `None` when the query failed.
+    pub chunk_count: Option<usize>,
+}
+
+/// Generation-tagged result of loading a worldspace's object LOD chunks. It has its own channel,
+/// so terrain LOD intake never sees an object response.
+#[derive(Debug)]
+pub struct LodObjectResponse {
+    pub generation: u64,
+    pub worldspace_id: u32,
+    pub result: std::result::Result<Vec<LodChunkMetadata>, LodQueryFailure>,
+    /// The worldspace's shared atlas, when its chunks reference one (format 3). `Ok(None)` for a
+    /// pack whose chunks embed the atlas.
+    pub atlas: std::result::Result<Option<LodObjectAtlas>, LodQueryFailure>,
+}
+
+/// The shared object LOD atlas of a worldspace: a KTX2 file every object chunk of the worldspace
+/// references (the additive `lod_object_atlases` table).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LodObjectAtlas {
+    pub worldspace_id: u32,
+    pub payload_path: String,
+    pub content_hash: String,
 }
 
 /// Whether an asynchronous query failed temporarily or rejected invalid metadata.
@@ -201,21 +296,231 @@ impl std::fmt::Display for LodQueryFailure {
     }
 }
 
+/// Which door-link contract the worker may read. Core packs discover the optional table;
+/// legacy extension packs require a valid declaration and may explicitly disable the reader.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DoorLinksAccess {
+    /// Upstream core output; older core packs may have no door table.
+    #[default]
+    Core,
+    /// A validated legacy extension declaration requires a complete door table.
+    LegacyExtension,
+    /// A stale or unsupported legacy declaration must not be read as core data.
+    Disabled,
+}
+
+/// Dataset capabilities used by the world database worker (`crate::extensions`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WorldDatabaseFeatures {
+    /// Ownership and validation policy for the promoted `door_links` table.
+    pub door_links: DoorLinksAccess,
+}
+
 #[derive(Resource)]
 pub struct WorldDatabase {
     requests: Sender<DatabaseRequest>,
+    lod_requests: Sender<DatabaseRequest>,
     responses: Receiver<DatabaseResponse>,
     lod_responses: Receiver<LodChunkResponse>,
+    lod_object_responses: Receiver<LodObjectResponse>,
     worker: Option<thread::JoinHandle<()>>,
     worker_stopped: Arc<AtomicBool>,
+    lod_worker: Option<thread::JoinHandle<()>>,
+    lod_worker_stopped: Arc<AtomicBool>,
 }
 
-/// A water's Skyrim colours and reflectivity factors, decoded by the converter from its WATR
-/// record's `DNAM` (`crates/converter/src/esm/exporter.rs`). `fresnel`/`reflectivity` are
-/// additive `waters` columns: a database converted before they existed lacks them, so
-/// [`AssetCatalog::water_colors`] returns `None` for every water rather than erroring, and
-/// callers fall back to Skyrim's DefaultWater values (see `render::DEFAULT_WATER_FRESNEL` /
-/// `render::DEFAULT_WATER_REFLECTIVITY`).
+/// A water's above-water fog, read from its WATR `DNAM` in the record bytes (`waters.data`), so it
+/// needs no column and no reconversion: the view into the water starts to cloud
+/// `near` world units behind the surface, is fully opaque at `far`, and `amount` is the exponent of
+/// the curve between them (0 leaves the body clear).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WaterFog {
+    pub near: f32,
+    pub far: f32,
+    pub amount: f32,
+}
+
+impl Default for WaterFog {
+    /// Skyrim's DefaultWater after Update.esm: fog near -10, far 150, amount 0.7.
+    fn default() -> Self {
+        Self {
+            near: -10.0,
+            far: 150.0,
+            amount: 0.7,
+        }
+    }
+}
+
+impl WaterFog {
+    fn is_usable(self) -> bool {
+        self.near.is_finite() && self.far.is_finite() && self.amount.is_finite()
+    }
+}
+
+/// Byte offsets of the above-water fog in a WATR `DNAM`, three little-endian `f32`s (see
+/// `docs/research/water.md`). The amount sits at 132, so a `DNAM` shorter than 136 bytes has none.
+const WATER_DNAM_FOG_NEAR: usize = 32;
+const WATER_DNAM_FOG_FAR: usize = 36;
+const WATER_DNAM_FOG_AMOUNT: usize = 132;
+
+/// The parts of a `waters.data` blob the engine reads: the WATR `DNAM` bytes and the three noise
+/// texture paths (`NAM2` to `NAM4`). The blob is the converter's archived list of the record's
+/// subrecords. `None` when it does not decode or has no `DNAM`.
+struct WaterRecord {
+    dnam: Vec<u8>,
+    /// `FNAM` (one byte, `TESWaterForm` +0xB9): bit 0 dangerous, bit 3 flow map, bit 4 blend
+    /// normals (RF-WATER-013).
+    flags: Option<u8>,
+    noise_paths: [Option<String>; 3],
+}
+
+fn parse_water_record(record: &[u8]) -> Option<WaterRecord> {
+    // SQLite gives no alignment guarantee, and the archive is validated before it is read.
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(record.len());
+    aligned.extend_from_slice(record);
+    let record =
+        rkyv::from_bytes::<shared::records::ArchivedRecordData, rkyv::rancor::Error>(&aligned)
+            .ok()?;
+    let find = |tag: &[u8; 4]| {
+        record
+            .subrecords
+            .iter()
+            .find(|subrecord| &subrecord.tag == tag)
+            .map(|subrecord| subrecord.data.as_slice())
+    };
+    let path = |tag: &[u8; 4]| {
+        let bytes = find(tag)?;
+        let end = bytes
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(bytes.len());
+        let text = String::from_utf8_lossy(&bytes[..end]).into_owned();
+        (!text.is_empty()).then_some(text)
+    };
+    Some(WaterRecord {
+        dnam: find(b"DNAM")?.to_vec(),
+        flags: find(b"FNAM").and_then(|bytes| bytes.first().copied()),
+        noise_paths: [path(b"NAM2"), path(b"NAM3"), path(b"NAM4")],
+    })
+}
+
+/// A little-endian `f32` at `offset` of a `DNAM`, if it is there and finite.
+fn dnam_float(dnam: &[u8], offset: usize) -> Option<f32> {
+    let bytes = dnam.get(offset..offset + 4)?;
+    Some(f32::from_le_bytes(bytes.try_into().ok()?)).filter(|value| value.is_finite())
+}
+
+fn water_fog_from_dnam(dnam: &[u8]) -> Option<WaterFog> {
+    let fog = WaterFog {
+        near: dnam_float(dnam, WATER_DNAM_FOG_NEAR)?,
+        far: dnam_float(dnam, WATER_DNAM_FOG_FAR)?,
+        amount: dnam_float(dnam, WATER_DNAM_FOG_AMOUNT)?,
+    };
+    fog.is_usable().then_some(fog)
+}
+
+/// Decodes a water's fog from the `waters.data` blob. `None` when the blob does not decode, has no
+/// `DNAM`, the `DNAM` is too short, or a value is not finite; the caller then uses
+/// [`WaterFog::default`] and keeps the water's colours.
+#[cfg(test)]
+fn water_fog_from_record(record: &[u8]) -> Option<WaterFog> {
+    water_fog_from_dnam(&parse_water_record(record)?.dnam)
+}
+
+/// The surface of a water, as its WATR record gives it: three noise normal maps, each with a UV
+/// scale and an amplitude, and the depth property that flattens them in shallow water. Skyrim's
+/// water shader blends the three maps as `normalize((0,0,1) + a0*n0 + a1*n1 + a2*n2)`
+/// (Community Shaders `Water.hlsl`, `GetWaterNormal`); `docs/research/water.md` has the sources.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WaterNoise {
+    /// The converted texture of each layer (`NAM2` to `NAM4`); `None` for a layer with no path.
+    pub textures: [Option<String>; 3],
+    /// World units per texture tile (`DNAM` `uvScaleA`).
+    pub uv_scale: [f32; 3],
+    /// How much each layer tilts the normal (`DNAM` `amplitudeA`).
+    pub amplitude: [f32; 3],
+    /// `DNAM` depth properties: reflections, refraction, normals and specular lighting.
+    pub depth_properties: [f32; 4],
+    /// `DNAM` `noiseWindDirectionA`, degrees: the compass bearing the wind of each layer comes from
+    /// (0 is north, 90 is east).
+    pub wind_direction: [f32; 3],
+    /// `DNAM` `noiseWindSpeedA`: noise-tile repeats per second.
+    pub wind_speed: [f32; 3],
+    /// `DNAM` `noiseFalloff` (+0x60), world units: the distance the reflection weight blends over
+    /// (RF-SHADER-008).
+    pub noise_falloff: f32,
+    /// The sun terms of the retail water shader (RF-WATER-010): sun specular power (+0x10), sun
+    /// specular magnitude (+0xCC), sparkle power (+0xE0), sparkle magnitude (+0xC8).
+    pub sun: [f32; 4],
+    /// `DNAM` refraction magnitude (+0x98), world units: how far the wave normal moves the point
+    /// the bed is seen through (RF-WATER-049; 40 for the river records, 8 for the creek).
+    pub refraction_magnitude: f32,
+}
+
+/// Byte offsets in a WATR `DNAM` (`docs/research/water.md`, section 1.2).
+const WATER_DNAM_REFLECTION_MAGNITUDE: usize = 0xC4;
+const WATER_DNAM_UV_SCALE: usize = 0xAC;
+const WATER_DNAM_AMPLITUDE: usize = 0xB8;
+const WATER_DNAM_DEPTH_PROPERTIES: usize = 0xD0;
+const WATER_DNAM_WIND_DIRECTION: usize = 0x64;
+const WATER_DNAM_WIND_SPEED: usize = 0x70;
+const WATER_DNAM_NOISE_FALLOFF: usize = 0x60;
+const WATER_DNAM_UNDERWATER_FOG_NEAR: usize = 0x90;
+const WATER_DNAM_UNDERWATER_FOG_FAR: usize = 0x94;
+const WATER_DNAM_SUN_SPECULAR_POWER: usize = 0x10;
+const WATER_DNAM_SUN_SPECULAR_MAGNITUDE: usize = 0xCC;
+const WATER_DNAM_SUN_SPARKLE_POWER: usize = 0xE0;
+const WATER_DNAM_SUN_SPARKLE_MAGNITUDE: usize = 0xC8;
+const WATER_DNAM_REFRACTION_MAGNITUDE: usize = 0x98;
+
+/// Skyrim's DefaultWater reflection magnitude (`DNAM` +0xC4, 0.42 in the retail records read for
+/// this PR), used when a water's record cannot be read.
+pub const DEFAULT_WATER_REFLECTION_MAGNITUDE: f32 = 0.42;
+
+fn water_noise_from_record(record: &WaterRecord) -> Option<WaterNoise> {
+    let triple = |offset: usize| {
+        Some([
+            dnam_float(&record.dnam, offset)?,
+            dnam_float(&record.dnam, offset + 4)?,
+            dnam_float(&record.dnam, offset + 8)?,
+        ])
+    };
+    let uv_scale = triple(WATER_DNAM_UV_SCALE)?;
+    let amplitude = triple(WATER_DNAM_AMPLITUDE)?;
+    // A scale of zero or less has no tile size; the amplitude may be zero, which silences a layer.
+    if uv_scale.iter().any(|scale| *scale <= 0.0) || amplitude.iter().any(|amount| *amount < 0.0) {
+        return None;
+    }
+    let depth = |index: usize| dnam_float(&record.dnam, WATER_DNAM_DEPTH_PROPERTIES + 4 * index);
+    Some(WaterNoise {
+        textures: record
+            .noise_paths
+            .clone()
+            .map(|path| path.and_then(record_texture_path)),
+        uv_scale,
+        amplitude,
+        depth_properties: [depth(0)?, depth(1)?, depth(2)?, depth(3)?],
+        wind_direction: triple(WATER_DNAM_WIND_DIRECTION)?,
+        wind_speed: triple(WATER_DNAM_WIND_SPEED)?,
+        noise_falloff: dnam_float(&record.dnam, WATER_DNAM_NOISE_FALLOFF)?,
+        sun: [
+            dnam_float(&record.dnam, WATER_DNAM_SUN_SPECULAR_POWER)?,
+            dnam_float(&record.dnam, WATER_DNAM_SUN_SPECULAR_MAGNITUDE)?,
+            dnam_float(&record.dnam, WATER_DNAM_SUN_SPARKLE_POWER)?,
+            dnam_float(&record.dnam, WATER_DNAM_SUN_SPARKLE_MAGNITUDE)?,
+        ],
+        refraction_magnitude: dnam_float(&record.dnam, WATER_DNAM_REFRACTION_MAGNITUDE)?,
+    })
+}
+
+/// A water's Skyrim colours, reflectivity factors, opacity and fog. The colours and factors are
+/// decoded by the converter from its WATR record's `DNAM` into `waters` columns
+/// (`crates/converter/src/esm/exporter.rs`); a database converted before those columns existed
+/// lacks them, so [`AssetCatalog::water_colors`] returns `None` for every water rather than
+/// erroring, and callers fall back to Skyrim's DefaultWater values (see
+/// `render::DEFAULT_WATER_FRESNEL`, `render::DEFAULT_WATER_REFLECTIVITY` and
+/// [`WaterFog::default`]). `fog` is read from the record bytes in `waters.data`, per record: a
+/// water whose `DNAM` cannot be read reads as `None` while its colours stay usable.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WaterColors {
     pub shallow: [u8; 3],
@@ -223,6 +528,35 @@ pub struct WaterColors {
     pub reflection: [u8; 3],
     pub fresnel: f32,
     pub reflectivity: f32,
+    /// The water's `ANAM` opacity, 0-100: how much of the surface covers the bed. A water row with
+    /// no opacity reads as Skyrim's DefaultWater 50.
+    pub opacity: u8,
+    pub fog: Option<WaterFog>,
+    /// `DNAM` Reflection Magnitude: Skyrim's water shader reflects along
+    /// `reflect(view, magnitude * normal + (0, 0, 1 - magnitude))`, so it is how much of the wave
+    /// normal reaches the reflection. Read from the record bytes in `waters.data`.
+    pub reflection_magnitude: Option<f32>,
+    /// The record's `FNAM` byte, read from the record bytes: `waters.flags` holds the record header
+    /// flags, not this (RF-WATER-013). Bit 3 selects retail's flow-map program, bit 4 blends the
+    /// normals. `None` when the record bytes cannot be read.
+    pub fnam: Option<u8>,
+    /// `DNAM` underwater fog near (+0x90) and far (+0x94): the distances the underwater fog blends
+    /// over (RF-WATER-031). `DNAM` +0x8C, the fog amount, is passed to the effect but no program
+    /// reads it, so it is not read here.
+    pub underwater_fog: Option<[f32; 2]>,
+}
+
+impl WaterColors {
+    /// FNAM bit 3: retail draws this water with its flow-map program (RF-WATER-013, RF-WATER-019)
+    /// in a cell that has a flow map (RF-WATER-036).
+    pub fn uses_flow_map(&self) -> bool {
+        self.fnam.is_some_and(|flags| flags & 0x08 != 0)
+    }
+
+    /// FNAM bit 4: blend normals (RF-WATER-013, RF-WATER-023).
+    pub fn blends_normals(&self) -> bool {
+        self.fnam.is_some_and(|flags| flags & 0x10 != 0)
+    }
 }
 
 fn unpack_color(value: u32) -> [u8; 3] {
@@ -230,12 +564,50 @@ fn unpack_color(value: u32) -> [u8; 3] {
     [bytes[0], bytes[1], bytes[2]]
 }
 
-#[derive(Resource, Default)]
+#[derive(Debug, Resource, Default, PartialEq)]
 pub struct AssetCatalog {
+    pub(crate) large_references: LargeReferenceIndex,
+    object_texture_swaps: crate::object_materials::ObjectTextureCatalog,
     landscape_diffuse: std::collections::HashMap<u32, String>,
     landscape_normal: std::collections::HashMap<u32, String>,
+    default_land: (Option<String>, Option<String>),
     water_flow: std::collections::HashMap<u32, String>,
     water_colors: std::collections::HashMap<u32, WaterColors>,
+    water_noise: std::collections::HashMap<u32, WaterNoise>,
+    water_colors_schema_present: bool,
+    partial_waters: std::collections::HashSet<u32>,
+    /// The cells whose pack holds a per-cell flow map (RF-WATER-036), read from the pack's
+    /// `textures/water/<plugin>/` folder when the catalog opens.
+    water_flow_maps: std::collections::HashSet<(i32, i32)>,
+}
+
+/// The plugin folder the retail game reads a cell's flow map from: it formats the cell's own
+/// plugin file name (RF-WATER-036). Every one of the 641 flow maps is under `skyrim.esm`, and no
+/// other archive has one, so the engine reads that folder.
+pub const WATER_FLOW_MAP_PLUGIN: &str = "skyrim.esm";
+
+/// The cells with a flow map in `<pack>/textures/water/<plugin>/`: the file names are
+/// `flow.<cellX>.<cellY>.ktx2`. A pack with no such folder has none.
+fn read_flow_map_cells(pack: &Path) -> std::collections::HashSet<(i32, i32)> {
+    let folder = pack
+        .join("textures")
+        .join("water")
+        .join(WATER_FLOW_MAP_PLUGIN);
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Default::default();
+    };
+    entries
+        .filter_map(std::result::Result::ok)
+        .filter_map(|entry| flow_map_cell(&entry.file_name().to_string_lossy()))
+        .collect()
+}
+
+/// The cell a flow map file name `flow.<x>.<y>.ktx2` belongs to.
+fn flow_map_cell(file_name: &str) -> Option<(i32, i32)> {
+    let stem = file_name.to_ascii_lowercase();
+    let stem = stem.strip_prefix("flow.")?.strip_suffix(".ktx2")?;
+    let (x, y) = stem.split_once('.')?;
+    Some((x.parse().ok()?, y.parse().ok()?))
 }
 
 impl AssetCatalog {
@@ -283,46 +655,218 @@ impl AssetCatalog {
         drop(statement);
         // A database converted before `fresnel`/`reflectivity` existed has no such columns, and
         // `prepare` fails with a "no such column" error rather than an empty result. Treat that
-        // the same as no water colours at all instead of refusing to open the catalog.
-        let water_colors = connection
-            .prepare(
-                "SELECT id,shallow_color,deep_color,reflection_color,fresnel,reflectivity FROM waters \
-                 WHERE shallow_color IS NOT NULL AND deep_color IS NOT NULL \
-                 AND reflection_color IS NOT NULL AND fresnel IS NOT NULL AND reflectivity IS NOT NULL",
-            )
-            .ok()
-            .and_then(|mut statement| {
-                statement
-                    .query_map([], |row| {
-                        Ok((
-                            row.get::<_, u32>(0)?,
-                            WaterColors {
-                                shallow: unpack_color(row.get::<_, u32>(1)?),
-                                deep: unpack_color(row.get::<_, u32>(2)?),
-                                reflection: unpack_color(row.get::<_, u32>(3)?),
-                                fresnel: row.get::<_, f32>(4)?,
-                                reflectivity: row.get::<_, f32>(5)?,
-                            },
-                        ))
-                    })
-                    .ok()
-                    .map(|rows| rows.filter_map(std::result::Result::ok).collect())
-            })
-            .unwrap_or_default();
+        // the same as no water colours at all instead of refusing to open the catalog. The fog is
+        // not a column: it is read from the record bytes in `data`, so a database of any age that
+        // still has them yields fog, and one that does not yields the default.
+        let has_column = |name: &str| {
+            connection
+                .prepare("SELECT COUNT(*) FROM pragma_table_info('waters') WHERE name=?1")
+                .and_then(|mut statement| statement.query_row([name], |row| row.get::<_, i64>(0)))
+                .unwrap_or(0)
+                > 0
+        };
+        let has_color_columns = [
+            "shallow_color",
+            "deep_color",
+            "reflection_color",
+            "fresnel",
+            "reflectivity",
+        ]
+        .into_iter()
+        .all(&has_column);
+        let has_opacity_column = has_column("opacity");
+        let record_column = if has_column("data") { "data" } else { "NULL" };
+        let mut water_colors = std::collections::HashMap::new();
+        let mut water_noise = std::collections::HashMap::new();
+        let mut partial_waters = std::collections::HashSet::new();
+        if has_color_columns {
+            if !has_opacity_column {
+                bevy::log::warn!(
+                    "World database `waters` table lacks `opacity` column (legacy schema); using DefaultWater opacity"
+                );
+            }
+            let opacity_column = if has_opacity_column {
+                "opacity"
+            } else {
+                "NULL"
+            };
+            let water_colors_query = format!(
+                "SELECT id,shallow_color,deep_color,reflection_color,fresnel,reflectivity,{opacity_column},{record_column} FROM waters"
+            );
+            let mut statement = connection.prepare(&water_colors_query)?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, Option<u32>>(1)?,
+                    row.get::<_, Option<u32>>(2)?,
+                    row.get::<_, Option<u32>>(3)?,
+                    row.get::<_, Option<f32>>(4)?,
+                    row.get::<_, Option<f32>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<Vec<u8>>>(7)?,
+                ))
+            })?;
+            for row_result in rows {
+                let (id, shallow, deep, reflection, fresnel, reflectivity, opacity, record) =
+                    match row_result {
+                        Ok(row) => row,
+                        Err(error) => {
+                            bevy::log::warn!(
+                                %error,
+                                "Skipping unreadable `waters` row in world database"
+                            );
+                            continue;
+                        }
+                    };
+                let effective_opacity = match (has_opacity_column, opacity) {
+                    (true, Some(value)) => Some(value),
+                    (true, None) => None,
+                    // retail-default: DefaultWater (0x00000018) WATR.ANAM = 50; legacy DB pre-opacity column
+                    (false, _) => Some(i64::from(crate::render::DEFAULT_WATER_OPACITY)),
+                };
+                let (
+                    Some(shallow),
+                    Some(deep),
+                    Some(reflection),
+                    Some(fresnel),
+                    Some(reflectivity),
+                    Some(opacity),
+                ) = (
+                    shallow,
+                    deep,
+                    reflection,
+                    fresnel,
+                    reflectivity,
+                    effective_opacity,
+                )
+                else {
+                    bevy::log::warn!(
+                        form_id = format_args!("{id:08X}"),
+                        "Partial `waters` row is missing colour, factor, or opacity data; omitting row from `water_colors` (callers fall back to DefaultWater styling)"
+                    );
+                    partial_waters.insert(id);
+                    continue;
+                };
+                let parsed = record.as_deref().and_then(parse_water_record);
+                let fog = parsed
+                    .as_ref()
+                    .and_then(|record| water_fog_from_dnam(&record.dnam));
+                let reflection_magnitude = parsed
+                    .as_ref()
+                    .and_then(|record| dnam_float(&record.dnam, WATER_DNAM_REFLECTION_MAGNITUDE));
+                let noise = parsed.as_ref().and_then(water_noise_from_record);
+                water_colors.insert(
+                    id,
+                    WaterColors {
+                        shallow: unpack_color(shallow),
+                        deep: unpack_color(deep),
+                        reflection: unpack_color(reflection),
+                        fresnel,
+                        reflectivity,
+                        opacity: opacity.clamp(0, 100) as u8,
+                        fog,
+                        reflection_magnitude,
+                        fnam: parsed.as_ref().and_then(|record| record.flags),
+                        underwater_fog: parsed.as_ref().and_then(|record| {
+                            Some([
+                                dnam_float(&record.dnam, WATER_DNAM_UNDERWATER_FOG_NEAR)?,
+                                dnam_float(&record.dnam, WATER_DNAM_UNDERWATER_FOG_FAR)?,
+                            ])
+                        }),
+                    },
+                );
+                if let Some(noise) = noise {
+                    water_noise.insert(id, noise);
+                }
+            }
+        } else {
+            bevy::log::warn!(
+                "World database `waters` table lacks water colour columns (legacy schema); falling back to DefaultWater styling"
+            );
+        }
+        let has_default_land: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='terrain_default_texture')",
+            [],
+            |row| row.get(0),
+        )?;
+        let default_land = if has_default_land {
+            match connection.query_row(
+                "SELECT diffuse_path,normal_path FROM terrain_default_texture WHERE id=0",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            ) {
+                Ok((diffuse, normal)) => {
+                    let valid = |path: String| {
+                        if !is_safe_relative_asset_path(&path)
+                            || path.contains([':', '\\'])
+                            || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                            || path != path.to_ascii_lowercase()
+                            || !path.ends_with(".ktx2")
+                        {
+                            bevy::log::warn!("Invalid default land path; using white: {path}");
+                            return None;
+                        }
+                        Some(path)
+                    };
+                    let diffuse = diffuse.and_then(valid);
+                    let normal = diffuse.as_ref().and(normal).and_then(valid);
+                    (diffuse, normal)
+                }
+                Err(error) => {
+                    bevy::log::warn!("Invalid default land metadata; using white: {error}");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
         Ok(Self {
+            large_references: large_reference_index(&connection)?,
+            default_land,
+            object_texture_swaps: crate::object_materials::ObjectTextureCatalog::read(&connection)?,
             landscape_diffuse,
             landscape_normal,
             water_flow,
             water_colors,
+            water_noise,
+            water_colors_schema_present: has_color_columns,
+            partial_waters,
+            water_flow_maps: path.parent().map(read_flow_map_cells).unwrap_or_default(),
         })
     }
 
+    /// The converted per-cell flow map of cell (`x`, `y`) (RF-WATER-036), when the pack has one.
+    pub fn water_flow_map(&self, x: i32, y: i32) -> Option<String> {
+        self.water_flow_maps
+            .contains(&(x, y))
+            .then(|| format!("textures/water/{WATER_FLOW_MAP_PLUGIN}/flow.{x}.{y}.ktx2"))
+    }
+
+    /// The converted LTEX diffuse, or the pack's configured default for the zero base ID.
     pub fn landscape_diffuse(&self, form_id: u32) -> Option<&str> {
+        if form_id == shared::terrain_mesh::DEFAULT_LAND_TEXTURE_FORM_ID {
+            return self.default_land.0.as_deref();
+        }
         self.landscape_diffuse.get(&form_id).map(String::as_str)
     }
 
-    /// The converted normal map of landscape texture `form_id`, if its texture set has one.
+    pub(crate) fn object_texture_swaps(
+        &self,
+        base: u32,
+    ) -> Option<crate::object_materials::ReferenceTextureSwaps> {
+        self.object_texture_swaps.get(base)
+    }
+
+    /// The converted LTEX normal, or the pack's configured default for the zero base ID.
     pub fn landscape_normal(&self, form_id: u32) -> Option<&str> {
+        if form_id == shared::terrain_mesh::DEFAULT_LAND_TEXTURE_FORM_ID {
+            return self.default_land.1.as_deref();
+        }
         self.landscape_normal.get(&form_id).map(String::as_str)
     }
 
@@ -330,9 +874,31 @@ impl AssetCatalog {
         self.water_flow.get(&form_id).map(String::as_str)
     }
 
+    /// The noise normal maps and their scales of water `form_id`, when its record bytes give them.
+    pub fn water_noise(&self, form_id: u32) -> Option<&WaterNoise> {
+        self.water_noise.get(&form_id)
+    }
+
     pub fn water_colors(&self, form_id: u32) -> Option<WaterColors> {
         self.water_colors.get(&form_id).copied()
     }
+
+    pub fn has_water_colors_schema(&self) -> bool {
+        self.water_colors_schema_present
+    }
+
+    pub fn is_partial_water(&self, form_id: u32) -> bool {
+        self.partial_waters.contains(&form_id)
+    }
+}
+
+/// The converted texture of a path as a record's own subrecord spells it, for example
+/// `Data\\Textures\\Water\\DefaultWater.dds`: the converter's `waters` columns hold such paths
+/// already without the `Data` folder, the record bytes do not.
+fn record_texture_path(path: String) -> Option<String> {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    let without_data = normalized.strip_prefix("data/").unwrap_or(&normalized);
+    converted_texture_path(without_data.to_owned())
 }
 
 /// Maps a texture path stored in the world database to the converted `.ktx2` under `textures/`.
@@ -340,23 +906,8 @@ impl AssetCatalog {
 /// The database is input the engine did not write, so a path that could leave `textures/` - a
 /// `..` or `.` segment, an absolute or drive-prefixed path, an empty segment, or a `:` (a Windows
 /// drive or stream, or an asset source such as `embedded://`) - is refused rather than loaded.
-fn converted_texture_path(path: String) -> Option<String> {
-    // Converted assets are published with lowercase canonical paths, so the
-    // lookup must lowercase too (matching world-inspect's resolver).
-    let normalized = path.replace('\\', "/").to_ascii_lowercase();
-    let without_prefix = normalized.strip_prefix("textures/").unwrap_or(&normalized);
-    if without_prefix.is_empty()
-        || !is_safe_relative_asset_path(without_prefix)
-        || without_prefix.contains(':')
-        || without_prefix
-            .split('/')
-            .any(|segment| matches!(segment, "" | "." | ".."))
-    {
-        return None;
-    }
-    let mut converted = std::path::PathBuf::from("textures").join(without_prefix);
-    converted.set_extension("ktx2");
-    Some(converted.to_string_lossy().replace('\\', "/"))
+pub(crate) fn converted_texture_path(path: String) -> Option<String> {
+    shared::texture_aliases::converted_record_texture_path(&path)
 }
 
 /// Rejects a database-supplied relative path that could escape the assets
@@ -379,41 +930,121 @@ impl WorldDatabase {
         let (requests, request_rx) = bounded(capacity);
         let (response_tx, responses) = unbounded();
         let (_lod_tx, lod_responses) = unbounded();
+        let (_lod_object_tx, lod_object_responses) = unbounded();
         (
             Self {
+                lod_requests: requests.clone(),
                 requests,
                 responses,
                 lod_responses,
+                lod_object_responses,
                 worker: None,
                 worker_stopped: Arc::new(AtomicBool::new(true)),
+                lod_worker: None,
+                lod_worker_stopped: Arc::new(AtomicBool::new(true)),
             },
             request_rx,
             response_tx,
         )
     }
 
+    /// [`Self::channel_fixture`] that keeps the object LOD response sender, so a test can answer
+    /// an object chunk request itself.
+    #[cfg(test)]
+    pub(crate) fn channel_fixture_with_lod_objects(
+        capacity: usize,
+    ) -> (Self, Receiver<DatabaseRequest>, Sender<LodObjectResponse>) {
+        let (requests, request_rx) = bounded(capacity);
+        let (_response_tx, responses) = unbounded();
+        let (_lod_tx, lod_responses) = unbounded();
+        let (lod_object_tx, lod_object_responses) = unbounded();
+        (
+            Self {
+                lod_requests: requests.clone(),
+                requests,
+                responses,
+                lod_responses,
+                lod_object_responses,
+                worker: None,
+                worker_stopped: Arc::new(AtomicBool::new(true)),
+                lod_worker: None,
+                lod_worker_stopped: Arc::new(AtomicBool::new(true)),
+            },
+            request_rx,
+            lod_object_tx,
+        )
+    }
+
+    /// Opens available core doors, including legacy packages with no door table.
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, WorldDatabaseFeatures::default())
+    }
+
+    /// Opens the ordinary database with a validated door capability policy.
+    pub fn open_with(path: &Path, features: WorldDatabaseFeatures) -> Result<Self> {
         validate(path)?;
+        if features.door_links == DoorLinksAccess::LegacyExtension {
+            require_table(path, "door_links", crate::extensions::Feature::DoorLinks)?;
+            let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            color_eyre::eyre::ensure!(
+                has_door_links(&connection)?,
+                "extension {} is listed but its door_links table lacks columns",
+                shared::extensions::DOOR_LINKS
+            );
+        }
         let path = path.to_owned();
+        let lod_path = path.clone();
         let (request_tx, request_rx) = bounded(128);
+        let (lod_request_tx, lod_request_rx) = bounded(128);
         // Responses must not block shutdown if the main world stops polling.
         let (response_tx, response_rx) = unbounded();
         let (lod_response_tx, lod_response_rx) = unbounded();
+        let (lod_object_tx, lod_object_rx) = unbounded();
         let worker_stopped = Arc::new(AtomicBool::new(false));
         let stopped = worker_stopped.clone();
+        let worker_lod_response_tx = lod_response_tx.clone();
+        let worker_lod_object_tx = lod_object_tx.clone();
         let worker = thread::Builder::new()
             .name("mudcrab-world-db".into())
             .spawn(move || {
-                worker(path, request_rx, response_tx, lod_response_tx);
+                worker(
+                    path,
+                    features,
+                    request_rx,
+                    response_tx,
+                    worker_lod_response_tx,
+                    worker_lod_object_tx,
+                );
                 stopped.store(true, Ordering::Release);
             })
             .wrap_err("failed to start world database worker")?;
+        let lod_worker_stopped = Arc::new(AtomicBool::new(false));
+        let lod_stopped = lod_worker_stopped.clone();
+        let lod_worker = match thread::Builder::new()
+            .name("mudcrab-world-lod-db".into())
+            .spawn(move || {
+                lod_worker(lod_path, lod_request_rx, lod_response_tx, lod_object_tx);
+                lod_stopped.store(true, Ordering::Release);
+            })
+            .wrap_err("failed to start world LOD database worker")
+        {
+            Ok(handle) => handle,
+            Err(error) => {
+                let _ = request_tx.send(DatabaseRequest::Shutdown);
+                let _ = worker.join();
+                return Err(error);
+            }
+        };
         Ok(Self {
             requests: request_tx,
+            lod_requests: lod_request_tx,
             responses: response_rx,
             lod_responses: lod_response_rx,
+            lod_object_responses: lod_object_rx,
             worker: Some(worker),
             worker_stopped,
+            lod_worker: Some(lod_worker),
+            lod_worker_stopped,
         })
     }
 
@@ -437,14 +1068,31 @@ impl WorldDatabase {
         self.responses.len()
     }
 
-    /// Queue a world-space LOD chunk range query on the existing database worker.
+    /// Queue a world-space LOD chunk range query on the dedicated read-only LOD database worker.
     pub fn request_lod_chunks(&self, generation: u64, query: LodChunkQuery) -> Result<()> {
-        enqueue_lod_query(&self.requests, generation, query)
+        enqueue_lod_query(&self.lod_requests, generation, query)
     }
 
     /// Read the next LOD response without consuming ordinary cell responses.
     pub fn try_lod_response(&self) -> Option<LodChunkResponse> {
         self.lod_responses.try_recv().ok()
+    }
+
+    /// Queue a load of every object LOD chunk of `worldspace_id` on the dedicated LOD worker.
+    pub fn request_lod_object_chunks(&self, generation: u64, worldspace_id: u32) -> Result<()> {
+        enqueue_request(
+            &self.lod_requests,
+            DatabaseRequest::LoadLodObjectChunks {
+                generation,
+                worldspace_id,
+                queued_at: Instant::now(),
+            },
+        )
+    }
+
+    /// Read the next object LOD response.
+    pub fn try_lod_object_response(&self) -> Option<LodObjectResponse> {
+        self.lod_object_responses.try_recv().ok()
     }
 }
 
@@ -479,8 +1127,30 @@ impl Drop for WorldDatabase {
             let _ = self.requests.send(DatabaseRequest::Shutdown);
             let _ = worker.join();
         }
+        if let Some(lod_worker) = self.lod_worker.take() {
+            let _ = self.lod_requests.send(DatabaseRequest::Shutdown);
+            let _ = lod_worker.join();
+        }
         debug_assert!(self.worker_stopped.load(Ordering::Acquire));
+        debug_assert!(self.lod_worker_stopped.load(Ordering::Acquire));
     }
+}
+
+fn require_table(path: &Path, table: &str, feature: crate::extensions::Feature) -> Result<()> {
+    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .wrap_err_with(|| format!("failed to open {}", path.display()))?;
+    let found: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1 COLLATE NOCASE",
+        [table],
+        |row| row.get(0),
+    )?;
+    color_eyre::eyre::ensure!(
+        found > 0,
+        "extension {} is listed but {} has no `{table}` table",
+        feature.extension(),
+        path.display()
+    );
+    Ok(())
 }
 
 fn validate(path: &Path) -> Result<()> {
@@ -489,11 +1159,135 @@ fn validate(path: &Path) -> Result<()> {
 
 pub(crate) use shared::world_assets::validate_lod_build_contract;
 
+fn lod_worker(
+    path: std::path::PathBuf,
+    requests: Receiver<DatabaseRequest>,
+    lod_responses: Sender<LodChunkResponse>,
+    lod_object_responses: Sender<LodObjectResponse>,
+) {
+    let setup = Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("world database {} is unusable: {error:#}", path.display()));
+    while let Ok(request) = requests.recv() {
+        match request {
+            DatabaseRequest::Shutdown => break,
+            DatabaseRequest::LoadLodChunks {
+                generation,
+                query,
+                queued_at,
+            } => {
+                if !handle_lod_chunks_request(
+                    setup.as_ref().map_err(String::as_str),
+                    &lod_responses,
+                    generation,
+                    query,
+                    queued_at,
+                ) {
+                    break;
+                }
+            }
+            DatabaseRequest::LoadLodObjectChunks {
+                generation,
+                worldspace_id,
+                queued_at: _,
+            } => {
+                if !handle_lod_object_chunks_request(
+                    setup.as_ref().map_err(String::as_str),
+                    &lod_object_responses,
+                    generation,
+                    worldspace_id,
+                ) {
+                    break;
+                }
+            }
+            DatabaseRequest::Load { key, .. } => {
+                debug_assert!(false, "cell request sent to LOD database worker");
+                bevy::log::error!(?key, "cell load request ignored on LOD database worker");
+            }
+            DatabaseRequest::LoadLargeReferences { key, .. } => {
+                debug_assert!(false, "large-reference request sent to LOD database worker");
+                bevy::log::error!(
+                    ?key,
+                    "large-reference request ignored on LOD database worker"
+                );
+            }
+        }
+    }
+}
+
+fn handle_lod_chunks_request(
+    connection: std::result::Result<&Connection, &str>,
+    lod_responses: &Sender<LodChunkResponse>,
+    generation: u64,
+    query: LodChunkQuery,
+    queued_at: Instant,
+) -> bool {
+    let queue_wait_micros = elapsed_micros(queued_at);
+    let started = Instant::now();
+    let result = match connection {
+        Ok(connection) => load_lod_chunks(connection, query).map_err(LodQueryFailure::from_error),
+        Err(error) => Err(LodQueryFailure {
+            transient: false,
+            reason: error.to_string(),
+        }),
+    };
+    let query_micros = elapsed_micros(started);
+    // silent-ok: the error stays in `result`, which is sent in the same response.
+    let chunk_count = result.as_ref().ok().map(Vec::len);
+    lod_responses
+        .send(LodChunkResponse {
+            generation,
+            query,
+            result,
+            query_micros,
+            queue_wait_micros,
+            total_request_micros: elapsed_micros(queued_at),
+            chunk_count,
+        })
+        .is_ok()
+}
+
+fn handle_lod_object_chunks_request(
+    connection: std::result::Result<&Connection, &str>,
+    lod_object_responses: &Sender<LodObjectResponse>,
+    generation: u64,
+    worldspace_id: u32,
+) -> bool {
+    let (result, atlas) = match connection {
+        Ok(connection) => (
+            load_lod_object_chunks(connection, worldspace_id).map_err(LodQueryFailure::from_error),
+            load_lod_object_atlas(connection, worldspace_id).map_err(LodQueryFailure::from_error),
+        ),
+        Err(error) => (
+            Err(LodQueryFailure {
+                transient: false,
+                reason: error.to_string(),
+            }),
+            Err(LodQueryFailure {
+                transient: false,
+                reason: error.to_string(),
+            }),
+        ),
+    };
+    lod_object_responses
+        .send(LodObjectResponse {
+            generation,
+            worldspace_id,
+            result,
+            atlas,
+        })
+        .is_ok()
+}
+
 fn worker(
     path: std::path::PathBuf,
+    features: WorldDatabaseFeatures,
     requests: Receiver<DatabaseRequest>,
     responses: Sender<DatabaseResponse>,
     lod_responses: Sender<LodChunkResponse>,
+    lod_object_responses: Sender<LodObjectResponse>,
 ) {
     // Which optional tables and columns this database has does not change while it is open, so
     // the reference query is built once for the connection. If the database cannot be opened or
@@ -505,7 +1299,7 @@ fn worker(
     )
     .map_err(color_eyre::eyre::Report::from)
     .and_then(|connection| {
-        let query = ReferenceQuery::for_connection(&connection)?;
+        let query = ReferenceQuery::for_connection(&connection, features)?;
         Ok((connection, query))
     })
     .map_err(|error| format!("world database {} is unusable: {error:#}", path.display()));
@@ -543,36 +1337,59 @@ fn worker(
                     break;
                 }
             }
+            DatabaseRequest::LoadLargeReferences {
+                key,
+                omissions,
+                cancelled,
+                reply,
+            } => {
+                if cancelled.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let result = match &mut setup {
+                    Ok((connection, query)) => {
+                        load_large_references(connection, query, key, omissions)
+                            .map_err(|error| format!("{error:#}"))
+                    }
+                    Err(error) => Err(error.clone()),
+                };
+                // A demotion can drop the receiver while SQL is running. Keep SQL failures.
+                if let Err(crossbeam_channel::SendError(Err(error))) = reply.send(result) {
+                    bevy::log::warn!(?key, %error, "large-reference request failed after cancellation");
+                }
+            }
             DatabaseRequest::LoadLodChunks {
                 generation,
                 query,
                 queued_at,
             } => {
-                let queue_wait_micros = elapsed_micros(queued_at);
-                let started = Instant::now();
-                let result = match &setup {
-                    Ok((connection, _)) => {
-                        load_lod_chunks(connection, query).map_err(LodQueryFailure::from_error)
-                    }
-                    Err(error) => Err(LodQueryFailure {
-                        transient: false,
-                        reason: error.clone(),
-                    }),
-                };
-                let query_micros = elapsed_micros(started);
-                let chunk_count = result.as_ref().map_or(0, Vec::len);
-                if lod_responses
-                    .send(LodChunkResponse {
-                        generation,
-                        query,
-                        result,
-                        query_micros,
-                        queue_wait_micros,
-                        total_request_micros: elapsed_micros(queued_at),
-                        chunk_count,
-                    })
-                    .is_err()
-                {
+                if !handle_lod_chunks_request(
+                    setup
+                        .as_ref()
+                        .map(|(connection, _)| connection)
+                        .map_err(String::as_str),
+                    &lod_responses,
+                    generation,
+                    query,
+                    queued_at,
+                ) {
+                    break;
+                }
+            }
+            DatabaseRequest::LoadLodObjectChunks {
+                generation,
+                worldspace_id,
+                queued_at: _,
+            } => {
+                if !handle_lod_object_chunks_request(
+                    setup
+                        .as_ref()
+                        .map(|(connection, _)| connection)
+                        .map_err(String::as_str),
+                    &lod_object_responses,
+                    generation,
+                    worldspace_id,
+                ) {
                     break;
                 }
             }
@@ -583,6 +1400,17 @@ fn worker(
 fn elapsed_micros(started: Instant) -> u64 {
     started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64
 }
+
+/// Force SQLite to enter through the spatial R-tree before looking up chunk rows by primary key,
+/// while preserving primary-key row order.
+const LOAD_LOD_CHUNKS_SQL: &str = "SELECT DISTINCT c.worldspace_id,c.tier,c.anchor_x,c.anchor_y,c.payload_path,c.content_hash,\
+     c.bounds_min_x,c.bounds_min_y,c.bounds_min_z,c.bounds_max_x,c.bounds_max_y,c.bounds_max_z,\
+     c.source_cells FROM lod_chunks_spatial r \
+     CROSS JOIN lod_chunks c ON c.worldspace_id=r.worldspace_id AND c.tier=r.tier \
+     AND c.anchor_x=r.anchor_x AND c.anchor_y=r.anchor_y \
+     WHERE r.worldspace_id=?1 AND r.tier=?2 \
+     AND r.minX<=?4 AND r.maxX>=?3 AND r.minY<=?6 AND r.maxY>=?5 \
+     ORDER BY c.worldspace_id,c.tier,c.anchor_x,c.anchor_y";
 
 fn load_lod_chunks(connection: &Connection, query: LodChunkQuery) -> Result<Vec<LodChunkMetadata>> {
     validate_lod_query(query)?;
@@ -605,54 +1433,10 @@ fn load_lod_chunks(connection: &Connection, query: LodChunkQuery) -> Result<Vec<
         return Ok(Vec::new());
     }
 
-    let (origin_x, origin_y): (Option<i32>, Option<i32>) = connection
-        .query_row(
-            "SELECT lod_origin_x,lod_origin_y FROM worldspaces WHERE id=?1",
-            [query.worldspace_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .wrap_err_with(|| {
-            format!(
-                "LOD worldspace {} is missing from worldspaces or has invalid origin columns",
-                query.worldspace_id
-            )
-        })?;
-    let origin = LodOrigin::new(
-        origin_x.ok_or_else(|| {
-            color_eyre::eyre::eyre!(
-                "LOD worldspace {} has no valid X origin",
-                query.worldspace_id
-            )
-        })?,
-        origin_y.ok_or_else(|| {
-            color_eyre::eyre::eyre!(
-                "LOD worldspace {} has no valid Y origin",
-                query.worldspace_id
-            )
-        })?,
-    );
+    let origin = lod_worldspace_origin(connection, query.worldspace_id)?;
+    let build_identity = lod_build_identity(connection)?;
 
-    let build_identity: String = connection
-        .query_row(
-            "SELECT build_identity FROM lod_build WHERE id=1",
-            [],
-            |row| row.get(0),
-        )
-        .wrap_err("LOD build identity is missing from lod_build")?;
-    color_eyre::eyre::ensure!(
-        is_canonical_sha256(&build_identity),
-        "LOD build identity is not a lowercase SHA-256 digest"
-    );
-
-    let mut statement = connection.prepare_cached(
-        "SELECT DISTINCT c.worldspace_id,c.tier,c.anchor_x,c.anchor_y,c.payload_path,c.content_hash,\
-         c.bounds_min_x,c.bounds_min_y,c.bounds_min_z,c.bounds_max_x,c.bounds_max_y,c.bounds_max_z,\
-         c.source_cells FROM lod_chunks_spatial r \
-         JOIN lod_chunks c ON c.worldspace_id=r.worldspace_id AND c.tier=r.tier \
-         AND c.anchor_x=r.anchor_x AND c.anchor_y=r.anchor_y \
-         WHERE r.worldspace_id=?1 AND r.tier=?2 \
-         AND r.minX<=?4 AND r.maxX>=?3 AND r.minY<=?6 AND r.maxY>=?5",
-    )?;
+    let mut statement = connection.prepare_cached(LOAD_LOD_CHUNKS_SQL)?;
     let rows = statement.query_map(
         params![
             query.worldspace_id,
@@ -667,9 +1451,186 @@ fn load_lod_chunks(connection: &Connection, query: LodChunkQuery) -> Result<Vec<
 
     rows.map(|row| {
         let raw = row?;
-        validate_lod_chunk(raw, query.worldspace_id, origin, &build_identity)
+        validate_lod_chunk(
+            raw,
+            query.worldspace_id,
+            origin,
+            &build_identity,
+            chunk_payload_path,
+        )
     })
     .collect()
+}
+
+/// The LOD grid origin of a worldspace, from its `worldspaces` row.
+fn lod_worldspace_origin(connection: &Connection, worldspace_id: u32) -> Result<LodOrigin> {
+    let (origin_x, origin_y): (Option<i32>, Option<i32>) = connection
+        .query_row(
+            "SELECT lod_origin_x,lod_origin_y FROM worldspaces WHERE id=?1",
+            [worldspace_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .wrap_err_with(|| {
+            format!(
+                "LOD worldspace {worldspace_id} is missing from worldspaces or has invalid origin columns"
+            )
+        })?;
+    Ok(LodOrigin::new(
+        origin_x.ok_or_else(|| {
+            color_eyre::eyre::eyre!("LOD worldspace {worldspace_id} has no valid X origin")
+        })?,
+        origin_y.ok_or_else(|| {
+            color_eyre::eyre::eyre!("LOD worldspace {worldspace_id} has no valid Y origin")
+        })?,
+    ))
+}
+
+/// The pack's LOD build identity (`lod_build`), which every chunk row is checked against.
+fn lod_build_identity(connection: &Connection) -> Result<String> {
+    let build_identity: String = connection
+        .query_row(
+            "SELECT build_identity FROM lod_build WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .wrap_err("LOD build identity is missing from lod_build")?;
+    color_eyre::eyre::ensure!(
+        is_canonical_sha256(&build_identity),
+        "LOD build identity is not a lowercase SHA-256 digest"
+    );
+    Ok(build_identity)
+}
+
+/// Object LOD chunks of a worldspace, from the additive `lod_object_chunks` table.
+///
+/// Returns no chunks for a pack without that table, so a pack converted before object LOD loads
+/// exactly as before. A pack that has the table is held to the terrain contract: a row with a
+/// non-canonical payload path, a bad hash, bad bounds or an identity that does not match
+/// `lod_build` is an error, never a skipped row. Use [`verify_lod_object_payloads`] to check that
+/// every listed file exists and matches its hash.
+pub fn load_lod_object_chunks(
+    connection: &Connection,
+    worldspace_id: u32,
+) -> Result<Vec<LodChunkMetadata>> {
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lod_object_chunks')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
+    let has_chunks: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lod_object_chunks WHERE worldspace_id=?1)",
+        [worldspace_id],
+        |row| row.get(0),
+    )?;
+    if !has_chunks {
+        return Ok(Vec::new());
+    }
+    let origin = lod_worldspace_origin(connection, worldspace_id)?;
+    let build_identity = lod_build_identity(connection)?;
+    let mut statement = connection.prepare_cached(
+        "SELECT worldspace_id,tier,anchor_x,anchor_y,payload_path,content_hash,\
+         bounds_min_x,bounds_min_y,bounds_min_z,bounds_max_x,bounds_max_y,bounds_max_z,\
+         source_cells FROM lod_object_chunks WHERE worldspace_id=?1 \
+         ORDER BY tier,anchor_x,anchor_y",
+    )?;
+    let rows = statement.query_map([worldspace_id], RawLodChunk::from_row)?;
+    rows.map(|row| {
+        validate_lod_chunk(
+            row?,
+            worldspace_id,
+            origin,
+            &build_identity,
+            object_chunk_payload_path,
+        )
+    })
+    .collect()
+}
+
+/// The shared object LOD atlas of a worldspace, from the additive `lod_object_atlases` table.
+///
+/// `Ok(None)` for a pack without that table or without a row for the worldspace: its chunks embed
+/// the atlas. A row with a non-canonical path or hash is an error.
+pub fn load_lod_object_atlas(
+    connection: &Connection,
+    worldspace_id: u32,
+) -> Result<Option<LodObjectAtlas>> {
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lod_object_atlases')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(None);
+    }
+    let row: Option<(String, String)> = connection
+        .query_row(
+            "SELECT payload_path, content_hash FROM lod_object_atlases WHERE worldspace_id=?1",
+            [worldspace_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map(Some)
+        .or_else(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    let Some((payload_path, content_hash)) = row else {
+        return Ok(None);
+    };
+    let canonical = shared::lod::object_atlas_path(worldspace_id);
+    color_eyre::eyre::ensure!(
+        is_safe_relative_asset_path(&payload_path) && payload_path == canonical,
+        "object LOD atlas of worldspace {worldspace_id} has unsafe or non-canonical path {payload_path:?}; expected {canonical:?}"
+    );
+    color_eyre::eyre::ensure!(
+        is_canonical_sha256(&content_hash),
+        "object LOD atlas of worldspace {worldspace_id} has an invalid content hash"
+    );
+    Ok(Some(LodObjectAtlas {
+        worldspace_id,
+        payload_path,
+        content_hash,
+    }))
+}
+
+/// Checks that the shared atlas file exists under `assets` and matches its recorded SHA-256. A
+/// missing or damaged atlas is an error that names the file.
+pub fn verify_lod_object_atlas(assets: &Path, atlas: &LodObjectAtlas) -> Result<()> {
+    crate::streaming::lod::verify_payload_hash(
+        assets.join(&atlas.payload_path),
+        atlas.content_hash.clone(),
+    )
+    .map_err(|failure| {
+        color_eyre::eyre::eyre!(
+            "the shared object LOD atlas {} failed its integrity check: {}",
+            atlas.payload_path,
+            failure.reason()
+        )
+    })
+}
+
+/// Checks that every object LOD chunk's file exists under `assets` and matches its recorded
+/// SHA-256. A listed chunk whose file is missing or damaged is an error that names the chunk: the
+/// pack fails closed instead of drawing without it.
+pub fn verify_lod_object_payloads(assets: &Path, chunks: &[LodChunkMetadata]) -> Result<()> {
+    for chunk in chunks {
+        // The terrain loader's own check: it reads the file, hashes it and reports a missing
+        // file or a different SHA-256 as an error.
+        crate::streaming::lod::verify_payload_hash(
+            assets.join(&chunk.payload_path),
+            chunk.content_hash.clone(),
+        )
+        .map_err(|failure| {
+            color_eyre::eyre::eyre!(
+                "object LOD chunk {:?} failed its integrity check: {}",
+                chunk.key,
+                failure.reason()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 fn has_lod_table(connection: &Connection) -> Result<bool> {
@@ -726,6 +1687,7 @@ fn validate_lod_chunk(
     requested_worldspace: u32,
     origin: LodOrigin,
     build_identity: &str,
+    canonical_payload_path: fn(ChunkKey) -> String,
 ) -> Result<LodChunkMetadata> {
     let worldspace_id = u32::try_from(raw.worldspace_id)
         .wrap_err_with(|| format!("LOD chunk has invalid worldspace id {}", raw.worldspace_id))?;
@@ -740,7 +1702,7 @@ fn validate_lod_chunk(
         .wrap_err_with(|| format!("LOD chunk has invalid anchor Y {}", raw.anchor_y))?;
     let key = ChunkKey::new(worldspace_id, tier, ChunkAnchor::new(anchor_x, anchor_y));
 
-    let canonical_path = chunk_payload_path(key);
+    let canonical_path = canonical_payload_path(key);
     color_eyre::eyre::ensure!(
         is_safe_relative_asset_path(&raw.payload_path) && raw.payload_path == canonical_path,
         "LOD chunk {key:?} has unsafe or non-canonical payload path {:?}; expected {canonical_path:?}",
@@ -813,9 +1775,9 @@ fn is_canonical_sha256(value: &str) -> bool {
 /// indices below are the same whichever tables a database has.
 const REFERENCE_COLUMNS: &str = "r.id,r.cell_id,r.base_form_id,s.model_path,r.pos_x,r.pos_y,r.pos_z,\
      r.rot_x,r.rot_y,r.rot_z,r.scale,\
-     COALESCE(s.bounds_min_x,-64),COALESCE(s.bounds_min_y,-64),COALESCE(s.bounds_min_z,-64),\
-     COALESCE(s.bounds_max_x,64),COALESCE(s.bounds_max_y,64),COALESCE(s.bounds_max_z,64),\
-     COALESCE(s.bounds_valid,0)";
+     s.bounds_min_x,s.bounds_min_y,s.bounds_min_z,\
+     s.bounds_max_x,s.bounds_max_y,s.bounds_max_z,\
+     s.bounds_valid";
 
 const REFERENCE_JOIN: &str = " LEFT JOIN statics s ON s.id=r.base_form_id";
 
@@ -829,6 +1791,50 @@ const ABSENT_DOOR_COLUMNS: &str = "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL"
 
 const DOOR_JOIN: &str = " LEFT JOIN door_links d ON d.ref_id=r.id";
 
+/// The door reference's own header flags and its base `DOOR` record's raw subrecords, read by name
+/// after every positional column. The blob is selected only for a row that has a `door_links` row
+/// and a `DOOR` base, so no other reference pays for it. Each is `NULL` where the database lacks
+/// the source column or table; see [`DoorLinkRow::reference_flags`] and
+/// [`DoorLinkRow::base_flags`].
+const DOOR_REFERENCE_FLAGS_ALIAS: &str = "door_reference_flags";
+const DOOR_BASE_DATA_ALIAS: &str = "door_base_data";
+const DOOR_BASE_DATA_COLUMN: &str =
+    "CASE WHEN d.ref_id IS NOT NULL AND b.record_type='DOOR' THEN b.data END";
+/// `DOOR.FNAM` is one flags byte (xEdit `wbDefinitionsTES5.pas`, DOOR; CommonLibSSE-NG
+/// `TESObjectDOOR::Flag`), kept in the converter's archived subrecord list of the record.
+const DOOR_FNAM_TAG: [u8; 4] = *b"FNAM";
+
+/// The `FNAM` flags byte of an archived base `DOOR` record, or `None` when the blob does not decode
+/// or carries no `FNAM`. SQLite gives no alignment guarantee, so the blob is copied first.
+fn door_flags_from_record(record: &[u8]) -> Option<u8> {
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(record.len());
+    aligned.extend_from_slice(record);
+    let record = match rkyv::from_bytes::<shared::records::ArchivedRecordData, rkyv::rancor::Error>(
+        &aligned,
+    ) {
+        Ok(record) => record,
+        Err(error) => {
+            bevy::log::debug!(
+                error = %error,
+                "archived DOOR record failed to decode; door flags omitted"
+            );
+            return None;
+        }
+    };
+    let fnam = record
+        .subrecords
+        .iter()
+        .find(|subrecord| subrecord.tag == DOOR_FNAM_TAG)?;
+    if fnam.data.len() != 1 {
+        bevy::log::warn!(
+            len = fnam.data.len(),
+            "DOOR.FNAM subrecord has unexpected byte length (expected 1); door flags omitted"
+        );
+        return None;
+    }
+    Some(fnam.data[0])
+}
+
 /// The `lights` row of the reference's base record, in the order [`map_reference`] reads them.
 const LIGHT_COLUMNS: &str = "l.radius,l.color_r,l.color_g,l.color_b,l.flags";
 
@@ -836,7 +1842,7 @@ const LIGHT_COLUMNS: &str = "l.radius,l.color_r,l.color_g,l.color_b,l.flags";
 /// reads as unlit, with the column order unchanged.
 const ABSENT_LIGHT_COLUMNS: &str = "NULL,NULL,NULL,NULL,NULL";
 
-/// The reference's own `XRDS` light radius, which wins over the record's. The column arrived with
+/// The reference's signed XRDS radius offset, added to the base radius. The column arrived with
 /// the `lights` table in conversion schema 4; a database from before it has no such column.
 const RADIUS_OVERRIDE_COLUMN: &str = "r.radius_override";
 const ABSENT_RADIUS_OVERRIDE_COLUMN: &str = "NULL";
@@ -845,6 +1851,11 @@ const ABSENT_RADIUS_OVERRIDE_COLUMN: &str = "NULL";
 // reserved suffix so combining the optional door/emittance projections with enable state cannot
 // reinterpret either feature.
 const REFERENCE_ENABLE_START: usize = 37;
+/// `REFR` record header flag `0x10000`, "Never Fades": the light keeps full strength at any
+/// distance (`RF-LIGHT-CPU-007`).
+const REFERENCE_NEVER_FADES: u32 = 0x0001_0000;
+/// `ACHR` record header flag: the actor is placed as a corpse.
+const ACTOR_STARTS_DEAD: u32 = 0x200;
 
 /// The `lights` row of the reference's base record: one `LIGH` record can be placed many times,
 /// each reference lighting the space at its own radius.
@@ -855,6 +1866,48 @@ const LIGHT_JOIN: &str = " LEFT JOIN lights l ON l.id=r.base_form_id";
 const EMITTANCE_COLUMNS: &str = "e.day_r,e.day_g,e.day_b";
 const ABSENT_EMITTANCE_COLUMNS: &str = "NULL,NULL,NULL";
 const EMITTANCE_JOIN: &str = " LEFT JOIN emittance e ON e.id=r.emittance_id";
+/// The twelve colour columns of the four day parts, in the order sunrise, day, sunset, night.
+/// They are read by name, so they sit after every positional column.
+const EMITTANCE_DAY_PART_COLUMNS: [&str; 12] = [
+    "sunrise_r",
+    "sunrise_g",
+    "sunrise_b",
+    "day_r",
+    "day_g",
+    "day_b",
+    "sunset_r",
+    "sunset_g",
+    "sunset_b",
+    "night_r",
+    "night_g",
+    "night_b",
+];
+
+/// The select list of [`EMITTANCE_DAY_PART_COLUMNS`], each under an `emit_` alias, or `NULL`s for a
+/// database without the table.
+fn emittance_day_part_columns(present: bool) -> String {
+    EMITTANCE_DAY_PART_COLUMNS
+        .map(|column| {
+            if present {
+                format!("e.{column} AS emit_{column}")
+            } else {
+                format!("NULL AS emit_{column}")
+            }
+        })
+        .join(",")
+}
+
+/// The four day-part colours of a row, `None` when the reference has no emittance row.
+fn map_emittance_day_parts(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<[[u8; 3]; 4]>> {
+    let mut parts = [[0_u8; 3]; 4];
+    for (index, column) in EMITTANCE_DAY_PART_COLUMNS.iter().enumerate() {
+        match row.get::<_, Option<u8>>(format!("emit_{column}").as_str())? {
+            Some(value) => parts[index / 3][index % 3] = value,
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(parts))
+}
 
 /// The base record's header flags, which [`map_reference`] reads for [`MARKER_RECORD_FLAG`].
 /// `NULL` for a reference whose base has no `statics` row.
@@ -864,6 +1917,14 @@ const STATIC_FLAGS_INDEX: usize = REFERENCE_ENABLE_START + 3;
 
 /// The record header flag Skyrim sets on editor-only base records (`0x00800000`, "Is Marker").
 const MARKER_RECORD_FLAG: u32 = 0x0080_0000;
+
+/// Whether `records` carries the archived `data` column the base `DOOR` flags are read from.
+fn has_record_data(connection: &Connection) -> Result<bool> {
+    let count: i64 = connection
+        .prepare_cached("SELECT COUNT(*) FROM pragma_table_info('records') WHERE name='data'")?
+        .query_row([], |row| row.get(0))?;
+    Ok(count > 0)
+}
 
 fn has_records(connection: &Connection) -> Result<bool> {
     let count: i64 = connection
@@ -899,7 +1960,7 @@ const DOOR_LINK_COLUMN_NAMES: [&str; 10] = [
 /// It is optional: a database converted before doors were exported still loads, and no reference
 /// in it is a load door. A table of another shape is treated the same way (and logged) rather than
 /// failing every cell's query, like [`has_radius_override`] checks its column.
-fn has_door_links(connection: &Connection) -> Result<bool> {
+pub(crate) fn has_door_links(connection: &Connection) -> Result<bool> {
     let mut statement =
         connection.prepare_cached("SELECT name FROM pragma_table_info('door_links')")?;
     let columns: BTreeSet<String> = statement
@@ -945,6 +2006,111 @@ fn has_emittance(connection: &Connection) -> Result<bool> {
     Ok(count > 0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CellXclcWarning {
+    MissingDataColumn,
+    NullData,
+    CorruptRecord,
+    MissingXclc,
+    TruncatedXclc,
+    LegacyEightByteXclc,
+    UnexpectedXclcLength,
+    UpperNibbleBits,
+}
+
+fn decode_cell_land_hide_flags(
+    cell_id: u32,
+    record: Option<&[u8]>,
+    warnings: &mut HashSet<CellXclcWarning>,
+) -> u8 {
+    let Some(bytes) = record else {
+        if warnings.insert(CellXclcWarning::NullData) {
+            bevy::log::warn!(
+                cell = format_args!("{cell_id:08X}"),
+                "exterior CELL has NULL data; hiding no terrain quadrants"
+            );
+        }
+        return 0;
+    };
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    let Ok(record) =
+        rkyv::from_bytes::<shared::records::ArchivedRecordData, rkyv::rancor::Error>(&aligned)
+    else {
+        if warnings.insert(CellXclcWarning::CorruptRecord) {
+            bevy::log::warn!(
+                cell = format_args!("{cell_id:08X}"),
+                "failed to decode exterior CELL record data; hiding no terrain quadrants"
+            );
+        }
+        return 0;
+    };
+    let Some(xclc) = record
+        .subrecords
+        .iter()
+        .find(|subrecord| &subrecord.tag == b"XCLC")
+        .map(|subrecord| subrecord.data.as_slice())
+    else {
+        if warnings.insert(CellXclcWarning::MissingXclc) {
+            bevy::log::warn!(
+                cell = format_args!("{cell_id:08X}"),
+                "exterior CELL has no XCLC subrecord; hiding no terrain quadrants"
+            );
+        }
+        return 0;
+    };
+    let parsed = shared::xclc_land_hide_flags(xclc);
+    match parsed.issue {
+        Some(shared::XclcIssue::Truncated(len))
+            if warnings.insert(CellXclcWarning::TruncatedXclc) =>
+        {
+            bevy::log::warn!(
+                cell = format_args!("{cell_id:08X}"),
+                len,
+                "exterior CELL XCLC is shorter than 8 bytes; hiding no terrain quadrants"
+            );
+        }
+        Some(shared::XclcIssue::LegacyNoFlags)
+            if warnings.insert(CellXclcWarning::LegacyEightByteXclc) =>
+        {
+            bevy::log::info!(
+                cell = format_args!("{cell_id:08X}"),
+                "exterior CELL has 8-byte XCLC without land-hide flags; hiding no terrain quadrants"
+            );
+        }
+        Some(shared::XclcIssue::UnexpectedLength(len))
+            if warnings.insert(CellXclcWarning::UnexpectedXclcLength) =>
+        {
+            bevy::log::warn!(
+                cell = format_args!("{cell_id:08X}"),
+                len,
+                "exterior CELL XCLC has unexpected length"
+            );
+        }
+        Some(shared::XclcIssue::UpperNibbleBits(bits))
+            if warnings.insert(CellXclcWarning::UpperNibbleBits) =>
+        {
+            bevy::log::warn!(
+                cell = format_args!("{cell_id:08X}"),
+                bits = format_args!("{bits:#04x}"),
+                "exterior CELL XCLC has non-zero upper land-flag bits; ignoring them"
+            );
+        }
+        None | Some(_) => {}
+    }
+    if parsed.upper_nibble_bits != 0
+        && !matches!(parsed.issue, Some(shared::XclcIssue::UpperNibbleBits(_)))
+        && warnings.insert(CellXclcWarning::UpperNibbleBits)
+    {
+        bevy::log::warn!(
+            cell = format_args!("{cell_id:08X}"),
+            bits = format_args!("{:#04x}", parsed.upper_nibble_bits),
+            "exterior CELL XCLC has non-zero upper land-flag bits; ignoring them"
+        );
+    }
+    parsed.flags
+}
+
 /// The reference query's column list and joins for one database: optional `records`, `lights`,
 /// `door_links`, and `emittance` data read as `NULL` when absent, keeping [`map_reference`]'s
 /// column indices stable across database versions. Enable-state metadata is optional for legacy
@@ -953,12 +2119,30 @@ struct ReferenceQuery {
     columns: String,
     joins: String,
     parent_sql: String,
+    has_named_room_targets: bool,
+    has_cell_data: bool,
     enable_states: EnableStateResolver,
     enable_errors: HashSet<EnableStateError>,
+    cell_xclc_warnings: HashSet<CellXclcWarning>,
 }
 
 impl ReferenceQuery {
-    fn for_connection(connection: &Connection) -> Result<Self> {
+    fn exterior_sql(&self) -> String {
+        let columns = &self.columns;
+        let joins = &self.joins;
+        format!(
+            "SELECT {columns} FROM exterior_spatial x JOIN \"references\" r ON r.id=x.id{joins} \
+             WHERE x.worldspace_id=?1 AND x.minX>=?2 AND x.minX<?3 AND x.minY>=?4 AND x.minY<?5"
+        )
+    }
+
+    fn interior_sql(&self) -> String {
+        let columns = &self.columns;
+        let joins = &self.joins;
+        format!("SELECT {columns} FROM \"references\" r{joins} WHERE r.cell_id=?1")
+    }
+
+    fn for_connection(connection: &Connection, features: WorldDatabaseFeatures) -> Result<Self> {
         let has_records = has_records(connection)?;
         let record_column = if has_records { "b.record_type" } else { "NULL" };
         let has_lights = has_lights(connection)?;
@@ -972,7 +2156,8 @@ impl ReferenceQuery {
         } else {
             ABSENT_RADIUS_OVERRIDE_COLUMN
         };
-        let has_door_links = has_door_links(connection)?;
+        let has_door_links =
+            features.door_links != DoorLinksAccess::Disabled && has_door_links(connection)?;
         let door_columns = if has_door_links {
             DOOR_COLUMNS
         } else {
@@ -1020,18 +2205,339 @@ impl ReferenceQuery {
             0 => "0,NULL,0",
             _ => "r.header_flags,r.enable_parent_id,r.enable_parent_flags",
         };
+        let optional_light_column = |name: &str| -> Result<String> {
+            let present: bool = connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('lights') WHERE name=?1)",
+                [name],
+                |row| row.get(0),
+            )?;
+            Ok(if present {
+                format!("l.{name}")
+            } else {
+                "NULL".into()
+            })
+        };
+        let has_radius_status: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('references') WHERE name='radius_status')",
+            [], |row| row.get(0),
+        )?;
+        let radius_status_column = if has_radius_status {
+            "r.radius_status"
+        } else {
+            "NULL"
+        };
+        let fade_column = optional_light_column("fade")?;
+        let falloff_column = optional_light_column("falloff")?;
+        let fade_status_column = optional_light_column("fade_status")?;
+        let flicker_columns = format!(
+            "{},{},{}",
+            optional_light_column("flicker_period")?,
+            optional_light_column("flicker_intensity_amplitude")?,
+            optional_light_column("flicker_movement_amplitude")?
+        );
+        let light_data_count: usize = connection.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('reference_light_data') WHERE name IN \
+             ('reference_id','data_size','fov_offset','fade_offset','end_distance_cap','shadow_depth_bias')",
+            [], |row| row.get(0),
+        )?;
+        let reference_light_columns = if light_data_count == 6 {
+            joins.push_str(" LEFT JOIN reference_light_data rl ON rl.reference_id=r.id");
+            "rl.data_size,rl.fov_offset,rl.fade_offset,rl.end_distance_cap,rl.shadow_depth_bias"
+        } else {
+            "NULL,NULL,NULL,NULL,NULL"
+        };
+        let has_assignment_columns: bool = connection.query_row(
+            "SELECT (SELECT count(*) FROM pragma_table_info('room_graph_stats')
+                         WHERE name IN ('name','value'))=2
+                AND (SELECT count(*) FROM pragma_table_info('room_reference_rules')
+                         WHERE name IN ('reference_id','cell_id','assignment','target_ref'))=4",
+            [],
+            |row| row.get(0),
+        )?;
+        let has_named_room_targets = has_assignment_columns
+            && connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM room_graph_stats WHERE name='visibility_version' AND value=2)
+                    AND EXISTS(SELECT 1 FROM room_graph_stats WHERE name='assignment_version' AND value=1)",
+                [],
+                |row| row.get(0),
+            )?;
+        let has_cell_data: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cells') WHERE name='data')",
+            [],
+            |row| row.get(0),
+        )?;
+        let day_part_columns = emittance_day_part_columns(has_emittance);
+        let door_reference_flags = match (has_door_links, enable_column_count) {
+            (true, 3) => "r.header_flags",
+            _ => "NULL",
+        };
+        let door_base_data = if has_door_links && has_records && has_record_data(connection)? {
+            DOOR_BASE_DATA_COLUMN
+        } else {
+            "NULL"
+        };
         Ok(Self {
             columns: format!(
                 "{REFERENCE_COLUMNS},{record_column},{light_columns},{override_column},\
                  {door_columns},{emittance_columns},{reference_enable_columns},\
-                 {STATIC_FLAGS_COLUMN}"
+                 {STATIC_FLAGS_COLUMN},{fade_column},{falloff_column},{reference_light_columns},{fade_status_column},{radius_status_column},{flicker_columns},{day_part_columns},\
+                 {door_reference_flags} AS {DOOR_REFERENCE_FLAGS_ALIAS},{door_base_data} AS {DOOR_BASE_DATA_ALIAS}"
             ),
             joins,
             parent_sql: format!("SELECT {enable_columns} FROM \"references\" WHERE id=?1"),
+            has_named_room_targets,
+            has_cell_data,
             enable_states: EnableStateResolver::default(),
             enable_errors: HashSet::new(),
+            cell_xclc_warnings: HashSet::new(),
         })
     }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct LargeReferenceIndex {
+    pub(crate) members: HashMap<CellKey, HashSet<u32>>,
+    bucket_omissions: HashMap<CellKey, usize>,
+    world_omissions: HashMap<u32, usize>,
+    unlocated_omissions: usize,
+}
+
+impl LargeReferenceIndex {
+    pub(crate) fn omissions(&self, key: CellKey) -> usize {
+        let CellKey::Exterior { worldspace_id, .. } = key else {
+            return 0;
+        };
+        self.bucket_omissions
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(
+                self.world_omissions
+                    .get(&worldspace_id)
+                    .copied()
+                    .unwrap_or(0),
+            )
+            .saturating_add(self.unlocated_omissions)
+    }
+
+    fn omit(&mut self, worldspace_id: u32, key: Option<CellKey>, count: usize) {
+        let total = match key {
+            Some(cell) => self.bucket_omissions.entry(cell).or_default(),
+            None => self.world_omissions.entry(worldspace_id).or_default(),
+        };
+        *total = total.saturating_add(count);
+    }
+}
+
+fn rnam_cell(worldspace_id: u32, grid_x: i16, grid_y: i16) -> CellKey {
+    CellKey::Exterior {
+        worldspace_id,
+        grid_x: i32::from(grid_x),
+        grid_y: i32::from(grid_y),
+    }
+}
+
+fn large_reference_index(connection: &Connection) -> Result<LargeReferenceIndex> {
+    let mut index = LargeReferenceIndex::default();
+    let (membership, omissions, world_flags): (bool, bool, bool) = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='large_references'),
+                EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='large_reference_omissions'),
+                EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='worldspace_environment')",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if !(membership && omissions && world_flags) {
+        if membership || omissions {
+            bevy::log::warn!(
+                "large-reference membership has no completeness or worldspace data; keeping object LOD"
+            );
+        }
+        return Ok(index);
+    }
+    let mut malformed = 0;
+    let mut unknown_flags = HashSet::new();
+    let mut members = connection.prepare(
+        "SELECT l.worldspace_id,l.grid_x,l.grid_y,l.reference_id,e.data_flags
+         FROM large_references l LEFT JOIN worldspace_environment e ON e.worldspace_id=l.worldspace_id",
+    )?;
+    let mut rows = members.query([])?;
+    while let Some(row) = rows.next()? {
+        let Ok(worldspace_id) = row.get::<_, u32>(0) else {
+            malformed += 1;
+            index.unlocated_omissions += 1;
+            continue;
+        };
+        let (Ok(x), Ok(y)) = (row.get::<_, i16>(1), row.get::<_, i16>(2)) else {
+            malformed += 1;
+            index.omit(worldspace_id, None, 1);
+            continue;
+        };
+        let key = rnam_cell(worldspace_id, x, y);
+        match (row.get::<_, u32>(3), row.get::<_, Option<u32>>(4)) {
+            // skyrim_decomp#821 G02: fixed-center worldspaces skip per-cell promotion.
+            (Ok(id), Ok(Some(flags))) if id != 0 => {
+                if flags & 0x40 == 0 {
+                    index.members.entry(key).or_default().insert(id);
+                }
+            }
+            (_, Ok(None)) => {
+                unknown_flags.insert(worldspace_id);
+            }
+            _ => {
+                malformed += 1;
+                index.omit(worldspace_id, Some(key), 1);
+            }
+        }
+    }
+    let has_removals: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('large_reference_omissions')
+          WHERE name='confirmed_removed_count')",
+        [],
+        |row| row.get(0),
+    )?;
+    let mut omissions = if has_removals {
+        connection.prepare(
+            "SELECT worldspace_id,grid_x,grid_y,omitted_count,confirmed_removed_count
+             FROM large_reference_omissions",
+        )?
+    } else {
+        connection.prepare(
+            "SELECT worldspace_id,grid_x,grid_y,omitted_count,0 FROM large_reference_omissions",
+        )?
+    };
+    let mut rows = omissions.query([])?;
+    while let Some(row) = rows.next()? {
+        let Ok(worldspace_id) = row.get::<_, u32>(0) else {
+            malformed += 1;
+            index.unlocated_omissions += 1;
+            continue;
+        };
+        let key = match (row.get::<_, Option<i16>>(1), row.get::<_, Option<i16>>(2)) {
+            (Ok(Some(x)), Ok(Some(y))) => Some(rnam_cell(worldspace_id, x, y)),
+            (Ok(None), Ok(None)) => None,
+            _ => {
+                malformed += 1;
+                index.omit(worldspace_id, None, 1);
+                continue;
+            }
+        };
+        match (row.get::<_, usize>(3), row.get::<_, usize>(4)) {
+            (Ok(0), Ok(removed)) if removed > 0 && key.is_some() => {}
+            (Ok(omitted), Ok(removed)) if omitted > 0 && (removed == 0 || key.is_some()) => {
+                index.omit(worldspace_id, key, omitted);
+            }
+            (omitted, _) => {
+                malformed += 1;
+                index.omit(worldspace_id, key, omitted.unwrap_or(0).max(1));
+            }
+        }
+    }
+    for &worldspace_id in &unknown_flags {
+        index.omit(worldspace_id, None, 1);
+    }
+    if malformed > 0
+        || !unknown_flags.is_empty()
+        || !index.bucket_omissions.is_empty()
+        || !index.world_omissions.is_empty()
+    {
+        let omitted = index
+            .bucket_omissions
+            .values()
+            .chain(index.world_omissions.values())
+            .fold(index.unlocated_omissions, |sum, count| {
+                sum.saturating_add(*count)
+            });
+        bevy::log::warn!(
+            malformed,
+            omitted,
+            ?unknown_flags,
+            "large-reference catalog has incomplete inputs"
+        );
+    }
+    Ok(index)
+}
+
+/// Check the winning placement before converting to grid coordinates or doing cell arithmetic.
+pub(crate) fn large_reference_in_bucket(reference: &ReferenceRow, x: i32, y: i32) -> bool {
+    reference
+        .position
+        .iter()
+        .chain(&reference.rotation)
+        .all(|value| value.is_finite())
+        && reference.scale.is_finite()
+        && [(x, reference.position[0]), (y, reference.position[1])]
+            .into_iter()
+            .all(|(grid, position)| {
+                let min = f64::from(grid) * f64::from(CELL_SIZE);
+                (min..min + f64::from(CELL_SIZE)).contains(&f64::from(position))
+            })
+}
+
+fn load_large_references(
+    connection: &Connection,
+    query: &mut ReferenceQuery,
+    key: CellKey,
+    mut missing: usize,
+) -> Result<LargeReferenceRows> {
+    let CellKey::Exterior {
+        worldspace_id,
+        grid_x,
+        grid_y,
+    } = key
+    else {
+        color_eyre::eyre::bail!("large-reference request for interior {key:?}");
+    };
+    let args = params![worldspace_id, grid_x, grid_y];
+    // The exterior index follows the winning placement, including persistent references.
+    // STAND-IN(#913): Keep LOD when an override moves a member out of its WRLD.RNAM bucket.
+    let count: usize = connection.prepare_cached(
+        "SELECT count(*) FROM large_references WHERE worldspace_id=?1 AND grid_x=?2 AND grid_y=?3",
+    )?.query_row(args, |row| row.get(0))?;
+    let sql = format!(
+        "SELECT {} FROM large_references lr JOIN \"references\" r ON r.id=lr.reference_id
+         JOIN exterior_spatial x ON x.id=r.id AND x.worldspace_id=lr.worldspace_id{} \
+         WHERE lr.worldspace_id=?1 AND lr.grid_x=?2 AND lr.grid_y=?3 ORDER BY lr.reference_id",
+        query.columns, query.joins,
+    );
+    let mut references = Vec::new();
+    let mut statement = connection.prepare_cached(&sql)?;
+    let rows = statement.query_map(args, map_reference)?;
+    for row in rows {
+        let (mut reference, inputs) = match row {
+            Ok(pair) => pair,
+            Err(error @ rusqlite::Error::SqliteFailure(..)) => return Err(error.into()),
+            Err(error) => {
+                bevy::log::warn!(?key, %error, "malformed large-reference placement omitted");
+                continue;
+            }
+        };
+        if !large_reference_in_bucket(&reference, grid_x, grid_y) {
+            continue;
+        }
+        match resolve_reference_enable(connection, query, reference.form_id, inputs) {
+            Ok(Some(enabled)) => {
+                reference.initially_enabled = enabled;
+                references.push(reference);
+            }
+            Ok(None) => {}
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<rusqlite::Error>(),
+                    Some(rusqlite::Error::SqliteFailure(..))
+                ) =>
+            {
+                return Err(error);
+            }
+            Err(error) => {
+                bevy::log::warn!(?key, %error, "malformed large-reference enable state omitted");
+            }
+        }
+    }
+    missing = missing.saturating_add(count.saturating_sub(references.len()));
+    Ok(LargeReferenceRows {
+        references,
+        missing,
+    })
 }
 
 fn load_cell(
@@ -1052,18 +2558,13 @@ fn load_cell(
         )?,
         CellKey::Interior(cell_id) => cell_id,
     };
-    let columns = &query.columns;
-    let joins = &query.joins;
     let rows = match key {
         CellKey::Exterior {
             worldspace_id,
             grid_x,
             grid_y,
         } => {
-            let sql = format!(
-                "SELECT {columns} FROM exterior_spatial x JOIN \"references\" r ON r.id=x.id{joins} \
-                 WHERE x.worldspace_id=?1 AND x.minX>=?2 AND x.minX<?3 AND x.minY>=?4 AND x.minY<?5"
-            );
+            let sql = query.exterior_sql();
             let min_x = grid_x as f32 * 4096.0;
             let min_y = grid_y as f32 * 4096.0;
             connection
@@ -1075,44 +2576,100 @@ fn load_cell(
                 .collect::<rusqlite::Result<Vec<_>>>()?
         }
         CellKey::Interior(_) => {
-            let sql = format!("SELECT {columns} FROM \"references\" r{joins} WHERE r.cell_id=?1");
+            let sql = query.interior_sql();
             connection
                 .prepare_cached(&sql)?
                 .query_map([cell_id], map_reference)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         }
     };
-    let mut references = Vec::with_capacity(rows.len());
-    for (mut reference, inputs) in rows {
-        let state = query
-            .enable_states
-            .resolve(reference.form_id, inputs, |parent| {
-                connection
-                    .prepare_cached(&query.parent_sql)?
-                    .query_row([parent], |row| map_enable_inputs(row, 0))
-                    .optional()
-            })
-            .wrap_err_with(|| format!("enable state of reference {:08X}", reference.form_id))?;
-        reference.initially_enabled = match state {
-            Ok(enabled) => enabled,
-            Err(error) => {
-                if query.enable_errors.insert(error) {
-                    bevy::log::warn!(
-                        "reference {:08X}: {error}; unresolved references will not spawn",
-                        reference.form_id
-                    );
-                }
-                false
+    let named_room_targets = if matches!(key, CellKey::Interior(_)) && query.has_named_room_targets
+    {
+        connection
+            .prepare_cached(
+                "SELECT r.id FROM room_reference_rules p
+                 JOIN \"references\" r ON r.id=p.reference_id AND r.cell_id=p.cell_id
+                 WHERE p.cell_id=?1 AND p.assignment='target' AND p.target_ref IS NOT NULL",
+            )?
+            .query_map([cell_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<HashSet<u32>>>()?
+    } else {
+        HashSet::new()
+    };
+    let land_hide_flags = if matches!(key, CellKey::Exterior { .. }) {
+        if query.has_cell_data {
+            let data: Option<Vec<u8>> = connection
+                .prepare_cached("SELECT data FROM cells WHERE id=?1")?
+                .query_row([cell_id], |row| row.get(0))?;
+            decode_cell_land_hide_flags(cell_id, data.as_deref(), &mut query.cell_xclc_warnings)
+        } else {
+            if query
+                .cell_xclc_warnings
+                .insert(CellXclcWarning::MissingDataColumn)
+            {
+                bevy::log::warn!(
+                    "world database cells table has no data column; XCLC land-hide flags unavailable and hiding no terrain quadrants"
+                );
             }
-        };
-        references.push(reference);
-    }
+            0
+        }
+    } else {
+        0
+    };
+    let references = resolve_reference_rows(connection, query, rows, &named_room_targets)?;
     Ok(CellPayload {
         generation,
         key,
         cell_id,
         references,
+        land_hide_flags,
     })
+}
+
+fn resolve_reference_rows(
+    connection: &Connection,
+    query: &mut ReferenceQuery,
+    rows: Vec<(ReferenceRow, InitialEnableInputs)>,
+    named_room_targets: &HashSet<u32>,
+) -> Result<Vec<ReferenceRow>> {
+    let mut references = Vec::with_capacity(rows.len());
+    for (mut reference, inputs) in rows {
+        reference.named_room_target = named_room_targets.contains(&reference.form_id);
+        let enabled = resolve_reference_enable(connection, query, reference.form_id, inputs)?;
+        reference.initially_enabled = enabled == Some(true);
+        reference.enable_state_unresolved = enabled.is_none();
+        references.push(reference);
+    }
+    Ok(references)
+}
+
+/// Missing or ambiguous parent data is distinct from an authored disabled state.
+fn resolve_reference_enable(
+    connection: &Connection,
+    query: &mut ReferenceQuery,
+    form_id: u32,
+    inputs: InitialEnableInputs,
+) -> Result<Option<bool>> {
+    let state = query
+        .enable_states
+        .resolve(form_id, inputs, |parent| {
+            connection
+                .prepare_cached(&query.parent_sql)?
+                .query_row([parent], |row| map_enable_inputs(row, 0))
+                .optional()
+        })
+        .wrap_err_with(|| format!("enable state of reference {form_id:08X}"))?;
+    match state {
+        Ok(enabled) => Ok(Some(enabled)),
+        Err(error) => {
+            if query.enable_errors.insert(error) {
+                bevy::log::warn!(
+                    "reference {form_id:08X}: {error}; unresolved references will not spawn"
+                );
+            }
+            Ok(None)
+        }
+    }
 }
 
 fn map_enable_inputs(
@@ -1146,6 +2703,28 @@ fn map_reference(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ReferenceRow, Ini
             radius,
             color: [row.get(20)?, row.get(21)?, row.get(22)?],
             flags: row.get(23)?,
+            radius_status: row.get(STATIC_FLAGS_INDEX + 9)?,
+            flicker_period: row.get(STATIC_FLAGS_INDEX + 10)?,
+            flicker_intensity_amplitude: row.get(STATIC_FLAGS_INDEX + 11)?,
+            flicker_movement_amplitude: row.get(STATIC_FLAGS_INDEX + 12)?,
+            reference_never_fades: row.get::<_, u32>(REFERENCE_ENABLE_START)?
+                & REFERENCE_NEVER_FADES
+                != 0,
+            fade: row.get(STATIC_FLAGS_INDEX + 1)?,
+            fade_status: row.get(STATIC_FLAGS_INDEX + 8)?,
+            falloff: row.get(STATIC_FLAGS_INDEX + 2)?,
+            reference_data: row
+                .get::<_, Option<u32>>(STATIC_FLAGS_INDEX + 3)?
+                .map(|data_size| {
+                    Ok::<_, rusqlite::Error>(ReferenceLightRow {
+                        data_size,
+                        fov_offset: row.get(STATIC_FLAGS_INDEX + 4)?,
+                        fade_offset: row.get(STATIC_FLAGS_INDEX + 5)?,
+                        end_distance_cap: row.get(STATIC_FLAGS_INDEX + 6)?,
+                        shadow_depth_bias: row.get(STATIC_FLAGS_INDEX + 7)?,
+                    })
+                })
+                .transpose()?,
         }),
         None => None,
     };
@@ -1166,6 +2745,10 @@ fn map_reference(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ReferenceRow, Ini
                     destination_worldspace_id: row.get(27)?,
                     arrival_position: [value(0), value(1), value(2)],
                     arrival_rotation: [value(3), value(4), value(5)],
+                    reference_flags: row.get(DOOR_REFERENCE_FLAGS_ALIAS)?,
+                    base_flags: row
+                        .get::<_, Option<Vec<u8>>>(DOOR_BASE_DATA_ALIAS)?
+                        .and_then(|record| door_flags_from_record(&record)),
                 })
             } else {
                 bevy::log::debug!(
@@ -1181,11 +2764,35 @@ fn map_reference(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ReferenceRow, Ini
         Some(red) => Some([red, row.get(35)?, row.get(36)?]),
         None => None,
     };
+    let emittance_day_parts = map_emittance_day_parts(row)?;
     let base_flags: Option<u32> = row.get(STATIC_FLAGS_INDEX)?;
+    let enable_inputs = map_enable_inputs(row, REFERENCE_ENABLE_START)?;
+    let valid_flag: Option<i32> = row.get(17)?;
+    let raw_bounds = (
+        row.get::<_, Option<f32>>(11)?,
+        row.get::<_, Option<f32>>(12)?,
+        row.get::<_, Option<f32>>(13)?,
+        row.get::<_, Option<f32>>(14)?,
+        row.get::<_, Option<f32>>(15)?,
+        row.get::<_, Option<f32>>(16)?,
+    );
+    let bounds = match (valid_flag == Some(1), raw_bounds) {
+        (true, (Some(min_x), Some(min_y), Some(min_z), Some(max_x), Some(max_y), Some(max_z))) => {
+            Some(([min_x, min_y, min_z], [max_x, max_y, max_z]))
+        }
+        _ => None,
+    };
+    let (bounds_min, bounds_max) = bounds.unwrap_or_default();
     Ok((
         ReferenceRow {
             form_id: row.get(0)?,
             initially_enabled: true,
+            enable_state_unresolved: false,
+            has_multibound_override: enable_inputs.header_flags
+                & shared::records::MULTIBOUND_REFERENCE_FLAG
+                != 0,
+            named_room_target: false,
+            starts_dead: enable_inputs.header_flags & ACTOR_STARTS_DEAD != 0,
             cell_id: row.get(1)?,
             base_form_id: row.get(2)?,
             base_record_type,
@@ -1194,20 +2801,133 @@ fn map_reference(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ReferenceRow, Ini
             position: [row.get(4)?, row.get(5)?, row.get(6)?],
             rotation: [row.get(7)?, row.get(8)?, row.get(9)?],
             scale: row.get(10)?,
-            bounds_min: [row.get(11)?, row.get(12)?, row.get(13)?],
-            bounds_max: [row.get(14)?, row.get(15)?, row.get(16)?],
-            bounds_valid: row.get(17)?,
+            bounds_min,
+            bounds_max,
+            bounds_valid: bounds.is_some(),
             light,
             light_radius_override: row.get(24)?,
             door,
             emittance,
+            emittance_day_parts,
         },
-        map_enable_inputs(row, REFERENCE_ENABLE_START)?,
+        enable_inputs,
     ))
 }
 
+/// Archived WATR records for tests, shaped as the converter writes `waters.data`.
 #[cfg(test)]
-mod tests {
+pub(crate) mod water_fixtures {
+    use super::{
+        WATER_DNAM_AMPLITUDE, WATER_DNAM_DEPTH_PROPERTIES, WATER_DNAM_FOG_AMOUNT,
+        WATER_DNAM_FOG_FAR, WATER_DNAM_FOG_NEAR, WATER_DNAM_NOISE_FALLOFF,
+        WATER_DNAM_REFLECTION_MAGNITUDE, WATER_DNAM_REFRACTION_MAGNITUDE,
+        WATER_DNAM_SUN_SPARKLE_MAGNITUDE, WATER_DNAM_SUN_SPARKLE_POWER,
+        WATER_DNAM_SUN_SPECULAR_MAGNITUDE, WATER_DNAM_SUN_SPECULAR_POWER, WATER_DNAM_UV_SCALE,
+        WATER_DNAM_WIND_DIRECTION, WATER_DNAM_WIND_SPEED, WaterFog,
+    };
+
+    /// A WATR record's archived subrecords, with a `DNAM` of `len` bytes holding the given fog at
+    /// the documented offsets, as the converter writes it into `waters.data`.
+    pub(crate) fn water_record_with_fog(len: usize, fog: WaterFog) -> Vec<u8> {
+        let mut dnam = vec![0u8; len];
+        for (offset, value) in [
+            (WATER_DNAM_FOG_NEAR, fog.near),
+            (WATER_DNAM_FOG_FAR, fog.far),
+            (WATER_DNAM_FOG_AMOUNT, fog.amount),
+        ] {
+            if let Some(slot) = dnam.get_mut(offset..offset + 4) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        water_record(vec![(*b"EDID", b"TestWater\0".to_vec()), (*b"DNAM", dnam)])
+    }
+
+    /// What a retail water record puts in the `DNAM` of a 228-byte water: the three noise layers'
+    /// UV scales and amplitudes, the depth properties and the Reflection Magnitude.
+    pub(crate) struct NoiseFixture {
+        pub uv_scale: [f32; 3],
+        pub amplitude: [f32; 3],
+        pub depth_properties: [f32; 4],
+        pub reflection_magnitude: f32,
+        pub wind_direction: [f32; 3],
+        pub wind_speed: [f32; 3],
+        pub noise_falloff: f32,
+        pub sun: [f32; 4],
+        pub refraction_magnitude: f32,
+        pub fnam: u8,
+        pub textures: [&'static str; 3],
+    }
+
+    pub(crate) fn water_record_with_noise(len: usize, noise: &NoiseFixture) -> Vec<u8> {
+        let mut dnam = vec![0u8; len];
+        let mut put = |offset: usize, value: f32| {
+            if let Some(slot) = dnam.get_mut(offset..offset + 4) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+        };
+        for index in 0..3 {
+            put(WATER_DNAM_UV_SCALE + 4 * index, noise.uv_scale[index]);
+            put(WATER_DNAM_AMPLITUDE + 4 * index, noise.amplitude[index]);
+        }
+        for index in 0..4 {
+            put(
+                WATER_DNAM_DEPTH_PROPERTIES + 4 * index,
+                noise.depth_properties[index],
+            );
+        }
+        put(WATER_DNAM_REFLECTION_MAGNITUDE, noise.reflection_magnitude);
+        put(WATER_DNAM_NOISE_FALLOFF, noise.noise_falloff);
+        put(WATER_DNAM_REFRACTION_MAGNITUDE, noise.refraction_magnitude);
+        for (offset, value) in [
+            (WATER_DNAM_SUN_SPECULAR_POWER, noise.sun[0]),
+            (WATER_DNAM_SUN_SPECULAR_MAGNITUDE, noise.sun[1]),
+            (WATER_DNAM_SUN_SPARKLE_POWER, noise.sun[2]),
+            (WATER_DNAM_SUN_SPARKLE_MAGNITUDE, noise.sun[3]),
+        ] {
+            put(offset, value);
+        }
+        for index in 0..3 {
+            put(
+                WATER_DNAM_WIND_DIRECTION + 4 * index,
+                noise.wind_direction[index],
+            );
+            put(WATER_DNAM_WIND_SPEED + 4 * index, noise.wind_speed[index]);
+        }
+        let mut subrecords = vec![
+            (*b"EDID", b"TestWater\0".to_vec()),
+            (*b"FNAM", vec![noise.fnam]),
+            (*b"DNAM", dnam),
+        ];
+        for (tag, path) in [b"NAM2", b"NAM3", b"NAM4"].into_iter().zip(noise.textures) {
+            let mut bytes = path.as_bytes().to_vec();
+            bytes.push(0);
+            subrecords.push((*tag, bytes));
+        }
+        water_record(subrecords)
+    }
+
+    pub(super) fn water_record(subrecords: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+        let record = shared::records::ArchivedRecordData {
+            subrecords: subrecords
+                .into_iter()
+                .map(|(tag, data)| shared::records::ArchivedSubRecord { tag, data })
+                .collect(),
+        };
+        rkyv::to_bytes::<rkyv::rancor::Error>(&record)
+            .unwrap()
+            .to_vec()
+    }
+}
+
+#[cfg(test)]
+#[path = "inventory_tests.rs"]
+mod inventory_tests;
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::water_fixtures::{
+        NoiseFixture, water_record, water_record_with_fog, water_record_with_noise,
+    };
     use super::*;
 
     #[test]
@@ -1229,10 +2949,14 @@ mod tests {
 
     /// `load_cell` with the reference query built for `connection` as it is now, the way the
     /// worker builds it when it opens a database.
-    fn load_cell(connection: &Connection, generation: u64, key: CellKey) -> Result<CellPayload> {
+    pub(crate) fn load_cell(
+        connection: &Connection,
+        generation: u64,
+        key: CellKey,
+    ) -> Result<CellPayload> {
         super::load_cell(
             connection,
-            &mut ReferenceQuery::for_connection(connection)?,
+            &mut ReferenceQuery::for_connection(connection, WorldDatabaseFeatures::default())?,
             generation,
             key,
         )
@@ -1268,6 +2992,230 @@ mod tests {
             .unwrap();
     }
 
+    fn large_reference_fixture(connection: &Connection) -> CellKey {
+        fixture(connection);
+        assert!(
+            large_reference_index(connection)
+                .unwrap()
+                .members
+                .is_empty()
+        );
+        connection
+            .execute_batch(
+                "CREATE TABLE large_references(worldspace_id,grid_x,grid_y,reference_id);
+             CREATE TABLE large_reference_omissions(worldspace_id,grid_x,grid_y,omitted_count);
+             CREATE TABLE worldspace_environment(worldspace_id,data_flags);
+             INSERT INTO worldspace_environment VALUES(60,0),(61,64),(62,NULL),(63,0);
+             INSERT INTO large_references VALUES(60,2,-3,31),(61,2,-3,31),(62,2,-3,31);",
+            )
+            .unwrap();
+        rnam_cell(60, 2, -3)
+    }
+
+    fn large_reference_rows(connection: &Connection, key: CellKey) -> LargeReferenceRows {
+        let index = large_reference_index(connection).unwrap();
+        let mut query =
+            ReferenceQuery::for_connection(connection, WorldDatabaseFeatures::default()).unwrap();
+        load_large_references(connection, &mut query, key, index.omissions(key)).unwrap()
+    }
+
+    #[test]
+    fn large_reference_buckets_require_winning_exterior_world_not_the_parent_cell() {
+        let connection = Connection::open_in_memory().unwrap();
+        let key = large_reference_fixture(&connection);
+        assert_eq!(
+            large_reference_index(&connection).unwrap().members,
+            HashMap::from([(key, HashSet::from([31]))])
+        );
+        connection
+            .execute_batch(
+                r#"INSERT INTO large_references VALUES(60,2,-3,32),(60,2,-3,33);
+               INSERT INTO "references" VALUES(32,11,20,8250,-12150,55,0,0,0,1);
+               INSERT INTO "references" VALUES(33,12,20,8250,-12150,55,0,0,0,1);
+               INSERT INTO cells VALUES(11,NULL,NULL,NULL),(12,63,2,-3);
+               INSERT INTO exterior_spatial VALUES(33,8250,8250,-12150,-12150,55,55,12,63);"#,
+            )
+            .unwrap();
+        let rows = large_reference_rows(&connection, key);
+        assert_eq!(rows.missing, 2);
+        assert_eq!(rows.references.len(), 1);
+        assert_eq!(rows.references[0].form_id, 31);
+        assert_eq!(rows.references[0].cell_id, 99);
+    }
+
+    #[test]
+    fn large_reference_catalog_counts_bad_grid_types_and_persisted_omissions() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.db");
+        let connection = Connection::open(&path).unwrap();
+        let key = large_reference_fixture(&connection);
+        connection
+            .execute_batch(
+                "CREATE TABLE texture_sets(id INTEGER PRIMARY KEY,diffuse_path TEXT);
+             CREATE TABLE landscape_textures(id INTEGER PRIMARY KEY,texture_set_id INTEGER);
+             CREATE TABLE waters(id INTEGER PRIMARY KEY,flow_normal_path TEXT);
+             INSERT INTO large_references VALUES(60,'bad',-3,30),(60,2,-3,'bad');
+             INSERT INTO large_reference_omissions VALUES(60,2,-3,2),(60,NULL,NULL,3),(60,3,-3,5);",
+            )
+            .unwrap();
+        let index = AssetCatalog::open(&path).unwrap().large_references;
+        assert_eq!(index.members[&key], HashSet::from([31]));
+        assert_eq!(index.omissions(key), 7);
+        assert_eq!(index.omissions(rnam_cell(60, 3, -3)), 9);
+        // The optional catalog remains usable and does not prevent interior loads.
+        assert_eq!(
+            load_cell(&connection, 1, CellKey::Interior(99))
+                .unwrap()
+                .references
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn confirmed_removals_do_not_count_as_large_reference_omissions() {
+        let connection = Connection::open_in_memory().unwrap();
+        let key = large_reference_fixture(&connection);
+        connection
+            .execute_batch(
+                "ALTER TABLE large_reference_omissions ADD COLUMN confirmed_removed_count;
+             INSERT INTO large_reference_omissions
+             VALUES(60,2,-3,0,1),(60,3,-3,2,1),(60,4,-3,0,'bad'),(60,5,-3,0,0);",
+            )
+            .unwrap();
+        let index = large_reference_index(&connection).unwrap();
+        assert_eq!(index.members[&key], HashSet::from([31]));
+        assert_eq!(index.omissions(key), 0);
+        assert_eq!(index.omissions(rnam_cell(60, 3, -3)), 2);
+        assert_eq!(index.omissions(rnam_cell(60, 4, -3)), 1);
+        assert_eq!(index.omissions(rnam_cell(60, 5, -3)), 1);
+        assert_eq!(
+            large_reference_rows(&connection, key).references[0].form_id,
+            31
+        );
+    }
+
+    #[test]
+    fn large_reference_query_counts_extreme_positions_and_unresolved_enable_state() {
+        let connection = Connection::open_in_memory().unwrap();
+        let key = large_reference_fixture(&connection);
+        enable_columns(&connection);
+        connection
+            .execute_batch(
+                r#"INSERT INTO large_references VALUES(60,2,-3,30),(60,2,-3,32),(60,2,-3,33);
+               UPDATE "references" SET pos_x=-1e30 WHERE id=30;
+               UPDATE "references" SET enable_parent_id=99,enable_parent_flags=0 WHERE id=31;
+               INSERT INTO "references" VALUES(32,10,20,8250,-12150,55,0,0,0,1,2048,NULL,NULL);
+               INSERT INTO "references" VALUES(33,10,20,8250,-12150,55,0,0,0,1,0,NULL,NULL);
+               INSERT INTO exterior_spatial VALUES(32,8250,8250,-12150,-12150,55,55,10,60);
+               INSERT INTO exterior_spatial VALUES(33,8250,8250,-12150,-12150,55,55,10,60);"#,
+            )
+            .unwrap();
+        let rows = large_reference_rows(&connection, key);
+        assert_eq!(rows.missing, 2);
+        assert_eq!(
+            rows.references
+                .iter()
+                .map(|row| (row.form_id, row.initially_enabled))
+                .collect::<Vec<_>>(),
+            [(32, false), (33, true)]
+        );
+        let payload = load_cell(&connection, 1, key).unwrap();
+        for (id, unresolved) in [(31, true), (32, false)] {
+            let row = payload
+                .references
+                .iter()
+                .find(|row| row.form_id == id)
+                .unwrap();
+            assert!(!row.initially_enabled);
+            assert_eq!(row.enable_state_unresolved, unresolved);
+        }
+    }
+
+    #[test]
+    fn disconnected_large_reference_reply_logs_sql_error() {
+        use crate::bug_report::logging::{RecentLogs, report_log_layer};
+        use bevy::{
+            log::tracing_subscriber::{Registry, prelude::*},
+            prelude::App,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.db");
+        fixture(&Connection::open(&path).unwrap());
+        let (requests, inbox) = unbounded();
+        let (reply, receiver) = bounded(1);
+        drop(receiver);
+        requests
+            .send(DatabaseRequest::LoadLargeReferences {
+                key: rnam_cell(60, 2, -3),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                omissions: 0,
+                reply,
+            })
+            .unwrap();
+        requests.send(DatabaseRequest::Shutdown).unwrap();
+        let mut app = App::new();
+        let subscriber = Registry::default().with(report_log_layer(&mut app));
+        tracing::subscriber::with_default(subscriber, || {
+            worker(
+                path,
+                WorldDatabaseFeatures::default(),
+                inbox,
+                unbounded().0,
+                unbounded().0,
+                unbounded().0,
+            );
+        });
+        let diagnostics = app.world().resource::<RecentLogs>().snapshot();
+        assert!(
+            diagnostics.contains("large-reference request failed after cancellation"),
+            "{diagnostics}"
+        );
+        assert!(
+            diagnostics.contains("no such table: large_references"),
+            "{diagnostics}"
+        );
+    }
+
+    #[test]
+    fn disabled_legacy_doors_preserve_query_layout_without_reading_core_doors() {
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        add_door_links(&connection);
+        let core =
+            ReferenceQuery::for_connection(&connection, WorldDatabaseFeatures::default()).unwrap();
+        assert!(core.joins.contains("door_links"));
+        let mut denied = ReferenceQuery::for_connection(
+            &connection,
+            WorldDatabaseFeatures {
+                door_links: DoorLinksAccess::Disabled,
+            },
+        )
+        .unwrap();
+        assert!(!denied.joins.contains("door_links"));
+        assert!(denied.columns.contains(ABSENT_DOOR_COLUMNS));
+        let sql = format!(
+            "SELECT {} FROM \"references\" r{} WHERE r.id=30",
+            denied.columns, denied.joins
+        );
+        connection
+            .query_row(&sql, [], |row| {
+                for index in 25..34 {
+                    assert_eq!(row.get::<_, Option<i64>>(index)?, None);
+                }
+                Ok(())
+            })
+            .unwrap();
+        let payload = super::load_cell(&connection, &mut denied, 1, CellKey::Interior(99)).unwrap();
+        assert!(
+            payload
+                .references
+                .iter()
+                .all(|reference| reference.door.is_none())
+        );
+    }
+
     #[test]
     fn enable_metadata_does_not_decode_reserved_door_slots() {
         let connection = Connection::open_in_memory().unwrap();
@@ -1278,7 +3226,8 @@ mod tests {
                 "UPDATE \"references\" SET header_flags=2048,enable_parent_id=20,enable_parent_flags=1 WHERE id=30;",
             )
             .unwrap();
-        let mut query = ReferenceQuery::for_connection(&connection).unwrap();
+        let mut query =
+            ReferenceQuery::for_connection(&connection, WorldDatabaseFeatures::default()).unwrap();
         let sql = format!(
             "SELECT {} FROM \"references\" r{} WHERE r.id=30",
             query.columns, query.joins
@@ -1339,6 +3288,32 @@ mod tests {
     }
 
     #[test]
+    fn starts_dead_comes_from_the_reference_header_and_defaults_off() {
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        let mut legacy =
+            ReferenceQuery::for_connection(&connection, WorldDatabaseFeatures::default()).unwrap();
+        let payload = super::load_cell(&connection, &mut legacy, 1, CellKey::Interior(10)).unwrap();
+        assert!(!payload.references.is_empty());
+        assert!(payload.references.iter().all(|row| !row.starts_dead));
+        enable_columns(&connection);
+        // 0x200 Starts Dead with Persistent (0x400); 0x800 alone is Initially Disabled.
+        connection
+            .execute_batch(
+                "UPDATE \"references\" SET header_flags=1536 WHERE id=30;
+                 UPDATE \"references\" SET header_flags=2048 WHERE id<>30;",
+            )
+            .unwrap();
+        let mut query =
+            ReferenceQuery::for_connection(&connection, WorldDatabaseFeatures::default()).unwrap();
+        let payload = super::load_cell(&connection, &mut query, 1, CellKey::Interior(10)).unwrap();
+        for row in &payload.references {
+            assert_eq!(row.starts_dead, row.form_id == 30, "{:08X}", row.form_id);
+        }
+        assert!(payload.references.iter().any(|row| row.form_id == 30));
+    }
+
+    #[test]
     fn initial_enable_state_uses_parents_outside_the_loaded_cell_without_models() {
         let connection = Connection::open_in_memory().unwrap();
         fixture(&connection);
@@ -1350,7 +3325,8 @@ mod tests {
              UPDATE \"references\" SET header_flags=2048,enable_parent_id=200,enable_parent_flags=952044802 WHERE id=30;
              UPDATE \"references\" SET enable_parent_id=30,enable_parent_flags=1 WHERE id=31;"
         ).unwrap();
-        let mut query = ReferenceQuery::for_connection(&connection).unwrap();
+        let mut query =
+            ReferenceQuery::for_connection(&connection, WorldDatabaseFeatures::default()).unwrap();
         for _ in 0..2 {
             let interior =
                 super::load_cell(&connection, &mut query, 1, CellKey::Interior(99)).unwrap();
@@ -1405,7 +3381,9 @@ mod tests {
             connection.execute_batch(
                 "UPDATE \"references\" SET enable_parent_id=30,enable_parent_flags=1 WHERE id=31;"
             ).unwrap();
-            let mut query = ReferenceQuery::for_connection(&connection).unwrap();
+            let mut query =
+                ReferenceQuery::for_connection(&connection, WorldDatabaseFeatures::default())
+                    .unwrap();
             for _ in 0..2 {
                 let payload = super::load_cell(
                     &connection,
@@ -1426,11 +3404,150 @@ mod tests {
     }
 
     #[test]
+    /// Pin the shared resolver's literal initial-state rules through real database loading.
+    fn shared_initial_enable_rules_preserve_database_loading_states() {
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        enable_columns(&connection);
+        type FixtureRow = (u32, u32, Option<u32>, Option<u32>, bool);
+        let rows: &[FixtureRow] = &[
+            (100, 2048, None, None, false),
+            (101, 0, None, None, true),
+            (102, 16384, None, None, true),
+            (103, 2048, Some(0), Some(1), false),
+            (104, 0, Some(0), None, true),
+            (110, 2048, Some(101), Some(0), true),
+            (111, 0, Some(100), Some(0), false),
+            (112, 0, Some(100), Some(1), true),
+            (113, 0, Some(100), Some(952044802), false),
+            (114, 2048, Some(112), Some(1), false),
+            (115, 0, Some(999), Some(1), false),
+            (116, 0, Some(117), Some(1), false),
+            (117, 0, Some(116), Some(0), false),
+            (118, 0, Some(118), Some(1), false),
+            (119, 2048, Some(20), Some(0), true),
+            (120, 0, Some(20), Some(1), false),
+        ];
+        for &(id, flags, parent, parent_flags, _) in rows {
+            connection.execute(
+                "INSERT INTO \"references\"(id,cell_id,base_form_id,pos_x,pos_y,pos_z,rot_x,rot_y,rot_z,scale,header_flags,enable_parent_id,enable_parent_flags)
+                 VALUES(?1,600,20,0,0,0,0,0,0,1,?2,?3,?4)",
+                params![id, flags, parent, parent_flags],
+            ).unwrap();
+        }
+        let mut query =
+            ReferenceQuery::for_connection(&connection, WorldDatabaseFeatures::default()).unwrap();
+        for _ in 0..2 {
+            let payload =
+                super::load_cell(&connection, &mut query, 1, CellKey::Interior(600)).unwrap();
+            assert_eq!(payload.references.len(), 16);
+            for &(id, _, _, _, enabled) in rows {
+                let reference = payload
+                    .references
+                    .iter()
+                    .find(|row| row.form_id == id)
+                    .unwrap();
+                assert_eq!(reference.initially_enabled, enabled, "reference {id}");
+            }
+            assert_eq!(query.enable_errors.len(), 3);
+        }
+        assert_eq!(
+            query.enable_states.decision_inputs(114),
+            Some(vec![
+                shared::initial_enable::EnableDecisionInput::Reference {
+                    form_id: 114,
+                    inputs: InitialEnableInputs {
+                        header_flags: 2048,
+                        parent_id: Some(112),
+                        parent_flags: 1
+                    },
+                },
+                shared::initial_enable::EnableDecisionInput::Reference {
+                    form_id: 112,
+                    inputs: InitialEnableInputs {
+                        header_flags: 0,
+                        parent_id: Some(100),
+                        parent_flags: 1
+                    },
+                },
+                shared::initial_enable::EnableDecisionInput::Reference {
+                    form_id: 100,
+                    inputs: InitialEnableInputs {
+                        header_flags: 2048,
+                        parent_id: None,
+                        parent_flags: 0
+                    },
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn authored_multibound_override_survives_the_existing_database_projection() {
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        enable_columns(&connection);
+        connection
+            .execute(
+                "UPDATE \"references\" SET header_flags=?1 WHERE id=31",
+                [shared::records::MULTIBOUND_REFERENCE_FLAG],
+            )
+            .unwrap();
+        let unrestricted = load_cell(&connection, 1, CellKey::Interior(99)).unwrap();
+        assert!(unrestricted.references[0].has_multibound_override);
+        let automatic = load_cell(&connection, 1, CellKey::Interior(10)).unwrap();
+        assert!(!automatic.references[0].has_multibound_override);
+    }
+
+    #[test]
+    fn versioned_named_room_targets_are_identified_before_streaming() {
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        connection.execute_batch(
+            "CREATE TABLE room_graph_stats(name TEXT PRIMARY KEY, value INTEGER);
+             INSERT INTO room_graph_stats VALUES('visibility_version',2),('assignment_version',1);
+             CREATE TABLE room_reference_rules(reference_id INTEGER PRIMARY KEY,cell_id INTEGER,assignment TEXT,target_ref INTEGER);
+             INSERT INTO room_reference_rules VALUES(30,10,'target',1),(31,99,'target',1);
+             INSERT INTO \"references\" VALUES(32,99,20,0,0,0,0,0,0,1),(33,99,20,0,0,0,0,0,0,1);
+             INSERT INTO room_reference_rules VALUES(32,99,'none',NULL),(33,99,'auto',NULL);",
+        ).unwrap();
+        let interior = load_cell(&connection, 1, CellKey::Interior(99)).unwrap();
+        let targets: Vec<_> = interior
+            .references
+            .iter()
+            .filter(|row| row.named_room_target)
+            .map(|row| row.form_id)
+            .collect();
+        assert_eq!(targets, [31]);
+        assert!(
+            exterior_payload(&connection)
+                .references
+                .iter()
+                .all(|row| !row.named_room_target)
+        );
+
+        connection
+            .execute(
+                "DELETE FROM room_graph_stats WHERE name='assignment_version'",
+                [],
+            )
+            .unwrap();
+        let legacy = load_cell(&connection, 1, CellKey::Interior(99)).unwrap();
+        assert!(legacy.references.iter().all(|row| !row.named_room_target));
+    }
+
+    #[test]
     fn legacy_reference_columns_default_enabled_but_partial_columns_fail() {
         let connection = Connection::open_in_memory().unwrap();
         fixture(&connection);
         let payload = load_cell(&connection, 1, CellKey::Interior(99)).unwrap();
         assert!(payload.references.iter().all(|row| row.initially_enabled));
+        assert!(
+            payload
+                .references
+                .iter()
+                .all(|row| !row.has_multibound_override)
+        );
         connection
             .execute_batch(
                 "ALTER TABLE \"references\" ADD COLUMN header_flags INTEGER NOT NULL DEFAULT 0;",
@@ -1577,6 +3694,134 @@ mod tests {
                 [identity],
             )
             .unwrap();
+    }
+
+    const OBJECT_PATH: &str = "lod/0000003c/16/objects_0_0.glb";
+
+    /// The additive object LOD table, with one level-16 chunk for worldspace 60 whose file is
+    /// the bytes `payload` (its hash is computed from them).
+    fn object_chunk_fixture(connection: &Connection, path: &str, payload: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        connection
+            .execute_batch(
+                "CREATE TABLE lod_object_chunks(
+                    worldspace_id INTEGER NOT NULL,tier INTEGER NOT NULL,anchor_x INTEGER NOT NULL,anchor_y INTEGER NOT NULL,
+                    payload_path TEXT NOT NULL,content_hash TEXT NOT NULL,
+                    bounds_min_x REAL NOT NULL,bounds_min_y REAL NOT NULL,bounds_min_z REAL NOT NULL,
+                    bounds_max_x REAL NOT NULL,bounds_max_y REAL NOT NULL,bounds_max_z REAL NOT NULL,
+                    source_cells TEXT NOT NULL,PRIMARY KEY(worldspace_id,tier,anchor_x,anchor_y));",
+            )
+            .unwrap();
+        let hash: String = Sha256::digest(payload)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        connection
+            .execute(
+                "INSERT INTO lod_object_chunks VALUES(60,16,0,0,?1,?2,\
+                 0.0,0.0,0.0,65536.0,65536.0,500.0,'-8,12;-7,12')",
+                [path, hash.as_str()],
+            )
+            .unwrap();
+        hash
+    }
+
+    #[test]
+    fn a_pack_without_the_object_lod_table_loads_no_object_chunks() {
+        let connection = Connection::open_in_memory().unwrap();
+        lod_fixture(&connection);
+        assert!(load_lod_object_chunks(&connection, 60).unwrap().is_empty());
+        // The terrain loader is unaffected by the object table's absence.
+        assert_eq!(
+            load_lod_chunks(
+                &connection,
+                lod_query([-50_000.0, 0.0], [50_000.0, 60_000.0])
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn object_chunks_load_under_the_terrain_contract_and_leave_terrain_alone() {
+        let connection = Connection::open_in_memory().unwrap();
+        lod_fixture(&connection);
+        let hash = object_chunk_fixture(&connection, OBJECT_PATH, b"glb");
+        let chunks = load_lod_object_chunks(&connection, 60).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].key.tier, LodTier::Tier16);
+        assert_eq!(chunks[0].payload_path, OBJECT_PATH);
+        assert_eq!(chunks[0].content_hash, hash);
+        assert_eq!(chunks[0].build_identity, "a".repeat(64));
+        assert_eq!(chunks[0].origin, LodOrigin::new(-8, 12));
+        // Another worldspace has none, and the terrain rows are the same as without the table.
+        assert!(load_lod_object_chunks(&connection, 61).unwrap().is_empty());
+        assert_eq!(
+            load_lod_chunks(
+                &connection,
+                lod_query([-50_000.0, 0.0], [50_000.0, 60_000.0])
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_damaged_object_row_fails_closed_instead_of_being_skipped() {
+        // A terrain-style path, a bad hash and an unsafe path are errors, not skipped rows.
+        for (path, hash_sql) in [
+            ("lod/0000003c/16/cell_0_0.glb", None),
+            (
+                OBJECT_PATH,
+                Some("UPDATE lod_object_chunks SET content_hash='xyz'"),
+            ),
+            ("../objects_0_0.glb", None),
+        ] {
+            let connection = Connection::open_in_memory().unwrap();
+            lod_fixture(&connection);
+            object_chunk_fixture(&connection, path, b"glb");
+            if let Some(sql) = hash_sql {
+                connection.execute_batch(sql).unwrap();
+            }
+            assert!(
+                load_lod_object_chunks(&connection, 60).is_err(),
+                "{path} {hash_sql:?}"
+            );
+        }
+        // An identity that is not a SHA-256 digest fails the whole load.
+        let connection = Connection::open_in_memory().unwrap();
+        lod_fixture(&connection);
+        object_chunk_fixture(&connection, OBJECT_PATH, b"glb");
+        connection
+            .execute_batch("UPDATE lod_build SET build_identity='bad'")
+            .unwrap();
+        assert!(load_lod_object_chunks(&connection, 60).is_err());
+    }
+
+    #[test]
+    fn a_missing_or_damaged_object_payload_fails_closed() {
+        let connection = Connection::open_in_memory().unwrap();
+        lod_fixture(&connection);
+        object_chunk_fixture(&connection, OBJECT_PATH, b"glb");
+        let chunks = load_lod_object_chunks(&connection, 60).unwrap();
+        let assets = tempfile::tempdir().unwrap();
+
+        let missing = verify_lod_object_payloads(assets.path(), &chunks).unwrap_err();
+        assert!(
+            format!("{missing:#}").contains("failed to read LOD payload"),
+            "{missing:#}"
+        );
+
+        let file = assets.path().join(OBJECT_PATH);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"damaged").unwrap();
+        let damaged = verify_lod_object_payloads(assets.path(), &chunks).unwrap_err();
+        assert!(format!("{damaged:#}").contains("expected"), "{damaged:#}");
+
+        std::fs::write(&file, b"glb").unwrap();
+        verify_lod_object_payloads(assets.path(), &chunks).unwrap();
     }
 
     #[test]
@@ -2071,6 +4316,8 @@ mod tests {
         // same shape a database converted before this change has; the catalog must tolerate it
         // rather than fail to open.
         assert_eq!(catalog.water_colors(9), None);
+        assert!(!catalog.has_water_colors_schema());
+        assert!(!catalog.is_partial_water(9));
     }
 
     #[test]
@@ -2082,7 +4329,7 @@ mod tests {
             .execute_batch(
                 "CREATE TABLE texture_sets(id INTEGER PRIMARY KEY,diffuse_path TEXT); \
                  CREATE TABLE landscape_textures(id INTEGER PRIMARY KEY,texture_set_id INTEGER); \
-                 CREATE TABLE waters(id INTEGER PRIMARY KEY,shallow_color INTEGER,deep_color INTEGER,reflection_color INTEGER,fresnel REAL,reflectivity REAL,flow_normal_path TEXT);",
+                 CREATE TABLE waters(id INTEGER PRIMARY KEY,opacity INTEGER,shallow_color INTEGER,deep_color INTEGER,reflection_color INTEGER,fresnel REAL,reflectivity REAL,flow_normal_path TEXT);",
             )
             .unwrap();
         let shallow = u32::from_le_bytes([38, 39, 24, 0]);
@@ -2090,8 +4337,20 @@ mod tests {
         let reflection = u32::from_le_bytes([119, 140, 157, 0]);
         connection
             .execute(
-                "INSERT INTO waters(id,shallow_color,deep_color,reflection_color,fresnel,reflectivity,flow_normal_path) VALUES (?1,?2,?3,?4,?5,?6,NULL)",
-                params![18u32, shallow, deep, reflection, 0.10f32, 0.8f32],
+                "INSERT INTO waters(id,opacity,shallow_color,deep_color,reflection_color,fresnel,reflectivity,flow_normal_path) VALUES (?1,?2,?3,?4,?5,?6,?7,NULL)",
+                params![18u32, 35u32, shallow, deep, reflection, 0.10f32, 0.8f32],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO waters(id,opacity,shallow_color,deep_color,reflection_color,fresnel,reflectivity,flow_normal_path) VALUES (?1,NULL,?2,?3,?4,?5,?6,NULL)",
+                params![19u32, shallow, deep, reflection, 0.10f32, 0.8f32],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO waters(id,opacity,shallow_color,deep_color,reflection_color,fresnel,reflectivity,flow_normal_path) VALUES (?1,140,?2,?3,?4,?5,?6,NULL)",
+                params![20u32, shallow, deep, reflection, 0.10f32, 0.8f32],
             )
             .unwrap();
         drop(connection);
@@ -2104,8 +4363,327 @@ mod tests {
                 reflection: [119, 140, 157],
                 fresnel: 0.10,
                 reflectivity: 0.8,
+                opacity: 35,
+                fog: None,
+                reflection_magnitude: None,
+                fnam: None,
+                underwater_fog: None,
             })
         );
+        // A row missing opacity when the `opacity` column exists is a partial/broken `WATR` row
+        // rather than silently taking `50`. An out-of-range opacity still clamps.
+        assert!(catalog.has_water_colors_schema());
+        assert_eq!(catalog.water_colors(19), None);
+        assert!(catalog.is_partial_water(19));
+        assert_eq!(
+            catalog.water_colors(20).map(|colors| colors.opacity),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn load_cell_leaves_null_statics_bounds_invalid() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.db");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE statics(id INTEGER PRIMARY KEY,editor_id TEXT,model_path TEXT,flags INTEGER NOT NULL,full_name TEXT,bounds_min_x REAL,bounds_min_y REAL,bounds_min_z REAL,bounds_max_x REAL,bounds_max_y REAL,bounds_max_z REAL,bounds_valid INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE \"references\"(id INTEGER PRIMARY KEY,cell_id INTEGER NOT NULL,base_form_id INTEGER NOT NULL,is_exterior INTEGER NOT NULL DEFAULT 0,pos_x REAL NOT NULL,pos_y REAL NOT NULL,pos_z REAL NOT NULL,rot_x REAL NOT NULL,rot_y REAL NOT NULL,rot_z REAL NOT NULL,scale REAL NOT NULL);
+                 INSERT INTO statics(id,model_path,flags,bounds_valid) VALUES (10,'meshes/rock.nif',0,0);
+                 INSERT INTO \"references\"(id,cell_id,base_form_id,is_exterior,pos_x,pos_y,pos_z,rot_x,rot_y,rot_z,scale) VALUES (100,1,10,0,0,0,0,0,0,0,1);",
+            )
+            .unwrap();
+        let payload = load_cell(&connection, 1, CellKey::Interior(1)).unwrap();
+        assert_eq!(payload.references.len(), 1);
+        assert!(!payload.references[0].bounds_valid);
+        assert_eq!(payload.references[0].bounds_min, [0.0; 3]);
+        assert_eq!(payload.references[0].bounds_max, [0.0; 3]);
+    }
+
+    #[test]
+    fn a_water_record_yields_its_fog_from_the_dnam() {
+        let default = WaterFog::default();
+        // Skyrim LE writes a 228-byte DNAM and SE 232; both hold the fog at the same offsets.
+        for len in [228, 232] {
+            assert_eq!(
+                water_fog_from_record(&water_record_with_fog(len, default)),
+                Some(default),
+                "{len}-byte DNAM"
+            );
+        }
+        // A puddle: near 0, far 10, amount 0 (a clear body with a ten-unit colour mix).
+        let puddle = WaterFog {
+            near: 0.0,
+            far: 10.0,
+            amount: 0.0,
+        };
+        assert_eq!(
+            water_fog_from_record(&water_record_with_fog(228, puddle)),
+            Some(puddle)
+        );
+        // A DNAM that ends before the amount at +132 has no fog; so does one with a NaN or an
+        // infinity, a record with no DNAM, and bytes that are not an archive at all.
+        assert_eq!(
+            water_fog_from_record(&water_record_with_fog(100, default)),
+            None
+        );
+        assert_eq!(
+            water_fog_from_record(&water_record_with_fog(135, default)),
+            None
+        );
+        for bad in [f32::NAN, f32::INFINITY] {
+            let fog = WaterFog {
+                amount: bad,
+                ..default
+            };
+            assert_eq!(
+                water_fog_from_record(&water_record_with_fog(228, fog)),
+                None
+            );
+        }
+        assert_eq!(
+            water_fog_from_record(&water_record(vec![(*b"EDID", b"NoDnam\0".to_vec())])),
+            None
+        );
+        assert_eq!(water_fog_from_record(b"not an archive"), None);
+        assert_eq!(water_fog_from_record(&[]), None);
+    }
+
+    #[test]
+    fn catalog_returns_each_waters_fog_from_its_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.db");
+        let connection = Connection::open(&path).unwrap();
+        // The columns a registered pack's `waters` table has today: colours, factors and the
+        // record bytes, and no fog columns.
+        connection
+            .execute_batch(
+                "CREATE TABLE texture_sets(id INTEGER PRIMARY KEY,diffuse_path TEXT); \
+                 CREATE TABLE landscape_textures(id INTEGER PRIMARY KEY,texture_set_id INTEGER); \
+                 CREATE TABLE waters(id INTEGER PRIMARY KEY,editor_id TEXT,opacity INTEGER,flags INTEGER NOT NULL,shallow_color INTEGER,deep_color INTEGER,reflection_color INTEGER,fresnel REAL,reflectivity REAL,flow_normal_path TEXT,data BLOB NOT NULL);",
+            )
+            .unwrap();
+        let shallow = u32::from_le_bytes([38, 39, 24, 0]);
+        let deep = u32::from_le_bytes([5, 14, 18, 0]);
+        let reflection = u32::from_le_bytes([119, 140, 157, 0]);
+        let insert = |id: u32, record: Vec<u8>| {
+            connection
+                .execute(
+                    "INSERT INTO waters(id,opacity,flags,shallow_color,deep_color,reflection_color,fresnel,reflectivity,flow_normal_path,data) VALUES (?1,50,0,?2,?3,?4,0.10,0.8,NULL,?5)",
+                    params![id, shallow, deep, reflection, record],
+                )
+                .unwrap();
+        };
+        let creek = WaterFog {
+            near: 10.0,
+            far: 90.0,
+            amount: 0.71,
+        };
+        let puddle = WaterFog {
+            near: 0.0,
+            far: 10.0,
+            amount: 0.0,
+        };
+        insert(87079, water_record_with_fog(228, creek));
+        insert(1013293, water_record_with_fog(228, puddle));
+        // Records the fog cannot be read from keep their colours and read as no fog.
+        insert(7, water_record_with_fog(100, creek));
+        insert(8, b"garbage".to_vec());
+        drop(connection);
+
+        let catalog = AssetCatalog::open(&path).unwrap();
+        let fog = |id| catalog.water_colors(id).map(|colors| colors.fog);
+        assert_eq!(fog(87079), Some(Some(creek)));
+        // A puddle's fog amount is zero: the body stays clear while the colour mix still uses its
+        // ten-unit far distance.
+        assert_eq!(fog(1013293), Some(Some(puddle)));
+        assert_eq!(fog(7), Some(None));
+        assert_eq!(fog(8), Some(None));
+        assert_eq!(
+            catalog.water_colors(7).map(|colors| colors.shallow),
+            Some([38, 39, 24])
+        );
+    }
+
+    #[test]
+    fn flow_maps_are_found_by_their_file_names() {
+        // RF-WATER-036: flow.<cellX>.<cellY>.ktx2, negative coordinates included.
+        assert_eq!(flow_map_cell("flow.-1.-14.ktx2"), Some((-1, -14)));
+        assert_eq!(flow_map_cell("Flow.27.1.KTX2"), Some((27, 1)));
+        assert_eq!(flow_map_cell("flow.27.ktx2"), None);
+        assert_eq!(flow_map_cell("riverflow.ktx2"), None);
+        assert_eq!(flow_map_cell("flow.a.b.ktx2"), None);
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("textures/water/skyrim.esm");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["flow.-1.-14.ktx2", "flow.27.1.ktx2", "notes.txt"] {
+            std::fs::write(folder.join(name), b"x").unwrap();
+        }
+        let cells = read_flow_map_cells(directory.path());
+        assert_eq!(cells.len(), 2);
+        assert!(cells.contains(&(-1, -14)) && cells.contains(&(27, 1)));
+        // A pack with no such folder has none, and the catalog then names no flow map.
+        assert!(read_flow_map_cells(&directory.path().join("missing")).is_empty());
+    }
+
+    const DEFAULT_WATER_NOISE: NoiseFixture = NoiseFixture {
+        // DefaultWater (0x18) as the retail Skyrim.esm and Update.esm write it.
+        uv_scale: [1920.0, 6703.0, 488.0],
+        amplitude: [0.6957, 0.6304, 0.4746],
+        depth_properties: [0.3, 0.95, 0.1, 0.9],
+        reflection_magnitude: 0.42,
+        wind_direction: [270.0, 210.0, 225.0],
+        wind_speed: [0.019, 0.013, 0.096],
+        noise_falloff: 4007.0,
+        // DefaultWater: sun specular 1021 x 4.65, sparkle 3521 x 2.89 (RF-WATER-010).
+        sun: [1021.0, 4.65, 3521.0, 2.89],
+        // DefaultWater (Update.esm): DNAM +0x98 = 40 (RF-WATER-056).
+        refraction_magnitude: 40.0,
+        fnam: 0,
+        textures: [
+            "Data\\Textures\\Water\\DefaultWater.dds",
+            "Data\\Textures\\Water\\DefaultWater.dds",
+            "Data\\Textures\\Water\\DefaultWater.dds",
+        ],
+    };
+
+    #[test]
+    fn a_water_record_yields_its_noise_layers() {
+        let record = parse_water_record(&water_record_with_noise(228, &DEFAULT_WATER_NOISE))
+            .expect("a record");
+        let noise = water_noise_from_record(&record).expect("noise layers");
+        assert_eq!(noise.uv_scale, [1920.0, 6703.0, 488.0]);
+        assert_eq!(noise.amplitude, [0.6957, 0.6304, 0.4746]);
+        assert_eq!(noise.depth_properties, [0.3, 0.95, 0.1, 0.9]);
+        assert_eq!(noise.wind_direction, [270.0, 210.0, 225.0]);
+        assert_eq!(noise.wind_speed, [0.019, 0.013, 0.096]);
+        assert_eq!(noise.noise_falloff, 4007.0);
+        assert_eq!(noise.sun, [1021.0, 4.65, 3521.0, 2.89]);
+        assert_eq!(noise.refraction_magnitude, 40.0);
+        // The record's own Windows path becomes the converted texture.
+        let expected = Some("textures/water/defaultwater.ktx2".to_owned());
+        assert_eq!(
+            noise.textures,
+            [expected.clone(), expected.clone(), expected]
+        );
+        assert_eq!(
+            dnam_float(&record.dnam, WATER_DNAM_REFLECTION_MAGNITUDE),
+            Some(0.42)
+        );
+        // A layer with no path has no texture; a `DNAM` that stops before the depth properties,
+        // a zero scale and a non-finite amplitude give no noise at all.
+        let mut no_path = DEFAULT_WATER_NOISE;
+        no_path.textures = ["", "Data\\Textures\\Water\\DefaultWater.dds", ""];
+        let record = parse_water_record(&water_record_with_noise(228, &no_path)).unwrap();
+        let noise = water_noise_from_record(&record).unwrap();
+        assert_eq!(noise.textures[0], None);
+        assert!(noise.textures[1].is_some());
+        let short =
+            parse_water_record(&water_record_with_noise(200, &DEFAULT_WATER_NOISE)).unwrap();
+        assert_eq!(water_noise_from_record(&short), None);
+        let mut zero_scale = DEFAULT_WATER_NOISE;
+        zero_scale.uv_scale[1] = 0.0;
+        let record = parse_water_record(&water_record_with_noise(228, &zero_scale)).unwrap();
+        assert_eq!(water_noise_from_record(&record), None);
+        let mut broken = DEFAULT_WATER_NOISE;
+        broken.amplitude[2] = f32::NAN;
+        let record = parse_water_record(&water_record_with_noise(228, &broken)).unwrap();
+        assert_eq!(water_noise_from_record(&record), None);
+    }
+
+    #[test]
+    fn the_fnam_flags_come_from_the_record_bytes() {
+        // RF-WATER-013: RiverWaterFlow and DefaultWaterFlow 0x08, the Blend records 0x18,
+        // DLC2ApocryphaWater 0x01, every other WATR 0.
+        let colors = |fnam: u8| {
+            let mut fixture = DEFAULT_WATER_NOISE;
+            fixture.fnam = fnam;
+            let record = parse_water_record(&water_record_with_noise(228, &fixture)).unwrap();
+            assert_eq!(record.flags, Some(fnam));
+            WaterColors {
+                shallow: [0; 3],
+                deep: [0; 3],
+                reflection: [0; 3],
+                fresnel: 0.1,
+                reflectivity: 0.8,
+                opacity: 50,
+                fog: None,
+                reflection_magnitude: None,
+                fnam: record.flags,
+                underwater_fog: None,
+            }
+        };
+        assert!(colors(0x08).uses_flow_map() && !colors(0x08).blends_normals());
+        assert!(colors(0x18).uses_flow_map() && colors(0x18).blends_normals());
+        assert!(!colors(0x01).uses_flow_map() && !colors(0x01).blends_normals());
+        assert!(!colors(0x00).uses_flow_map());
+        // A record with no FNAM has no flags, and an unreadable record neither.
+        let none = parse_water_record(&water_record(vec![(*b"DNAM", vec![0u8; 228])])).unwrap();
+        assert_eq!(none.flags, None);
+    }
+
+    #[test]
+    fn the_catalog_serves_each_waters_noise_and_reflection_magnitude() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.db");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE texture_sets(id INTEGER PRIMARY KEY,diffuse_path TEXT); \
+                 CREATE TABLE landscape_textures(id INTEGER PRIMARY KEY,texture_set_id INTEGER); \
+                 CREATE TABLE waters(id INTEGER PRIMARY KEY,opacity INTEGER,shallow_color INTEGER,deep_color INTEGER,reflection_color INTEGER,fresnel REAL,reflectivity REAL,flow_normal_path TEXT,data BLOB NOT NULL);",
+            )
+            .unwrap();
+        let insert = |id: u32, record: Vec<u8>| {
+            connection
+                .execute(
+                    "INSERT INTO waters VALUES (?1,50,1,2,3,0.1,0.8,NULL,?2)",
+                    params![id, record],
+                )
+                .unwrap();
+        };
+        insert(24, water_record_with_noise(232, &DEFAULT_WATER_NOISE));
+        insert(7, water_record_with_fog(100, WaterFog::default()));
+        drop(connection);
+        let catalog = AssetCatalog::open(&path).unwrap();
+        let noise = catalog.water_noise(24).expect("DefaultWater's noise");
+        assert_eq!(noise.uv_scale, [1920.0, 6703.0, 488.0]);
+        assert_eq!(
+            catalog
+                .water_colors(24)
+                .and_then(|colors| colors.reflection_magnitude),
+            Some(0.42)
+        );
+        // A record that stops short of the noise fields still has its colours, no noise and no
+        // magnitude; the caller then keeps the surface flat and uses DefaultWater's magnitude.
+        assert!(catalog.water_noise(7).is_none());
+        assert_eq!(
+            catalog
+                .water_colors(7)
+                .and_then(|colors| colors.reflection_magnitude),
+            None
+        );
+        assert!(catalog.water_colors(7).is_some());
+    }
+
+    #[test]
+    fn a_waters_table_without_opacity_or_record_bytes_still_yields_colours() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.db");
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE texture_sets(id INTEGER PRIMARY KEY,diffuse_path TEXT); \
+                 CREATE TABLE landscape_textures(id INTEGER PRIMARY KEY,texture_set_id INTEGER); \
+                 CREATE TABLE waters(id INTEGER PRIMARY KEY,shallow_color INTEGER,deep_color INTEGER,reflection_color INTEGER,fresnel REAL,reflectivity REAL,flow_normal_path TEXT); \
+                 INSERT INTO waters VALUES (24,1,2,3,0.1,0.8,NULL);",
+            )
+            .unwrap();
+        drop(connection);
+        let colors = AssetCatalog::open(&path).unwrap().water_colors(24).unwrap();
+        assert_eq!(colors.opacity, 50);
+        assert_eq!(colors.fog, None);
     }
 
     #[test]
@@ -2279,7 +4857,14 @@ mod tests {
         }
         request_tx.send(DatabaseRequest::Shutdown).unwrap();
 
-        worker(path, request_rx, response_tx, lod_response_tx);
+        worker(
+            path,
+            WorldDatabaseFeatures::default(),
+            request_rx,
+            response_tx,
+            lod_response_tx,
+            unbounded().0,
+        );
 
         let responses: Vec<DatabaseResponse> = response_rx.try_iter().collect();
         assert_eq!(responses.len(), 2, "every request is answered");
@@ -2311,12 +4896,63 @@ mod tests {
             .unwrap();
         request_tx.send(DatabaseRequest::Shutdown).unwrap();
 
-        worker(path, request_rx, cell_response_tx, lod_response_tx);
+        worker(
+            path,
+            WorldDatabaseFeatures::default(),
+            request_rx,
+            cell_response_tx,
+            lod_response_tx,
+            unbounded().0,
+        );
 
         let response = lod_response_rx.try_recv().unwrap();
         assert_eq!(response.generation, 7);
-        assert_eq!(response.chunk_count, 1);
+        assert_eq!(response.chunk_count, Some(1));
         assert_eq!(response.result.unwrap().len(), 1);
+        assert!(cell_response_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_worker_answers_object_chunk_requests_on_their_own_channel() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.db");
+        let connection = Connection::open(&path).unwrap();
+        lod_fixture(&connection);
+        object_chunk_fixture(&connection, OBJECT_PATH, b"glb");
+        drop(connection);
+
+        let (request_tx, request_rx) = bounded(3);
+        let (cell_response_tx, cell_response_rx) = unbounded();
+        let (lod_response_tx, lod_response_rx) = unbounded();
+        let (object_tx, object_rx) = unbounded();
+        for worldspace_id in [60, 61] {
+            request_tx
+                .send(DatabaseRequest::LoadLodObjectChunks {
+                    generation: 9,
+                    worldspace_id,
+                    queued_at: Instant::now(),
+                })
+                .unwrap();
+        }
+        request_tx.send(DatabaseRequest::Shutdown).unwrap();
+
+        worker(
+            path,
+            WorldDatabaseFeatures::default(),
+            request_rx,
+            cell_response_tx,
+            lod_response_tx,
+            object_tx,
+        );
+
+        let with_chunks = object_rx.try_recv().unwrap();
+        assert_eq!((with_chunks.generation, with_chunks.worldspace_id), (9, 60));
+        assert_eq!(with_chunks.result.unwrap().len(), 1);
+        let empty = object_rx.try_recv().unwrap();
+        assert_eq!(empty.worldspace_id, 61);
+        assert!(empty.result.unwrap().is_empty());
+        // Terrain intake never sees an object response.
+        assert!(lod_response_rx.try_recv().is_err());
         assert!(cell_response_rx.try_recv().is_err());
     }
 
@@ -2406,6 +5042,15 @@ mod tests {
                 radius: 256.0,
                 color: [255, 150, 80],
                 flags: 8,
+                fade: None,
+                fade_status: None,
+                falloff: None,
+                reference_data: None,
+                radius_status: None,
+                flicker_period: None,
+                flicker_intensity_amplitude: None,
+                flicker_movement_amplitude: None,
+                reference_never_fades: false,
             })
         );
         assert_eq!(
@@ -2517,6 +5162,14 @@ mod tests {
                 .emittance
         };
         assert_eq!(emittance(30), Some([12, 34, 56]), "the day column only");
+        assert_eq!(
+            payload
+                .references
+                .iter()
+                .find(|reference| reference.form_id == 30)
+                .and_then(|reference| reference.emittance_day_parts),
+            Some([[124, 70, 16], [12, 34, 56], [243, 118, 54], [242, 176, 55]])
+        );
         assert_eq!(
             emittance(40),
             None,
@@ -2631,6 +5284,9 @@ mod tests {
                         destination_worldspace_id: None,
                         arrival_position: [10.5, -20.25, 30.0],
                         arrival_rotation: [0.0, 0.0, 1.5],
+                        // The fixture has neither reference header flags nor a records table.
+                        reference_flags: None,
+                        base_flags: None,
                     }),
                     "doors={doors}, emittance={emittance}"
                 );
@@ -2668,11 +5324,137 @@ mod tests {
                 destination_worldspace_id: None,
                 arrival_position: [10.5, -20.25, 30.0],
                 arrival_rotation: [0.0, 0.0, 1.5],
+                reference_flags: None,
+                base_flags: None,
             })
         );
         assert_eq!(door(31).unwrap().destination_worldspace_id, Some(60));
         assert_eq!(door(32).unwrap().destination_cell_id, None);
         assert_eq!(payload.references.len(), 3);
+    }
+
+    /// A `records` table with archived `DOOR` data for base 20, the base of references 30 and 31.
+    fn add_door_records(connection: &Connection, fnam: Option<u8>) {
+        connection
+            .execute_batch(
+                "CREATE TABLE records(form_id INTEGER PRIMARY KEY,record_type TEXT NOT NULL,data BLOB);",
+            )
+            .unwrap();
+        let mut subrecords = vec![(*b"EDID", b"TestDoor\0".to_vec())];
+        subrecords.extend(fnam.map(|flags| (*b"FNAM", vec![flags])));
+        connection
+            .execute(
+                "INSERT INTO records VALUES(20,'DOOR',?1)",
+                [water_record(subrecords)],
+            )
+            .unwrap();
+    }
+
+    fn door_of(payload: &CellPayload, form_id: u32) -> DoorLinkRow {
+        payload
+            .references
+            .iter()
+            .find(|reference| reference.form_id == form_id)
+            .and_then(|reference| reference.door.clone())
+            .unwrap()
+    }
+
+    #[test]
+    fn a_door_row_carries_the_reference_header_flags_and_the_base_door_flags() {
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        add_door_links(&connection);
+        enable_columns(&connection);
+        add_door_records(&connection, Some(0x0E));
+        connection
+            .execute_batch(
+                "UPDATE \"references\" SET header_flags=0x500 WHERE id=30;
+                 UPDATE \"references\" SET header_flags=0x400 WHERE id=31;",
+            )
+            .unwrap();
+
+        let payload = exterior_payload(&connection);
+        let inaccessible = door_of(&payload, 30);
+        assert_eq!(inaccessible.reference_flags, Some(0x500));
+        assert_eq!(inaccessible.base_flags, Some(0x0E));
+        assert!(
+            crate::doors::load_door(30, Some(&inaccessible)).is_none(),
+            "the 0x100 bit makes the reference no load door"
+        );
+        let usable = door_of(&payload, 31);
+        assert_eq!(usable.reference_flags, Some(0x400));
+        let door = crate::doors::load_door(31, Some(&usable)).unwrap();
+        assert!(door.is_automatic() && door.is_hidden());
+    }
+
+    #[test]
+    fn an_old_database_omits_the_door_flags_instead_of_inventing_them() {
+        // No header_flags column, no records table: both fields unknown, the door still loads.
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        add_door_links(&connection);
+        let payload = exterior_payload(&connection);
+        let row = door_of(&payload, 31);
+        assert_eq!((row.reference_flags, row.base_flags), (None, None));
+        let door = crate::doors::load_door(31, Some(&row)).unwrap();
+        assert_eq!(door.flags, None);
+
+        // A records table without its data column reads the same way, with the reference flags known.
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        add_door_links(&connection);
+        enable_columns(&connection);
+        connection
+            .execute_batch(
+                "CREATE TABLE records(form_id INTEGER PRIMARY KEY,record_type TEXT NOT NULL);
+                 INSERT INTO records VALUES(20,'DOOR');",
+            )
+            .unwrap();
+        let row = door_of(&exterior_payload(&connection), 31);
+        assert_eq!((row.reference_flags, row.base_flags), (Some(0), None));
+    }
+
+    #[test]
+    fn a_base_door_record_without_fnam_or_with_a_corrupt_blob_has_no_base_flags() {
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        add_door_links(&connection);
+        add_door_records(&connection, None);
+        assert_eq!(door_of(&exterior_payload(&connection), 31).base_flags, None);
+        connection
+            .execute(
+                "UPDATE records SET data=?1 WHERE form_id=20",
+                [vec![1u8, 2, 3]],
+            )
+            .unwrap();
+        assert_eq!(door_of(&exterior_payload(&connection), 31).base_flags, None);
+        // A base that is not a DOOR is not read.
+        connection
+            .execute(
+                "UPDATE records SET record_type='STAT', data=?1 WHERE form_id=20",
+                [water_record(vec![(*b"FNAM", vec![0x02])])],
+            )
+            .unwrap();
+        assert_eq!(door_of(&exterior_payload(&connection), 31).base_flags, None);
+    }
+
+    #[test]
+    fn a_door_flags_byte_is_read_only_from_the_door_fnam() {
+        let record = water_record(vec![
+            (*b"EDID", b"AutoLoadDoor01\0".to_vec()),
+            (*b"FNAM", vec![0x02]),
+        ]);
+        assert_eq!(door_flags_from_record(&record), Some(0x02));
+        assert_eq!(door_flags_from_record(&[]), None);
+        assert_eq!(door_flags_from_record(&water_record(vec![])), None);
+        assert_eq!(
+            door_flags_from_record(&water_record(vec![(*b"FNAM", vec![])])),
+            None
+        );
+        assert_eq!(
+            door_flags_from_record(&water_record(vec![(*b"FNAM", vec![0x02, 0x00])])),
+            None
+        );
     }
 
     #[test]
@@ -2736,5 +5518,384 @@ mod tests {
                 .iter()
                 .all(|reference| reference.door.is_none())
         );
+    }
+
+    #[test]
+    fn the_shared_object_atlas_row_is_read_validated_and_hash_checked() {
+        let connection = Connection::open_in_memory().unwrap();
+        // A pack without the table: its chunks embed the atlas.
+        assert_eq!(load_lod_object_atlas(&connection, 60).unwrap(), None);
+        connection
+            .execute_batch(
+                "CREATE TABLE lod_object_atlases(worldspace_id INTEGER PRIMARY KEY, payload_path TEXT NOT NULL, content_hash TEXT NOT NULL);",
+            )
+            .unwrap();
+        assert_eq!(load_lod_object_atlas(&connection, 60).unwrap(), None);
+        let hash = "ab".repeat(32);
+        connection
+            .execute(
+                "INSERT INTO lod_object_atlases VALUES (60, 'lod/0000003c/objects_atlas.opensky-srgb.ktx2', ?1)",
+                [&hash],
+            )
+            .unwrap();
+        let atlas = load_lod_object_atlas(&connection, 60).unwrap().unwrap();
+        assert_eq!(
+            atlas.payload_path,
+            "lod/0000003c/objects_atlas.opensky-srgb.ktx2"
+        );
+        // A missing file is an error that names the atlas, not a silent skip.
+        let assets = tempfile::tempdir().unwrap();
+        let message = format!(
+            "{:#}",
+            verify_lod_object_atlas(assets.path(), &atlas).unwrap_err()
+        );
+        assert!(message.contains("shared object LOD atlas"), "{message}");
+        // A non-canonical path or a bad hash is refused.
+        connection
+            .execute("UPDATE lod_object_atlases SET payload_path='../x.ktx2'", [])
+            .unwrap();
+        assert!(load_lod_object_atlas(&connection, 60).is_err());
+        connection
+            .execute(
+                "UPDATE lod_object_atlases SET payload_path='lod/0000003c/objects_atlas.opensky-srgb.ktx2', content_hash='nope'",
+                [],
+            )
+            .unwrap();
+        assert!(load_lod_object_atlas(&connection, 60).is_err());
+    }
+
+    #[test]
+    fn load_cell_reads_xclc_land_hide_flags_from_cells_data() {
+        let xclc_record = |grid_x: i32, grid_y: i32, flags: Option<u8>, len: usize| {
+            let mut xclc = vec![0u8; len];
+            if len >= 8 {
+                xclc[0..4].copy_from_slice(&grid_x.to_le_bytes());
+                xclc[4..8].copy_from_slice(&grid_y.to_le_bytes());
+            }
+            if let Some(flags) = flags
+                && len >= 9
+            {
+                xclc[8] = flags;
+            }
+            water_record(vec![(*b"XCLC", xclc)])
+        };
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        // `fixture` has no `cells.data` column: legacy databases hide nothing.
+        let legacy = load_cell(
+            &connection,
+            1,
+            CellKey::Exterior {
+                worldspace_id: 60,
+                grid_x: 2,
+                grid_y: -3,
+            },
+        )
+        .unwrap();
+        assert_eq!(legacy.land_hide_flags, 0);
+
+        connection
+            .execute_batch("ALTER TABLE cells ADD COLUMN data BLOB;")
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO cells(id, worldspace_id, grid_x, grid_y, data) VALUES
+                 (100, 107119, 6, -3, ?1),
+                 (101, 107119, 6, -1, ?2),
+                 (102, 107119, 5, -3, ?3),
+                 (103, 107119, 4, -3, ?4)",
+                params![
+                    xclc_record(6, -3, Some(0x04), 12),
+                    xclc_record(6, -1, Some(0x0F), 12),
+                    xclc_record(5, -3, None, 8),
+                    water_record(vec![(*b"EDID", b"NoXclc\0".to_vec())]),
+                ],
+            )
+            .unwrap();
+
+        let q2_hidden = load_cell(
+            &connection,
+            1,
+            CellKey::Exterior {
+                worldspace_id: 107119,
+                grid_x: 6,
+                grid_y: -3,
+            },
+        )
+        .unwrap();
+        assert_eq!(q2_hidden.land_hide_flags, 0x04);
+        assert_ne!(
+            q2_hidden.land_hide_flags & (1 << 2),
+            0,
+            "12-byte XCLC 0x04 hides quadrant 2"
+        );
+
+        let all_hidden = load_cell(
+            &connection,
+            1,
+            CellKey::Exterior {
+                worldspace_id: 107119,
+                grid_x: 6,
+                grid_y: -1,
+            },
+        )
+        .unwrap();
+        assert_eq!(all_hidden.land_hide_flags, 0x0F);
+
+        let eight_byte = load_cell(
+            &connection,
+            1,
+            CellKey::Exterior {
+                worldspace_id: 107119,
+                grid_x: 5,
+                grid_y: -3,
+            },
+        )
+        .unwrap();
+        assert_eq!(eight_byte.land_hide_flags, 0);
+
+        let no_xclc = load_cell(
+            &connection,
+            1,
+            CellKey::Exterior {
+                worldspace_id: 107119,
+                grid_x: 4,
+                grid_y: -3,
+            },
+        )
+        .unwrap();
+        assert_eq!(no_xclc.land_hide_flags, 0);
+
+        let interior = load_cell(&connection, 1, CellKey::Interior(99)).unwrap();
+        assert_eq!(interior.land_hide_flags, 0);
+
+        let wrong_len = xclc_record(7, -3, Some(0xF4), 10);
+        let mut warnings = HashSet::new();
+        assert_eq!(
+            decode_cell_land_hide_flags(104, Some(&wrong_len), &mut warnings),
+            0
+        );
+        assert!(warnings.contains(&CellXclcWarning::UnexpectedXclcLength));
+        assert!(warnings.contains(&CellXclcWarning::UpperNibbleBits));
+    }
+
+    #[test]
+    fn load_lod_chunks_query_plan_uses_rtree_as_outer_loop() {
+        let connection = Connection::open_in_memory().unwrap();
+        lod_fixture(&connection);
+        let plan_sql = format!("EXPLAIN QUERY PLAN {LOAD_LOD_CHUNKS_SQL}");
+        let mut statement = connection.prepare(&plan_sql).unwrap();
+        let details: Vec<String> = statement
+            .query_map(
+                params![
+                    60u32,
+                    4i32,
+                    -50000.0f64,
+                    -40000.0f64,
+                    50000.0f64,
+                    60000.0f64
+                ],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+
+        let rtree_step = details
+            .iter()
+            .position(|detail| detail.contains("SCAN r VIRTUAL TABLE INDEX"))
+            .unwrap_or_else(|| panic!("expected R-tree scan in query plan: {details:?}"));
+        let chunk_step = details
+            .iter()
+            .position(|detail| detail.contains("SEARCH c USING INDEX"))
+            .unwrap_or_else(|| panic!("expected indexed chunk lookup in query plan: {details:?}"));
+        assert!(
+            rtree_step < chunk_step,
+            "R-tree scan must precede chunk lookup: {details:?}"
+        );
+    }
+
+    #[test]
+    fn load_lod_chunks_matches_unconstrained_join_for_tiers_4_8_16() {
+        let connection = Connection::open_in_memory().unwrap();
+        lod_fixture(&connection);
+        for (id, tier, anchor_x, anchor_y, min_x, min_y) in [
+            (4i64, 4i32, 0i32, 2i32, -30000.0f64, 50000.0f64),
+            (5, 4, 9, 9, 200000.0, 200000.0),
+            (6, 8, 0, 2, -20000.0, 50000.0),
+            (7, 8, 9, 9, 200000.0, 200000.0),
+            (8, 16, -1, 2, -50000.0, 50000.0),
+            (9, 16, 0, 2, 0.0, 50000.0),
+            (10, 16, 9, 9, 200000.0, 200000.0),
+        ] {
+            let max_x = min_x + 10000.0;
+            let max_y = min_y + 10000.0;
+            let payload = format!("lod/0000003c/{tier}/cell_{anchor_x}_{anchor_y}.glb");
+            let hash = format!("{id:064x}");
+            connection
+                .execute(
+                    "INSERT INTO lod_chunks VALUES(60,?1,?2,?3,?4,?5,?6,?7,0.0,?8,?9,100.0,'-12,20')",
+                    params![tier, anchor_x, anchor_y, payload, hash, min_x, min_y, max_x, max_y],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO lod_chunks_spatial VALUES(?1,?2,?3,?4,?5,60,?6,?7,?8)",
+                    params![id, min_x, max_x, min_y, max_y, tier, anchor_x, anchor_y],
+                )
+                .unwrap();
+        }
+
+        let origin = lod_worldspace_origin(&connection, 60).unwrap();
+        let build_identity = lod_build_identity(&connection).unwrap();
+        let legacy_sql = "SELECT DISTINCT c.worldspace_id,c.tier,c.anchor_x,c.anchor_y,\
+             c.payload_path,c.content_hash,c.bounds_min_x,c.bounds_min_y,c.bounds_min_z,\
+             c.bounds_max_x,c.bounds_max_y,c.bounds_max_z,c.source_cells \
+             FROM lod_chunks_spatial r \
+             JOIN lod_chunks c ON c.worldspace_id=r.worldspace_id AND c.tier=r.tier \
+             AND c.anchor_x=r.anchor_x AND c.anchor_y=r.anchor_y \
+             WHERE r.worldspace_id=?1 AND r.tier=?2 \
+             AND r.minX<=?4 AND r.maxX>=?3 AND r.minY<=?6 AND r.maxY>=?5";
+        let mut legacy_statement = connection.prepare(legacy_sql).unwrap();
+
+        for tier in [LodTier::Tier4, LodTier::Tier8, LodTier::Tier16] {
+            let query = LodChunkQuery {
+                worldspace_id: 60,
+                tier,
+                bounds_min: [-60000.0, 40000.0],
+                bounds_max: [20000.0, 70000.0],
+            };
+            let actual = load_lod_chunks(&connection, query).unwrap();
+            let expected: Vec<LodChunkMetadata> = legacy_statement
+                .query_map(
+                    params![
+                        query.worldspace_id,
+                        query.tier.side_cells(),
+                        query.bounds_min[0],
+                        query.bounds_max[0],
+                        query.bounds_min[1],
+                        query.bounds_max[1],
+                    ],
+                    RawLodChunk::from_row,
+                )
+                .unwrap()
+                .map(|row| {
+                    validate_lod_chunk(
+                        row.unwrap(),
+                        query.worldspace_id,
+                        origin,
+                        &build_identity,
+                        chunk_payload_path,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            assert!(!actual.is_empty(), "expected matching rows for {tier:?}");
+            assert_eq!(actual, expected, "row mismatch for {tier:?}");
+        }
+    }
+
+    #[test]
+    fn cell_loads_do_not_queue_behind_lod_queries_on_separate_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.db");
+        let connection = Connection::open(&path).unwrap();
+        fixture(&connection);
+        lod_fixture(&connection);
+        drop(connection);
+
+        let database = WorldDatabase::open(&path).unwrap();
+        let worker_stopped = database.worker_stopped.clone();
+        let lod_worker_stopped = database.lod_worker_stopped.clone();
+        database
+            .request_lod_chunks(1, lod_query([-46000.0, 54000.0], [-45000.0, 55000.0]))
+            .unwrap();
+        database
+            .try_request(DatabaseRequest::Load {
+                generation: 2,
+                key: CellKey::Interior(99),
+                queued_at: Instant::now(),
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let mut cell_response = None;
+        let mut lod_response = None;
+        while (cell_response.is_none() || lod_response.is_none()) && Instant::now() < deadline {
+            if cell_response.is_none() {
+                cell_response = database.try_response();
+            }
+            if lod_response.is_none() {
+                lod_response = database.try_lod_response();
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(cell_response.unwrap().row_count, 1);
+        assert_eq!(lod_response.unwrap().chunk_count, Some(1));
+        drop(database);
+        assert!(worker_stopped.load(Ordering::Acquire));
+        assert!(lod_worker_stopped.load(Ordering::Acquire));
+
+        let (request_tx, request_rx) = bounded(4);
+        let (lod_request_tx, _held_lod_rx) = bounded(1);
+        let (response_tx, response_rx) = unbounded();
+        let (lod_tx, lod_responses) = unbounded();
+        let (lod_obj_tx, lod_object_responses) = unbounded();
+        let cell_worker_stopped = Arc::new(AtomicBool::new(false));
+        let cell_stopped_flag = cell_worker_stopped.clone();
+        let worker = thread::Builder::new()
+            .spawn(move || {
+                worker(
+                    path,
+                    WorldDatabaseFeatures::default(),
+                    request_rx,
+                    response_tx,
+                    lod_tx,
+                    lod_obj_tx,
+                );
+                cell_stopped_flag.store(true, Ordering::Release);
+            })
+            .unwrap();
+        let isolated = WorldDatabase {
+            requests: request_tx,
+            lod_requests: lod_request_tx,
+            responses: response_rx,
+            lod_responses,
+            lod_object_responses,
+            worker: Some(worker),
+            worker_stopped: cell_worker_stopped,
+            lod_worker: None,
+            lod_worker_stopped: Arc::new(AtomicBool::new(true)),
+        };
+
+        isolated
+            .request_lod_chunks(1, lod_query([0.0, 0.0], [1.0, 1.0]))
+            .unwrap();
+        let error = isolated
+            .request_lod_chunks(2, lod_query([0.0, 0.0], [1.0, 1.0]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("queue is full"), "{error}");
+
+        isolated
+            .try_request(DatabaseRequest::Load {
+                generation: 3,
+                key: CellKey::Interior(99),
+                queued_at: Instant::now(),
+            })
+            .unwrap();
+        let reply_deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let response = loop {
+            if let Some(reply) = isolated.try_response() {
+                break reply;
+            }
+            assert!(
+                Instant::now() < reply_deadline,
+                "timed out waiting for cell response while LOD queue was full"
+            );
+            thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(response.generation, 3);
+        assert_eq!(response.row_count, 1);
     }
 }

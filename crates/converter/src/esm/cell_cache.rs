@@ -10,20 +10,42 @@ use std::{
     path::Path,
 };
 
+/// A flat authored height field (offset 0, zero deltas) for test LAND records. Tests that need a
+/// published cell state their terrain; the converter never fills heights in for them.
+#[cfg(test)]
+pub(crate) fn flat_test_vhgt() -> Vec<u8> {
+    let mut bytes = 0.0f32.to_le_bytes().to_vec();
+    bytes.extend(vec![0; usize::from(LAND_SIDE).pow(2) + 3]);
+    bytes
+}
+
+/// Why a LAND record gets no published heights: it has no usable `VHGT` field. The converter
+/// does not publish zero heights for it (#811 F7, SI-21). Retail's behaviour for a height-less
+/// LAND is unverified.
+pub(crate) const LAND_WITHOUT_HEIGHTS: &str =
+    "LAND has no VHGT height field; omitted, no heights invented";
+
+/// A `VHGT` field that is present but has no bytes is an unusable authored field, not an absent
+/// one. It stays a reader failure (data loss); only an absent `VHGT` is an intended omission.
+pub(crate) const LAND_EMPTY_HEIGHTS: &str = "LAND VHGT is present but empty";
+
+/// True when the record carries a `VHGT` field with at least one byte.
+pub(crate) fn land_has_heights(view: &SubrecordView<'_>) -> bool {
+    view.find(b"VHGT").is_some_and(|bytes| !bytes.is_empty())
+}
+
 /// Check one decoded terrain record before the tolerant reader publishes it.
 /// Errors stay local to this record; the adapter counts and omits it.
-/// Texture/color-only LAND may omit VHGT and uses the shared cache's default heights.
+/// A LAND without `VHGT` is rejected: the shared cache has no height to publish for it.
 pub(crate) fn validate_inhouse_land(record: &RawRecord) -> Result<()> {
     let view = SubrecordView::new(&record.subrecords);
-    let authored_heightmap = view.find(b"VHGT");
-    let heightmap = authored_heightmap.unwrap_or_default();
+    color_eyre::eyre::ensure!(view.find(b"VHGT").is_some(), LAND_WITHOUT_HEIGHTS);
+    color_eyre::eyre::ensure!(land_has_heights(&view), LAND_EMPTY_HEIGHTS);
+    let heightmap = view.find(b"VHGT").unwrap_or_default();
     let heights = decode_vhgt(heightmap);
     let count = usize::from(LAND_SIDE).pow(2);
     color_eyre::eyre::ensure!(
-        authored_heightmap.is_none()
-            || (!heightmap.is_empty()
-                && heights.len() == count
-                && heights.iter().all(|h| h.is_finite())),
+        heights.len() == count && heights.iter().all(|h| h.is_finite()),
         "incomplete or non-finite authored VHGT"
     );
     color_eyre::eyre::ensure!(
@@ -55,6 +77,14 @@ pub(crate) fn validate_inhouse_land(record: &RawRecord) -> Result<()> {
 /// In-house publication supplies native positions through `write_cell_cache_with_source_order`.
 pub fn write_cell_cache(records: &HashMap<u32, RawRecord>, path: &Path) -> Result<usize> {
     write_cell_cache_with_source_order(records, &HashMap::new(), path)
+}
+
+/// Preserve every normalized legacy terrain layer for consumers without the material's limit.
+pub(crate) fn write_preserved_cell_cache(
+    records: &HashMap<u32, RawRecord>,
+    path: &Path,
+) -> Result<usize> {
+    write_preserved_cell_cache_with_source_layers(records, &HashMap::new(), &HashMap::new(), path)
 }
 
 /// Rank a winning LAND by plugin priority, native position, and a deterministic fallback.
@@ -192,7 +222,8 @@ pub(crate) fn write_cell_cache_with_preserved_layers(
 }
 
 /// Archive every normalized source layer without imposing the runtime material's capacity.
-/// This auxiliary cache is for preservation; the engine continues to load `cell_cache.rkyv`.
+/// Grass baking uses this complete projection; the engine's terrain material continues to load
+/// `cell_cache.rkyv` with its existing layer limit.
 pub(crate) fn write_preserved_cell_cache_with_source_layers(
     records: &HashMap<u32, RawRecord>,
     source_offsets: &HashMap<u32, u64>,
@@ -219,12 +250,18 @@ fn write_cell_cache_layers(
         .filter(|record| &record.record_type == b"LAND" && !record.is_deleted())
         .collect();
     land_records.sort_unstable_by_key(|record| land_source_priority(record, source_offsets));
+    // Winning LANDs without VHGT: no cell is published for them (no zero heights).
+    let mut without_heights: Vec<(u32, u32)> = Vec::new();
     for record in land_records {
         let cell_id = record.cell_form_id.unwrap_or(record.form_id);
         if winners[&cell_id] != record.form_id {
             continue;
         }
         let view = SubrecordView::new(&record.subrecords);
+        if !land_has_heights(&view) {
+            without_heights.push((cell_id, record.form_id));
+            continue;
+        }
         let heightmap = view.find(b"VHGT").unwrap_or_default();
         let (water_height, water_type_form_id) =
             water_by_cell.get(&cell_id).copied().unwrap_or((None, None));
@@ -318,6 +355,12 @@ fn write_cell_cache_layers(
             },
         );
     }
+    if let Some(&(cell_id, form_id)) = without_heights.iter().min() {
+        eprintln!(
+            "warning: {} winning LAND record(s) have no VHGT height field and publish no terrain cell; first cell {cell_id:08X}, record {form_id:08X}. Retail behaviour is unverified; no heights are invented",
+            without_heights.len()
+        );
+    }
     let mut rejected_overrides: Vec<_> = rejected_overrides.into_iter().collect();
     rejected_overrides.sort_unstable_by_key(|(load_order, _)| *load_order);
     for (load_order, (count, first)) in rejected_overrides {
@@ -348,19 +391,94 @@ fn write_cell_cache_layers(
     Ok(count)
 }
 
+struct WorldWaterDefaults {
+    parent_world: Option<u32>,
+    parent_flags: Option<u16>,
+    default_water_height: Option<f32>,
+    water_type_form_id: Option<u32>,
+}
+
+const WRLD_PNAM_USE_LAND_DATA: u16 = 0x1;
+const WRLD_PNAM_USE_WATER_DATA: u16 = 0x8;
+
+enum ResolvedWorldField<T> {
+    Value(Option<T>),
+    MissingParent(u32),
+    Cycle,
+}
+
+fn resolve_world_water_field<T>(
+    worlds: &HashMap<u32, WorldWaterDefaults>,
+    mut world: u32,
+    flag: u16,
+    get: impl Fn(&WorldWaterDefaults) -> Option<T>,
+) -> ResolvedWorldField<T> {
+    for _ in 0..=worlds.len() {
+        let Some(entry) = worlds.get(&world) else {
+            return ResolvedWorldField::MissingParent(world);
+        };
+        if !matches!(entry.parent_flags, Some(flags) if flags & flag != 0) {
+            return ResolvedWorldField::Value(get(entry));
+        }
+        let Some(parent) = entry.parent_world else {
+            return ResolvedWorldField::MissingParent(0);
+        };
+        world = parent;
+    }
+    ResolvedWorldField::Cycle
+}
+
+fn resolve_world_water_field_warn<T>(
+    worlds: &HashMap<u32, WorldWaterDefaults>,
+    id: u32,
+    flag: u16,
+    label: &str,
+    get: impl Fn(&WorldWaterDefaults) -> Option<T>,
+    warnings: &mut Vec<String>,
+) -> Option<T> {
+    match resolve_world_water_field(worlds, id, flag, get) {
+        ResolvedWorldField::Value(value) => value,
+        ResolvedWorldField::MissingParent(parent) => {
+            warnings.push(format!(
+                "WRLD {id:08X} PNAM {label} references missing parent {parent:08X}; no default inherited"
+            ));
+            None
+        }
+        ResolvedWorldField::Cycle => {
+            warnings.push(format!(
+                "WRLD {id:08X} PNAM {label} has an inheritance cycle; no default inherited"
+            ));
+            None
+        }
+    }
+}
+
 /// Each cell's water height and water type, as the game resolves them.
 ///
 /// A cell's `XCLW` is its water height, and `XCWT` its water type. Most exterior cells don't
 /// state a height: they carry `XCLW` = FLT_MAX (or none), meaning "the worldspace's default".
 /// That default is the second float of the worldspace's `WRLD/DNAM` (Tamriel: -14000, the sea
-/// and the marshes around Morthal), with `WRLD/NAM2` as its water type. Without it every such
+/// and the marshes around Morthal), with `WRLD/NAM2` as its water type. Child worldspaces follow
+/// `WRLD/WNAM` along `WRLD/PNAM` bit `0x1` (`Use Land Data`, matching `TESWorldSpace`
+/// `GetDefaultWaterHeight` in CommonLibSSE-NG) for `DNAM` water height and bit `0x8`
+/// (`Use Water Data`) for `NAM2` (`docs/specs/converters/db-schema.md`). Without it every such
 /// cell had no water: 10,630 of Tamriel's 11,187 exterior cells, including the open sea. A cell
 /// whose terrain stays above the default draws no surface anyway (the engine only spawns water
 /// below it).
-fn water_by_cell(records: &HashMap<u32, RawRecord>) -> HashMap<u32, (Option<f32>, Option<u32>)> {
-    let defaults: HashMap<u32, (Option<f32>, Option<u32>)> = records
+type CellWaterMap = HashMap<u32, (Option<f32>, Option<u32>)>;
+
+fn water_by_cell(records: &HashMap<u32, RawRecord>) -> CellWaterMap {
+    let (water, warnings) = water_by_cell_with_warnings(records);
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+    water
+}
+
+fn water_by_cell_with_warnings(records: &HashMap<u32, RawRecord>) -> (CellWaterMap, Vec<String>) {
+    let worlds: HashMap<u32, WorldWaterDefaults> = records
         .values()
-        .filter(|record| &record.record_type == b"WRLD")
+        .filter(|record| &record.record_type == b"WRLD" && !record.is_deleted())
         .map(|record| {
             let view = SubrecordView::new(&record.subrecords);
             let height = view
@@ -370,10 +488,47 @@ fn water_by_cell(records: &HashMap<u32, RawRecord>) -> HashMap<u32, (Option<f32>
                     f32::from_le_bytes(bytes[4..8].try_into().expect("four-byte water height"))
                 })
                 .and_then(normalize_default_water_height);
-            (record.form_id, (height, view.get_form_id(b"NAM2")))
+            let parent_flags = view
+                .find(b"PNAM")
+                .filter(|bytes| bytes.len() >= 2)
+                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
+            (
+                record.form_id,
+                WorldWaterDefaults {
+                    parent_world: view.get_form_id(b"WNAM"),
+                    parent_flags,
+                    default_water_height: height,
+                    water_type_form_id: view.get_form_id(b"NAM2"),
+                },
+            )
         })
         .collect();
-    records
+    let mut world_ids: Vec<u32> = worlds.keys().copied().collect();
+    world_ids.sort_unstable();
+    let mut warnings = Vec::new();
+    let defaults: HashMap<u32, (Option<f32>, Option<u32>)> = world_ids
+        .into_iter()
+        .map(|id| {
+            let height = resolve_world_water_field_warn(
+                &worlds,
+                id,
+                WRLD_PNAM_USE_LAND_DATA,
+                "water height (bit 0x1)",
+                |entry| entry.default_water_height,
+                &mut warnings,
+            );
+            let water_type = resolve_world_water_field_warn(
+                &worlds,
+                id,
+                WRLD_PNAM_USE_WATER_DATA,
+                "water type (bit 0x8)",
+                |entry| entry.water_type_form_id,
+                &mut warnings,
+            );
+            (id, (height, water_type))
+        })
+        .collect();
+    let by_cell = records
         .values()
         .filter(|record| &record.record_type == b"CELL")
         .map(|record| {
@@ -393,7 +548,8 @@ fn water_by_cell(records: &HashMap<u32, RawRecord>) -> HashMap<u32, (Option<f32>
             let water_type = view.get_form_id(b"XCWT").or(default.1);
             (record.form_id, (height, water_type))
         })
-        .collect()
+        .collect();
+    (by_cell, warnings)
 }
 
 /// A worldspace's default water height, or `None` for the markers some worldspaces use to
@@ -405,7 +561,7 @@ fn normalize_default_water_height(height: f32) -> Option<f32> {
     (height.is_finite() && height.abs() < 1.0e5).then_some(height)
 }
 
-fn normalize_water_height(height: f32) -> Option<f32> {
+pub(crate) fn normalize_water_height(height: f32) -> Option<f32> {
     // Skyrim uses FLT_MAX as the exterior-cell "no water" sentinel. Persisting
     // it as a real height creates non-finite render transforms downstream.
     (height.is_finite() && height.abs() < 1.0e7).then_some(height)
@@ -413,9 +569,7 @@ fn normalize_water_height(height: f32) -> Option<f32> {
 
 pub(crate) fn decode_vhgt(bytes: &[u8]) -> Vec<f32> {
     let count = usize::from(LAND_SIDE) * usize::from(LAND_SIDE);
-    if bytes.is_empty() {
-        return vec![0.0; count];
-    }
+    // No bytes is no height field: never zero heights. Callers check `land_has_heights` first.
     if bytes.len() < 4 + count {
         return Vec::new();
     }
@@ -499,7 +653,44 @@ pub(crate) struct DroppedLayer {
     pub(crate) texture_form_id: u32,
 }
 
-/// Validate every LAND payload and return retained layers plus discarded duplicate assignments.
+/// Count texture items omitted by the tolerant projection, even for records-only exports.
+/// Reader diagnostics aggregate the count and first LAND without depending on grass baking.
+pub(crate) fn malformed_texture_items(subrecords: &[(Vec<u8>, Vec<u8>)]) -> usize {
+    let mut omitted = 0;
+    let mut active = false;
+    for (tag, data) in subrecords {
+        match tag.as_slice() {
+            b"BTXT" | b"ATXT" => {
+                let minimum = if tag.as_slice() == b"BTXT" { 6 } else { 8 };
+                if data.len() < minimum || data[4] >= 4 {
+                    omitted += 1;
+                    active = false;
+                } else {
+                    active = tag.as_slice() == b"ATXT";
+                }
+            }
+            b"VTXT" => {
+                if !active {
+                    omitted += 1;
+                    continue;
+                }
+                omitted += usize::from(!data.len().is_multiple_of(8));
+                for &[lo, hi, _, _, a, b, c, d] in data.as_chunks::<8>().0 {
+                    let vertex = u16::from_le_bytes([lo, hi]);
+                    let opacity = f32::from_le_bytes([a, b, c, d]);
+                    omitted += usize::from(
+                        vertex >= 289 || !opacity.is_finite() || !(0.0..=1.0).contains(&opacity),
+                    );
+                }
+            }
+            _ => active = false,
+        }
+    }
+    omitted
+}
+
+/// Recover individual malformed texture assignments/weights while retaining valid LAND neighbors.
+/// The grass bake reports omitted raw items; duplicate-slot provenance is returned separately.
 pub(crate) fn extract_texture_layers(
     subrecords: &[(Vec<u8>, Vec<u8>)],
 ) -> Result<(Vec<TerrainLayer>, Vec<DroppedLayer>)> {
@@ -508,17 +699,17 @@ pub(crate) fn extract_texture_layers(
     for (tag, data) in subrecords {
         match tag.as_slice() {
             b"BTXT" | b"ATXT" => {
-                color_eyre::eyre::ensure!(
-                    data.len() >= 8,
-                    "{} subrecord is truncated",
-                    String::from_utf8_lossy(tag)
-                );
+                let minimum = if tag.as_slice() == b"BTXT" { 6 } else { 8 };
+                if data.len() < minimum {
+                    active = None;
+                    continue;
+                }
                 let texture_form_id = u32::from_le_bytes(data[..4].try_into().unwrap());
                 let quadrant = data[4];
-                color_eyre::eyre::ensure!(
-                    quadrant < 4,
-                    "terrain quadrant {quadrant} is outside 0..=3"
-                );
+                if quadrant >= 4 {
+                    active = None;
+                    continue;
+                }
                 let is_base = tag.as_slice() == b"BTXT";
                 let layer = if is_base {
                     0
@@ -535,20 +726,17 @@ pub(crate) fn extract_texture_layers(
                 active = (!is_base).then_some(layers.len() - 1);
             }
             b"VTXT" => {
-                color_eyre::eyre::ensure!(data.len() % 8 == 0, "VTXT payload is truncated");
-                let index =
-                    active.ok_or_else(|| color_eyre::eyre::eyre!("VTXT has no preceding ATXT"))?;
+                let Some(index) = active else {
+                    continue;
+                };
+                // Whole entries remain safe even when the payload has a truncated tail.
                 for entry in data.as_chunks::<8>().0 {
                     let vertex = u16::from_le_bytes(entry[..2].try_into().unwrap());
                     let opacity = f32::from_le_bytes(entry[4..8].try_into().unwrap());
-                    color_eyre::eyre::ensure!(
-                        vertex < 17 * 17,
-                        "VTXT vertex {vertex} is outside a LAND quadrant"
-                    );
-                    color_eyre::eyre::ensure!(
-                        opacity.is_finite() && (0.0..=1.0).contains(&opacity),
-                        "VTXT opacity {opacity} is invalid"
-                    );
+                    if vertex >= 17 * 17 || !opacity.is_finite() || !(0.0..=1.0).contains(&opacity)
+                    {
+                        continue;
+                    }
                     layers[index]
                         .weights
                         .push(TerrainWeight { vertex, opacity });
@@ -557,28 +745,27 @@ pub(crate) fn extract_texture_layers(
             _ => active = None,
         }
     }
-    for layer in layers.iter().filter(|layer| !layer.is_base) {
+    // Source order defines repeated writes: the reference overwrites each vertex
+    // and base assignment, so keep the last valid occurrence rather than a whole LAND error.
+    for layer in layers.iter_mut().filter(|layer| !layer.is_base) {
         let mut vertices = std::collections::HashSet::new();
-        color_eyre::eyre::ensure!(
-            layer
-                .weights
-                .iter()
-                .all(|weight| vertices.insert(weight.vertex)),
-            "quadrant {} layer {} repeats a VTXT vertex",
-            layer.quadrant,
-            layer.layer
-        );
+        layer.weights.reverse();
+        layer
+            .weights
+            .retain(|weight| vertices.insert(weight.vertex));
+        layer.weights.reverse();
     }
-    // Validate even discarded payloads above. Resolve slots in reverse record order before
-    // sorting, so the later non-null assignment (including its weights) always wins.
+    // Resolve slots in reverse record order before sorting. Existing NULL overlay
+    // normalization remains separate; a later NULL base still replaces an earlier base.
     let mut slots = std::collections::HashSet::new();
+    let mut bases = std::collections::HashSet::new();
     let mut dropped_layers = Vec::new();
     layers.reverse();
     layers.retain(|layer| {
-        if layer.is_base
-            || layer.texture_form_id == 0
-            || slots.insert((layer.quadrant, layer.layer))
-        {
+        if layer.is_base {
+            return bases.insert(layer.quadrant);
+        }
+        if layer.texture_form_id == 0 || slots.insert((layer.quadrant, layer.layer)) {
             return true;
         }
         dropped_layers.push(DroppedLayer {
@@ -597,16 +784,6 @@ pub(crate) fn extract_texture_layers(
             layer.texture_form_id,
         )
     });
-    for quadrant in 0..4 {
-        let bases = layers
-            .iter()
-            .filter(|layer| layer.quadrant == quadrant && layer.is_base)
-            .count();
-        color_eyre::eyre::ensure!(
-            bases <= 1,
-            "quadrant {quadrant} has {bases} BTXT base layers"
-        );
-    }
     Ok((layers, dropped_layers))
 }
 
@@ -614,8 +791,8 @@ pub(crate) fn extract_texture_layers(
 fn normalize_texture_layers(layers: &mut Vec<TerrainLayer>) {
     // Official plugins contain null BTXT/ATXT references. They mean that no
     // texture is assigned, not that form 00000000 must resolve at runtime.
-    // Keep parsing their VTXT payloads for structural validation, then remove
-    // the null layers before synthesizing the implicit base used by overlays.
+    // Recover usable VTXT entries first, then remove null layers before
+    // synthesizing the implicit base used by overlays.
     layers.retain(|layer| layer.texture_form_id != 0);
     for quadrant in 0..4 {
         let has_layers = layers.iter().any(|layer| layer.quadrant == quadrant);
@@ -754,6 +931,9 @@ fn copy_texture_layers(layers: &[TerrainLayer]) -> Vec<TerrainLayer> {
 
 pub fn validate_cell_cache(path: &Path) -> Result<Mmap> {
     let file = File::open(path)?;
+    // SAFETY: read-only mapping of the cell cache this process does not write while it is mapped.
+    // An outside truncation or in-place rewrite would fault reads of the map; that
+    // risk is accepted here (#633).
     let mmap = unsafe { Mmap::map(&file)? };
     let archived =
         rkyv::access::<shared::ArchivedCellCache, Error>(&mmap).wrap_err("invalid cell cache")?;
@@ -784,11 +964,12 @@ mod tests {
             bytes.extend(opacity.to_le_bytes());
             (b"VTXT".to_vec(), bytes)
         };
-        let mut land = record(0x1234, b"LAND", None, &[]);
+        let mut land = record(0x1234, b"LAND", None, &[(b"VHGT", flat_test_vhgt())]);
         land.cell_form_id = Some(0x5678);
         // These independent native assignments distinguish absent nonzero targets
         // from declared NULL, and distinguish the later slot's weights from earlier ones.
         land.subrecords = vec![
+            (b"VHGT".to_vec(), flat_test_vhgt()),
             assignment(b"BTXT", 0x2000, 0),
             assignment(b"ATXT", 0x2200, 2),
             weight(5, 0.25),
@@ -858,19 +1039,20 @@ mod tests {
     }
 
     #[test]
-    fn preserved_layers_drop_native_null_assignments_but_validate_their_weights() {
+    fn preserved_layers_drop_native_null_assignments_and_recover_bad_weights() {
         let mut land = preservation_land();
         land.subrecords.drain(..5);
         assert!(preserved_texture_layers(&land).unwrap().is_empty());
         land.subrecords[1].1[4..8].copy_from_slice(&f32::NAN.to_le_bytes());
-        assert!(preserved_texture_layers(&land).is_err());
+        assert!(preserved_texture_layers(&land).unwrap().is_empty());
+        assert_eq!(malformed_texture_items(&land.subrecords), 1);
     }
 
     /// Invalid auxiliary structures fall back locally while usable neighboring cells publish.
     #[test]
     fn preserved_layers_invalid_auxiliary_data_falls_back_and_publishes_neighbors() {
         let land = preservation_land();
-        let neighbor = record(0x9876, b"LAND", None, &[]);
+        let neighbor = record(0x9876, b"LAND", None, &[(b"VHGT", flat_test_vhgt())]);
         let records = HashMap::from([(land.form_id, land.clone()), (neighbor.form_id, neighbor)]);
         let valid = preserved_texture_layers(&land).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -1102,12 +1284,27 @@ mod tests {
         assert_eq!(heights[usize::from(LAND_SIDE)], 32.0);
     }
 
+    /// A LAND without VHGT has no heights: none are invented, and the cache omits the cell.
     #[test]
-    fn supplies_flat_geometry_when_land_omits_vhgt_and_vnml() {
-        let heights = decode_vhgt(&[]);
+    fn omits_the_cell_when_land_has_no_vhgt() {
+        assert!(decode_vhgt(&[]).is_empty(), "no zero-filled heights");
+        let land = record(0x1234, b"LAND", None, &[(b"VNML", vec![1; 33 * 33 * 3])]);
+        assert!(!land_has_heights(&SubrecordView::new(&land.subrecords)));
+        let error = validate_inhouse_land(&land).unwrap_err().to_string();
+        assert_eq!(error, LAND_WITHOUT_HEIGHTS);
+        let empty = record(0x1234, b"LAND", None, &[(b"VHGT", Vec::new())]);
+        assert!(!land_has_heights(&SubrecordView::new(&empty.subrecords)));
+        // A present but empty VHGT is its own failure, not the absent-field omission.
+        let error = validate_inhouse_land(&empty).unwrap_err().to_string();
+        assert_eq!(error, LAND_EMPTY_HEIGHTS);
+        assert!(!error.contains(LAND_WITHOUT_HEIGHTS));
+    }
+
+    /// Reconstructed normals come from authored heights only (retail zero-vector rule unverified).
+    #[test]
+    fn reconstructs_normals_from_authored_heights_only() {
+        let heights = vec![0.0; usize::from(LAND_SIDE).pow(2)];
         let normals = decode_normals(&[], &heights);
-        assert_eq!(heights.len(), usize::from(LAND_SIDE).pow(2));
-        assert!(heights.iter().all(|height| *height == 0.0));
         assert_eq!(normals.len(), heights.len() * 3);
         assert!(
             normals
@@ -1115,6 +1312,10 @@ mod tests {
                 .0
                 .iter()
                 .all(|normal| normal == &[0, 0, 127])
+        );
+        assert!(
+            decode_normals(&[], &[]).is_empty(),
+            "no heights, no normals"
         );
     }
 
@@ -1153,7 +1354,7 @@ mod tests {
     fn invalid_land_fails_before_replacing_an_existing_cache() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cell_cache.rkyv");
-        let valid = record(0x1234, b"LAND", None, &[]);
+        let valid = record(0x1234, b"LAND", None, &[(b"VHGT", flat_test_vhgt())]);
         let mut records = HashMap::from([(valid.form_id, valid)]);
         write_cell_cache(&records, &path).unwrap();
         let original = std::fs::read(&path).unwrap();
@@ -1172,7 +1373,11 @@ mod tests {
             } else {
                 "non-finite"
             };
-            records.get_mut(&0x1234).unwrap().subrecords = vec![(tag.to_vec(), bytes)];
+            let mut fields = vec![(tag.to_vec(), bytes)];
+            if tag != b"VHGT" {
+                fields.push((b"VHGT".to_vec(), flat_test_vhgt()));
+            }
+            records.get_mut(&0x1234).unwrap().subrecords = fields;
             let error = write_cell_cache(&records, &path).unwrap_err().to_string();
             assert!(error.contains("00001234"), "{error}");
             assert!(error.contains(expected), "{error}");
@@ -1243,9 +1448,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cell_cache.rkyv");
         for textures in [[1, 2, 3], [3, 2, 1], [1, 1, 1]] {
-            let mut land = record(0x1234, b"LAND", None, &[]);
+            let mut land = record(0x1234, b"LAND", None, &[(b"VHGT", flat_test_vhgt())]);
             land.cell_form_id = Some(0x5678);
             land.subrecords = vec![
+                (b"VHGT".to_vec(), flat_test_vhgt()),
                 overlay(textures[0], 0),
                 weight(5, 0.25),
                 overlay(textures[1], 0),
@@ -1296,22 +1502,26 @@ mod tests {
         }
     }
 
-    /// Dropping a duplicate must not hide a malformed payload on the earlier assignment.
+    /// Repeated vertices on a losing overlay follow source precedence without rejecting LAND.
     #[test]
-    fn discarded_duplicate_overlay_payloads_still_fail_validation() {
+    fn discarded_duplicate_overlay_payloads_follow_source_precedence() {
         let overlay = (b"ATXT".to_vec(), vec![1, 0, 0, 0, 0, 0, 2, 0]);
         let weight = [0u8; 8];
+        let (layers, dropped) = extract_texture_layers(&[
+            overlay.clone(),
+            (b"VTXT".to_vec(), [weight, weight].concat()),
+            overlay,
+        ])
+        .unwrap();
+        assert_eq!(layers.len(), 1);
         assert!(
-            extract_texture_layers(&[
-                overlay.clone(),
-                (b"VTXT".to_vec(), [weight, weight].concat()),
-                overlay,
-            ])
-            .is_err()
+            layers[0].weights.is_empty(),
+            "the later overlay replaces the earlier one"
         );
+        assert_eq!(dropped.len(), 1);
     }
 
-    /// Null overlays may reuse an assigned layer index, but their payloads must still be valid.
+    /// NULL overlays retain their separate normalization while repeated weights use last-write precedence.
     #[test]
     fn null_overlay_indices_are_ignored_when_publishing_the_cache() {
         let overlay = |texture: u32| {
@@ -1322,8 +1532,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cell_cache.rkyv");
         for textures in [[0, 1, 0], [1, 0, 0], [0, 0, 1]] {
-            let mut land = record(0x1234, b"LAND", None, &[]);
-            land.subrecords = textures.into_iter().map(overlay).collect();
+            let mut land = record(0x1234, b"LAND", None, &[(b"VHGT", flat_test_vhgt())]);
+            land.subrecords = std::iter::once((b"VHGT".to_vec(), flat_test_vhgt()))
+                .chain(textures.into_iter().map(overlay))
+                .collect();
             write_cell_cache(&HashMap::from([(land.form_id, land)]), &path).unwrap();
             let mmap = validate_cell_cache(&path).unwrap();
             let cache = rkyv::access::<shared::ArchivedCellCache, Error>(&mmap).unwrap();
@@ -1335,17 +1547,21 @@ mod tests {
             assert_eq!(layers[1].texture_form_id, 1);
             assert_eq!(layers[1].layer, 2);
         }
-        let original = std::fs::read(&path).unwrap();
-        // Malformed null assignments remain fatal even though normalization drops them.
-        for subrecords in [
-            vec![overlay(0), (b"VTXT".to_vec(), vec![0; 7])],
-            vec![overlay(0), (b"VTXT".to_vec(), vec![0; 16])],
-        ] {
-            let mut land = record(0x1234, b"LAND", None, &[]);
-            land.subrecords = subrecords;
-            assert!(write_cell_cache(&HashMap::from([(land.form_id, land)]), &path).is_err());
-            assert_eq!(std::fs::read(&path).unwrap(), original);
-        }
+        // Truncated tails drop locally; repeated authored vertices keep the final value.
+        let mut recovered = record(0x1234, b"LAND", None, &[(b"VHGT", flat_test_vhgt())]);
+        recovered.subrecords = vec![
+            (b"VHGT".to_vec(), flat_test_vhgt()),
+            overlay(0),
+            (b"VTXT".to_vec(), vec![0; 7]),
+        ];
+        write_cell_cache(&HashMap::from([(recovered.form_id, recovered)]), &path).unwrap();
+        let mut land = record(0x1234, b"LAND", None, &[(b"VHGT", flat_test_vhgt())]);
+        land.subrecords = vec![
+            (b"VHGT".to_vec(), flat_test_vhgt()),
+            overlay(0),
+            (b"VTXT".to_vec(), vec![0; 16]),
+        ];
+        write_cell_cache(&HashMap::from([(land.form_id, land)]), &path).unwrap();
     }
 
     /// Repair individual invalid normals without overwriting neighboring authored values.
@@ -1362,7 +1578,12 @@ mod tests {
             }
         }
         let output = tempfile::tempdir().unwrap();
-        let land = record(0x1234, b"LAND", None, &[(b"VNML", authored)]);
+        let land = record(
+            0x1234,
+            b"LAND",
+            None,
+            &[(b"VHGT", flat_test_vhgt()), (b"VNML", authored)],
+        );
         assert_eq!(
             write_cell_cache(
                 &HashMap::from([(land.form_id, land)]),
@@ -1747,6 +1968,126 @@ mod tests {
     }
 
     #[test]
+    fn child_worldspaces_inherit_dnam_height_on_pnam_1_and_nam2_water_on_pnam_8() {
+        let parent = record(
+            0x3C,
+            b"WRLD",
+            None,
+            &[
+                (b"DNAM", floats(&[-27000.0, -14000.0])),
+                (b"NAM2", 0x18u32.to_le_bytes().to_vec()),
+            ],
+        );
+        // Inherits both land (0x1) and water (0x8), e.g. WindhelmWorld/WhiterunWorld.
+        let inherit_both = record(
+            0x100,
+            b"WRLD",
+            None,
+            &[
+                (b"WNAM", 0x3Cu32.to_le_bytes().to_vec()),
+                (b"PNAM", 0x007Fu16.to_le_bytes().to_vec()),
+                (b"DNAM", floats(&[0.0, 500.0])),
+                (b"NAM2", 0x99u32.to_le_bytes().to_vec()),
+            ],
+        );
+        // Inherits land/default water height (0x1) while keeping its own water type (0x8 clear).
+        let inherit_land_only = record(
+            0x101,
+            b"WRLD",
+            None,
+            &[
+                (b"WNAM", 0x3Cu32.to_le_bytes().to_vec()),
+                (b"PNAM", 0x0077u16.to_le_bytes().to_vec()),
+                (b"NAM2", 0x77u32.to_le_bytes().to_vec()),
+            ],
+        );
+        // Keeps its own DNAM height (0x1 clear) while inheriting NAM2 water type (0x8 set).
+        let inherit_water_only = record(
+            0x102,
+            b"WRLD",
+            None,
+            &[
+                (b"WNAM", 0x3Cu32.to_le_bytes().to_vec()),
+                (b"PNAM", 0x000Cu16.to_le_bytes().to_vec()),
+                (b"DNAM", floats(&[1024.0, 0.0])),
+            ],
+        );
+        // Multi-hop grandchild via inherit_both.
+        let grandchild = record(
+            0x103,
+            b"WRLD",
+            None,
+            &[
+                (b"WNAM", 0x100u32.to_le_bytes().to_vec()),
+                (b"PNAM", 0x0009u16.to_le_bytes().to_vec()),
+            ],
+        );
+        // Cycle and missing parent safely produce None.
+        let cycle = record(
+            0x104,
+            b"WRLD",
+            None,
+            &[
+                (b"WNAM", 0x104u32.to_le_bytes().to_vec()),
+                (b"PNAM", 0x0009u16.to_le_bytes().to_vec()),
+                (b"DNAM", floats(&[0.0, 123.0])),
+                (b"NAM2", 0x55u32.to_le_bytes().to_vec()),
+            ],
+        );
+        let missing = record(
+            0x105,
+            b"WRLD",
+            None,
+            &[
+                (b"WNAM", 0x999u32.to_le_bytes().to_vec()),
+                (b"PNAM", 0x0009u16.to_le_bytes().to_vec()),
+                (b"DNAM", floats(&[0.0, 123.0])),
+                (b"NAM2", 0x55u32.to_le_bytes().to_vec()),
+            ],
+        );
+        let cells = [
+            record(0x200, b"CELL", Some(0x100), &[]),
+            record(0x201, b"CELL", Some(0x101), &[]),
+            record(0x202, b"CELL", Some(0x102), &[]),
+            record(0x203, b"CELL", Some(0x103), &[]),
+            record(0x204, b"CELL", Some(0x104), &[]),
+            record(0x205, b"CELL", Some(0x105), &[]),
+        ];
+        let records: HashMap<u32, RawRecord> = [
+            parent,
+            inherit_both,
+            inherit_land_only,
+            inherit_water_only,
+            grandchild,
+            cycle,
+            missing,
+        ]
+        .into_iter()
+        .chain(cells)
+        .map(|record| (record.form_id, record))
+        .collect();
+
+        let (water, warnings) = water_by_cell_with_warnings(&records);
+        assert_eq!(water[&0x200], (Some(-14000.0), Some(0x18)));
+        assert_eq!(water[&0x201], (Some(-14000.0), Some(0x77)));
+        assert_eq!(water[&0x202], (Some(0.0), Some(0x18)));
+        assert_eq!(water[&0x203], (Some(-14000.0), Some(0x18)));
+        assert_eq!(water[&0x204], (None, None));
+        assert_eq!(water[&0x205], (None, None));
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("00000104") && w.contains("cycle"))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("00000105") && w.contains("00000999"))
+        );
+    }
+
+    #[test]
     fn rejects_skyrim_no_water_sentinel() {
         assert_eq!(normalize_water_height(f32::MAX), None);
         assert_eq!(normalize_water_height(f32::INFINITY), None);
@@ -1777,11 +2118,87 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_land_layer_payloads() {
-        assert!(extract_texture_layers(&[(b"BTXT".to_vec(), vec![0; 7])]).is_err());
+    /// Invalid texture assignments omit themselves rather than their whole LAND.
+    fn drops_invalid_land_layer_payloads() {
+        assert!(
+            extract_texture_layers(&[(b"BTXT".to_vec(), vec![0; 5])])
+                .unwrap()
+                .0
+                .is_empty()
+        );
         let mut alpha = 1u32.to_le_bytes().to_vec();
         alpha.extend([4, 0, 0, 0]);
-        assert!(extract_texture_layers(&[(b"ATXT".to_vec(), alpha)]).is_err());
+        assert!(
+            extract_texture_layers(&[(b"ATXT".to_vec(), alpha)])
+                .unwrap()
+                .0
+                .is_empty()
+        );
+    }
+
+    /// The reference reads base identity/quadrant from six bytes; paint still needs eight.
+    #[test]
+    fn reference_sized_base_assignments_are_valid() {
+        for size in [6, 7, 8] {
+            let mut base = vec![0; size];
+            base[..4].copy_from_slice(&30u32.to_le_bytes());
+            base[4] = 2;
+            let fields = vec![(b"BTXT".to_vec(), base)];
+            assert_eq!(malformed_texture_items(&fields), 0);
+            let (layers, _) = extract_texture_layers(&fields).unwrap();
+            assert_eq!(layers.len(), 1);
+            assert_eq!((layers[0].texture_form_id, layers[0].quadrant), (30, 2));
+        }
+    }
+
+    /// Repeated bases and weights have a defined source order, including a NULL final base.
+    #[test]
+    fn duplicate_base_and_vertex_assignments_keep_last_valid_values() {
+        let base = |id: u32| (b"BTXT".to_vec(), [id.to_le_bytes(), [0; 4]].concat());
+        let overlay = (b"ATXT".to_vec(), [30u32.to_le_bytes(), [0; 4]].concat());
+        let weight = |vertex: u16, opacity: f32| {
+            [
+                vertex.to_le_bytes().as_slice(),
+                &[0; 2],
+                &opacity.to_le_bytes(),
+            ]
+            .concat()
+        };
+        for final_base in [41, 0] {
+            let fields = vec![
+                base(40),
+                base(final_base),
+                overlay.clone(),
+                (
+                    b"VTXT".to_vec(),
+                    [weight(7, 0.2), weight(8, 0.35), weight(7, 0.65)].concat(),
+                ),
+            ];
+            assert_eq!(malformed_texture_items(&fields), 0);
+            let (layers, dropped) = extract_texture_layers(&fields).unwrap();
+            assert!(dropped.is_empty());
+            assert_eq!(layers.len(), 2);
+            assert_eq!(layers[0].texture_form_id, final_base);
+            assert_eq!(layers[1].weights.len(), 2);
+            assert_eq!(
+                layers[1]
+                    .weights
+                    .iter()
+                    .find(|weight| weight.vertex == 7)
+                    .unwrap()
+                    .opacity,
+                0.65
+            );
+            assert_eq!(
+                layers[1]
+                    .weights
+                    .iter()
+                    .find(|weight| weight.vertex == 8)
+                    .unwrap()
+                    .opacity,
+                0.35
+            );
+        }
     }
 
     /// Source normalization keeps the implicit base and every authored nonnull overlay.

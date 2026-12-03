@@ -1,0 +1,844 @@
+{
+  "blob_default": {
+    "classification": "opaque",
+    "owner": "store producer",
+    "reason": "BLOB bytes; decoded subfields and behavioral use remain unknown unless individually annotated."
+  },
+  "fields": {
+    "cells.data": {
+      "evidence": [
+        {
+          "anchor": "pub fn create_tables",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "SELECT record_type,load_order,data FROM records WHERE form_id=?1",
+          "path": "crates/engine/src/world/imagespace.rs"
+        }
+      ],
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Opaque archive/payload disposition. Preservation does not establish interpretation of every subrecord. Current image-space reader decodes selected records.data; no blanket unused claim.",
+      "roles": [
+        "provenance"
+      ],
+      "states": {
+        "decoded": "unknown",
+        "mapped": "unknown",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "unknown",
+        "semantic_use": "unknown"
+      }
+    },
+    "default_objects.form_id": {
+      "evidence": [
+        {
+          "anchor": "form_id INTEGER NOT NULL",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "(*id, format!(\"DOBJ {key}\"))",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ],
+      "mapping": {
+        "expression": "form_id",
+        "ordinal": 1,
+        "query": "SELECT key, form_id"
+      },
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "The default movement type's FormID. It is looked up in movement_types for the Player race's unset WKMV or RNMV.",
+      "roles": [
+        "result"
+      ],
+      "sink": [
+        {
+          "anchor": "(*id, format!(\"DOBJ {key}\"))",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "source_mapping",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "source_reference",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn a_race_without_links_takes_the_default_movement_types()",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ]
+    },
+    "default_objects.key": {
+      "evidence": [
+        {
+          "anchor": "key TEXT PRIMARY KEY,",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "row_key == key",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ],
+      "mapping": {
+        "expression": "key",
+        "ordinal": 0,
+        "query": "SELECT key, form_id"
+      },
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "The DOBJ use code (DMWL or DMRN) selects the default walk or run movement type for a race slot with no link.",
+      "roles": [
+        "lookup"
+      ],
+      "sink": [
+        {
+          "anchor": "row_key == key",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "source_mapping",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "source_reference",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn a_race_without_links_takes_the_default_movement_types()",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ]
+    },
+    "emittance.day_b": {
+      "evidence": [
+        {
+          "anchor": "day_r INTEGER NOT NULL",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "let emittance = match row.get::<_, Option<u8>>(34)?",
+          "path": "crates/engine/src/world/database.rs"
+        }
+      ],
+      "mapping": {
+        "expression": "e.day_b",
+        "ordinal": 36,
+        "query": "reference"
+      },
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Day color maps through ReferenceEmittance to lit_by; other time slots are not implied.",
+      "roles": [
+        "result"
+      ],
+      "sink": [
+        {
+          "anchor": "entity.insert(crate::emittance::ReferenceEmittance::of(units, rgb));",
+          "path": "crates/engine/src/streaming.rs"
+        },
+        {
+          "anchor": "tint.red *= colour.red;",
+          "path": "crates/engine/src/emittance.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "source_mapping",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "source_reference",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn a_black_day_colour_darkens_only_the_external_emittance_surface()",
+          "path": "crates/engine/src/emittance.rs"
+        }
+      ]
+    },
+    "emittance.day_g": {
+      "evidence": [
+        {
+          "anchor": "day_r INTEGER NOT NULL",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "let emittance = match row.get::<_, Option<u8>>(34)?",
+          "path": "crates/engine/src/world/database.rs"
+        }
+      ],
+      "mapping": {
+        "expression": "e.day_g",
+        "ordinal": 35,
+        "query": "reference"
+      },
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Day color maps through ReferenceEmittance to lit_by; other time slots are not implied.",
+      "roles": [
+        "result"
+      ],
+      "sink": [
+        {
+          "anchor": "entity.insert(crate::emittance::ReferenceEmittance::of(units, rgb));",
+          "path": "crates/engine/src/streaming.rs"
+        },
+        {
+          "anchor": "tint.red *= colour.red;",
+          "path": "crates/engine/src/emittance.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "source_mapping",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "source_reference",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn a_black_day_colour_darkens_only_the_external_emittance_surface()",
+          "path": "crates/engine/src/emittance.rs"
+        }
+      ]
+    },
+    "emittance.day_r": {
+      "evidence": [
+        {
+          "anchor": "day_r INTEGER NOT NULL",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "let emittance = match row.get::<_, Option<u8>>(34)?",
+          "path": "crates/engine/src/world/database.rs"
+        }
+      ],
+      "mapping": {
+        "expression": "e.day_r",
+        "ordinal": 34,
+        "query": "reference"
+      },
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Day color maps through ReferenceEmittance to lit_by; other time slots are not implied.",
+      "roles": [
+        "result"
+      ],
+      "sink": [
+        {
+          "anchor": "entity.insert(crate::emittance::ReferenceEmittance::of(units, rgb));",
+          "path": "crates/engine/src/streaming.rs"
+        },
+        {
+          "anchor": "tint.red *= colour.red;",
+          "path": "crates/engine/src/emittance.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "source_mapping",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "source_reference",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn a_black_day_colour_darkens_only_the_external_emittance_surface()",
+          "path": "crates/engine/src/emittance.rs"
+        }
+      ]
+    },
+    "inhouse_source_records.payload": {
+      "evidence": [
+        {
+          "anchor": "pub fn create_tables",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "SELECT record_type,load_order,data FROM records WHERE form_id=?1",
+          "path": "crates/engine/src/world/imagespace.rs"
+        }
+      ],
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Opaque archive/payload disposition. Preservation does not establish interpretation of every subrecord. Current image-space reader decodes selected records.data; no blanket unused claim.",
+      "roles": [
+        "provenance"
+      ],
+      "states": {
+        "decoded": "unknown",
+        "mapped": "unknown",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "unknown",
+        "semantic_use": "unknown"
+      }
+    },
+    "landscape_texture_grasses.ordinal": {
+      "evidence": [
+        {
+          "anchor": "INSERT OR IGNORE INTO landscape_texture_grasses(ltex_id, gras_id, ordinal)",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "SELECT ltex_id,gras_id,ordinal FROM landscape_texture_grasses ORDER BY ltex_id,ordinal,gras_id",
+          "path": "crates/converter/src/esm/grass_cache/links.rs"
+        }
+      ],
+      "owner": "Mudcrab maintainers (#282)",
+      "reason": "Projects the position of a GRAS link in the winning LTEX GNAM sequence. The grass-cache reader orders links by this position and uses a negative legacy ordinal as a signal to recover order from preserved LTEX data.",
+      "roles": [
+        "result",
+        "provenance"
+      ],
+      "sink": [
+        {
+          "anchor": "if ordinal < 0",
+          "path": "crates/converter/src/esm/grass_cache/links.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "source_mapping",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "source_reference",
+        "semantic_use": "source_sink"
+      }
+    },
+    "lights.fade_status": {
+      "evidence": [
+        {
+          "anchor": "add_missing_columns(conn, \"lights\", &[(\"fade_status\", \"INTEGER\")])?;",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "fade_status: row.get(STATIC_FLAGS_INDEX + 8)?,",
+          "path": "crates/engine/src/world/database.rs"
+        }
+      ],
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Status of the LIGH FNAM fade: 0 absent, 1 valid, 2 malformed or negative. evaluate_light treats status 2 as unit fade (#488). The SELECT mapping is not verified: the column is optional and added by a format! fragment.",
+      "roles": [
+        "result"
+      ],
+      "sink": [
+        {
+          "anchor": "light.fade_status == Some(2)",
+          "path": "crates/engine/src/lights.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "unknown",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "unknown",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn the_max_fade_sentinel_means_no_fade_and_never_a_maximum_light()",
+          "path": "crates/engine/src/lights.rs"
+        }
+      ]
+    },
+    "lights.falloff": {
+      "evidence": [
+        {
+          "anchor": "falloff REAL NOT NULL",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "const LIGHT_COLUMNS: &str = \"l.radius,l.color_r,l.color_g,l.color_b,l.flags\";",
+          "path": "crates/engine/src/world/database.rs"
+        }
+      ],
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Published LIGH falloff. Since #488 it reaches LightRow.falloff and evaluate_light reads it only for lights whose flags carry a shadow mode (0x1C00); the renderer does not apply it (counted as unsupported_falloff). No mapping in the audited ReferenceQuery light suffix; other paths remain unknown.",
+      "roles": [
+        "result"
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "unknown",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "unknown",
+        "semantic_use": "unknown"
+      }
+    },
+    "lights.radius": {
+      "evidence": [
+        {
+          "anchor": "radius REAL NOT NULL",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "let radius: Option<f32> = row.get(19)?;",
+          "path": "crates/engine/src/world/database.rs"
+        }
+      ],
+      "mapping": {
+        "expression": "l.radius",
+        "ordinal": 19,
+        "query": "reference"
+      },
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Source path: evaluate_light adds the reference's signed XRDS offset to this radius (#488) and sets PointLight.range through backend_range; the 0.1 fallback, the 8192 cap and the intensity normalization remain separate backend policy. No native parity claim.",
+      "roles": [
+        "result"
+      ],
+      "sink": [
+        {
+          "anchor": "range: self.backend_range?,",
+          "path": "crates/engine/src/lights.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "source_mapping",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "source_reference",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn a_reference_radius_offset_adds_to_the_record_radius()",
+          "path": "crates/engine/src/lights.rs"
+        }
+      ]
+    },
+    "movement_types.forward_run": {
+      "evidence": [
+        {
+          "anchor": "forward_walk REAL NOT NULL, forward_run REAL NOT NULL",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "run_speed: run.profile.values[FORWARD_RUN]",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ],
+      "mapping": {
+        "expression": "m.forward_run",
+        "ordinal": 6,
+        "query": "SELECT m.editor_id, m.left_walk"
+      },
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Selected NPC_Default_MT speed feeds directional target_speed. Selection and sprint multiplier remain #264 research gaps.",
+      "roles": [
+        "result"
+      ],
+      "sink": [
+        {
+          "anchor": "let wish = intent.wish_dir * intent.target_speed;",
+          "path": "crates/engine/src/physics.rs"
+        },
+        {
+          "anchor": "let longitudinal = directions[",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "source_mapping",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "source_reference",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn movement_tuning_preserves_spec_speed_ordering()",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ]
+    },
+    "race_movement_links.run_movt_id": {
+      "evidence": [
+        {
+          "anchor": "walk_movt_id INTEGER",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "load_race_movement_type(conn, run_link",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ],
+      "mapping": {
+        "expression": "run_movt_id",
+        "ordinal": 1,
+        "query": "SELECT walk_movt_id, run_movt_id"
+      },
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Selects the Player race's run movement type. A null link uses the default object for that slot (DMWL or DMRN); whether the game blends two different slots is not established.",
+      "roles": [
+        "lookup"
+      ],
+      "sink": [
+        {
+          "anchor": "load_race_movement_type(conn, run_link",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "source_mapping",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "source_reference",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn packaged_movement_profile_resolves_and_legacy_package_falls_back()",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ]
+    },
+    "race_movement_links.walk_movt_id": {
+      "evidence": [
+        {
+          "anchor": "walk_movt_id INTEGER",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "load_race_movement_type(conn, walk_link",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ],
+      "mapping": {
+        "expression": "walk_movt_id",
+        "ordinal": 0,
+        "query": "SELECT walk_movt_id, run_movt_id"
+      },
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Selects the Player race's walk movement type. A null link uses the default object for that slot (DMWL or DMRN); whether the game blends two different slots is not established.",
+      "roles": [
+        "lookup"
+      ],
+      "sink": [
+        {
+          "anchor": "load_race_movement_type(conn, walk_link",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "source_mapping",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "source_reference",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn packaged_movement_profile_resolves_and_legacy_package_falls_back()",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ]
+    },
+    "records.data": {
+      "evidence": [
+        {
+          "anchor": "pub fn create_tables",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "SELECT record_type,load_order,data FROM records WHERE form_id=?1",
+          "path": "crates/engine/src/world/imagespace.rs"
+        },
+        {
+          "anchor": "SELECT record_type,load_order,data FROM records WHERE form_id=?1",
+          "path": "crates/engine/src/physics.rs"
+        }
+      ],
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "The image-space reader decodes selected records. Jump physics decodes the player NPC and race height inputs from winning records. Other subrecords in this payload remain unclassified.",
+      "roles": [
+        "provenance"
+      ],
+      "states": {
+        "decoded": "unknown",
+        "mapped": "unknown",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "unknown",
+        "semantic_use": "unknown"
+      }
+    },
+    "reference_light_data.data_size": {
+      "evidence": [
+        {
+          "anchor": "data_size INTEGER NOT NULL,",
+          "path": "crates/converter/src/esm/reference_links.rs"
+        },
+        {
+          "anchor": "INSERT INTO reference_light_data VALUES",
+          "path": "crates/converter/src/esm/reference_links.rs"
+        }
+      ],
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Byte size of the XLIG subrecord. evaluate_light accepts only 16 or 20 bytes and counts any other size as malformed reference data (#488).",
+      "roles": [
+        "result"
+      ],
+      "sink": [
+        {
+          "anchor": ".contains(&data.data_size)",
+          "path": "crates/engine/src/lights.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "unknown",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "unknown",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn the_max_fade_sentinel_means_no_fade_and_never_a_maximum_light()",
+          "path": "crates/engine/src/lights.rs"
+        }
+      ]
+    },
+    "reference_light_data.fade_offset": {
+      "evidence": [
+        {
+          "anchor": "fade_offset REAL,",
+          "path": "crates/converter/src/esm/reference_links.rs"
+        },
+        {
+          "anchor": "INSERT INTO reference_light_data VALUES",
+          "path": "crates/converter/src/esm/reference_links.rs"
+        }
+      ],
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Second float of the REFR XLIG subrecord (xEdit name; not traced to a retail row beyond RF-LIGHT-GPU-007). evaluate_light adds it to the base fade (#488). A 16 or 20 byte XLIG is the only valid size.",
+      "roles": [
+        "result"
+      ],
+      "sink": [
+        {
+          "anchor": "then_some(data.fade_offset)",
+          "path": "crates/engine/src/lights.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "unknown",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "unknown",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn the_max_fade_sentinel_means_no_fade_and_never_a_maximum_light()",
+          "path": "crates/engine/src/lights.rs"
+        }
+      ]
+    },
+    "references.data": {
+      "evidence": [
+        {
+          "anchor": "pub fn create_tables",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "let blob = serialize_subrecords(canonical_subrecords);",
+          "path": "crates/converter/src/esm/exporter.rs"
+        }
+      ],
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Opaque canonical subrecord mirror on a published placement. Missing or short DATA omits this placement and mirror. The canonical record remains in records, and source bytes rejected by the in-house reader remain in inhouse_source_records.",
+      "roles": [
+        "provenance"
+      ],
+      "states": {
+        "decoded": "unknown",
+        "mapped": "unknown",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "unknown",
+        "semantic_use": "unknown"
+      },
+      "tests": [
+        {
+          "anchor": "async fn short_fields_publish_usable_neighbors_and_report_each_omission()",
+          "path": "crates/converter/tests/fixture_short_runtime_fields.rs"
+        },
+        {
+          "anchor": "fn short_reference_subset_update_removes_the_old_dependent_rows()",
+          "path": "crates/converter/tests/fixture_short_runtime_fields.rs"
+        }
+      ]
+    },
+    "references.radius_status": {
+      "evidence": [
+        {
+          "anchor": "(\"radius_status\", \"INTEGER\")",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "radius_status: row.get(STATIC_FLAGS_INDEX + 9)?,",
+          "path": "crates/engine/src/world/database.rs"
+        }
+      ],
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Status of the reference XRDS radius offset: 0 absent, 1 valid, 2 malformed or not finite. evaluate_light rejects the radius when the status is 2 (#488). The SELECT mapping is not verified: the column is optional and added by a format! fragment.",
+      "roles": [
+        "result"
+      ],
+      "sink": [
+        {
+          "anchor": "light.radius_status != Some(2)",
+          "path": "crates/engine/src/lights.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "unknown",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "unknown",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn a_reference_radius_offset_adds_to_the_record_radius()",
+          "path": "crates/engine/src/lights.rs"
+        }
+      ]
+    },
+    "waters.deep_color": {
+      "evidence": [
+        {
+          "anchor": "shallow_color INTEGER, deep_color INTEGER",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "shallow: unpack_color(shallow),",
+          "path": "crates/engine/src/world/database.rs"
+        }
+      ],
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Value maps to WaterColors.deep and then, through render::water_deep_color, to the water material base colour. Opacity remains an approximation; native parity unproven. The SELECT mapping is no longer verified: the water-colors query is built with format! for its optional opacity and data columns, and the lexical scan resolves only plain literals and constants.",
+      "roles": [
+        "filter",
+        "result"
+      ],
+      "sink": [
+        {
+          "anchor": "let base_color = crate::render::water_deep_color([r, g, b], multiplier);",
+          "path": "crates/engine/src/streaming.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "unknown",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "source_reference",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn catalog_returns_water_colors_and_factors()",
+          "path": "crates/engine/src/world/database.rs"
+        }
+      ]
+    },
+    "waters.shallow_color": {
+      "evidence": [
+        {
+          "anchor": "shallow_color INTEGER, deep_color INTEGER",
+          "path": "crates/converter/src/esm/exporter.rs"
+        },
+        {
+          "anchor": "shallow: unpack_color(shallow),",
+          "path": "crates/engine/src/world/database.rs"
+        }
+      ],
+      "owner": "Mudcrab maintainers (#298)",
+      "reason": "Non-NULL predicate gates eligibility; value maps to WaterColors.shallow. Since #299 the water material setup passes it to WaterExtension::with_body and the underwater pass reads it. The SELECT mapping is no longer verified: the water-colors query is built with format! for its optional opacity and data columns, and the lexical scan resolves only plain literals and constants.",
+      "roles": [
+        "filter",
+        "result"
+      ],
+      "sink": [
+        {
+          "anchor": "Some(shallow),",
+          "path": "crates/engine/src/world/database.rs"
+        },
+        {
+          "anchor": "crate::render::DEFAULT_WATER_SHALLOW_COLOR, |colors| {",
+          "path": "crates/engine/src/streaming.rs"
+        }
+      ],
+      "states": {
+        "decoded": "source_decoded",
+        "mapped": "unknown",
+        "preserved": "source_preserved",
+        "projected": "source_projected",
+        "query_dependent": "source_reference",
+        "semantic_use": "source_sink"
+      },
+      "tests": [
+        {
+          "anchor": "fn catalog_returns_water_colors_and_factors()",
+          "path": "crates/engine/src/world/database.rs"
+        }
+      ]
+    }
+  },
+  "format_version": 1,
+  "legacy_shapes": [
+    {
+      "evidence": [
+        {
+          "anchor": "pub fn migrate_room_portals(",
+          "path": "crates/converter/src/esm/rooms.rs"
+        }
+      ],
+      "key": "room_portals pre-pair_index",
+      "reason": "Retained legacy migration; old primary key is not a current emitted shape."
+    },
+    {
+      "evidence": [
+        {
+          "anchor": "pub(super) fn ensure_table(",
+          "path": "crates/converter/src/esm/doors.rs"
+        }
+      ],
+      "key": "door_links pre-destination_name",
+      "reason": "Optional legacy column migration; missing door table uses NULL query suffix."
+    },
+    {
+      "evidence": [
+        {
+          "anchor": "pub(super) fn replace_snapshot_tables(",
+          "path": "crates/converter/src/esm/inhouse_terrain_diagnostics.rs"
+        }
+      ],
+      "key": "terrain unresolved_texture_ids JSON",
+      "reason": "Owned legacy snapshot replaced by scalar diagnostic rows, not a second runtime store."
+    }
+  ],
+  "limitations": [
+    "Committed inventory is a source-only view; requested emitted reports add actual schema/query dependencies. Column denominators sum shape-specific declarations, not unique fields or populated rows.",
+    "No inferred table population. Prepare authorizer events are dependencies, including predicates/joins/count-only empty-column table reads; executed and mapped rows stay unknown.",
+    "Lexical candidate scan covers dot-call prepare/prepare_cached/query_row/query_row_and_then/execute/execute_batch, plain strings and same-file string constants. It skips cfg(test) items and *_tests.rs. It is not receiver/type/macro/ORM analysis; other dynamic SQL remains unknown.",
+    "Source fingerprints conservatively guard projection declarations and reader evidence. A changed file requires explicit review even for an unrelated change; no all-fields-consumed gate.",
+    "Mapping annotations check selected SELECT-list ordinal/expression and prepared dependency, not every closure or runtime conversion. Source sinks and named existing tests do not mean those tests ran in this task.",
+    "Python SQLite version, R-tree support and authorizer behavior may differ from bundled rusqlite. Rust prepares composed variants independently; cross-version failures remain visible.",
+    "Schema-driven decoding and reader identities remain authoritative. No second record decoder, live engine instrumentation, conversion campaign or native semantic/parity evidence is provided."
+  ]
+}

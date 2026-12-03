@@ -10,6 +10,8 @@
 //! `sample_diffuse` / `sample_normal` helpers in `terrain_merged.wgsl`: the per-vertex ids, the
 //! lookup table and the blend maths do not change.
 
+use crate::streaming::near_terrain_blend::{NearTerrainBlend, NearTerrainBlendSettings};
+
 use super::{
     classes::{MAX_CLASSES_PER_USAGE, TerrainClassKey},
     mesh::{
@@ -58,6 +60,14 @@ impl Default for MergedTerrainSettings {
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 #[bind_group_data(TerrainClassKey)]
 pub struct MergedTerrainExtension {
+    #[uniform(121)]
+    seam_settings: NearTerrainBlendSettings,
+    #[texture(122, visibility(fragment))]
+    #[sampler(123, visibility(fragment))]
+    seam_overlay: Option<Handle<Image>>,
+    #[texture(124, visibility(fragment))]
+    #[sampler(125, visibility(fragment))]
+    seam_noise: Option<Handle<Image>>,
     // Diffuse classes. The sampler is tied to slot 0, which a valid table always fills; every
     // image carries the same repeating sampler (`terrain_layer_sampler`).
     #[texture(100, dimension = "2d_array", visibility(fragment))]
@@ -106,6 +116,29 @@ pub struct MergedTerrainExtension {
 }
 
 impl MergedTerrainExtension {
+    pub(crate) fn blend_differs(&self, blend: Option<&NearTerrainBlend>) -> bool {
+        match blend {
+            Some((settings, overlay, noise)) => {
+                self.seam_settings != *settings
+                    || self.seam_overlay.as_ref() != Some(overlay)
+                    || self.seam_noise.as_ref() != Some(noise)
+            }
+            None => self.seam_overlay.is_some(),
+        }
+    }
+
+    pub(crate) fn set_blend(&mut self, blend: Option<NearTerrainBlend>) {
+        if let Some((settings, overlay, noise)) = blend {
+            self.seam_settings = settings;
+            self.seam_overlay = Some(overlay);
+            self.seam_noise = Some(noise);
+        } else {
+            self.seam_settings = NearTerrainBlendSettings::default();
+            self.seam_overlay = None;
+            self.seam_noise = None;
+        }
+    }
+
     /// The material of a table whose classes are `diffuse` and `normal` (at most
     /// [`MAX_CLASSES_PER_USAGE`] each, in slot order) and whose lookup table is `entries`. More
     /// classes than the material has slots is an error, not a panic: the counts come from a file.
@@ -123,6 +156,9 @@ impl MergedTerrainExtension {
         }
         let slot = |handles: &[Handle<Image>], index: usize| handles.get(index).cloned();
         Ok(Self {
+            seam_settings: NearTerrainBlendSettings::default(),
+            seam_overlay: None,
+            seam_noise: None,
             diffuse_0: slot(diffuse, 0),
             diffuse_1: slot(diffuse, 1),
             diffuse_2: slot(diffuse, 2),
@@ -172,6 +208,67 @@ impl MergedTerrainExtension {
             &self.normal_7,
             &self.normal_8,
         ]
+    }
+
+    /// Checks the seam blend textures and all bound 2D array class slots before binding.
+    pub(crate) fn sanitize_textures(&mut self, images: &Assets<Image>, model: &str) -> usize {
+        use crate::texture_binding::{ExpectedFormatClass, TextureSlotExpectation, sanitize_slot};
+        let mut cleared = 0;
+        if !sanitize_slot(
+            &mut self.seam_overlay,
+            images,
+            model,
+            "merged_terrain.seam_overlay",
+            TextureSlotExpectation::FLAT_2D_FLOAT,
+        ) {
+            self.seam_settings.atlas.w = 0.0;
+            cleared += 1;
+        }
+        if !sanitize_slot(
+            &mut self.seam_noise,
+            images,
+            model,
+            "merged_terrain.seam_noise",
+            TextureSlotExpectation::FLAT_2D_LINEAR,
+        ) {
+            self.seam_settings.atlas.w = 0.0;
+            cleared += 1;
+        }
+        let diffuse_expect =
+            TextureSlotExpectation::d2_array(None, ExpectedFormatClass::FilterableFloat);
+        for (slot, handle) in [
+            ("merged_terrain.diffuse_0", &mut self.diffuse_0),
+            ("merged_terrain.diffuse_1", &mut self.diffuse_1),
+            ("merged_terrain.diffuse_2", &mut self.diffuse_2),
+            ("merged_terrain.diffuse_3", &mut self.diffuse_3),
+            ("merged_terrain.diffuse_4", &mut self.diffuse_4),
+            ("merged_terrain.diffuse_5", &mut self.diffuse_5),
+            ("merged_terrain.diffuse_6", &mut self.diffuse_6),
+            ("merged_terrain.diffuse_7", &mut self.diffuse_7),
+            ("merged_terrain.diffuse_8", &mut self.diffuse_8),
+        ] {
+            if !sanitize_slot(handle, images, model, slot, diffuse_expect) {
+                cleared += 1;
+            }
+        }
+        let normal_expect =
+            TextureSlotExpectation::d2_array(None, ExpectedFormatClass::FilterableLinear);
+        for (slot, handle) in [
+            ("merged_terrain.normal_0", &mut self.normal_0),
+            ("merged_terrain.normal_1", &mut self.normal_1),
+            ("merged_terrain.normal_2", &mut self.normal_2),
+            ("merged_terrain.normal_3", &mut self.normal_3),
+            ("merged_terrain.normal_4", &mut self.normal_4),
+            ("merged_terrain.normal_5", &mut self.normal_5),
+            ("merged_terrain.normal_6", &mut self.normal_6),
+            ("merged_terrain.normal_7", &mut self.normal_7),
+            ("merged_terrain.normal_8", &mut self.normal_8),
+        ] {
+            if !sanitize_slot(handle, images, model, slot, normal_expect) {
+                cleared += 1;
+            }
+        }
+        cleared
     }
 }
 

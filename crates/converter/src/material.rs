@@ -3,12 +3,14 @@ use color_eyre::{Result, eyre::ensure};
 use project_wormhole_nif::{
     bs::prelude::{BSShaderTextureSet, BSTriShape},
     nif_block::{
-        BSEffectShaderProperty, BSLightingShaderProperty, NiAVObjectFlags, NiAlphaProperty,
-        NifBlock,
+        BSEffectShaderProperty, BSLightingShaderProperty, LightingShaderTypeData, NiAVObjectFlags,
+        NiAlphaProperty, NifBlock,
     },
     nif_file::NifFile,
 };
 use serde::{Deserialize, Serialize};
+use shared::material_values::MaterialValues;
+use shared::texture_aliases::{SRGB_TEXTURE_SUFFIX, wrap_texture_suffix};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -142,6 +144,8 @@ pub struct ValidatedNifMaterial {
     pub shader_block: u32,
     pub texture_set_block: Option<u32>,
     pub alpha_property_block: Option<u32>,
+    #[serde(default)]
+    pub alpha_property: Option<shared::nif_alpha::NifAlphaProperty>,
     pub shader_flags_1: u32,
     pub shader_flags_2: u32,
     pub base_color: [f32; 4],
@@ -162,6 +166,9 @@ pub struct ValidatedNifMaterial {
     /// (encoded RGB in 0..1). On FaceGen hair it is the NPC's hair colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tint_color: Option<[f32; 3]>,
+    /// The environment map scale of an environment-map or eye lighting shader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_map_scale: Option<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -469,11 +476,11 @@ impl TextureRegistry {
         let mut runtime_path = if is_srgb {
             srgb_texture_alias(&canonical)?
         } else {
-            canonical.clone()
+            canonical
         };
-        if clamp != 3 {
+        if let Some(sampler) = wrap_texture_suffix(clamp) {
             runtime_path = format!(
-                "{}.opensky-wrap{clamp}.ktx2",
+                "{}{sampler}.ktx2",
                 runtime_path.strip_suffix(".ktx2").ok_or_else(|| {
                     color_eyre::eyre::eyre!("runtime texture is not KTX2: {runtime_path}")
                 })?
@@ -493,7 +500,7 @@ fn srgb_texture_alias(canonical: &str) -> Result<String> {
     let stem = canonical
         .strip_suffix(".ktx2")
         .ok_or_else(|| color_eyre::eyre::eyre!("runtime texture is not KTX2: {canonical}"))?;
-    Ok(format!("{stem}.opensky-srgb.ktx2"))
+    Ok(format!("{stem}{SRGB_TEXTURE_SUFFIX}.ktx2"))
 }
 
 /// Approximate the width of Skyrim's Blinn-Phong exponent with a GGX lobe.
@@ -573,6 +580,10 @@ fn publish_material(
         serde_json::json!(material.lighting_shader_type);
     output["extras"]["openSkyrim"]["shaderFlags1"] = serde_json::json!(material.shader_flags_1);
     output["extras"]["openSkyrim"]["shaderFlags2"] = serde_json::json!(material.shader_flags_2);
+    output["extras"]["openSkyrim"]["alphaProperty"] = serde_json::json!(material.alpha_property);
+    if let Some(values) = material_values(material) {
+        output["extras"]["openSkyrim"]["materialValues"] = serde_json::to_value(values)?;
+    }
     publish_emissive(
         &mut output,
         material,
@@ -960,6 +971,9 @@ fn build_lighting_material(
         shader_block,
         texture_set_block: textures.as_ref().map(|(block, _)| *block),
         alpha_property_block,
+        alpha_property: alpha.map(|(_, property)| {
+            shared::nif_alpha::NifAlphaProperty::from_nif(property.flags.raw(), property.threshold)
+        }),
         shader_flags_1: flags_1,
         shader_flags_2: flags_2,
         base_color: [1.0, 1.0, 1.0, material_alpha],
@@ -988,7 +1002,36 @@ fn build_lighting_material(
         },
         textures: textures.map(|(_, slots)| slots).unwrap_or_default(),
         tint_color: lighting_tint_color(shader_type, property),
+        environment_map_scale: lighting_environment_scale(property),
     })
+}
+
+/// The environment map scale an `environment_map` shader, or the cubemap scale an eye shader,
+/// carries in its type-specific fields. A value that is not finite is omitted.
+fn lighting_environment_scale(property: &BSLightingShaderProperty) -> Option<f32> {
+    let scale = match property.type_data {
+        LightingShaderTypeData::EnvironmentMap { env_map_scale } => env_map_scale,
+        LightingShaderTypeData::EyeEnvmap {
+            eye_cubemap_scale, ..
+        } => eye_cubemap_scale,
+        _ => return None,
+    };
+    scale.is_finite().then_some(scale)
+}
+
+/// The values [`shared::material_values`] publishes for a lighting material, when the NIF's are
+/// all finite.
+pub fn material_values(material: &ValidatedNifMaterial) -> Option<MaterialValues> {
+    if material.shader_family != NifShaderFamily::Lighting {
+        return None;
+    }
+    let values = MaterialValues {
+        specular_color: material.specular_color,
+        specular_strength: material.specular_strength,
+        glossiness: material.glossiness,
+        environment_map_scale: material.environment_map_scale,
+    };
+    values.is_finite().then_some(values)
 }
 
 /// The tint colour a `skin_tint` or `hair_tint` shader carries in its type-specific fields.
@@ -1060,6 +1103,9 @@ fn build_effect_material(
         shader_block,
         texture_set_block: None,
         alpha_property_block,
+        alpha_property: alpha.map(|(_, property)| {
+            shared::nif_alpha::NifAlphaProperty::from_nif(property.flags.raw(), property.threshold)
+        }),
         shader_flags_1: flags_1,
         shader_flags_2: flags_2,
         base_color: color,
@@ -1076,6 +1122,7 @@ fn build_effect_material(
         uv_scale: property.uv_scale.0.to_array(),
         texture_clamp_mode: property.texture_clamp_mode & 3,
         tint_color: None,
+        environment_map_scale: None,
         textures,
     };
     validate_material(source, shape_block, shape_name, &material)?;
@@ -1300,7 +1347,7 @@ fn validate_material(
         material.texture_clamp_mode <= 3,
         "invalid NIF texture clamp mode"
     );
-    let values = material
+    let mut values = material
         .base_color
         .into_iter()
         .chain(material.specular_color)
@@ -1314,7 +1361,7 @@ fn validate_material(
             material.emissive_multiple,
         ]);
     ensure!(
-        values.clone().all(f32::is_finite),
+        values.all(f32::is_finite),
         "{}",
         material_error(
             source,
@@ -1454,6 +1501,7 @@ mod tests {
             shader_block: 4,
             texture_set_block: Some(5),
             alpha_property_block: (mode != NifAlphaMode::Opaque).then_some(6),
+            alpha_property: None,
             shader_flags_1: SLSF1_SPECULAR,
             shader_flags_2: 0,
             base_color: [1.0; 4],
@@ -1470,6 +1518,7 @@ mod tests {
             uv_scale: [1.0; 2],
             texture_clamp_mode: 3,
             tint_color: None,
+            environment_map_scale: None,
             textures: Vec::new(),
         }
     }
@@ -2200,6 +2249,43 @@ mod tests {
 
     /// A `BSLightingShaderProperty` block of `shader_type` with `tail` as its type-specific
     /// fields, laid out as Skyrim SE stores it.
+    #[test]
+    fn the_environment_scale_comes_from_the_environment_and_eye_tails() {
+        let environment = lighting_property(1, &[0.25]);
+        assert_eq!(lighting_environment_scale(&environment), Some(0.25));
+        let eye = lighting_property(16, &[0.5, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        assert_eq!(lighting_environment_scale(&eye), Some(0.5));
+        let infinite = lighting_property(1, &[f32::INFINITY]);
+        assert_eq!(lighting_environment_scale(&infinite), None);
+        assert_eq!(lighting_environment_scale(&lighting_property(0, &[])), None);
+    }
+
+    #[test]
+    fn lighting_materials_publish_their_authored_values_unclamped() {
+        let mut material = fixture(NifAlphaMode::Opaque, false, false, true);
+        material.shader_flags_1 = 0;
+        material.specular_color = [1.5, 0.5, 0.25];
+        material.specular_strength = 7.0;
+        material.glossiness = 80.0;
+        material.environment_map_scale = Some(0.25);
+        let document = publish_specular_fixture(material.clone());
+        let published = &document["materials"][0]["extras"]["openSkyrim"]["materialValues"];
+        assert_eq!(
+            serde_json::from_value::<MaterialValues>(published.clone()).unwrap(),
+            MaterialValues {
+                specular_color: [1.5, 0.5, 0.25],
+                specular_strength: 7.0,
+                glossiness: 80.0,
+                environment_map_scale: Some(0.25),
+            }
+        );
+        material.shader_family = NifShaderFamily::Effect;
+        assert_eq!(material_values(&material), None);
+        material.shader_family = NifShaderFamily::Lighting;
+        material.glossiness = f32::NAN;
+        assert_eq!(material_values(&material), None);
+    }
+
     fn lighting_property(shader_type: u32, tail: &[f32]) -> BSLightingShaderProperty {
         use nom_derive::Parse;
         let mut words = vec![shader_type, u32::MAX, 0, u32::MAX, 0x8244_030b, 0x0000_8021];
@@ -2309,6 +2395,33 @@ mod tests {
                 document["materials"][0].get("emissiveTexture").is_some(),
                 expected == NifTextureSemantic::Glow
             );
+        }
+    }
+
+    #[test]
+    fn nif_alpha_property_round_trips_through_material_extras() {
+        use shared::nif_alpha::NifAlphaProperty;
+
+        for source in 0u8..=15 {
+            for destination in 0u8..=15 {
+                let mut material = fixture(NifAlphaMode::Cutout, false, false, false);
+                // Include reserved codes so the engine can diagnose them after export.
+                let flags = 0x1201 | (u16::from(source) << 1) | (u16::from(destination) << 5);
+                material.alpha_property = Some(NifAlphaProperty::from_nif(flags, 73));
+                let published = publish_specular_fixture(material);
+                let extras = &published["materials"][0]["extras"]["openSkyrim"]["alphaProperty"];
+                assert_eq!(
+                    serde_json::from_value::<NifAlphaProperty>(extras.clone()).unwrap(),
+                    NifAlphaProperty {
+                        blend_enabled: true,
+                        source_factor: source,
+                        destination_factor: destination,
+                        test_enabled: true,
+                        test_function: 4,
+                        threshold: 73,
+                    }
+                );
+            }
         }
     }
 
@@ -2473,6 +2586,20 @@ mod tests {
         let primitive = &document["meshes"][0]["primitives"][0];
         assert_eq!(primitive["material"], 0);
         assert_eq!(primitive["extras"]["openSkyrim"]["shapeBlock"], 42);
+        assert_eq!(
+            primitive["extras"]["openSkyrim"]["materialExclusion"],
+            "shape has no shader property"
+        );
+        assert!(shared::model_visibility::explicit_material_exclusion(
+            &primitive["extras"]
+        ));
+        assert!(shared::model_visibility::declared_non_rendering(
+            &document["materials"][0]
+        ));
+        assert!(shared::model_visibility::mask_cannot_render(
+            &document["materials"][0],
+            false
+        ));
         assert_eq!(document["materials"][0]["alphaMode"], "MASK");
         assert_eq!(document["materials"][0]["alphaCutoff"], 1.0);
         assert_eq!(

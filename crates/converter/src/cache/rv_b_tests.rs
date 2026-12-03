@@ -75,6 +75,13 @@ fn mo2_profile_and_reader_bind_metadata_without_changing_asset_settings() {
         "[General]\ngameName=Skyrim Special Edition\n",
     )
     .unwrap();
+    for profile in ["Default", "Second"] {
+        fs::write(
+            instance.join("profiles").join(profile).join("modlist.txt"),
+            "",
+        )
+        .unwrap();
+    }
     let mut original = PipelineConfig::new(&data, root.path().join("output"));
     original.record_reader = RecordReader::Legacy;
     let mut mo2_config = original.clone();
@@ -102,6 +109,7 @@ fn mo2_profile_and_reader_bind_metadata_without_changing_asset_settings() {
 #[test]
 fn legacy_projection_identity_separates_current_and_historical_full_hashes() {
     let mut legacy = PipelineConfig::new("synthetic-data", "synthetic-output");
+    legacy.script_abi_version = 1; // These literal hashes record the historical ABI-1 settings.
     legacy.record_reader = RecordReader::Legacy;
     let historical = configuration_hash_for_schema(&legacy, CONVERTER_SCHEMA_VERSION).unwrap();
     let identity = crate::esm::inhouse::reader_identity(RecordReader::Legacy);
@@ -128,7 +136,7 @@ fn legacy_projection_identity_separates_current_and_historical_full_hashes() {
         configuration_hash_for_schema(&legacy, 15).unwrap(),
         "9a58fda00b27d0f2a8e46afb9334ea869602556393a35bffd7fcb39582a08a4f"
     );
-    let mut changed_identity = identity.clone();
+    let mut changed_identity = identity;
     changed_identity["projection_version"] =
         serde_json::json!(crate::esm::inhouse::LEGACY_PROJECTION_VERSION + 1);
     assert_ne!(
@@ -154,6 +162,7 @@ fn legacy_projection_identity_separates_current_and_historical_full_hashes() {
 #[test]
 fn retained_legacy_hash_validation_does_not_upgrade_old_reader_provenance() {
     let mut config = PipelineConfig::new("synthetic-data", "synthetic-output");
+    config.script_abi_version = 1; // Reconstruct the fixed schema-15 ABI-1 proof below.
     config.record_reader = RecordReader::Legacy;
     let old_identity = serde_json::json!({"mode": "legacy"});
     let current_identity = crate::esm::inhouse::reader_identity(RecordReader::Legacy);

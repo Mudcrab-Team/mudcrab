@@ -1,15 +1,19 @@
 //! Targeted repair of a published pack, including asset-aware database finalization.
 use crate::{
-    archive::{ArchiveExtractor, archive_reader_version, safe_relative_path},
-    asset_path::{AssetKind, canonical_asset_path, is_authoring_resource, resolve_asset_uri},
+    archive::{ArchiveExtractor, ArchiveSelection, archive_reader_version, safe_relative_path},
+    asset_path::{
+        AssetKind, canonical_asset_path, canonical_literal_asset_path, is_authoring_resource,
+        is_authoring_source_name, resolve_asset_uri,
+    },
     cache::{
-        CONVERTER_SCHEMA_VERSION, CacheEntry, ConversionManifest, configuration_hash, hash_file,
-        link_or_copy,
+        CONVERTER_SCHEMA_VERSION, CacheEntry, ConversionManifest, IngestedFile,
+        IngestionCacheEntry, configuration_hash, hash_file, link_or_copy,
     },
     check::{CheckMode, CheckProblem, check_output},
     config::{PipelineConfig, TextureEncoder},
+    esm::grass_cache::{validate_grass_cache, write_grass_cache},
     integration::finalize_world_database_with_sources,
-    mesh::MeshConverter,
+    mesh::{MeshConverter, NifSnapshot},
     pipeline::{
         collect_texture_semantics, installed_archive_owners, mo2_archive_is_active,
         mo2_installed_archive_owners, non_mo2_archive_is_active, plugin_paths,
@@ -24,10 +28,11 @@ use color_eyre::{
     Result,
     eyre::{WrapErr, bail, ensure},
 };
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::OnceCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -43,6 +48,12 @@ pub struct RepairReport {
     /// Record data was verified complete by its last authoritative conversion.
     /// False also covers historical manifests without that proof.
     pub record_data_complete: bool,
+    /// Grass data-loss warnings and optional capability declarations dropped during repair.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// Advisory grass omissions that do not affect the completeness proof.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
     pub failures: BTreeMap<String, String>,
 }
 
@@ -54,6 +65,12 @@ struct Source {
 }
 
 /// Maps a supported source extension to its asset kind, source extension, and output extension.
+pub(crate) fn kind_for_recovery_key(
+    path: &Path,
+) -> Option<(AssetKind, &'static str, &'static str)> {
+    kind(&path.to_string_lossy())
+}
+
 fn kind(path: &str) -> Option<(AssetKind, &'static str, &'static str)> {
     match Path::new(path)
         .extension()?
@@ -141,10 +158,17 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
         !manifest.failures.is_empty(),
         "manifest has no failed inputs to repair"
     );
-    ensure!(
-        manifest.configuration_hash == configuration_hash(config)?,
-        "repair configuration differs from the original conversion; use the same Data, MO2 instance/profile and encoding settings"
-    );
+    if manifest.configuration_hash != configuration_hash(config)? {
+        if config.mo2.is_some() {
+            bail!(
+                "repair configuration differs from the original conversion; the enabled-mod list may have changed or the pack may come from a \
+                converter with the old MO2 identity; run a normal conversion before repair or use the same Data, MO2 profile, enabled mods and encoding settings"
+            );
+        }
+        bail!(
+            "repair configuration differs from the original conversion; use the same Data, MO2 instance/profile and encoding settings"
+        );
+    }
     ensure!(
         manifest.asset_configuration_hashes.get("nif")
             == Some(&crate::cache::asset_configuration_hash_for_schema(
@@ -202,6 +226,8 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
         excluded: 0,
         published: false,
         record_data_complete: manifest.record_data_complete == Some(true),
+        warnings: Vec::new(),
+        notices: Vec::new(),
         failures: BTreeMap::new(),
     };
 
@@ -277,12 +303,72 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
         .iter()
         .map(|(key, path)| (path.clone(), key.clone()))
         .collect();
-    let mut targets: BTreeSet<String> = manifest
-        .failures
-        .keys()
-        .filter(|key| kind(key).is_some())
-        .cloned()
+    let active_archive_keys: BTreeSet<String> = archives
+        .iter()
+        .filter_map(|archive| archive_keys.get(archive).cloned())
         .collect();
+    let original_failures = manifest.failures.clone();
+    let resolved_loose_keys = resolved_loose_asset_keys(&resolved);
+    let mut legacy_asset_failures = BTreeMap::<String, String>::new();
+    let mut directory_targets = BTreeMap::<String, (BTreeSet<String>, BTreeSet<String>)>::new();
+    let mut targets = BTreeSet::<String>::new();
+    for failure_key in original_failures.keys() {
+        let physical = resolve_data_path(failure_key, &config.data_dir);
+        if let Some(directory_path) = physical.as_deref().filter(|path| path.is_dir()) {
+            let Some(relative_directory) = directory_path.strip_prefix(&config.data_dir).ok()
+            else {
+                continue;
+            };
+            let prefixes = directory_canonical_prefixes(relative_directory)?;
+            if prefixes.is_empty() {
+                manifest.failures.insert(
+                    failure_key.clone(),
+                    "directory path cannot be mapped to a supported source namespace".into(),
+                );
+                continue;
+            }
+            if config.mo2.is_none()
+                && let Some(loose_targets) = directory_subtree_targets(directory_path, &resolved)?
+            {
+                directory_targets.insert(failure_key.clone(), (prefixes, loose_targets));
+            } else {
+                manifest.failures.insert(
+                    failure_key.clone(),
+                    "directory rescan is incomplete or includes inputs that require normal conversion".into(),
+                );
+            }
+            continue;
+        }
+        if let Some(key) = recoverable_failure_asset_key(failure_key, &config.data_dir) {
+            let message = original_failures
+                .get(failure_key)
+                .map(String::as_str)
+                .unwrap_or_default();
+            let requires_loose_source = Path::new(failure_key).is_absolute()
+                || message.starts_with("skipped input ")
+                || message.starts_with("skipped loose asset ");
+            if requires_loose_source {
+                let has_loose_source =
+                    if Path::new(failure_key).is_absolute() && config.mo2.is_none() {
+                        physical
+                            .filter(|path| path.is_file())
+                            .is_some_and(|physical_file| {
+                                resolved.values().any(|source| source == &physical_file)
+                            })
+                    } else {
+                        resolved_loose_keys.contains(&key)
+                    };
+                if !has_loose_source {
+                    // A known loose failure must not fall back to an archive winner.
+                    continue;
+                }
+            }
+            targets.insert(key.clone());
+            if key != *failure_key {
+                legacy_asset_failures.insert(failure_key.clone(), key);
+            }
+        }
+    }
     let mut sources = BTreeMap::<String, Source>::new();
     let cache = config.ingestion_cache_dir().join(".ingestion-cache");
     let new_cache = directory.join(".ingestion-cache");
@@ -311,11 +397,7 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
                 None,
             ) {
                 Ok(outcome) => {
-                    for file in &outcome.cache_entry.files {
-                        if kind(&file.path).is_some() {
-                            targets.insert(file.path.clone());
-                        }
-                    }
+                    targets.extend(unique_archive_asset_keys(&outcome.cache_entry, &archive)?);
                     manifest
                         .archives
                         .insert(archive_key.clone(), outcome.cache_entry);
@@ -347,10 +429,22 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
                 current_reader_version
             );
         }
-        for file in &entry.files {
-            if kind(&file.path).is_none() {
+        unique_archive_asset_keys(entry, &archive)?;
+        if let Err(error) = validate_legacy_archive_paths(entry, &archive) {
+            fs::remove_dir_all(&directory)
+                .wrap_err("cannot discard repair staging for a stale archive path")?;
+            return Err(error).wrap_err_with(|| {
+                format!(
+                    "cannot verify cached paths for {}; run a normal conversion before repair",
+                    archive.display()
+                )
+            });
+        }
+        for file in runtime_archive_files(entry) {
+            let Some((asset_kind, ext, _)) = kind(&file.path) else {
                 continue;
-            }
+            };
+            let source_key = canonical_asset_path(&file.path, asset_kind, ext)?;
             let hash = &file.hash;
             ensure!(
                 hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()),
@@ -361,7 +455,7 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
                 .join(&hash[..2])
                 .join(hash);
             sources.insert(
-                file.path.clone(),
+                source_key,
                 Source {
                     path: blob,
                     archive: Some((archive.clone(), entry.source_hash.clone())),
@@ -372,8 +466,7 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
     }
     // Loose files override archives, just as in the main conversion pipeline.
     for (relative, path) in &resolved {
-        if let Some((asset_kind, ext, _)) = kind(relative) {
-            let key = canonical_asset_path(relative, asset_kind, ext)?;
+        if let Some(key) = runtime_loose_asset_key(relative) {
             ensure!(
                 !sources
                     .get(&key)
@@ -389,6 +482,59 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
                 },
             );
         }
+    }
+    let directory_checks = directory_targets.clone();
+    for (failure_key, (prefixes, loose_targets)) in directory_checks {
+        let failed_archive = active_archive_keys.iter().any(|archive_key| {
+            let path = resolved.get(archive_key);
+            path.is_some_and(|archive| {
+                manifest.failures.keys().any(|failure| {
+                    failure
+                        .replace('\\', "/")
+                        .eq_ignore_ascii_case(&archive.to_string_lossy().replace('\\', "/"))
+                })
+            })
+        });
+        let unsupported_archive_member = active_archive_keys.iter().any(|archive_key| {
+            manifest.archives.get(archive_key).is_some_and(|entry| {
+                runtime_archive_files(entry).any(|file| {
+                    key_matches_prefixes(&file.path, &prefixes) && kind(&file.path).is_none()
+                })
+            })
+        });
+        let unavailable_archive_member = manifest.archives.iter().any(|(archive_key, entry)| {
+            !active_archive_keys.contains(archive_key)
+                && runtime_archive_files(entry).any(|file| {
+                    key_matches_prefixes(&file.path, &prefixes)
+                        && !archive_file_has_current_winner(&file.path, &sources)
+                })
+        });
+        let missing_archive_inventory = active_archive_keys
+            .iter()
+            .any(|archive_key| !manifest.archives.contains_key(archive_key));
+        if failed_archive
+            || unsupported_archive_member
+            || unavailable_archive_member
+            || missing_archive_inventory
+        {
+            manifest.failures.insert(
+                failure_key.clone(),
+                "directory subtree includes unresolved archive or metadata inputs; run normal conversion".into(),
+            );
+            directory_targets.remove(&failure_key);
+            continue;
+        }
+        let mut children: BTreeSet<_> = sources
+            .keys()
+            .filter(|key| key_matches_prefixes(key, &prefixes))
+            .cloned()
+            .collect();
+        children.extend(
+            loose_targets
+                .into_iter()
+                .filter(|key| sources.contains_key(key)),
+        );
+        targets.extend(children);
     }
     // Keys stay logical so the resolver returns a source identity, not a
     // content-addressed blob two archives may share; values are readable paths
@@ -652,6 +798,34 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
         );
         changed.insert("skyrim_world.db".into());
         changed.insert("integration-report.json".into());
+        let grass_path = staged.join("grass_cache.rkyv");
+        let terrain_path = staged.join("cell_cache_preserved.rkyv");
+        let grass = write_grass_cache(
+            &Connection::open(staged.join("skyrim_world.db"))?,
+            &staged,
+            &terrain_path,
+            Some(&config.output_dir.join("grass_cache.rkyv")),
+            &grass_path,
+        )
+        .wrap_err_with(|| {
+            if terrain_path.try_exists().is_ok_and(|exists| !exists) {
+                "failed to rebuild staged grass cache; missing cell_cache_preserved.rkyv requires normal conversion, or metadata rebuild from complete verified assets"
+            } else {
+                "failed to rebuild staged grass cache"
+            }
+        })?;
+        crate::cache::record_grass_artifact(&mut manifest, &staged)?;
+        validate_grass_cache(&grass_path)?;
+        report.notices.extend(grass.notices());
+        let grass_warnings = grass.warnings();
+        let grass_data_lost = !grass_warnings.is_empty();
+        report.warnings.extend(grass_warnings);
+        if grass_data_lost {
+            // Grass loss can clear the proof, but a healthy bake cannot certify prior record loss.
+            manifest.record_data_complete = Some(false);
+            report.record_data_complete = false;
+        }
+        changed.insert("grass_cache.rkyv".into());
         for entry in manifest
             .entries
             .values_mut()
@@ -661,8 +835,36 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
             entry.output_hash = hash_file(&staged.join(&entry.output))?;
         }
     }
+    for (legacy_key, canonical_key) in legacy_asset_failures {
+        if !manifest.failures.contains_key(&canonical_key)
+            && (manifest.entries.contains_key(&canonical_key)
+                || manifest.excluded_inputs.contains_key(&canonical_key))
+        {
+            manifest.failures.remove(&legacy_key);
+        }
+    }
+    for (directory_key, (prefixes, loose_targets)) in directory_targets {
+        let unresolved_child = manifest.failures.keys().any(|key| {
+            prefixes
+                .iter()
+                .any(|prefix| failure_key_under_prefix(key, &config.data_dir, prefix))
+                || canonical_failure_asset_key(key, &config.data_dir)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|asset| loose_targets.contains(&asset))
+        });
+        if !unresolved_child {
+            manifest.failures.remove(&directory_key);
+        }
+    }
     report.failures = manifest.failures.clone();
     manifest.complete = false;
+    report
+        .warnings
+        .extend(crate::extensions::refresh_manifest_with_notices(
+            &mut manifest,
+            &staged,
+        )?);
     manifest.save(&staged.join("conversion-manifest.json"))?;
     fs::write(
         directory.join("repair-report.json"),
@@ -671,8 +873,14 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
     if apply {
         ensure!(
             manifest.failures.is_empty(),
-            "repair still has {} failed inputs; original pack unchanged, see {}",
+            "repair still has {} failed inputs; original pack unchanged: {}; see {}",
             manifest.failures.len(),
+            manifest
+                .failures
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; "),
             directory.display()
         );
         ensure!(
@@ -698,7 +906,7 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
                 }
             }
         }
-        // Asset repair leaves record data and its exact known/unknown proof untouched.
+        // Asset repair cannot establish a missing proof or clear prior record or grass loss.
         manifest.complete = report.record_data_complete;
         manifest.save(&staged.join("conversion-manifest.json"))?;
         changed.insert("conversion-manifest.json".into());
@@ -718,6 +926,240 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
         )?;
     }
     Ok(report)
+}
+
+fn runtime_archive_files(entry: &IngestionCacheEntry) -> impl Iterator<Item = &IngestedFile> {
+    entry
+        .files
+        .iter()
+        .filter(|file| !is_authoring_source_name(&file.path))
+}
+
+/// Older all-files inventories could flatten an authoring path to a runtime name.
+fn validate_legacy_archive_paths(entry: &IngestionCacheEntry, archive: &Path) -> Result<()> {
+    if entry.selection != ArchiveSelection::All || entry.recipe == ArchiveSelection::All.recipe() {
+        return Ok(());
+    }
+    let runtime_paths: HashSet<_> = ArchiveExtractor::list_runtime_paths(archive)?
+        .into_iter()
+        .collect();
+    for file in runtime_archive_files(entry) {
+        if let Some((asset_kind, ext, _)) = kind(&file.path) {
+            let stored = canonical_literal_asset_path(&file.path, asset_kind, ext)?;
+            ensure!(
+                runtime_paths.contains(Path::new(&stored)),
+                "no runtime archive member for cached path {}",
+                file.path
+            );
+        }
+    }
+    Ok(())
+}
+
+fn unique_archive_asset_keys(
+    entry: &IngestionCacheEntry,
+    archive: &Path,
+) -> Result<BTreeSet<String>> {
+    let mut keys = BTreeSet::new();
+    for file in runtime_archive_files(entry) {
+        if let Some((asset_kind, ext, _)) = kind(&file.path)
+            && let Ok(key) = canonical_asset_path(&file.path, asset_kind, ext)
+        {
+            ensure!(
+                keys.insert(key.clone()),
+                "archive {} contains duplicate canonical source key {key}",
+                archive.display()
+            );
+        }
+    }
+    Ok(keys)
+}
+
+fn directory_subtree_targets(
+    directory: &Path,
+    resolved: &BTreeMap<String, PathBuf>,
+) -> Result<Option<BTreeSet<String>>> {
+    let mut observed = BTreeMap::<PathBuf, String>::new();
+    for (key, source) in resolved {
+        if source.starts_with(directory) {
+            let Some((asset_kind, ext, _)) = kind(key) else {
+                return Ok(None);
+            };
+            observed.insert(source.clone(), canonical_asset_path(key, asset_kind, ext)?);
+        }
+    }
+    let mut targets = BTreeSet::new();
+    for entry in WalkDir::new(directory).follow_links(false) {
+        let entry = entry?;
+        if entry.file_type().is_symlink() {
+            return Ok(None);
+        }
+        if entry.file_type().is_file() {
+            let Some(key) = observed.get(entry.path()) else {
+                return Ok(None);
+            };
+            targets.insert(key.clone());
+        }
+    }
+    Ok(Some(targets))
+}
+
+fn archive_file_has_current_winner(path: &str, sources: &BTreeMap<String, Source>) -> bool {
+    let Some((asset_kind, ext, _)) = kind(path) else {
+        return false;
+    };
+    canonical_asset_path(path, asset_kind, ext)
+        .ok()
+        .is_some_and(|key| sources.contains_key(&key))
+}
+
+fn directory_canonical_prefixes(relative: &Path) -> Result<BTreeSet<String>> {
+    let mut prefixes = BTreeSet::from([normalize_key_path(relative)]);
+    for (kind, ext) in [
+        (AssetKind::Texture, "dds"),
+        (AssetKind::Mesh, "nif"),
+        (AssetKind::Script, "pex"),
+        (AssetKind::LodSettings, "lod"),
+        (AssetKind::Animation, "hkx"),
+    ] {
+        let candidate = relative.join(format!("__unreadable__.{ext}"));
+        if let Ok(key) = canonical_asset_path(&candidate.to_string_lossy(), kind, ext)
+            && let Some(parent) = Path::new(&key).parent()
+        {
+            prefixes.insert(normalize_key_path(parent));
+        }
+    }
+    Ok(prefixes)
+}
+
+fn key_matches_prefixes(key: &str, prefixes: &BTreeSet<String>) -> bool {
+    let normalized = normalize_key_path(Path::new(key));
+    if prefixes
+        .iter()
+        .any(|prefix| normalized.starts_with(&format!("{prefix}/")))
+    {
+        return true;
+    }
+    let components = normalized.split('/').collect::<Vec<_>>();
+    ["textures", "meshes", "scripts", "lodsettings"]
+        .iter()
+        .any(|folder| {
+            components
+                .iter()
+                .rposition(|component| *component == *folder)
+                .is_some_and(|index| {
+                    let canonical = format!("{folder}/{}", components[index + 1..].join("/"));
+                    prefixes
+                        .iter()
+                        .any(|prefix| canonical.starts_with(&format!("{prefix}/")))
+                })
+        })
+}
+
+fn normalize_key_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn failure_key_under_prefix(key: &str, data_root: &Path, prefix: &str) -> bool {
+    resolve_data_path(key, data_root)
+        .and_then(|path| path.strip_prefix(data_root).ok().map(Path::to_path_buf))
+        .is_some_and(|relative| normalize_key_path(&relative).starts_with(&format!("{prefix}/")))
+}
+
+fn resolve_data_path(key: &str, data_root: &Path) -> Option<PathBuf> {
+    let path = Path::new(key);
+    let relative = if path.is_absolute() {
+        path.strip_prefix(data_root).ok()?
+    } else {
+        path
+    };
+    let mut current = data_root.to_path_buf();
+    let mut components = relative.components().peekable();
+    while let Some(component) = components.next() {
+        let std::path::Component::Normal(name) = component else {
+            return None;
+        };
+        let requested = name.to_string_lossy();
+        if !current.is_dir() {
+            current.push(name);
+            for tail in components {
+                current.push(tail.as_os_str());
+            }
+            break;
+        }
+        let mut matches = fs::read_dir(&current)
+            .ok()?
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&requested)
+            });
+        let first = matches.next();
+        if matches.next().is_some() {
+            return None;
+        }
+        if let Some(entry) = first {
+            if fs::symlink_metadata(entry.path())
+                .ok()?
+                .file_type()
+                .is_symlink()
+            {
+                return None;
+            }
+            current = entry.path();
+        } else {
+            current.push(name);
+            for tail in components {
+                current.push(tail.as_os_str());
+            }
+            break;
+        }
+    }
+    Some(current)
+}
+
+fn recoverable_failure_asset_key(key: &str, data_root: &Path) -> Option<String> {
+    canonical_failure_asset_key(key, data_root).ok().flatten()
+}
+
+fn resolved_loose_asset_keys(resolved: &BTreeMap<String, PathBuf>) -> BTreeSet<String> {
+    resolved
+        .keys()
+        .filter_map(|relative| runtime_loose_asset_key(relative))
+        .collect()
+}
+
+fn runtime_loose_asset_key(relative: &str) -> Option<String> {
+    if is_authoring_source_name(relative) {
+        return None;
+    }
+    let (asset_kind, ext, _) = kind(relative)?;
+    canonical_asset_path(relative, asset_kind, ext).ok()
+}
+
+fn canonical_failure_asset_key(key: &str, data_root: &Path) -> Result<Option<String>> {
+    let path = PathBuf::from(key);
+    let relative = if path.is_absolute() {
+        let Ok(relative) = path.strip_prefix(data_root) else {
+            return Ok(None);
+        };
+        relative
+    } else {
+        path.as_path()
+    };
+    let Some((asset_kind, ext, _)) = kind(&relative.to_string_lossy()) else {
+        return Ok(None);
+    };
+    Ok(Some(canonical_asset_path(
+        &normalize_key_path(relative),
+        asset_kind,
+        ext,
+    )?))
 }
 
 /// Attempts one staged repair, updating manifest entries and counts or recording the failure.
@@ -741,41 +1183,39 @@ fn attempt(
         let source = sources
             .get(key)
             .ok_or_else(|| color_eyre::eyre::eyre!("winning source is missing: {key}"))?;
-        let mut source_hash = verified_source_hash(source, key, verified)?;
-        let (asset_kind, ext, target_ext) = kind(key).unwrap();
+        let (asset_kind, ext, target_ext) =
+            kind(key).ok_or_else(|| color_eyre::eyre::eyre!("unsupported repair target: {key}"))?;
+        let skeletons = (ext == "nif").then(|| {
+            skeletons.get_or_init(|| crate::mesh::SkeletonIndex::from_sources(mesh_sources))
+        });
+        let nif = skeletons
+            .map(|index| index.input_snapshot(Path::new(key), &source.path))
+            .transpose()?;
+        let mut source_hash = verified_source_hash(source, key, verified, nif.as_deref())?;
         let output = canonical_asset_path(key, asset_kind, target_ext)?;
         let target = checked_destination(staged, &output)?;
-        if ext == "nif" {
-            let skeletons =
-                skeletons.get_or_init(|| crate::mesh::SkeletonIndex::from_sources(mesh_sources));
-            let skeleton_key =
-                crate::mesh::resolve_skeleton_with_index(Path::new(key), mesh_sources, skeletons);
+        if let (Some(nif), Some(skeletons)) = (&nif, skeletons) {
+            let resolution =
+                crate::mesh::resolve_skeleton_from_snapshot(Path::new(key), nif, skeletons);
             let mut unresolved_skin = None;
-            let skeleton = match skeleton_key {
-                crate::mesh::SkeletonResolution::Skeleton(path) => {
-                    // The resolver returns the normalized key, while archive
-                    // keys keep their original case.
-                    let (dependency_key, dependency_source) = sources
-                        .get_key_value(path.to_string_lossy().as_ref())
-                        .or_else(|| {
-                            sources.iter().find(|(candidate, _)| {
-                                crate::mesh::normalize_path_key(Path::new(candidate.as_str()))
-                                    == crate::mesh::normalize_path_key(&path)
-                            })
-                        })
-                        .ok_or_else(|| {
+            let skeleton = match resolution {
+                crate::mesh::SkeletonResolution::Skeleton(entry) => {
+                    let dependency_key = entry.path.to_string_lossy();
+                    let dependency_source =
+                        sources.get(dependency_key.as_ref()).ok_or_else(|| {
                             color_eyre::eyre::eyre!(
-                                "resolved skeleton {} has no winning source",
-                                path.display()
+                                "resolved skeleton {dependency_key} has no winning source"
                             )
                         })?;
                     source_hash.push(':');
+                    let dependency = entry.snapshot()?;
                     source_hash.push_str(&verified_source_hash(
                         dependency_source,
-                        dependency_key,
+                        &dependency_key,
                         verified,
+                        Some(&dependency),
                     )?);
-                    Some(dependency_source.path.as_path())
+                    Some(dependency)
                 }
                 crate::mesh::SkeletonResolution::SelfContained => None,
                 crate::mesh::SkeletonResolution::Unresolved { best_coverage } => {
@@ -787,18 +1227,18 @@ fn attempt(
                     None
                 }
             };
-            MeshConverter::convert_nif_to_glb_with_skin_resolution(
-                &source.path,
+            MeshConverter::convert_nif_snapshot(
+                nif,
                 &target,
-                skeleton,
+                skeleton.as_deref(),
                 unresolved_skin.as_deref(),
             )?;
             MeshConverter::glb_texture_dependencies(&target)?;
-            if MeshConverter::is_geometry_template(&source.path)? {
+            if nif.is_geometry_template()? {
                 manifest.excluded_inputs.insert(key.into(), "Geometryless overlay template; standalone mesh is empty, runtime overlays are not implemented".into());
                 report.excluded += 1;
             } else {
-                MeshConverter::glb_bounds(&target)?;
+                MeshConverter::drawable_bounds(&target)?;
             }
         } else if ext == "pex" {
             ScriptConverter::convert_pex_to_luau(&source.path, &target)?;
@@ -886,6 +1326,7 @@ fn verified_source_hash(
     source: &Source,
     key: &str,
     verified: &mut BTreeSet<PathBuf>,
+    snapshot: Option<&NifSnapshot>,
 ) -> Result<String> {
     if let Some((archive, expected)) = &source.archive
         && !verified.contains(archive)
@@ -897,7 +1338,10 @@ fn verified_source_hash(
         );
         verified.insert(archive.clone());
     }
-    let hash = hash_file(&source.path)?;
+    let hash = match snapshot {
+        Some(nif) => nif.hash().to_owned(),
+        None => hash_file(&source.path)?,
+    };
     if let Some(expected) = &source.expected_hash {
         ensure!(hash == *expected, "ingestion blob hash mismatch for {key}");
     }
@@ -1088,6 +1532,23 @@ fn publish(output: &Path, staged: &Path, backup: &Path, changed: &BTreeSet<Strin
 mod tests {
     use super::*;
 
+    #[test]
+    fn invalid_asset_failure_key_does_not_abort_repair_selection() {
+        let root = Path::new("/data");
+        assert!(recoverable_failure_asset_key("textures/bad%.dds", root).is_none());
+    }
+
+    #[test]
+    fn resolved_loose_asset_keys_canonicalize_nested_source_paths() {
+        let resolved = std::collections::BTreeMap::from([(
+            "Data/Authoring/Scripts/x.pex".to_string(),
+            PathBuf::from("/data/Authoring/Scripts/x.pex"),
+        )]);
+        let keys = resolved_loose_asset_keys(&resolved);
+        assert!(keys.contains("scripts/x.pex"));
+        assert!(!keys.contains("scripts/missing.pex"));
+    }
+
     fn texture_source(root: &Path, format: ddsfile::D3DFormat) -> PathBuf {
         let mut dds = ddsfile::Dds::new_d3d(ddsfile::NewD3dParams {
             height: 4,
@@ -1201,6 +1662,7 @@ mod tests {
         assert!(checked_destination(&output, "../outside").is_err());
     }
 
+    /// A failed grass replacement restores every artifact in the repair transaction.
     #[test]
     fn failed_publication_preserves_error_and_restores_pack() {
         let root = tempfile::tempdir().unwrap();
@@ -1208,24 +1670,34 @@ mod tests {
         let staged = root.path().join("staged");
         fs::create_dir(&output).unwrap();
         fs::create_dir(&staged).unwrap();
-        for relative in ["a.luau", "conversion-manifest.json"] {
-            fs::write(output.join(relative), "original").unwrap();
-            fs::write(staged.join(relative), "repaired").unwrap();
+        let artifacts = [
+            "grass_cache.rkyv",
+            "meshes/obstruction.glb",
+            "skyrim_world.db",
+            "conversion-manifest.json",
+        ];
+        for relative in artifacts {
+            fs::create_dir_all(output.join(relative).parent().unwrap()).unwrap();
+            fs::create_dir_all(staged.join(relative).parent().unwrap()).unwrap();
+            fs::write(output.join(relative), format!("original {relative}")).unwrap();
+            fs::write(staged.join(relative), format!("repaired {relative}")).unwrap();
         }
         FAIL_PUBLICATION.with(|flag| flag.set(true));
         let error = publish(
             &output,
             &staged,
             &root.path().join("backup"),
-            &BTreeSet::from(["a.luau".into()]),
+            &artifacts.into_iter().map(str::to_owned).collect(),
         )
         .unwrap_err();
         FAIL_PUBLICATION.with(|flag| flag.set(false));
         assert!(format!("{error:#}").contains("injected publication failure"));
-        assert_eq!(
-            fs::read_to_string(output.join("a.luau")).unwrap(),
-            "original"
-        );
+        for relative in artifacts {
+            assert_eq!(
+                fs::read_to_string(output.join(relative)).unwrap(),
+                format!("original {relative}")
+            );
+        }
         assert!(!sibling_path(&output, "repair-journal.json").exists());
     }
 
@@ -1293,8 +1765,7 @@ mod tests {
         let archive = root.path().join("source.bsa");
         fs::write(&archive, "archive provenance fixture").unwrap();
         let key = "meshes/actors/character/armor/body.nif";
-        // Archive keys keep their authored case; the resolver answers with a
-        // normalized key, so the lookup must not depend on matching spelling.
+        // Candidate lookup is case-insensitive, but provenance uses this exact archive key.
         let skeleton_key = "meshes/actors/character/Character Assets/skeleton.nif";
         let skeleton = Source {
             path: blob.clone(),
@@ -1339,6 +1810,8 @@ mod tests {
                 excluded: 0,
                 published: false,
                 record_data_complete: false,
+                warnings: Vec::new(),
+                notices: Vec::new(),
                 failures: BTreeMap::new(),
             };
             attempt(
@@ -1368,6 +1841,62 @@ mod tests {
         }
     }
 
+    /// A source key with no repair kind is recorded as a failure of that key. It must not
+    /// panic the repair pass.
+    #[test]
+    fn attempt_records_a_failure_for_an_unsupported_source_key() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("Data");
+        fs::create_dir(&data).unwrap();
+        let file = data.join("notes.txt");
+        fs::write(&file, "not an asset").unwrap();
+        let key = "meshes/notes.txt";
+        let sources = BTreeMap::from([(
+            key.to_owned(),
+            Source {
+                path: file,
+                archive: None,
+                expected_hash: None,
+            },
+        )]);
+        let staged = root.path().join("staged");
+        fs::create_dir(&staged).unwrap();
+        let config = PipelineConfig::new(&data, root.path().join("output"));
+        let mut manifest = ConversionManifest::default();
+        let mut report = RepairReport {
+            directory: staged.clone(),
+            converted: 0,
+            excluded: 0,
+            published: false,
+            record_data_complete: false,
+            warnings: Vec::new(),
+            notices: Vec::new(),
+            failures: BTreeMap::new(),
+        };
+
+        attempt(
+            &config,
+            None,
+            &staged,
+            key,
+            &sources,
+            &BTreeMap::new(),
+            &OnceCell::new(),
+            &mut BTreeSet::new(),
+            &BTreeMap::new(),
+            &mut manifest,
+            &mut BTreeSet::new(),
+            &mut report,
+        );
+
+        assert!(
+            manifest.failures[key].contains("unsupported repair target"),
+            "{:?}",
+            manifest.failures
+        );
+        assert_eq!(report.converted, 0);
+    }
+
     #[test]
     fn archive_dependency_hash_rejects_modified_blob_and_archive() {
         let root = tempfile::tempdir().unwrap();
@@ -1380,20 +1909,29 @@ mod tests {
             archive: Some((archive.clone(), hash_file(&archive).unwrap())),
             expected_hash: Some(hash_file(&blob).unwrap()),
         };
+        let captured = NifSnapshot::read(&blob).unwrap();
         fs::write(&blob, "modified skeleton").unwrap();
-        assert!(
-            verified_source_hash(&source, "skeleton", &mut BTreeSet::new())
-                .unwrap_err()
-                .to_string()
-                .contains("blob hash mismatch")
-        );
+        let modified = NifSnapshot::read(&blob).unwrap();
+        let verify =
+            |snapshot| verified_source_hash(&source, "skeleton", &mut BTreeSet::new(), snapshot);
+        assert_eq!(verify(Some(&captured)).unwrap(), captured.hash());
+        for snapshot in [None, Some(&modified)] {
+            assert!(
+                verify(snapshot)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("blob hash mismatch")
+            );
+        }
         fs::write(&archive, "modified archive").unwrap();
-        assert!(
-            verified_source_hash(&source, "skeleton", &mut BTreeSet::new())
-                .unwrap_err()
-                .to_string()
-                .contains("archive changed")
-        );
+        for snapshot in [None, Some(&captured)] {
+            assert!(
+                verify(snapshot)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("archive changed")
+            );
+        }
     }
 
     #[test]

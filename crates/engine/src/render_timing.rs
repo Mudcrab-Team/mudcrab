@@ -100,7 +100,6 @@ impl Plugin for RenderTimingPlugin {
         if let Some(extract_app) = app.get_sub_app_mut(RenderExtractApp)
             && let Some(mut hand_over) = extract_app.take_extract()
         {
-            let timings = timings.clone();
             extract_app.set_extract(move |main_world, world| {
                 let started = Instant::now();
                 hand_over(main_world, world);
@@ -170,6 +169,8 @@ struct State {
     last_extract: Option<Duration>,
     /// Pipeline counts for the render frame in progress, set just before it ends.
     pipelines: Option<PipelineFrame>,
+    /// Pipeline counts from the most recent finished render frame (updated even during warmup).
+    latest_pipelines: Option<PipelineFrame>,
     frames: Vec<RenderFrame>,
     /// Whether the cycle records below are kept (a benchmark run only).
     track_cycles: bool,
@@ -310,6 +311,11 @@ impl RenderTimings {
         summarize_pipeline_frames(&std::mem::take(&mut self.state().frames))
     }
 
+    /// The pipeline counts from the most recent finished render frame, if pipeline sampling ran.
+    pub fn latest_pipelines(&self) -> Option<PipelineFrame> {
+        self.state().latest_pipelines
+    }
+
     fn pipelines(&self, frame: PipelineFrame) {
         self.state().pipelines = Some(frame);
     }
@@ -425,6 +431,9 @@ impl RenderTimings {
         let mut state = self.state();
         state.render_mark = None;
         let pipelines = state.pipelines.take();
+        if let Some(pipelines) = pipelines {
+            state.latest_pipelines = Some(pipelines);
+        }
         let render_cycle = state.render_cycle.take();
         if let Some(started) = state.render_started.take() {
             let elapsed = started.elapsed();
@@ -633,13 +642,23 @@ mod tests {
     #[test]
     fn render_frames_keep_their_pipeline_counts_only_while_recording() {
         let timings = RenderTimings::default();
+        assert!(timings.latest_pipelines().is_none());
         timings.start_render();
         timings.pipelines(PipelineFrame {
             created: 1,
+            waiting: 1,
             ..default()
         });
         timings.end_render();
         assert!(timings.take_pipeline_activity().is_none());
+        assert_eq!(
+            timings.latest_pipelines(),
+            Some(PipelineFrame {
+                created: 1,
+                waiting: 1,
+                ..default()
+            })
+        );
 
         timings.set_recording(true);
         timings.start_render();
@@ -652,6 +671,14 @@ mod tests {
         let activity = timings.take_pipeline_activity().unwrap();
         assert_eq!(activity.frames, 1);
         assert_eq!(activity.pipelines_created, 2);
+        assert_eq!(
+            timings.latest_pipelines(),
+            Some(PipelineFrame {
+                created: 2,
+                became_ready: 1,
+                waiting: 1,
+            })
+        );
     }
 
     /// A frame time is the duration of the previous cycle, so that is the record asked for, and a

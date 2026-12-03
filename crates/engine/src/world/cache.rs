@@ -4,7 +4,7 @@ use memmap2::Mmap;
 use rkyv::rancor::Error;
 use std::{collections::HashMap, fs::File, path::Path};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TerrainSnapshot {
     pub cell_id: u32,
     pub width: u16,
@@ -15,9 +15,18 @@ pub struct TerrainSnapshot {
     pub layers: Vec<TerrainLayerSnapshot>,
     pub water_height: Option<f32>,
     pub water_type_form_id: Option<u32>,
+    /// Low nibble of the exterior `CELL` `XCLC` land-hide flags (`bit q` hides quadrant `q`).
+    pub land_hide_flags: u8,
 }
 
-#[derive(Debug, Clone)]
+impl TerrainSnapshot {
+    /// Whether `quadrant` (`0..4`) is hidden by the cell's `XCLC` land-hide bitmask.
+    pub fn is_quadrant_hidden(&self, quadrant: u8) -> bool {
+        quadrant < 4 && (self.land_hide_flags & (1 << quadrant)) != 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct TerrainLayerSnapshot {
     pub texture_form_id: u32,
     pub quadrant: u8,
@@ -36,6 +45,9 @@ impl CellCache {
     pub fn open(path: &Path) -> Result<Self> {
         let file =
             File::open(path).wrap_err_with(|| format!("failed to open {}", path.display()))?;
+        // SAFETY: read-only mapping of the cell cache. The engine does not write it while it is
+        // mapped. An outside truncation or in-place rewrite would fault reads of the map; that
+        // risk is accepted here (#633).
         let mmap = unsafe { Mmap::map(&file) }.wrap_err("failed to map cell cache")?;
         let archived = rkyv::access::<shared::ArchivedCellCache, Error>(&mmap)
             .wrap_err("invalid cell cache")?;
@@ -88,6 +100,7 @@ impl CellCache {
                 .collect(),
             water_height: cell.water_height.as_ref().copied().map(Into::into),
             water_type_form_id: cell.water_type_form_id.as_ref().copied().map(Into::into),
+            land_hide_flags: 0,
         })
     }
 
@@ -114,6 +127,13 @@ impl CellCache {
 
     pub fn is_empty(&self) -> bool {
         self.index.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cell_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.index.keys().copied().collect();
+        ids.sort_unstable();
+        ids
     }
 }
 

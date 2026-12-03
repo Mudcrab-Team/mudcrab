@@ -52,7 +52,7 @@ so fast travel cannot strand half-loaded chunks. Unload uses hysteresis:
 drop a tier only when the camera leaves tier range plus a margin ring, so
 boundary oscillation does not thrash loads.
 Each tier queries, admits, retains and unloads at its own reach plus two
-cells. With the default reach of 12/25/91 cells that is 14/27/93 cells for
+cells. With the default reach of 17/33/92 cells that is 19/35/94 cells for
 tiers 4/8/16. Coarse tiers retain inner coverage for fallback while finer data is
 pending or unavailable.
 
@@ -68,30 +68,147 @@ command-line options override every file wherever they appear
 | Section | Key | Effect |
 |---|---|---|
 | `[General]` | `uGridsToLoad` | full-detail grid: `stream_radius = (uGridsToLoad - 1) / 2`; odd values only |
-| `[TerrainManager]` | `fBlockLevel0Distance` | tier-4 reach before the multiplier |
-| `[TerrainManager]` | `fBlockLevel1Distance` | tier-8 reach before the multiplier |
-| `[TerrainManager]` | `fBlockMaximumDistance` | tier-16 reach before the multiplier |
-| `[TerrainManager]` | `fSplitDistanceMult` | terrain multiplier on the three block distances |
+| `[TerrainManager]` | `fSplitDistanceMult` | terrain split rule (below) |
+| `[TerrainManager]` | `fBlockMaximumDistance` | outer reach of tier 16, times `fSplitDistanceMult`, until a level-32 tier exists |
+| `[TerrainManager]` | `fBlockLevel0Distance` | object LOD split from level 8 to level 4 |
+| `[TerrainManager]` | `fBlockLevel1Distance` | object LOD split from level 16 to level 8 |
 
-A tier's reach in cells is `floor(block distance * fSplitDistanceMult / 4096)`,
-compared with the Chebyshev cell distance from the camera's cell, so each
-tier covers a square of cells around the camera. The terrain multiplier follows DynDOLOD's definition: the object LOD
-distances times `fSplitDistanceMult` give the terrain LOD distances. Object LOD
-(Phase 2) will read the same three block distances without the multiplier.
+The same reader honours the `[Grass]` keys listed with their defaults and effects
+in [Runtime grass](grass.md#skyrim-ini-settings).
 
-Defaults are Skyrim Special Edition's own `SkyrimPrefs.ini` values: 35000,
-70000 and 250000 with a multiplier of 1.5
-([STEP](https://stepmodifications.org/wiki/SkyrimSE:SkyrimPrefs_INI/TerrainManager)),
-which reach 12/25/91 cells. The initial terrain slice was measured and
-accepted at a 4/8/16-cell reach (`fSplitDistanceMult=1` with block distances
-16384/32768/65536). The [`cb617fc0` candidate](../../research/lod-rc-20261002.md)
-was approved visually at the Skyrim defaults; performance at that reach was
-deferred and has not been measured. Pass the old values through `--ini` to
-reproduce the earlier runs.
+Terrain follows retail's block rule (RF-LOD-001, RF-LOD-003, RF-LOD-011). A
+block of `level` cells is replaced by its four children while the planar
+distance from the camera to the block's box is under `fSplitDistanceMult` x
+`level` x 2,048 x sqrt(2) units: 34,756 / 69,512 / 139,023 units at levels 8 /
+16 / 32 with the default 1.5. The blocks are the aligned `level`-cell blocks
+that start at the worldspace LOD origin. A level-16 block that is not split
+draws tier 16, a level-8 block that is not split draws tier 8, and otherwise
+tier 4 draws. The edges are block-aligned steps, not circles, so where a tier
+ends depends on where the camera cell sits in its block. East of the camera,
+with the camera cell at the start of its aligned block (origin 0 or -96), tier 4
+covers cells 0 to 15 and tier 8 covers cells 16 to 31. West of the camera, tier 4
+stops at cell -8 and tier 8 at cell -32. No level-32 tier is compiled, so tier 16 draws wherever retail
+would draw level 16 or 32, out to `fBlockMaximumDistance` x `fSplitDistanceMult`
+(375,000 units, 92 cells) as an engineering guard. Retail has no such cut for
+terrain. A coarser ready tier stands in until the wanted tier is ready.
+
+Engineering guard: the camera position is the centre of its cell, because the
+selection refreshes when the camera crosses a cell. The position error in the
+plane is up to 2,048 x sqrt(2) = 2,896 units, 8.3% of the smallest default split
+distance (34,756).
+
+The query and keep radius of a tier is its parent's split distance plus the
+parent's cells: 17 / 33 / 92 cells at the defaults
+(`TerrainLodDistances::reach_cells`).
+
+Child worldspaces whose `WRLD PNAM` bit `0x02` (`Use LOD Data`) is set inherit
+their `parent_world` terrain and object LOD chunks and grid origin via
+`EnvironmentCatalog::worldspace_lod` (`lod_data_worldspace`). A missing parent
+or inheritance cycle logs once and disables LOD for that worldspace.
+
+### Object LOD at run time
+
+The converter publishes object chunks (retail `.bto` imports) as separate files listed in the
+additive table `lod_object_chunks`, with its own R-tree and the same row contract as terrain
+chunks. A pack without the table has no object LOD and the engine does nothing for it. The
+object path (`streaming/lod_objects.rs`) works as follows.
+
+- **Rule (RF-LOD-004, RF-LOD-005).** A block is dropped when its box distance is at or beyond
+  `fBlockMaximumDistance`, checked at every visited block and never scaled. Otherwise a level-16
+  block splits under `fBlockLevel1Distance` x sqrt(NAMA) and a level-8 block under
+  `fBlockLevel0Distance` x sqrt(NAMA). `NAMA` is read from the active worldspace's `WRLD NAMA`
+  (falling back to `1.0` when absent or invalid; retail uses `0.25` for Whiterun, Markarth,
+  Windhelm and Alftand), while block selection follows `WRLD PNAM` bit `0x02` to the parent
+  worldspace when set.
+- **Tiers (RF-LOD-004).** The engine measures squared XY distance from the continuous camera
+  position to the block rectangle. It uses strict comparisons at the default distances of 60,000,
+  90,000 and 250,000 world units (the Ultra preset, #949). Movement within a cell can change the selected tier.
+- **Hand-over.** An outgoing chunk stays visible while any selected replacement in its block is
+  waiting for budget or loading. The replacements stay hidden until the same pass that retires the
+  outgoing chunk. If a replacement stalls or fails, the outgoing chunk retires at the deadline
+  and any available replacements draw. Retail fade and hysteresis are unverified (skyrim_decomp#675).
+- **Loaded cells.** A tier-4 chunk carries cell-tagged pieces (`object_cell_<x>_<y>_<n>`, with
+  `LodObjectCell`). A piece stays visible until its cell's full-detail models are ready, then stays
+  hidden until the full-detail cell unloads.
+- **Large references.** The `WRLD.RNAM` importer requires exact equality of the header and
+  placement keys. The reviewed default widths are 5 and 9. The per-cell promotion path
+  skips fixed-center worldspaces and resolves full references. A retail demotion branch has a
+  cap of one cell by default. The marked tier-4 filter uses a strict deadline comparison
+  after a 2,000 ms delay. See [reviewed retail facts, G01–G04](https://github.com/Mudcrab-Team/skyrim_decomp/pull/821/files).
+  The engine keeps marked LOD when projected membership or model readiness is incomplete.
+  STAND-IN(#913): Mudcrab sweeps the outer ring around the camera's cell and uses the configured
+  width (11 by default) across profiles. It uses Bevy virtual time and switches ownership when a replacement can draw.
+  Same-worldspace moves share the demotion cap, with cells retired in sorted order and
+  admission bounded by one large window.
+- **Shared atlas.** When the worldspace has a row in `lod_object_atlases`, its chunks reference one
+  KTX2 file (`lod/<world>/objects_atlas.opensky-srgb.ktx2`). The engine hash-checks it like a chunk, loads it
+  once and keeps the handle, so every chunk shares the image. A chunk that embeds its atlas (an
+  earlier pack) loads as before.
+- **Normal atlas material.** Compiler 6 preserves the BTO vertex basis and lists the optional linear
+  atlas and its hash in `lod-manifest.json`. After the normal image loads, the object material uses
+  signed RGB with blue as Z and transforms the result through the vertex basis for diffuse lighting.
+  Both slots use clamp addressing and 16× anisotropy (skyrim_decomp#948). Older chunks and chunks
+  with a missing atlas, failed load, or missing basis retain the standard material.
+- **Object LOD lighting (#946, skyrim_decomp#1003).** The lighting depends on the visual profile
+  (`visual-profiles.md`). Under `skyrim` the shader uses the retail terms on raw values:
+  `(sun + ambient) × diffuse × vertex colour`. Ambient is the weather directional ambient mean plus
+  the dot of the model-space normal with the three rows. The rows come from the creation-axis
+  slopes, mapped to runtime axes (X, Z, −Y) and rotated into model space with the transpose of the
+  normalised world columns. Sun is the saturated dot of the model-space normal and the rotated
+  to-sun vector, times the weather sunlight colour and the image-space sunlight scale. The mesh
+  has no point lights, no emission and no vertex-colour multiplier for technique 13 (white). The
+  normal is model space: the atlas basis is not rotated into the world. There is no exposure, no
+  engine illuminance and no cast shadow. Haze comes from the retail fog composite, so the
+  material stays in the opaque or alpha-mask pass without transmission. A world without the
+  default weather or climate timing is black and logged once. Under `mudcrab` the material keeps
+  the earlier terms: the engine ambient illuminance, the view exposure and the Bevy sun. The
+  near objects of both profiles use the engine light path (#1010).
+- **Fail closed.** The rows are validated (canonical path, SHA-256, bounds, build identity) and
+  every file of every tier, and the shared atlas, is hash-checked, one IO-pool task per file. A bad row, a missing file
+  or a wrong hash logs one error and turns object LOD off for the pack. No chunk is skipped on its
+  own, and the failure stays through worldspace changes until the pack changes.
+- **Order and limits.** The system runs inside the commit window: after `plan_lod_chunks`,
+  `collect_cells` and `collect_lod_chunks`, before
+  `finish_streaming_commit_budget` and before `update_render_origin`, so a root spawned in the
+  frame the origin shifts is rebased in that frame (it carries
+  `LodChunkGridOrigin`, like a terrain chunk). Spawns follow `cell_requests_allowed` and the
+  commit budget. They do not use the scene-request admission, which is for terrain's streaming
+  controls: an object chunk is one asset-server load, bounded by the commit budget.
+- **Doors.** The verified rows are kept while the worldspace is unchanged, so an interior visit
+  drops the roots but does not read or hash the rows again.
+- **Not yet.** Fade and scene-name validation of object chunk GLBs remain unimplemented.
+
+Terrain chunks cut from retail `.btr` blocks (see the
+[LOD compiler](../converters/lod-compiler.md#retail-terrain-import-the-default-source)) use the
+same quadrant nodes and handoff. A quadrant mesh may have any vertex count and no vertex
+colours, and a source cell may have one to four quadrants (the retail mesh does not cover the
+edge of a worldspace). The material carries the colour map and a normal map applied against a
+constant reference frame. The lighting is the engine's ordinary material, not the retail
+equation (unverified).
+
+Defaults are the Ultra preset's `[TerrainManager]` values from the game's `Ultra.ini`
+(#949): `fBlockLevel0Distance` 60000, `fBlockLevel1Distance` 90000, `fBlockMaximumDistance`
+250000, `fSplitDistanceMult` 1.5 and `fTreeLoadDistance` 75000. The High preset (35000, 70000,
+250000, 1.5) was the default before #949. `--ini` overrides each key. The retail terrain rule
+uses only `fSplitDistanceMult` and the outer reach; the two block distances drive object LOD.
+`[General] uLargeRefLODGridSize` sets the width of the large-reference grid: 11 by default (an odd
+number from 1 to 31; the compiled default 9 was the earlier fixed width). Other Ultra defaults
+with no consumer yet: `[LOD] fLODFadeOutMultObjects` 30, `fLODFadeOutMultActors` 15,
+`fLODFadeOutMultItems` 10, and `[Display] fMeshLODLevel1FadeDist` and `fMeshLODLevel2FadeDist`
+999999. The initial terrain slice was measured and
+accepted at a 4/8/16-cell reach under the earlier rule (block distances times
+`fSplitDistanceMult`, compared by Chebyshev cell distance). The
+[`cb617fc0` candidate](../../research/lod-rc-20261002.md) was approved visually
+at the Skyrim defaults under that earlier rule (12/25/91 cells); performance at
+that reach was deferred and has not been measured. The retail terrain rule above
+replaced it, so `--ini` values no longer reproduce those runs.
 The camera far plane follows the largest configured reach.
 
 Not yet honoured: level-32 terrain (no compiled tier), `fTreeLoadDistance`
-(Phase 3), `uLargeRefLODGridSize` (large references are omitted), and the
+(Phase 3), the `[LOD]` fade-out multipliers, the mesh LOD fade distances and retail's
+flag 0x8000, RF-LOD-006, which forces level 4 in blocks touching that square: no
+difference at the High preset, but at Low, `fSplitDistanceMult` 0.5,
+retail would force level 4 out to about 18,000 units and Mudcrab does not), and the
 Skyrim quality presets themselves. The engine does not search for the user's
 `My Games` INI files; a launcher or script passes them explicitly.
 
@@ -135,8 +252,8 @@ cumulative diagnostics and the unrecovered gauge.
 
 Camera far is currently `CELL_SIZE * (stream_radius + 2) * 2` (`app.rs`),
 32,768 units at the default radius 2. Once terrain LOD chunks arrive it
-extends to cover the largest configured tier reach (`streaming/lod.rs`). Sun shadow cascades derive from the
-same radius. LOD range must be fitted with the far plane and fog; distant
+extends to cover the largest configured tier reach (`streaming/lod.rs`). The sun shadow range is `[Display] fShadowDistance`
+(default 10000, from Ultra), limited by the drawn grid where that is smaller. LOD range must be set together with the far plane and fog; distant
 shadow coverage needs its own quality and cost decision. `SkyrimClear` fog
 reaches its maximum amount of 0.85 at 53,289 units (`sky.rs`), so it does not
 make geometry beyond that distance invisible. See the

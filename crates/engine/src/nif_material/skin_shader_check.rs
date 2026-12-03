@@ -169,12 +169,14 @@ fn position_world_to_clip(world: vec3<f32>) -> vec4<f32> { return vec4<f32>(worl
 "#;
 const PBR_TYPES: &str = r#"
 #define_import_path bevy_pbr::pbr_types
-struct StandardMaterial { base_color: vec4<f32>, uv_transform: mat3x3<f32>, reflectance: vec3<f32>, flags: u32 }
-struct PbrInput { material: StandardMaterial, N: vec3<f32>, clearcoat_N: vec3<f32>, world_normal: vec3<f32> }
+struct StandardMaterial { base_color: vec4<f32>, uv_transform: mat3x3<f32>, reflectance: vec3<f32>, flags: u32, alpha_cutoff: f32 }
+struct PbrInput { material: StandardMaterial, N: vec3<f32>, clearcoat_N: vec3<f32>, world_normal: vec3<f32>, retail_specular_mask: f32 }
 const STANDARD_MATERIAL_FLAGS_UNLIT_BIT: u32 = 1u << 5u;
+const STANDARD_MATERIAL_FLAGS_RETAIL_LIGHTING_BIT: u32 = 1u << 20u;
 const STANDARD_MATERIAL_FLAGS_DOUBLE_SIDED_BIT: u32 = 1u << 4u;
 const STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS: u32 = 7u << 29u;
 const STANDARD_MATERIAL_FLAGS_ALPHA_MODE_OPAQUE: u32 = 0u << 29u;
+const STANDARD_MATERIAL_FLAGS_ALPHA_MODE_MASK: u32 = 1u << 29u;
 "#;
 const PBR_FUNCTIONS: &str = r#"
 #define_import_path bevy_pbr::pbr_functions
@@ -209,7 +211,11 @@ const OIT: &str = r#"
 fn oit_draw(position: vec4<f32>, color: vec4<f32>) {}
 "#;
 
-fn shader_defs(skinned: bool, morphed: bool) -> HashMap<String, ShaderDefValue> {
+fn shader_defs(
+    skinned: bool,
+    morphed: bool,
+    raw_colour_texels: bool,
+) -> HashMap<String, ShaderDefValue> {
     let mut defs = HashMap::new();
     defs.insert("MATERIAL_BIND_GROUP".into(), ShaderDefValue::UInt(3));
     for name in [
@@ -230,11 +236,19 @@ fn shader_defs(skinned: bool, morphed: bool) -> HashMap<String, ShaderDefValue> 
     if morphed {
         defs.insert("MORPH_TARGETS".into(), ShaderDefValue::Bool(true));
     }
+    if raw_colour_texels {
+        defs.insert("RAW_COLOUR_TEXELS".into(), ShaderDefValue::Bool(true));
+    }
     defs
 }
 
-fn compose(source: &str, skinned: bool, morphed: bool) -> Result<wgpu::naga::Module, String> {
-    let shader_defs = shader_defs(skinned, morphed);
+fn compose(
+    source: &str,
+    skinned: bool,
+    morphed: bool,
+    raw_colour_texels: bool,
+) -> Result<wgpu::naga::Module, String> {
+    let shader_defs = shader_defs(skinned, morphed, raw_colour_texels);
     let mut composer = Composer::default();
     for (path, module_source) in [
         ("cs_lighting_msn.wgsl", LIGHTING),
@@ -282,14 +296,18 @@ fn production_skin_shader_composes_for_static_and_skinned_meshes() {
         } else {
             SHADER.replace("#ifdef MORPH_TARGETS", "#ifdef DISABLED_MORPH_TARGETS")
         };
-        let module = compose(&source, skinned, morphed).unwrap_or_else(|error| {
-            panic!(
-                "{}{} mesh shader failed:\n{error}",
-                if skinned { "skinned" } else { "static" },
-                if morphed { " morphed" } else { "" }
-            )
-        });
-        assert_facegen_bindings(&module);
+        for raw_colour_texels in [false, true] {
+            let module =
+                compose(&source, skinned, morphed, raw_colour_texels).unwrap_or_else(|error| {
+                    panic!(
+                        "{}{}{} mesh shader failed:\n{error}",
+                        if skinned { "skinned" } else { "static" },
+                        if morphed { " morphed" } else { "" },
+                        if raw_colour_texels { " raw-texel" } else { "" }
+                    )
+                });
+            assert_facegen_bindings(&module);
+        }
     }
 }
 
@@ -319,7 +337,8 @@ fn assert_facegen_bindings(module: &wgpu::naga::Module) {
 fn missing_skinned_vertex_field_fails_composition() {
     let broken = SHADER.replace("vertex.joint_indices", "vertex.missing_joint_indices");
     assert_ne!(broken, SHADER);
-    let error = compose(&broken, true, false).expect_err("missing skinned vertex field must fail");
+    let error =
+        compose(&broken, true, false, false).expect_err("missing skinned vertex field must fail");
     assert!(
         error.contains("missing_joint_indices"),
         "unexpected error: {error}"
@@ -333,7 +352,8 @@ fn missing_facegen_sampler_symbol_fails_composition() {
         "var facegen_missing_sampler: sampler;",
     );
     assert_ne!(broken, SHADER);
-    let error = compose(&broken, false, false).expect_err("missing FaceGen sampler must fail");
+    let error =
+        compose(&broken, false, false, false).expect_err("missing FaceGen sampler must fail");
     assert!(
         error.contains("facegen_detail_sampler"),
         "unexpected error: {error}"

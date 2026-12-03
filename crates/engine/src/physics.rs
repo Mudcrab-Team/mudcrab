@@ -1,37 +1,73 @@
 //! Player movement physics: one controller for Riverwood and the regression fixture.
 //! All units are Creation units.
 
+use crate::movement_speeds::{
+    ACBS_SIZE, ACBS_TEMPLATE_FLAGS_OFFSET, SpeedMultiplier, TEMPLATE_USE_STATS,
+};
 use bevy::{
     ecs::system::{SystemId, SystemParam},
     input::mouse::MouseMotion,
     prelude::*,
-    window::{CursorGrabMode, CursorOptions},
+    window::{CursorGrabMode, CursorOptions, PrimaryWindow},
 };
 use bevy_rapier3d::prelude::*;
 use color_eyre::{
     Result,
-    eyre::{WrapErr, ensure},
+    eyre::{WrapErr, bail, ensure},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use shared::collision::CollisionBody;
+use shared::{collision::CollisionBody, records::ArchivedRecordData};
 use std::path::Path;
 
+mod camera_follow;
+mod camera_trace;
+pub mod carry;
+#[cfg(test)]
+mod feel_measure;
 #[cfg(test)]
 mod stair_tests;
+mod vertical;
+#[cfg(test)]
+mod view_interpolation_tests;
+mod walk_support;
+#[cfg(test)]
+mod walk_support_tests;
+
+use vertical::VerticalMotion;
+pub use vertical::{JumpHeight, ResolvedWalk};
+#[cfg(test)]
+mod jump_replay_tests;
 
 use crate::{
     console::{AppConsoleExt, ConsoleCommand, ConsoleState, console_closed},
     profiling::ProfilingState,
     streaming::{StreamingMetrics, TerrainCollider},
-    world::components::StreamingCamera,
+    world::{actor_scale::race_heights_at_offsets, components::StreamingCamera},
+};
+use retail_rules::scale::{
+    DEFAULT_NPC_HEIGHT, NpcHeights, RaceHeights, SEX_INDEX_FEMALE, npc_scale, race_height,
+    sex_index,
 };
 
 /// Fixed physics step: 60 Hz Rapier simulation (V15, V18).
 pub const PHYSICS_TIMESTEP: f32 = 1.0 / 60.0;
 const PLAYER_CONTROLLER_OFFSET: f32 = 2.0;
+/// Unscaled player capsule radius in Creation units.
+/// STAND-IN(#1117): keeps Mudcrab's 28.0 capsule radius until retail skeleton BSBound (`BBX`, 18.0, RF-CC-020) replaces it.
+const BASE_CAPSULE_RADIUS: f32 = 28.0;
+/// Unscaled player standing capsule height in Creation units.
+/// STAND-IN(#1117): keeps Mudcrab's 100.8 unscaled height until retail skeleton BSBound (`BBX`, 128.0, RF-CC-020) replaces it.
+const BASE_CAPSULE_STANDING_HEIGHT: f32 = 100.8;
+/// Unscaled first-person eye offset above capsule center in Creation units.
+/// STAND-IN(#1118): keeps Mudcrab's 89.6 center-relative offset until `Camera1st [Cam1]` (120.5 above feet, RF-CAM-008) replaces it.
+const BASE_EYE_HEIGHT: f32 = 89.6;
+/// Synthetic unit-scale fallback for `fJumpHeightMin` when no world database is loaded.
+const SYNTHETIC_JUMP_HEIGHT_MIN: f32 = 76.0;
+/// The movement type both default objects name in Skyrim.esm. It is used only for a package
+/// whose `default_objects` table holds no rows, which was converted before that table existed.
 const NPC_DEFAULT_MOVT_FORM_ID: u32 = 0x0003_580D;
-/// Shared downward gravity in Creation units/s^2 for WALK and tankards (V11, V15).
-pub const GRAVITY_CREATION_UNITS: f32 = 900.0;
+/// Existing engine rigid-body policy, independent of character motion.
+pub const RIGID_BODY_GRAVITY_CREATION: f32 = 900.0;
 /// Collision groups: world surfaces (V17).
 pub const GROUP_WORLD: Group = Group::GROUP_1;
 /// Collision groups: player capsule (V17).
@@ -51,53 +87,340 @@ pub const MAX_LINEAR_SPEED: f32 = 20_000.0;
 /// when their cell loads next, if earlier bodies have unloaded by then.
 pub const MAX_LIVE_DYNAMIC_CLUTTER: usize = 256;
 
-/// Provisional movement tuning, centralized (V10, V11, V12).
-#[derive(Debug, Clone, Resource)]
+/// Player sizing inputs retained so a runtime race change updates capsule height, eye height,
+/// and jump height together from one `npc_scale` factor (RF-NPC-004, RF-NPC-005, RF-CC-004).
+///
+/// Neither `Skyrim_Default.ini` nor `Ultra.ini` defines player capsule or eye-height keys. Retail
+/// derives the capsule from the skeleton `BSBound` (`BBX`, RF-CC-020) and the eye from the
+/// `Camera1st [Cam1]` bone (RF-CAM-008); both scale with the actor's `npc_scale`.
+#[derive(Debug, Clone, PartialEq)]
+struct PlayerSizing {
+    heights: NpcHeights,
+    jump_height_min: f32,
+    jump_setting_source: String,
+    player_source: String,
+    race_source: String,
+}
+
+impl Default for PlayerSizing {
+    fn default() -> Self {
+        Self {
+            heights: NpcHeights::default(),
+            jump_height_min: SYNTHETIC_JUMP_HEIGHT_MIN,
+            jump_setting_source: String::new(),
+            player_source: String::new(),
+            race_source: "synthetic unit race".to_owned(),
+        }
+    }
+}
+
+/// Movement tuning with one source-attributed effective character jump height.
+#[derive(Debug, Clone, PartialEq, Resource)]
 pub struct MovementTuning {
+    /// Forward walk speed of the walk slot's `MOVT`, before [`Self::speed_multiplier`].
     pub walk_speed: f32,
+    /// Forward run speed of the run slot's `MOVT`, before [`Self::speed_multiplier`].
     pub run_speed: f32,
+    /// Player `NPC_.ACBS` speed multiplier. [`Self::target_speed`] applies it to every gait.
+    pub speed_multiplier: SpeedMultiplier,
     /// Provisional sprint factor applied to the selected directional run speed.
     pub sprint_multiplier: f32,
     pub horizontal_acceleration: f32,
-    pub gravity: f32,
-    pub jump_launch: f32,
+    pub jump_height: JumpHeight,
     pub capsule_radius: f32,
     pub capsule_standing_height: f32,
     pub eye_height: f32,
     pub slope_climb_degrees: f32,
     pub slope_slide_degrees: f32,
     pub autostep_height: f32,
-    pub ground_snap: f32,
     /// Selected MOVT's left/right/forward/back walk/run speeds, when packaged.
     pub record_speeds: Option<DirectionalMovementSpeeds>,
+    player_sizing: PlayerSizing,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DirectionalMovementSpeeds {
-    /// Each pair is [walk, run], ordered left/right/forward/back.
-    pub directions: [[f32; 2]; 4],
+    /// The walk movement type's [walk, run] pairs, ordered left/right/forward/back.
+    pub walk_directions: [[f32; 2]; 4],
+    /// The run movement type's [walk, run] pairs, ordered left/right/forward/back.
+    pub run_directions: [[f32; 2]; 4],
     pub source: String,
+    /// Flagged conditions found while loading, logged once at startup. They are not errors, but
+    /// they change what the player can do or show that the package is out of date.
+    pub warnings: Vec<String>,
 }
 
 impl Default for MovementTuning {
     fn default() -> Self {
         Self {
+            // STAND-IN(#1066): a package without movement_types holds no record speeds, so the
+            // earlier project walk and run constants stay for that package only.
             walk_speed: 160.0,
             run_speed: 300.0,
+            speed_multiplier: SpeedMultiplier::NEUTRAL,
+            // STAND-IN(#264): no retail sprint equation is established, so the earlier
+            // project factor stays (docs/player-sprint-research.md).
             sprint_multiplier: 1.5,
             horizontal_acceleration: 1800.0,
-            gravity: GRAVITY_CREATION_UNITS,
-            jump_launch: 340.0,
-            capsule_radius: 28.0,
-            capsule_standing_height: 100.8,
-            eye_height: 89.6,
+            jump_height: JumpHeight::synthetic(
+                "synthetic unit actor; fJumpHeightMin=76; runtime reference scale=1 policy",
+            ),
+            capsule_radius: BASE_CAPSULE_RADIUS,
+            capsule_standing_height: BASE_CAPSULE_STANDING_HEIGHT,
+            eye_height: BASE_EYE_HEIGHT,
             slope_climb_degrees: 50.0,
             slope_slide_degrees: 55.0,
             autostep_height: 36.0,
-            ground_snap: 12.0,
             record_speeds: None,
+            player_sizing: PlayerSizing::default(),
         }
     }
+}
+
+/// One `MOVT` row: its eight directional speeds and where it came from.
+pub(crate) struct MovementProfile {
+    pub(crate) editor_id: String,
+    /// Left/right/forward/back, each as walk then run. Index with [`FORWARD_WALK`] and
+    /// [`FORWARD_RUN`] for the forward column.
+    pub(crate) values: [f32; 8],
+    pub(crate) plugin: String,
+}
+
+/// Index of `MOVT.SPED` forward walk in [`MovementProfile::values`]. `SPED` order is left, right,
+/// forward, back, each as walk then run (xEdit `wbDefinitionsTES5.pas` MOVT SPED; CommonLibSSE-NG
+/// `Movement::MaxSpeeds`).
+pub(crate) const FORWARD_WALK: usize = 4;
+/// Index of `MOVT.SPED` forward run in [`MovementProfile::values`].
+pub(crate) const FORWARD_RUN: usize = 5;
+
+impl MovementProfile {
+    fn directions(&self) -> [[f32; 2]; 4] {
+        std::array::from_fn(|direction| {
+            [self.values[direction * 2], self.values[direction * 2 + 1]]
+        })
+    }
+}
+
+/// The `DOBJ` default movement types that the converter exported.
+pub(crate) enum DefaultObjects {
+    /// The package has no `default_objects` table, so it was converted before the table existed.
+    /// It is the only case that keeps the earlier `NPC_Default_MT` rule, and it is flagged.
+    Absent,
+    /// Default object use code and the `MOVT` it names. A key that is absent has no default,
+    /// including in a package whose table is empty.
+    Exported(Vec<(String, u32)>),
+}
+
+impl DefaultObjects {
+    pub(crate) fn read(conn: &Connection) -> Result<Self> {
+        let has_table: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='default_objects')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_table {
+            return Ok(Self::Absent);
+        }
+        let mut statement = conn.prepare("SELECT key, form_id FROM default_objects")?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Self::Exported(rows))
+    }
+
+    /// The movement type of the default object `key` (`DMWL` or `DMRN`) for the race slot
+    /// `slot`, and how it was chosen.
+    fn movement_type(&self, slot: &str, key: &str) -> Result<(u32, String)> {
+        match self {
+            Self::Absent => Ok((
+                NPC_DEFAULT_MOVT_FORM_ID,
+                "legacy package without default objects".to_owned(),
+            )),
+            Self::Exported(rows) => rows
+                .iter()
+                .find(|(row_key, _)| row_key == key)
+                .map(|(_, id)| (*id, format!("DOBJ {key}")))
+                .ok_or_else(|| {
+                    color_eyre::eyre::eyre!(
+                        "RACE {slot} is unset and the package has a default_objects table but no row for {key}. Run a metadata rebuild (--reuse-assets). If the load order has no DOBJ with {key}, the data holds no default"
+                    )
+                }),
+        }
+    }
+}
+
+/// Load a MOVT's speeds. Retail profiles hold zero speeds in some directions, so every
+/// speed must be finite and non-negative. A zero forward speed is data, not an error;
+/// the caller flags it.
+fn load_movement_profile(conn: &Connection, form_id: u32, via: &str) -> Result<MovementProfile> {
+    let selected: Option<MovementProfile> = conn
+        .query_row(
+            "SELECT m.editor_id, m.left_walk, m.left_run, m.right_walk, m.right_run, \
+                m.forward_walk, m.forward_run, m.back_walk, m.back_run, \
+                COALESCE((SELECT MIN(p.name) FROM plugins p WHERE p.priority=m.load_order \
+                          HAVING COUNT(*)=1), '<unknown plugin>') \
+             FROM movement_types m \
+             WHERE m.id=?1",
+            params![form_id],
+            |row| {
+                Ok(MovementProfile {
+                    editor_id: row.get(0)?,
+                    values: [
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    ],
+                    plugin: row.get(9)?,
+                })
+            },
+        )
+        .optional()?;
+    let profile = selected.ok_or_else(|| {
+        color_eyre::eyre::eyre!(
+            "{via}: MOVT {form_id:08X} is missing from movement_types. Run a metadata rebuild (--reuse-assets)"
+        )
+    })?;
+    for (index, value) in profile.values.iter().enumerate() {
+        ensure!(
+            value.is_finite() && *value >= 0.0,
+            "{via}: MOVT {form_id:08X} SPED[{index}] is invalid: {value}"
+        );
+    }
+    Ok(profile)
+}
+
+/// A movement type that a race slot selected.
+pub(crate) struct SelectedMovementType {
+    /// How the slot chose it, for the source report.
+    pub(crate) via: String,
+    pub(crate) profile: MovementProfile,
+    /// The package has no `default_objects` table, so the earlier rule chose it.
+    pub(crate) legacy_rule: bool,
+    /// Flagged conditions, for the startup log.
+    pub(crate) warnings: Vec<String>,
+}
+
+/// The `MOVT` for one race movement slot, with a label for the source report.
+///
+/// Skyrim's race movement-type getter returns the race's own slot when it is set. Otherwise it
+/// returns the default object for that slot: `DMWL` ("Default MovementType: Walk") for `WKMV`
+/// and `DMRN` ("Default MovementType: Run") for `RNMV`. The getter is at `0x1403e64a0`; the
+/// slot-to-default mapping is at `0x140393860`. A default object that is missing is an
+/// error. No movement type is chosen for it. The one exception is a package without the
+/// `default_objects` table, which keeps the earlier rule and is flagged.
+pub(crate) fn load_race_movement_type(
+    conn: &Connection,
+    link: Option<u32>,
+    slot: &str,
+    defaults: &DefaultObjects,
+    forward: usize,
+) -> Result<SelectedMovementType> {
+    let key = if slot == "WKMV" { "DMWL" } else { "DMRN" };
+    let legacy_rule = link.is_none() && matches!(defaults, DefaultObjects::Absent);
+    let (id, via) = match link {
+        Some(id) => (id, format!("{slot} {id:08X}")),
+        None => {
+            let (id, origin) = defaults.movement_type(slot, key)?;
+            (id, format!("{slot} unset, {origin}"))
+        }
+    };
+    let profile = load_movement_profile(conn, id, &via)?;
+    if legacy_rule {
+        ensure!(
+            profile.editor_id == "NPC_Default_MT",
+            "MOVT 0003580D EDID is {}, expected NPC_Default_MT",
+            profile.editor_id
+        );
+    }
+    let mut warnings = Vec::new();
+    if profile.values[forward] == 0.0 {
+        warnings.push(format!(
+            "{slot} movement type {} ({id:08X}) has forward {} speed 0, so actors using it cannot move forward at that gait",
+            profile.editor_id,
+            if forward == FORWARD_WALK { "walk" } else { "run" }
+        ));
+    }
+    Ok(SelectedMovementType {
+        via,
+        profile,
+        legacy_rule,
+        warnings,
+    })
+}
+
+fn has_movement_types_table(conn: &Connection) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='movement_types')",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(Into::into)
+}
+
+struct LoadedRaceSpeeds {
+    walk_speed: f32,
+    run_speed: f32,
+    record_speeds: DirectionalMovementSpeeds,
+}
+
+fn load_race_directional_speeds(
+    conn: &Connection,
+    race_id: u32,
+    speed_multiplier: SpeedMultiplier,
+) -> Result<LoadedRaceSpeeds> {
+    let (walk_link, run_link): (Option<u32>, Option<u32>) = conn
+        .query_row(
+            "SELECT walk_movt_id, run_movt_id FROM race_movement_links WHERE id=?1",
+            [race_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .wrap_err_with(|| {
+            format!(
+                "RACE {race_id:08X} movement links missing; run a metadata rebuild (--reuse-assets)"
+            )
+        })?;
+    let defaults = DefaultObjects::read(conn)?;
+    let walk = load_race_movement_type(conn, walk_link, "WKMV", &defaults, FORWARD_WALK)?;
+    let run = load_race_movement_type(conn, run_link, "RNMV", &defaults, FORWARD_RUN)?;
+    let mut warnings = Vec::new();
+    if walk.legacy_rule || run.legacy_rule {
+        warnings.push(
+            "package has no default_objects table (converted before default movement types were exported): an unset WKMV or RNMV uses NPC_Default_MT 0003580D by the earlier project rule. Run a metadata rebuild (--reuse-assets) to publish the table"
+                .to_owned(),
+        );
+    }
+    warnings.extend(walk.warnings.iter().chain(&run.warnings).cloned());
+    if speed_multiplier.percent() == 0 {
+        warnings.push(
+            "Player NPC_ 00000007 ACBS speed multiplier is 0%; movement speeds scale to 0"
+                .to_owned(),
+        );
+    }
+    Ok(LoadedRaceSpeeds {
+        walk_speed: walk.profile.values[FORWARD_WALK],
+        run_speed: run.profile.values[FORWARD_RUN],
+        record_speeds: DirectionalMovementSpeeds {
+            walk_directions: walk.profile.directions(),
+            run_directions: run.profile.directions(),
+            source: format!(
+                "{}: {} ({}); {}: {} ({})",
+                walk.via,
+                walk.profile.editor_id,
+                walk.profile.plugin,
+                run.via,
+                run.profile.editor_id,
+                run.profile.plugin
+            ),
+            warnings,
+        },
+    })
 }
 
 impl MovementTuning {
@@ -105,17 +428,28 @@ impl MovementTuning {
         (self.capsule_standing_height * 0.5 - self.capsule_radius).max(1.0)
     }
 
-    /// Legacy packages lack `movement_types`. A package with the table must
-    /// contain a valid selected profile; otherwise it cannot claim record speeds.
+    /// Legacy packages lack `movement_types`. A package with the table must contain valid
+    /// profiles for the Player race's walk and run slots; otherwise it cannot claim record
+    /// speeds. A slot that the race leaves unset takes its default object's movement type.
     pub fn from_world_database(path: &Path) -> Result<Self> {
-        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .wrap_err_with(|| format!("opening movement records in {}", path.display()))?;
-        let has_table: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='movement_types')",
-            [], |row| row.get(0),
-        )?;
-        if !has_table {
-            return Ok(Self::default());
+        let conn = connection.unchecked_transaction()?;
+        if !has_movement_types_table(&conn)? {
+            let speed_multiplier = legacy_player_speed_multiplier(&conn)?;
+            if speed_multiplier.percent() == 0 {
+                warn!(
+                    npc_id = "00000007",
+                    "WALK movement records: Player NPC_ 00000007 ACBS speed multiplier is 0%; movement speeds scale to 0"
+                );
+            }
+            return Ok(Self {
+                jump_height: JumpHeight::synthetic(
+                    "legacy package without movement_types; synthetic unit actor; fJumpHeightMin=76; runtime reference scale=1 policy",
+                ),
+                speed_multiplier,
+                ..Self::default()
+            });
         }
         let race_id: u32 = conn
             .query_row("SELECT race_id FROM npcs WHERE id=7", [], |row| row.get(0))
@@ -131,75 +465,151 @@ impl MovementTuning {
             race_type == "RACE",
             "Player NPC_ 00000007 RNAM {race_id:08X} is {race_type}, expected RACE"
         );
-        let (walk_link, run_link): (Option<u32>, Option<u32>) = conn
-            .query_row(
-                "SELECT walk_movt_id, run_movt_id FROM race_movement_links WHERE id=?1",
-                [race_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .wrap_err_with(|| {
-                format!("RACE {race_id:08X} movement links missing; reconvert assets")
-            })?;
-        ensure!(
-            walk_link.is_none() && run_link.is_none(),
-            "RACE {race_id:08X} has WKMV={walk_link:?} RNMV={run_link:?}; first-pass NPC_Default_MT selection supports only unset race links"
-        );
-        let selected: Option<(String, [f32; 8], String)> = conn
-            .query_row(
-                "SELECT m.editor_id, m.left_walk, m.left_run, m.right_walk, m.right_run, \
-                    m.forward_walk, m.forward_run, m.back_walk, m.back_run, \
-                    COALESCE(p.name, '<unknown plugin>') \
-             FROM movement_types m LEFT JOIN plugins p ON p.id=m.load_order \
-             WHERE m.id=?1",
-                params![NPC_DEFAULT_MOVT_FORM_ID],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        [
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                            row.get(6)?,
-                            row.get(7)?,
-                            row.get(8)?,
-                        ],
-                        row.get(9)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let (editor_id, values, plugin) = selected.ok_or_else(|| color_eyre::eyre::eyre!(
-            "movement_types exists but MOVT 0003580D NPC_Default_MT is missing; reconvert assets"
-        ))?;
-        ensure!(
-            editor_id == "NPC_Default_MT",
-            "MOVT 0003580D EDID is {editor_id}, expected NPC_Default_MT"
-        );
-        for (index, value) in values.iter().enumerate() {
-            ensure!(
-                value.is_finite() && *value > 0.0,
-                "MOVT 0003580D SPED[{index}] is invalid: {value}"
-            );
-        }
-        Ok(Self {
-            walk_speed: values[4],
-            run_speed: values[5],
-            record_speeds: Some(DirectionalMovementSpeeds {
-                directions: [
-                    [values[0], values[1]],
-                    [values[2], values[3]],
-                    [values[4], values[5]],
-                    [values[6], values[7]],
-                ],
-                source: format!("MOVT 0003580D NPC_Default_MT ({plugin})"),
-            }),
+        let speed_multiplier = player_speed_multiplier(&conn)
+            .wrap_err("Player NPC_ 00000007 ACBS speed multiplier is unreadable")?;
+        let loaded_speeds = load_race_directional_speeds(&conn, race_id, speed_multiplier)?;
+        let player_sizing = load_player_sizing(&conn, race_id)
+            .wrap_err("record-backed jump inputs are incomplete or unsupported")?;
+        let mut tuning = Self {
+            walk_speed: loaded_speeds.walk_speed,
+            run_speed: loaded_speeds.run_speed,
+            speed_multiplier,
+            record_speeds: Some(loaded_speeds.record_speeds),
+            player_sizing,
             ..Self::default()
-        })
+        };
+        tuning.apply_player_sizing()?;
+        Ok(tuning)
     }
 
+    /// Recomputes `capsule_standing_height`, `eye_height`, and `jump_height` from
+    /// [`Self::player_sizing`] using `retail_rules::scale::npc_scale` (RF-NPC-004, RF-CC-004).
+    /// Fails before mutating `self` if any height factor or derived value is invalid.
+    fn apply_player_sizing(&mut self) -> Result<()> {
+        let heights = self.player_sizing.heights;
+        if let Some(race) = heights.race {
+            ensure!(
+                race.male.is_finite()
+                    && race.male > 0.0
+                    && race.female.is_finite()
+                    && race.female > 0.0,
+                "{} DATA heights are invalid: [{}, {}]",
+                self.player_sizing.race_source,
+                race.male,
+                race.female
+            );
+        }
+        if let Some(npc_height) = heights.npc_height {
+            ensure!(
+                npc_height.is_finite() && npc_height > 0.0,
+                "Player NPC_ NAM6 height is invalid: {npc_height}"
+            );
+        }
+        let actor_scale = npc_scale(heights.race, heights.sex_index, heights.npc_height);
+        ensure!(
+            actor_scale.is_finite() && actor_scale > 0.0,
+            "Player NPC_/RACE height product overflows"
+        );
+        let capsule_standing_height = BASE_CAPSULE_STANDING_HEIGHT * actor_scale;
+        let eye_height = BASE_EYE_HEIGHT * actor_scale;
+        ensure!(
+            capsule_standing_height.is_finite()
+                && capsule_standing_height > 0.0
+                && eye_height.is_finite()
+                && eye_height > 0.0,
+            "Player scaled capsule/eye height is invalid for scale {actor_scale}"
+        );
+        let reference_scale = 1.0_f32;
+        let effective = self.player_sizing.jump_height_min * (actor_scale * reference_scale);
+        let source = if self.player_sizing.jump_setting_source.is_empty() {
+            format!(
+                "synthetic unit actor; fJumpHeightMin={}; {}; sex={}; runtime reference scale=1 policy",
+                self.player_sizing.jump_height_min,
+                self.player_sizing.race_source,
+                if heights.sex_index == SEX_INDEX_FEMALE {
+                    "female"
+                } else {
+                    "male"
+                },
+            )
+        } else {
+            let selected_race_height = race_height(heights.race, heights.sex_index);
+            // retail-default: RF-NPC-004 (NPC_ without NAM6 uses DEFAULT_NPC_HEIGHT = 1.0)
+            let npc_height = heights.npc_height.unwrap_or(DEFAULT_NPC_HEIGHT);
+            format!(
+                "{}; {}; sex={}; NAM6={npc_height}; {}; selected DATA height={selected_race_height}; runtime reference scale=1 policy (no save mutation or swimming)",
+                self.player_sizing.jump_setting_source,
+                self.player_sizing.player_source,
+                if heights.sex_index == SEX_INDEX_FEMALE {
+                    "female"
+                } else {
+                    "male"
+                },
+                self.player_sizing.race_source,
+            )
+        };
+        let jump_height = JumpHeight::new(effective, source)?;
+        self.capsule_standing_height = capsule_standing_height;
+        self.eye_height = eye_height;
+        self.jump_height = jump_height;
+        Ok(())
+    }
+
+    /// Updates the player's race heights in memory and keeps capsule height, eye height, and
+    /// jump height consistent with `npc_scale` (RF-NPC-004, RF-CC-004).
+    pub fn set_player_race(
+        &mut self,
+        race: RaceHeights,
+        race_source: impl Into<String>,
+    ) -> Result<()> {
+        let previous = self.player_sizing.clone();
+        self.player_sizing.heights.race = Some(race);
+        self.player_sizing.race_source = race_source.into();
+        if let Err(error) = self.apply_player_sizing() {
+            self.player_sizing = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Switches the player to `race_id` in the world database and updates race movement speeds,
+    /// capsule height, eye height, and jump height together. Leaves `self` unchanged on error.
+    pub fn set_player_race_from_database(&mut self, path: &Path, race_id: u32) -> Result<()> {
+        let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .wrap_err_with(|| format!("opening race records in {}", path.display()))?;
+        let conn = connection.unchecked_transaction()?;
+        let (race_heights, race_source) = load_race_heights(&conn, race_id)?;
+        let next_speeds = if has_movement_types_table(&conn)? {
+            Some(load_race_directional_speeds(
+                &conn,
+                race_id,
+                self.speed_multiplier,
+            )?)
+        } else {
+            None
+        };
+        let previous_sizing = self.player_sizing.clone();
+        self.player_sizing.heights.race = Some(race_heights);
+        self.player_sizing.race_source = race_source;
+        if let Err(error) = self.apply_player_sizing() {
+            self.player_sizing = previous_sizing;
+            return Err(error);
+        }
+        if let Some(loaded_speeds) = next_speeds {
+            self.walk_speed = loaded_speeds.walk_speed;
+            self.run_speed = loaded_speeds.run_speed;
+            self.record_speeds = Some(loaded_speeds.record_speeds);
+        }
+        Ok(())
+    }
+
+    /// The wish speed for one input. `NPC_.ACBS` speed multiplier scales the result, whichever
+    /// gait and source (record speeds or the stand-in constants) chose the base speed.
     fn target_speed(&self, strafe: Vec2, slow: bool, sprint: bool) -> f32 {
+        self.unscaled_target_speed(strafe, slow, sprint) * self.speed_multiplier.factor()
+    }
+
+    fn unscaled_target_speed(&self, strafe: Vec2, slow: bool, sprint: bool) -> f32 {
         let gait = if slow && !sprint { 0 } else { 1 };
         let Some(speeds) = &self.record_speeds else {
             let base = if gait == 0 {
@@ -215,8 +625,13 @@ impl MovementTuning {
         };
         let x = strafe.x.abs();
         let y = strafe.y.abs();
-        let lateral = speeds.directions[if strafe.x < 0.0 { 0 } else { 1 }][gait];
-        let longitudinal = speeds.directions[if strafe.y < 0.0 { 2 } else { 3 }][gait];
+        let directions = if gait == 0 {
+            &speeds.walk_directions
+        } else {
+            &speeds.run_directions
+        };
+        let lateral = directions[if strafe.x < 0.0 { 0 } else { 1 }][gait];
+        let longitudinal = directions[if strafe.y < 0.0 { 2 } else { 3 }][gait];
         let base = (lateral * x + longitudinal * y) / (x + y).max(1.0);
         if sprint {
             base * self.sprint_multiplier
@@ -224,6 +639,236 @@ impl MovementTuning {
             base
         }
     }
+}
+
+/// One canonical winning record, decoded from `records.data`. Jump height and the speed
+/// multiplier read it, and so does [`crate::movement_speeds`].
+pub(crate) struct JumpInputRecord {
+    id: u32,
+    data: ArchivedRecordData,
+    source: String,
+}
+
+fn winning_plugin(conn: &Connection, priority: u32) -> Result<String> {
+    let mut statement = conn.prepare("SELECT name FROM plugins WHERE priority=?1")?;
+    let plugins = statement
+        .query_map([priority], |row| row.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    ensure!(
+        plugins.len() <= 1,
+        "winning priority {priority} matches multiple plugins"
+    );
+    Ok(plugins
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "<unknown plugin>".into()))
+}
+
+pub(crate) fn jump_input_record(
+    conn: &Connection,
+    id: u32,
+    expected: &str,
+) -> Result<JumpInputRecord> {
+    let (kind, priority, bytes): (String, u32, Vec<u8>) = conn
+        .query_row(
+            "SELECT record_type,load_order,data FROM records WHERE form_id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .wrap_err_with(|| format!("missing canonical {expected} {id:08X}"))?;
+    ensure!(
+        kind == expected,
+        "record {id:08X} is {kind}, expected {expected}"
+    );
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(&bytes);
+    let data = rkyv::from_bytes::<ArchivedRecordData, rkyv::rancor::Error>(&aligned)
+        .wrap_err_with(|| format!("invalid canonical archive for {expected} {id:08X}"))?;
+    Ok(JumpInputRecord {
+        id,
+        data,
+        source: format!(
+            "{expected} {id:08X} priority={priority} ({})",
+            winning_plugin(conn, priority)?
+        ),
+    })
+}
+
+impl JumpInputRecord {
+    pub(crate) fn field(&self, tag: &[u8; 4]) -> Result<Option<&[u8]>> {
+        let mut matches = self
+            .data
+            .subrecords
+            .iter()
+            .filter(|field| &field.tag == tag);
+        let field = matches.next().map(|field| field.data.as_slice());
+        ensure!(
+            matches.next().is_none(),
+            "record {:08X} has duplicate {} fields",
+            self.id,
+            String::from_utf8_lossy(tag)
+        );
+        Ok(field)
+    }
+
+    pub(crate) fn required(&self, tag: &[u8; 4], size: usize) -> Result<&[u8]> {
+        let bytes = self.field(tag)?.ok_or_else(|| {
+            color_eyre::eyre::eyre!(
+                "record {:08X} lacks {}",
+                self.id,
+                String::from_utf8_lossy(tag)
+            )
+        })?;
+        ensure!(
+            bytes.len() == size,
+            "record {:08X} {} length {} is unsupported; expected {size}",
+            self.id,
+            String::from_utf8_lossy(tag),
+            bytes.len()
+        );
+        Ok(bytes)
+    }
+}
+
+/// The player's own `NPC_.ACBS` speed multiplier on a legacy database without `movement_types`.
+/// When `records` holds Player `NPC_ 00000007`, its multiplier applies to the stand-in speeds; a
+/// package without a player archive keeps the neutral multiplier.
+fn legacy_player_speed_multiplier(conn: &Connection) -> Result<SpeedMultiplier> {
+    let has_records: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='records')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_records {
+        return Ok(SpeedMultiplier::NEUTRAL);
+    }
+    let has_player: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM records WHERE form_id=7 AND record_type='NPC_'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if has_player.is_none() {
+        return Ok(SpeedMultiplier::NEUTRAL);
+    }
+    player_speed_multiplier(conn)
+        .wrap_err("Player NPC_ 00000007 ACBS speed multiplier is unreadable")
+}
+
+/// The player's own `NPC_.ACBS` speed multiplier. The player record is read as authored, as the
+/// jump height does; a `Use Stats` template (`0x0002`, `docs/research/retail/q10-npc-templates.md`)
+/// is rejected instead of ignored.
+fn player_speed_multiplier(conn: &Connection) -> Result<SpeedMultiplier> {
+    let player = jump_input_record(conn, 7, "NPC_")?;
+    let acbs = player.required(b"ACBS", ACBS_SIZE)?;
+    let template_flags = u16::from_le_bytes(
+        acbs[ACBS_TEMPLATE_FLAGS_OFFSET..ACBS_TEMPLATE_FLAGS_OFFSET + 2].try_into()?,
+    );
+    let template = player
+        .field(b"TPLT")?
+        .map(|bytes| bytes.try_into().map(u32::from_le_bytes))
+        .transpose()
+        .wrap_err("Player NPC_ TPLT must be four bytes")?;
+    if template_flags & TEMPLATE_USE_STATS != 0 {
+        let template = template.filter(|id| *id != 0).ok_or_else(|| {
+            color_eyre::eyre::eyre!("Player NPC_ sets Use Stats but has no nonzero TPLT")
+        })?;
+        bail!(
+            "Player NPC_ inherits stats from TPLT {template:08X}; inherited speed multiplier is unsupported"
+        );
+    }
+    SpeedMultiplier::from_acbs(acbs)
+}
+
+fn load_race_heights(conn: &Connection, race_id: u32) -> Result<(RaceHeights, String)> {
+    let race = jump_input_record(conn, race_id, "RACE")?;
+    let data = race
+        .field(b"DATA")?
+        .ok_or_else(|| color_eyre::eyre::eyre!("RACE {race_id:08X} lacks DATA heights"))?;
+    ensure!(
+        matches!(data.len(), 124 | 128 | 164),
+        "RACE {race_id:08X} DATA length {} is unsupported; expected 124, 128, or 164 bytes",
+        data.len()
+    );
+    let heights = race_heights_at_offsets(data);
+    ensure!(
+        heights.male.is_finite()
+            && heights.male > 0.0
+            && heights.female.is_finite()
+            && heights.female > 0.0,
+        "RACE {race_id:08X} DATA heights are invalid: [{}, {}]",
+        heights.male,
+        heights.female
+    );
+    Ok((heights, race.source))
+}
+
+fn load_player_sizing(conn: &Connection, race_id: u32) -> Result<PlayerSizing> {
+    let player = jump_input_record(conn, 7, "NPC_")?;
+    let acbs = player.required(b"ACBS", 24)?;
+    let acbs_flags = u32::from_le_bytes(acbs[..4].try_into()?);
+    let sex = sex_index(true, acbs_flags);
+    let template_flags = u16::from_le_bytes(acbs[18..20].try_into()?);
+    let template = player
+        .field(b"TPLT")?
+        .map(|bytes| bytes.try_into().map(u32::from_le_bytes))
+        .transpose()
+        .wrap_err("Player NPC_ TPLT must be four bytes")?;
+    const USE_TRAITS: u16 = 0x0001;
+    if template_flags & USE_TRAITS != 0 {
+        let template = template.filter(|id| *id != 0).ok_or_else(|| {
+            color_eyre::eyre::eyre!("Player NPC_ sets Use Traits but has no nonzero TPLT")
+        })?;
+        bail!(
+            "Player NPC_ inherits traits from TPLT {template:08X}; inherited jump inputs are unsupported"
+        );
+    }
+    // Raw RNAM may be file-relative. Its normalized identity comes from npcs.
+    player.required(b"RNAM", 4)?;
+    let npc_height = f32::from_le_bytes(player.required(b"NAM6", 4)?.try_into()?);
+    ensure!(
+        npc_height.is_finite() && npc_height > 0.0,
+        "Player NPC_ NAM6 height is invalid: {npc_height}"
+    );
+    let (race_heights, race_source) = load_race_heights(conn, race_id)?;
+    let mut query = conn.prepare(
+        "SELECT id,value,load_order FROM movement_game_settings WHERE editor_id='fJumpHeightMin' COLLATE NOCASE"
+    ).wrap_err("missing movement_game_settings; reconvert assets")?;
+    let settings = query
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, u32>(0)?,
+                row.get::<_, f32>(1)?,
+                row.get::<_, u32>(2)?,
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    ensure!(
+        !settings.is_empty(),
+        "expected one effective fJumpHeightMin, found 0"
+    );
+    ensure!(
+        settings.len() == 1,
+        "expected one effective fJumpHeightMin, found {}; multiple GMST FormIDs with this EDID are unsupported; inspect plugin load order and settings",
+        settings.len()
+    );
+    let (setting_id, setting, priority) = settings[0];
+    ensure!(setting.is_finite(), "GMST fJumpHeightMin is nonfinite");
+    Ok(PlayerSizing {
+        heights: NpcHeights {
+            race: Some(race_heights),
+            sex_index: sex,
+            npc_height: Some(npc_height),
+        },
+        jump_height_min: setting,
+        jump_setting_source: format!(
+            "GMST {setting_id:08X} fJumpHeightMin={setting} priority={priority} ({})",
+            winning_plugin(conn, priority)?
+        ),
+        player_source: player.source,
+        race_source,
+    })
 }
 
 /// Debug tankard fixture bounds in Creation units (V15).
@@ -488,28 +1133,37 @@ impl Plugin for PhysicsCorePlugin {
 }
 
 fn report_movement_tuning(tuning: Res<MovementTuning>) {
+    for warning in tuning
+        .record_speeds
+        .iter()
+        .flat_map(|speeds| &speeds.warnings)
+    {
+        warn!("WALK movement records: {warning}");
+    }
     let source = tuning
         .record_speeds
         .as_ref()
         .map_or("legacy provisional constants", |s| s.source.as_str());
     info!(
-        "WALK speeds: forward walk={} run={} Creation units/s (first-pass factor 1); provisional sprint={} ({}x directional run); source={source}; jump_launch={} and gravity={} provisional",
+        "WALK speeds: forward walk={} run={} Creation units/s (first-pass factor 1); speed multiplier={}%; provisional sprint={} ({}x directional run); source={source}; capsule_height={} eye_height={}; effective jump height={} Creation; jump source={}; character gravity=9.81 Havok; rigid-body gravity=900 Creation",
         tuning.walk_speed,
         tuning.run_speed,
+        tuning.speed_multiplier.percent(),
         tuning.target_speed(Vec2::new(0.0, -1.0), false, true),
         tuning.sprint_multiplier,
-        tuning.jump_launch,
-        tuning.gravity
+        tuning.capsule_standing_height,
+        tuning.eye_height,
+        tuning.jump_height.creation(),
+        tuning.jump_height.source()
     );
 }
 
 fn configure_physics_gravity(
-    tuning: Res<MovementTuning>,
     mut configs: Query<&mut RapierConfiguration>,
     mut simulations: Query<&mut RapierContextSimulation>,
 ) {
     for mut config in &mut configs {
-        config.gravity = Vect::new(0.0, -tuning.gravity, 0.0);
+        config.gravity = Vect::new(0.0, -RIGID_BODY_GRAVITY_CREATION, 0.0);
     }
     // Raise Rapier's global linear cap (default 400 units/s) so falling clutter is not clipped;
     // the authored per-body limits are enforced by `clamp_dynamic_clutter_velocities`.
@@ -545,13 +1199,15 @@ pub(crate) struct PlayerControlsSystems;
 impl Plugin for PlayerControlsPlugin {
     fn build(&self, app: &mut App) {
         register_move_mode_effect(app.world_mut());
-        app.add_plugins(PhysicsCorePlugin)
+        app.add_plugins((PhysicsCorePlugin, crate::focus_pause::FocusPausePlugin))
             .init_resource::<MoveMode>()
             .init_resource::<WalkIntent>()
             .init_resource::<SprintLatch>()
+            .init_resource::<WalkViewPose>()
             .init_resource::<LookIntent>()
             .init_resource::<WalkEntryStatus>()
             .init_resource::<WalkSpawnHold>()
+            .init_resource::<WalkCameraFollowState>()
             .init_resource::<CursorCapture>()
             .add_message::<TeleportPlayer>()
             .add_console_command(toggle_collision_command())
@@ -560,13 +1216,17 @@ impl Plugin for PlayerControlsPlugin {
                 (
                     cursor_lifecycle_system,
                     apply_teleport_player,
+                    // The latch must settle before the look system reads it in the same update.
+                    // Not gated by a door crossing: the look system is not gated either, so a
+                    // frozen latch would turn the mouse at the wrong rate after the crossing.
+                    sprint_latch_system,
                     look_input_system,
                     noclip_flight_system.run_if(crate::door_crossing::no_door_crossing),
-                    // Nothing walks during a door crossing: the landing has no collision yet.
+                    // No player wishes during a crossing; safe landing physics settles below.
                     walk_intent_system.run_if(crate::door_crossing::no_door_crossing),
                     toggle_mode_system.run_if(console_closed),
+                    sync_player_capsule_to_tuning,
                     walk_camera_follow_system,
-                    sprint_fov_system,
                     overlay_system,
                 )
                     .chain()
@@ -577,11 +1237,41 @@ impl Plugin for PlayerControlsPlugin {
                 FixedUpdate,
                 // Input stays paused throughout a crossing. Placement and gravity settle behind
                 // black once destination assets are ready, before the crossing may fade in.
-                (release_walk_spawn_hold, walk_movement_system)
+                (
+                    neutralize_blocked_walk_input,
+                    release_walk_spawn_hold,
+                    sync_player_capsule_to_tuning,
+                    walk_movement_system,
+                )
                     .chain()
                     .run_if(crate::door_crossing::walk_physics_allowed)
-                    .run_if(console_closed)
                     .before(PhysicsSet::SyncBackend),
+            )
+            // Not gated: the blend must follow the body through pauses, crossings and the console.
+            .add_systems(
+                FixedUpdate,
+                (
+                    // After the safe placement: a body moved by `release_walk_spawn_hold` must snap the
+                    // view pose, not be blended from the blocked pose.
+                    walk_view_begin_tick
+                        .after(release_walk_spawn_hold)
+                        .before(walk_movement_system),
+                    walk_view_end_tick.after(PhysicsSet::Writeback),
+                ),
+            )
+            // `--walk-camera-trace`: off unless the option names a file.
+            .add_systems(Startup, camera_trace::start_walk_camera_trace)
+            .add_systems(
+                FixedUpdate,
+                camera_trace::count_walk_camera_trace_tick
+                    .after(walk_view_end_tick)
+                    .run_if(resource_exists::<camera_trace::WalkCameraTrace>),
+            )
+            .add_systems(
+                Update,
+                camera_trace::write_walk_camera_trace_row
+                    .after(walk_camera_follow_system)
+                    .run_if(resource_exists::<camera_trace::WalkCameraTrace>),
             );
     }
 }
@@ -599,7 +1289,7 @@ impl Plugin for WorldPlayerPlugin {
                 }
                 .disabled(),
             )
-            .init_resource::<HeldTankard>()
+            .add_plugins(carry::CarryPlugin)
             .add_console_command(toggle_collision_geometry_command())
             .add_systems(PostStartup, setup_world_player)
             .add_systems(
@@ -610,18 +1300,12 @@ impl Plugin for WorldPlayerPlugin {
             )
             .add_systems(
                 Update,
-                (
-                    world_tankard_input.run_if(console_closed),
-                    move_held_tankard,
-                )
-                    .chain()
+                tankard_spawn_input
+                    .run_if(console_closed)
                     .after(crate::settings_ui::SettingsUiSet),
             );
     }
 }
-
-#[derive(Resource, Default)]
-struct HeldTankard(Option<Entity>);
 
 #[derive(Resource)]
 struct TankardVisuals {
@@ -733,7 +1417,7 @@ fn setup_physics_fixture(
         Name::new("Physics fixture step"),
         FixtureArena,
         Mesh3d(step_mesh),
-        MeshMaterial3d(stone.clone()),
+        MeshMaterial3d(stone),
         Transform::from_xyz(320.0, 12.0, 240.0),
         RigidBody::Fixed,
         Collider::cuboid(110.0, 12.0, 110.0),
@@ -840,10 +1524,857 @@ mod tests {
         assert!(walk < run && run < sprint);
         assert_eq!(sprint, run * tuning.sprint_multiplier);
         assert!(tuning.horizontal_acceleration > 0.0);
-        assert_eq!(tuning.gravity, GRAVITY_CREATION_UNITS);
+        assert_eq!(tuning.jump_height.creation(), 76.0);
         assert_eq!(tuning.capsule_standing_height, 100.8);
         assert_eq!(tuning.eye_height, 89.6);
         assert_eq!(tuning.capsule_radius, 28.0);
+    }
+
+    fn fixture_record(kind: &[u8; 4], id: u32, fields: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for (tag, data) in fields {
+            payload.extend_from_slice(tag);
+            payload.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            payload.extend_from_slice(data);
+        }
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(kind);
+        bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&44_u16.to_le_bytes());
+        bytes.extend_from_slice(&0_u16.to_le_bytes());
+        bytes.extend_from_slice(&payload);
+        bytes
+    }
+
+    fn generated_player_database(directory: &Path) -> std::path::PathBuf {
+        use dummy_content::{esm, layout};
+        let base = directory.join("Skyrim.esm");
+        std::fs::write(
+            &base,
+            esm::plugin(&esm::Plugin {
+                author: layout::GENERATED_AUTHOR,
+                worldspace: layout::GENERATED_WORLDSPACE,
+                cells: &[esm::PRESET_EXTERIOR_CELL],
+                model_path: layout::GENERATED_MODEL_PATH,
+                diffuse: layout::GENERATED_DIFFUSE_PATH,
+                normal_texture: layout::GENERATED_NORMAL_PATH,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let header = fixture_record(
+            b"TES4",
+            0,
+            &[
+                (
+                    *b"HEDR",
+                    [1.7_f32.to_le_bytes().as_slice(), &[0; 8]].concat(),
+                ),
+                (*b"MAST", b"Skyrim.esm\0".to_vec()),
+                (*b"DATA", vec![0; 8]),
+            ],
+        );
+        // The unreferenced middle plugin makes patch-local slot one differ
+        // from the normalized global slot two of its newly authored race.
+        let middle = directory.join("Middle.esp");
+        std::fs::write(&middle, &header).unwrap();
+        let mut patch = header;
+        let mut acbs = vec![0; 24];
+        acbs[..4].copy_from_slice(&1_u32.to_le_bytes());
+        // Retail players author a speed multiplier of 100 percent.
+        acbs[14..16].copy_from_slice(&100_u16.to_le_bytes());
+        patch.extend(fixture_record(
+            b"NPC_",
+            7,
+            &[
+                (*b"EDID", b"Player\0".to_vec()),
+                (*b"RNAM", 0x0100_0811_u32.to_le_bytes().to_vec()),
+                (*b"ACBS", acbs),
+                (*b"NAM6", 1.2_f32.to_le_bytes().to_vec()),
+            ],
+        ));
+        let mut data = vec![0; 128];
+        data[16..20].copy_from_slice(&0.8_f32.to_le_bytes());
+        data[20..24].copy_from_slice(&1.25_f32.to_le_bytes());
+        patch.extend(fixture_record(
+            b"RACE",
+            0x0100_0811,
+            &[(*b"EDID", b"OverrideRace\0".to_vec()), (*b"DATA", data)],
+        ));
+        patch.extend(fixture_record(
+            b"GMST",
+            0x0100_0810,
+            &[
+                (*b"EDID", b"FJUMPHEIGHTMIN\0".to_vec()),
+                (*b"DATA", 100_f32.to_le_bytes().to_vec()),
+            ],
+        ));
+        let speeds = [
+            80.09_f32, 370.0, 79.75, 370.0, 80.1, 370.0, 71.93, 205.25, 3.0, 3.0, 3.0,
+        ];
+        patch.extend(fixture_record(
+            b"MOVT",
+            NPC_DEFAULT_MOVT_FORM_ID,
+            &[
+                (*b"EDID", b"NPC_Default_MT\0".to_vec()),
+                (
+                    *b"SPED",
+                    speeds
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect(),
+                ),
+            ],
+        ));
+        let patch_path = directory.join("JumpOverride.esp");
+        std::fs::write(&patch_path, patch).unwrap();
+        let database = directory.join("skyrim_world.db");
+        converter::esm::EsmParser::convert_plugins(&[base, middle, patch_path], &database).unwrap();
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute("UPDATE plugins SET id=id+100", [])
+            .unwrap();
+        database
+    }
+
+    fn rewrite_jump_record(
+        conn: &Connection,
+        id: u32,
+        change: impl FnOnce(&mut ArchivedRecordData),
+    ) {
+        let bytes: Vec<u8> = conn
+            .query_row("SELECT data FROM records WHERE form_id=?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let mut aligned = rkyv::util::AlignedVec::<16>::new();
+        aligned.extend_from_slice(&bytes);
+        let mut record =
+            rkyv::from_bytes::<ArchivedRecordData, rkyv::rancor::Error>(&aligned).unwrap();
+        change(&mut record);
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&record).unwrap();
+        conn.execute(
+            "UPDATE records SET data=?1 WHERE form_id=?2",
+            params![bytes.as_slice(), id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn packaged_jump_uses_winning_setting_sex_heights_and_normalized_race() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        let race: u32 = conn
+            .query_row("SELECT race_id FROM npcs WHERE id=7", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(race, 0x0200_0811);
+        let tuning = MovementTuning::from_world_database(&path).unwrap();
+        assert_eq!(tuning.jump_height.creation(), 100.0 * (1.25_f32 * 1.2_f32));
+        let expected_scale = 1.25_f32 * 1.2_f32;
+        assert!(
+            (tuning.capsule_standing_height - BASE_CAPSULE_STANDING_HEIGHT * expected_scale).abs()
+                < 1.0e-5
+        );
+        assert!((tuning.eye_height - BASE_EYE_HEIGHT * expected_scale).abs() < 1.0e-5);
+        let source = tuning.jump_height.source();
+        assert!(source.contains("fJumpHeightMin=100"), "{source}");
+        assert!(source.contains("sex=female"), "{source}");
+        assert!(source.contains("NAM6=1.2"), "{source}");
+        assert!(source.contains("RACE 02000811"), "{source}");
+        assert!(source.contains("priority=2 (JumpOverride.esp)"), "{source}");
+        assert!(
+            tuning
+                .record_speeds
+                .as_ref()
+                .unwrap()
+                .source
+                .contains("JumpOverride.esp")
+        );
+        rewrite_jump_record(&conn, 7, |record| {
+            record
+                .subrecords
+                .iter_mut()
+                .find(|field| field.tag == *b"ACBS")
+                .unwrap()
+                .data[..4]
+                .copy_from_slice(&0_u32.to_le_bytes());
+        });
+        let male = MovementTuning::from_world_database(&path).unwrap();
+        let male_scale = 0.8_f32 * 1.2_f32;
+        assert_eq!(
+            male.jump_height.creation().to_bits(),
+            (100.0 * male_scale).to_bits()
+        );
+        assert!(
+            (male.capsule_standing_height - BASE_CAPSULE_STANDING_HEIGHT * male_scale).abs()
+                < 1.0e-5
+        );
+        assert!((male.eye_height - BASE_EYE_HEIGHT * male_scale).abs() < 1.0e-5);
+        for setting in [-100.0_f32, 0.0] {
+            conn.execute(
+                "UPDATE movement_game_settings SET value=?1 WHERE editor_id='fJumpHeightMin'",
+                [setting],
+            )
+            .unwrap();
+            assert_eq!(
+                MovementTuning::from_world_database(&path)
+                    .unwrap()
+                    .jump_height
+                    .creation(),
+                setting * (0.8_f32 * 1.2_f32)
+            );
+        }
+    }
+
+    #[test]
+    fn player_capsule_eye_and_jump_scale_for_nord_altmer_bosmer_and_race_change() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        // Set fJumpHeightMin=76 and player NAM6=1.0, male.
+        conn.execute(
+            "UPDATE movement_game_settings SET value=76.0 WHERE editor_id='fJumpHeightMin'",
+            [],
+        )
+        .unwrap();
+        rewrite_jump_record(&conn, 7, |record| {
+            record
+                .subrecords
+                .iter_mut()
+                .find(|field| field.tag == *b"ACBS")
+                .unwrap()
+                .data[..4]
+                .copy_from_slice(&0_u32.to_le_bytes());
+            record
+                .subrecords
+                .iter_mut()
+                .find(|field| field.tag == *b"NAM6")
+                .unwrap()
+                .data
+                .copy_from_slice(&1.0_f32.to_le_bytes());
+        });
+
+        let add_race = |form_id: u32, edid: &[u8], male: f32, female: f32, walk: f32, run: f32| {
+            let mut data = vec![0; 128];
+            data[16..20].copy_from_slice(&male.to_le_bytes());
+            data[20..24].copy_from_slice(&female.to_le_bytes());
+            let record = ArchivedRecordData {
+                subrecords: vec![
+                    shared::records::ArchivedSubRecord {
+                        tag: *b"EDID",
+                        data: edid.to_vec(),
+                    },
+                    shared::records::ArchivedSubRecord {
+                        tag: *b"DATA",
+                        data,
+                    },
+                ],
+            };
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&record).unwrap();
+            conn.execute(
+                "INSERT INTO records(form_id, record_type, load_order, data) VALUES (?1, 'RACE', 0, ?2)",
+                params![form_id, bytes.as_slice()],
+            )
+            .unwrap();
+            let movt_id = form_id + 0x1000;
+            let speeds = [walk, run, walk, run, walk, run, walk, run];
+            conn.execute(
+                "INSERT INTO movement_types(id, editor_id, left_walk, left_run, right_walk, right_run, forward_walk, forward_run, back_walk, back_run, load_order) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)",
+                params![
+                    movt_id,
+                    String::from_utf8_lossy(edid).trim_end_matches('\0'),
+                    speeds[0],
+                    speeds[1],
+                    speeds[2],
+                    speeds[3],
+                    speeds[4],
+                    speeds[5],
+                    speeds[6],
+                    speeds[7],
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO race_movement_links(id, walk_movt_id, run_movt_id, load_order) VALUES (?1, ?2, ?2, 0)",
+                params![form_id, movt_id],
+            )
+            .unwrap();
+        };
+
+        let nord_id = 0x0001_3746_u32;
+        let altmer_id = 0x0001_3743_u32;
+        let bosmer_id = 0x0001_3749_u32;
+        add_race(nord_id, b"NordRace\0", 1.03, 1.03, 80.0, 350.0);
+        add_race(altmer_id, b"HighElfRace\0", 1.08, 1.08, 82.0, 360.0);
+        add_race(bosmer_id, b"WoodElfRace\0", 0.98, 1.00, 78.0, 340.0);
+
+        let check_race = |tuning: &MovementTuning, scale: f32, walk: f32, run: f32| {
+            assert!(
+                (tuning.capsule_standing_height - BASE_CAPSULE_STANDING_HEIGHT * scale).abs()
+                    < 1.0e-5
+            );
+            assert!((tuning.eye_height - BASE_EYE_HEIGHT * scale).abs() < 1.0e-5);
+            assert!(
+                (tuning.capsule_half_height()
+                    - (BASE_CAPSULE_STANDING_HEIGHT * scale * 0.5 - BASE_CAPSULE_RADIUS))
+                    .abs()
+                    < 1.0e-5
+            );
+            assert!((tuning.jump_height.creation() - 76.0 * scale).abs() < 1.0e-5);
+            assert_eq!(tuning.walk_speed.to_bits(), walk.to_bits());
+            assert_eq!(tuning.run_speed.to_bits(), run.to_bits());
+        };
+
+        // Nord (1.03)
+        conn.execute("UPDATE npcs SET race_id=?1 WHERE id=7", [nord_id])
+            .unwrap();
+        let mut tuning = MovementTuning::from_world_database(&path).unwrap();
+        check_race(&tuning, 1.03, 80.0, 350.0);
+
+        // Altmer (1.08) via runtime race change
+        tuning
+            .set_player_race_from_database(&path, altmer_id)
+            .unwrap();
+        check_race(&tuning, 1.08, 82.0, 360.0);
+
+        // Bosmer male (0.98) via runtime race change
+        tuning
+            .set_player_race_from_database(&path, bosmer_id)
+            .unwrap();
+        check_race(&tuning, 0.98, 78.0, 340.0);
+
+        // Invalid race change fails without mutating current Bosmer sizing.
+        assert!(
+            tuning
+                .set_player_race_from_database(&path, 0xDEAD_BEEF)
+                .is_err()
+        );
+        check_race(&tuning, 0.98, 78.0, 340.0);
+
+        // Bosmer female (1.00) with NAM6=1.1 -> scale 1.10
+        rewrite_jump_record(&conn, 7, |record| {
+            record
+                .subrecords
+                .iter_mut()
+                .find(|field| field.tag == *b"ACBS")
+                .unwrap()
+                .data[..4]
+                .copy_from_slice(&1_u32.to_le_bytes());
+            record
+                .subrecords
+                .iter_mut()
+                .find(|field| field.tag == *b"NAM6")
+                .unwrap()
+                .data
+                .copy_from_slice(&1.1_f32.to_le_bytes());
+        });
+        conn.execute("UPDATE npcs SET race_id=?1 WHERE id=7", [bosmer_id])
+            .unwrap();
+        let female_bosmer = MovementTuning::from_world_database(&path).unwrap();
+        check_race(&female_bosmer, 1.00 * 1.1_f32, 78.0, 340.0);
+    }
+
+    #[test]
+    fn runtime_race_change_updates_collider_camera_feet_and_jump_apex() {
+        let mut app = headless::fixture_app();
+        let nord = RaceHeights {
+            male: 1.03,
+            female: 1.03,
+        };
+        let altmer = RaceHeights {
+            male: 1.08,
+            female: 1.08,
+        };
+        let bosmer = RaceHeights {
+            male: 0.98,
+            female: 1.00,
+        };
+        app.world_mut()
+            .resource_mut::<MovementTuning>()
+            .set_player_race(nord, "NordRace")
+            .unwrap();
+        let initial_tuning = app.world().resource::<MovementTuning>().clone();
+        headless::place_player(
+            &mut app,
+            Vec3::new(0.0, body_height_above_feet(&initial_tuning) + 2.0, 0.0),
+        );
+        for _ in 0..20 {
+            app.update();
+        }
+        let measure = |app: &mut App| -> (f32, f32, f32, f32) {
+            let mut bodies = app
+                .world_mut()
+                .query_filtered::<(&Transform, &Collider), With<PlayerBody>>();
+            let (body, collider) = bodies.single(app.world()).unwrap();
+            let body_y = body.translation.y;
+            let capsule = collider.as_capsule().unwrap();
+            let collider_height = 2.0 * (capsule.raw.half_height() + capsule.radius());
+            let feet_y = body_y - (capsule.raw.half_height() + capsule.radius());
+            let mut cameras = app
+                .world_mut()
+                .query_filtered::<&Transform, With<StreamingCamera>>();
+            let camera_y = cameras.single(app.world()).unwrap().translation.y;
+            let eye_above_feet = camera_y - feet_y;
+            (collider_height, feet_y, eye_above_feet, body_y)
+        };
+        let jump_apex = |app: &mut App, start_y: f32| -> f32 {
+            app.world_mut().resource_mut::<WalkIntent>().jump_pressed = true;
+            let mut peak = start_y;
+            for _ in 0..90 {
+                app.update();
+                let mut bodies = app
+                    .world_mut()
+                    .query_filtered::<&Transform, With<PlayerBody>>();
+                let y = bodies.single(app.world()).unwrap().translation.y;
+                peak = peak.max(y);
+            }
+            peak - start_y
+        };
+
+        let (h_nord, feet_nord, eye_nord, body_y_nord) = measure(&mut app);
+        assert!((h_nord - 100.8 * 1.03).abs() < 1.0e-3);
+        assert!((feet_nord - PLAYER_CONTROLLER_OFFSET).abs() < 0.05);
+        assert!((eye_nord - 140.0 * 1.03).abs() < 0.05);
+        let apex_nord = jump_apex(&mut app, body_y_nord);
+
+        // Switch Nord (1.03) -> Altmer (1.08)
+        app.world_mut()
+            .resource_mut::<MovementTuning>()
+            .set_player_race(altmer, "HighElfRace")
+            .unwrap();
+        app.update();
+        let (h_altmer, feet_altmer, eye_altmer, body_y_altmer) = measure(&mut app);
+        assert!((h_altmer - 100.8 * 1.08).abs() < 1.0e-3);
+        assert!(
+            (feet_altmer - feet_nord).abs() < 0.05,
+            "feet shifted from {feet_nord} to {feet_altmer}"
+        );
+        assert!((eye_altmer - 140.0 * 1.08).abs() < 0.05);
+        let apex_altmer = jump_apex(&mut app, body_y_altmer);
+        assert!(apex_altmer > apex_nord + 2.0);
+        assert!((apex_altmer / apex_nord - (1.08 / 1.03)).abs() < 0.05);
+
+        // Switch Altmer (1.08) -> Bosmer (0.98)
+        app.world_mut()
+            .resource_mut::<MovementTuning>()
+            .set_player_race(bosmer, "WoodElfRace")
+            .unwrap();
+        app.update();
+        let (h_bosmer, feet_bosmer, eye_bosmer, body_y_bosmer) = measure(&mut app);
+        assert!((h_bosmer - 100.8 * 0.98).abs() < 1.0e-3);
+        assert!(
+            (feet_bosmer - feet_nord).abs() < 0.05,
+            "feet shifted from {feet_nord} to {feet_bosmer}"
+        );
+        assert!((eye_bosmer - 140.0 * 0.98).abs() < 0.05);
+        let apex_bosmer = jump_apex(&mut app, body_y_bosmer);
+        assert!(apex_bosmer < apex_nord - 2.0);
+        assert!((apex_bosmer / apex_nord - (0.98 / 1.03)).abs() < 0.05);
+    }
+
+    #[test]
+    fn player_speed_multiplier_scales_every_gait_from_acbs() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        let gaits = [
+            (Vec2::new(0.0, -1.0), true, false),
+            (Vec2::new(0.0, -1.0), false, false),
+            (Vec2::new(0.0, 1.0), false, false),
+            (Vec2::new(-1.0, 0.0), true, false),
+            (Vec2::new(1.0, -1.0), false, false),
+            (Vec2::new(0.0, -1.0), false, true),
+        ];
+        let base = MovementTuning::from_world_database(&path).unwrap();
+        assert_eq!(base.speed_multiplier.percent(), 100);
+        for percent in [50_u16, 150, 200] {
+            rewrite_jump_record(&conn, 7, |record| {
+                record
+                    .subrecords
+                    .iter_mut()
+                    .find(|field| field.tag == *b"ACBS")
+                    .unwrap()
+                    .data[14..16]
+                    .copy_from_slice(&percent.to_le_bytes());
+            });
+            let scaled = MovementTuning::from_world_database(&path).unwrap();
+            assert_eq!(scaled.speed_multiplier.percent(), percent);
+            // Raw record speeds stay as authored; only the wish speed scales.
+            assert_eq!((scaled.walk_speed, scaled.run_speed), (80.1, 370.0));
+            for (strafe, slow, sprint) in gaits {
+                let expected = base.target_speed(strafe, slow, sprint) * f32::from(percent) / 100.0;
+                let actual = scaled.target_speed(strafe, slow, sprint);
+                assert!(
+                    (actual - expected).abs() < 1e-3,
+                    "{percent}% {strafe:?} slow={slow} sprint={sprint}: {actual} != {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn player_speed_multiplier_scales_the_stand_in_speeds_too() {
+        let tuning = MovementTuning {
+            speed_multiplier: SpeedMultiplier::new(200),
+            ..MovementTuning::default()
+        };
+        assert_eq!(
+            tuning.target_speed(Vec2::new(0.0, -1.0), true, false),
+            320.0
+        );
+        assert_eq!(
+            tuning.target_speed(Vec2::new(0.0, -1.0), false, false),
+            600.0
+        );
+        assert_eq!(
+            tuning.target_speed(Vec2::new(0.0, -1.0), false, true),
+            900.0
+        );
+    }
+
+    #[test]
+    fn a_player_acbs_of_the_wrong_size_is_an_error_not_a_guess() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        rewrite_jump_record(&conn, 7, |record| {
+            record
+                .subrecords
+                .iter_mut()
+                .find(|field| field.tag == *b"ACBS")
+                .unwrap()
+                .data
+                .truncate(16);
+        });
+        assert!(MovementTuning::from_world_database(&path).is_err());
+    }
+
+    #[test]
+    fn legacy_database_without_movement_types_still_loads_player_acbs_multiplier() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        rewrite_jump_record(&conn, 7, |record| {
+            record
+                .subrecords
+                .iter_mut()
+                .find(|field| field.tag == *b"ACBS")
+                .unwrap()
+                .data[14..16]
+                .copy_from_slice(&150_u16.to_le_bytes());
+        });
+        conn.execute("DROP TABLE movement_types", []).unwrap();
+        let tuning = MovementTuning::from_world_database(&path).unwrap();
+        assert!(tuning.record_speeds.is_none());
+        assert_eq!(tuning.speed_multiplier.percent(), 150);
+        assert_eq!(
+            tuning.target_speed(Vec2::new(0.0, -1.0), true, false),
+            240.0
+        );
+        assert_eq!(
+            tuning.target_speed(Vec2::new(0.0, -1.0), false, false),
+            450.0
+        );
+        assert_eq!(
+            tuning.target_speed(Vec2::new(0.0, -1.0), false, true),
+            675.0
+        );
+    }
+
+    #[test]
+    fn player_speed_multiplier_rejects_use_stats_templates() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        for (flags, template, expected_error) in [
+            (0x0100_u16, Some(99_u32), None),
+            (TEMPLATE_USE_STATS, None, Some("has no nonzero TPLT")),
+            (TEMPLATE_USE_STATS, Some(0), Some("has no nonzero TPLT")),
+            (
+                TEMPLATE_USE_STATS,
+                Some(99),
+                Some("inherits stats from TPLT 00000063"),
+            ),
+        ] {
+            rewrite_jump_record(&conn, 7, |record| {
+                let acbs = record
+                    .subrecords
+                    .iter_mut()
+                    .find(|field| field.tag == *b"ACBS")
+                    .unwrap();
+                acbs.data[ACBS_TEMPLATE_FLAGS_OFFSET..ACBS_TEMPLATE_FLAGS_OFFSET + 2]
+                    .copy_from_slice(&flags.to_le_bytes());
+                record.subrecords.retain(|field| field.tag != *b"TPLT");
+                if let Some(id) = template {
+                    record.subrecords.push(shared::records::ArchivedSubRecord {
+                        tag: *b"TPLT",
+                        data: id.to_le_bytes().to_vec(),
+                    });
+                }
+            });
+            let result = MovementTuning::from_world_database(&path);
+            if let Some(message) = expected_error {
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(error.contains(message), "{error}");
+            } else {
+                assert_eq!(result.unwrap().speed_multiplier.percent(), 100);
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_movt_priority_keeps_speeds_without_attributing_a_plugin() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute("UPDATE plugins SET priority=1 WHERE priority=0", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE movement_types SET load_order=1 WHERE id=?1",
+            [NPC_DEFAULT_MOVT_FORM_ID],
+        )
+        .unwrap();
+        let tuning = MovementTuning::from_world_database(&path).unwrap();
+        assert_eq!((tuning.walk_speed, tuning.run_speed), (80.1, 370.0));
+        assert_eq!(
+            tuning.record_speeds.unwrap().source,
+            "WKMV unset, DOBJ DMWL: NPC_Default_MT (<unknown plugin>); \
+             RNMV unset, DOBJ DMRN: NPC_Default_MT (<unknown plugin>)"
+        );
+    }
+
+    #[test]
+    fn packaged_jump_requires_a_supported_race_data_layout() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        for size in [124, 128, 164, 24, 123, 129] {
+            rewrite_jump_record(&conn, 0x0200_0811, |record| {
+                record
+                    .subrecords
+                    .iter_mut()
+                    .find(|field| field.tag == *b"DATA")
+                    .unwrap()
+                    .data
+                    .resize(size, 0);
+            });
+            let result = MovementTuning::from_world_database(&path);
+            if matches!(size, 124 | 128 | 164) {
+                assert_eq!(result.unwrap().jump_height.creation(), 150.0);
+            } else {
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(
+                    error.contains(&format!("DATA length {size} is unsupported")),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packaged_jump_only_requires_local_traits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        for (flags, template, expected_error) in [
+            (0x0100_u16, Some(99_u32), None),
+            (0x0001, None, Some("has no nonzero TPLT")),
+            (0x0001, Some(0), Some("has no nonzero TPLT")),
+            (0x0101, Some(99), Some("inherits traits from TPLT 00000063")),
+        ] {
+            rewrite_jump_record(&conn, 7, |record| {
+                let acbs = record
+                    .subrecords
+                    .iter_mut()
+                    .find(|field| field.tag == *b"ACBS")
+                    .unwrap();
+                acbs.data[18..20].copy_from_slice(&flags.to_le_bytes());
+                record.subrecords.retain(|field| field.tag != *b"TPLT");
+                if let Some(id) = template {
+                    record.subrecords.push(shared::records::ArchivedSubRecord {
+                        tag: *b"TPLT",
+                        data: id.to_le_bytes().to_vec(),
+                    });
+                }
+            });
+            let result = MovementTuning::from_world_database(&path);
+            if let Some(message) = expected_error {
+                let error = format!("{:#}", result.unwrap_err());
+                assert!(error.contains(message), "{error}");
+            } else {
+                assert_eq!(result.unwrap().jump_height.creation(), 150.0);
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_jump_setting_edids_report_unsupported_plugin_inputs() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO movement_game_settings(id,editor_id,value,load_order) VALUES (?1,?2,?3,?4)",
+            params![0x0300_0810_u32, "fjumpheightmin", 64.0, 3],
+        )
+        .unwrap();
+        let error = format!(
+            "{:#}",
+            MovementTuning::from_world_database(&path).unwrap_err()
+        );
+        assert!(error.contains("found 2"), "{error}");
+        assert!(error.contains("multiple GMST FormIDs"), "{error}");
+        assert!(error.contains("inspect plugin load order"), "{error}");
+        assert!(!error.contains("reconvert"), "{error}");
+    }
+
+    #[test]
+    fn modern_jump_package_rejects_partial_malformed_duplicate_and_inherited_inputs() {
+        use shared::records::ArchivedSubRecord;
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        let original: Vec<u8> = conn
+            .query_row("SELECT data FROM records WHERE form_id=7", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let assert_invalid = || assert!(MovementTuning::from_world_database(&path).is_err());
+        for failure in 0..8 {
+            rewrite_jump_record(&conn, 7, |record| match failure {
+                0 => record.subrecords.retain(|field| field.tag != *b"NAM6"),
+                1 => {
+                    record
+                        .subrecords
+                        .iter_mut()
+                        .find(|field| field.tag == *b"NAM6")
+                        .unwrap()
+                        .data = vec![0; 3]
+                }
+                2 => record.subrecords.push(ArchivedSubRecord {
+                    tag: *b"NAM6",
+                    data: 1_f32.to_le_bytes().to_vec(),
+                }),
+                3 => {
+                    record
+                        .subrecords
+                        .iter_mut()
+                        .find(|field| field.tag == *b"NAM6")
+                        .unwrap()
+                        .data = f32::NAN.to_le_bytes().to_vec()
+                }
+                4 => {
+                    record
+                        .subrecords
+                        .iter_mut()
+                        .find(|field| field.tag == *b"ACBS")
+                        .unwrap()
+                        .data = vec![0; 16]
+                }
+                5 => {
+                    record
+                        .subrecords
+                        .iter_mut()
+                        .find(|field| field.tag == *b"ACBS")
+                        .unwrap()
+                        .data[18..20]
+                        .copy_from_slice(&1_u16.to_le_bytes());
+                    record.subrecords.push(ArchivedSubRecord {
+                        tag: *b"TPLT",
+                        data: 99_u32.to_le_bytes().to_vec(),
+                    });
+                }
+                6 => {
+                    record
+                        .subrecords
+                        .iter_mut()
+                        .find(|field| field.tag == *b"RNAM")
+                        .unwrap()
+                        .data = vec![0; 3]
+                }
+                7 => {
+                    record
+                        .subrecords
+                        .iter_mut()
+                        .find(|field| field.tag == *b"NAM6")
+                        .unwrap()
+                        .data = 0_f32.to_le_bytes().to_vec()
+                }
+                _ => unreachable!(),
+            });
+            assert_invalid();
+            conn.execute("UPDATE records SET data=?1 WHERE form_id=7", [&original])
+                .unwrap();
+        }
+        rewrite_jump_record(&conn, 7, |record| {
+            record.subrecords.push(ArchivedSubRecord {
+                tag: *b"TPLT",
+                data: 99_u32.to_le_bytes().to_vec(),
+            })
+        });
+        assert!(
+            MovementTuning::from_world_database(&path).is_ok(),
+            "inactive template pointer can retain complete own fields"
+        );
+        conn.execute("UPDATE records SET data=x'000102' WHERE form_id=7", [])
+            .unwrap();
+        assert_invalid();
+        conn.execute("UPDATE records SET data=?1 WHERE form_id=7", [&original])
+            .unwrap();
+        let race_original: Vec<u8> = conn
+            .query_row(
+                "SELECT data FROM records WHERE form_id=33556497",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        for failure in 0..4 {
+            rewrite_jump_record(&conn, 0x0200_0811, |record| {
+                let data = &mut record
+                    .subrecords
+                    .iter_mut()
+                    .find(|field| field.tag == *b"DATA")
+                    .unwrap()
+                    .data;
+                match failure {
+                    0 => data.truncate(23),
+                    1 => data[20..24].copy_from_slice(&f32::INFINITY.to_le_bytes()),
+                    2 => data[16..20].copy_from_slice(&(-1_f32).to_le_bytes()),
+                    3 => record.subrecords.push(ArchivedSubRecord {
+                        tag: *b"DATA",
+                        data: vec![0; 128],
+                    }),
+                    _ => unreachable!(),
+                }
+            });
+            assert_invalid();
+            conn.execute(
+                "UPDATE records SET data=?1 WHERE form_id=?2",
+                params![&race_original, 0x0200_0811_u32],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO movement_game_settings VALUES(999,'FJUMPHEIGHTMIN',76,2)",
+            [],
+        )
+        .unwrap();
+        assert_invalid();
+        conn.execute("DELETE FROM movement_game_settings WHERE id=999", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE movement_game_settings SET value=?1",
+            [f64::INFINITY],
+        )
+        .unwrap();
+        assert_invalid();
+        conn.execute("DELETE FROM movement_game_settings", [])
+            .unwrap();
+        assert_invalid();
     }
 
     #[test]
@@ -854,23 +2385,10 @@ mod tests {
         let legacy = MovementTuning::from_world_database(&path).unwrap();
         assert_eq!(legacy.run_speed, 300.0);
         assert!(legacy.record_speeds.is_none());
-        conn.execute_batch(
-            "CREATE TABLE npcs(id INTEGER PRIMARY KEY, race_id INTEGER);
-            CREATE TABLE records(form_id INTEGER PRIMARY KEY, record_type TEXT);
-            CREATE TABLE plugins(id INTEGER PRIMARY KEY, name TEXT);
-            CREATE TABLE race_movement_links(id INTEGER PRIMARY KEY, walk_movt_id INTEGER, run_movt_id INTEGER);
-            CREATE TABLE movement_types(id INTEGER PRIMARY KEY, editor_id TEXT,
-                left_walk REAL, left_run REAL, right_walk REAL, right_run REAL,
-                forward_walk REAL, forward_run REAL, back_walk REAL, back_run REAL,
-                load_order INTEGER);
-            INSERT INTO npcs VALUES(7, 79686);
-            INSERT INTO records VALUES(79686, 'RACE');
-            INSERT INTO race_movement_links VALUES(79686, NULL, NULL);
-            INSERT INTO plugins VALUES(0, 'Skyrim.esm');
-            INSERT INTO movement_types VALUES(219149, 'NPC_Default_MT',
-                80.09, 370, 79.75, 370, 80.1, 370, 71.93, 205.25, 0);",
-        )
-        .unwrap();
+        drop(conn);
+        std::fs::remove_file(&path).unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
         let tuning = MovementTuning::from_world_database(&path).unwrap();
         assert_eq!(tuning.walk_speed, 80.1);
         assert_eq!(tuning.run_speed, 370.0);
@@ -890,9 +2408,15 @@ mod tests {
             tuning.target_speed(Vec2::new(1.0, -1.0), false, false),
             370.0
         );
-        assert!(tuning.record_speeds.unwrap().source.contains("Skyrim.esm"));
+        assert!(
+            tuning
+                .record_speeds
+                .unwrap()
+                .source
+                .contains("JumpOverride.esp")
+        );
         conn.execute(
-            "UPDATE records SET record_type='STAT' WHERE form_id=79686",
+            "UPDATE records SET record_type='STAT' WHERE form_id=33556497",
             [],
         )
         .unwrap();
@@ -903,32 +2427,220 @@ mod tests {
                 .contains("expected RACE")
         );
         conn.execute(
-            "UPDATE records SET record_type='RACE' WHERE form_id=79686",
+            "UPDATE records SET record_type='RACE' WHERE form_id=33556497",
             [],
         )
         .unwrap();
-        conn.execute(
-            "UPDATE race_movement_links SET walk_movt_id=219149 WHERE id=79686",
-            [],
-        )
-        .unwrap();
+        // The generated package exports its default objects, and the source says so.
+        let speeds = MovementTuning::from_world_database(&path)
+            .unwrap()
+            .record_speeds
+            .unwrap();
         assert!(
-            MovementTuning::from_world_database(&path)
-                .unwrap_err()
-                .to_string()
-                .contains("supports only unset race links")
+            speeds
+                .source
+                .contains("WKMV unset, DOBJ DMWL: NPC_Default_MT"),
+            "{}",
+            speeds.source
         );
-        conn.execute(
-            "UPDATE race_movement_links SET walk_movt_id=NULL WHERE id=79686",
-            [],
-        )
-        .unwrap();
+        assert!(speeds.warnings.is_empty(), "{:?}", speeds.warnings);
+        // A package from before the table keeps the earlier rule, labelled and flagged.
+        conn.execute("DROP TABLE default_objects", []).unwrap();
+        let legacy = MovementTuning::from_world_database(&path)
+            .unwrap()
+            .record_speeds
+            .unwrap();
+        assert!(
+            legacy
+                .source
+                .contains("WKMV unset, legacy package without default objects"),
+            "{}",
+            legacy.source
+        );
+        let [warning] = legacy.warnings.as_slice() else {
+            panic!("expected one flagged warning: {:?}", legacy.warnings);
+        };
+        assert!(warning.contains("no default_objects table"), "{warning}");
+        assert!(warning.contains("NPC_Default_MT 0003580D"), "{warning}");
+        assert!(
+            warning.contains("metadata rebuild (--reuse-assets)"),
+            "{warning}"
+        );
         conn.execute("DELETE FROM movement_types", []).unwrap();
         assert!(
             MovementTuning::from_world_database(&path)
                 .unwrap_err()
                 .to_string()
                 .contains("MOVT 0003580D")
+        );
+    }
+
+    /// Adds a second movement type to a generated package: forward walk 50, forward run 250.
+    fn add_slow_movement_type(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO movement_types VALUES(847823, 'NPC_Slow_MT', 40, 200, 40, 200, 50, 250, 30, 150, 0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_race_without_links_takes_the_default_movement_types() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        add_slow_movement_type(&conn);
+        // The race has no WKMV or RNMV. Each slot uses its own default object.
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO default_objects VALUES('DMWL', 847823), ('DMRN', 219149);",
+        )
+        .unwrap();
+        let tuning = MovementTuning::from_world_database(&path).unwrap();
+        assert_eq!((tuning.walk_speed, tuning.run_speed), (50.0, 370.0));
+        let speeds = tuning.record_speeds.as_ref().unwrap();
+        assert_eq!(speeds.walk_directions[2], [50.0, 250.0]);
+        assert_eq!(speeds.run_directions[2], [80.1, 370.0]);
+        assert!(speeds.source.contains("WKMV unset, DOBJ DMWL: NPC_Slow_MT"));
+        assert!(
+            speeds
+                .source
+                .contains("RNMV unset, DOBJ DMRN: NPC_Default_MT")
+        );
+        // Walking forward uses the walk profile, and running forward uses the run profile.
+        assert_eq!(tuning.target_speed(Vec2::new(0.0, -1.0), true, false), 50.0);
+        assert_eq!(
+            tuning.target_speed(Vec2::new(0.0, -1.0), false, false),
+            370.0
+        );
+    }
+
+    #[test]
+    fn a_race_with_links_uses_its_own_movement_types_not_the_defaults() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        add_slow_movement_type(&conn);
+        // Both defaults name the Default movement type, but the race links its own.
+        conn.execute_batch(
+            "INSERT OR REPLACE INTO default_objects VALUES('DMWL', 219149), ('DMRN', 219149);
+             UPDATE race_movement_links SET walk_movt_id=847823, run_movt_id=847823
+                 WHERE id=33556497;",
+        )
+        .unwrap();
+        let tuning = MovementTuning::from_world_database(&path).unwrap();
+        assert_eq!((tuning.walk_speed, tuning.run_speed), (50.0, 250.0));
+        let source = tuning.record_speeds.unwrap().source;
+        assert!(source.contains("WKMV 000CEFCF: NPC_Slow_MT"), "{source}");
+        assert!(source.contains("RNMV 000CEFCF: NPC_Slow_MT"), "{source}");
+        // One link set and one unset: only the unset slot uses its default.
+        conn.execute("UPDATE race_movement_links SET run_movt_id=NULL", [])
+            .unwrap();
+        let mixed = MovementTuning::from_world_database(&path).unwrap();
+        assert_eq!((mixed.walk_speed, mixed.run_speed), (50.0, 370.0));
+        // A link to a movement type the package does not hold is an error, not a default.
+        conn.execute("UPDATE race_movement_links SET walk_movt_id=999", [])
+            .unwrap();
+        let error = MovementTuning::from_world_database(&path).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("WKMV 000003E7: MOVT 000003E7 is missing"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("metadata rebuild"), "{error}");
+    }
+
+    #[test]
+    fn a_missing_or_unusable_default_object_invents_no_movement_type() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        // The package has the table, but no default for the unset run slot.
+        conn.execute("DELETE FROM default_objects WHERE key='DMRN'", [])
+            .unwrap();
+        let error = format!(
+            "{:#}",
+            MovementTuning::from_world_database(&path).unwrap_err()
+        );
+        assert!(error.contains("RNMV is unset"), "{error}");
+        assert!(error.contains("no row for DMRN"), "{error}");
+        assert!(error.contains("metadata rebuild"), "{error}");
+        // An empty table is not a legacy package: the defaults are missing, so it is an error.
+        conn.execute("DELETE FROM default_objects", []).unwrap();
+        let error = format!(
+            "{:#}",
+            MovementTuning::from_world_database(&path).unwrap_err()
+        );
+        assert!(error.contains("no row for DMWL"), "{error}");
+        // A default that names a movement type the package lacks is also an error.
+        conn.execute("INSERT INTO default_objects VALUES('DMWL', 219149)", [])
+            .unwrap();
+        conn.execute("INSERT INTO default_objects VALUES('DMRN', 999)", [])
+            .unwrap();
+        let error = MovementTuning::from_world_database(&path).unwrap_err();
+        assert!(error.to_string().contains("MOVT 000003E7 is missing"));
+    }
+
+    #[test]
+    fn a_zero_forward_speed_loads_and_is_flagged() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        add_slow_movement_type(&conn);
+        conn.execute(
+            "UPDATE movement_types SET forward_run=0 WHERE id=847823",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE default_objects SET form_id=847823 WHERE key='DMRN'",
+            [],
+        )
+        .unwrap();
+        let tuning = MovementTuning::from_world_database(&path).unwrap();
+        assert_eq!(tuning.run_speed, 0.0);
+        assert_eq!(tuning.target_speed(Vec2::new(0.0, -1.0), false, false), 0.0);
+        let speeds = tuning.record_speeds.unwrap();
+        let [warning] = speeds.warnings.as_slice() else {
+            panic!("expected one flagged warning: {:?}", speeds.warnings);
+        };
+        assert!(warning.contains("forward run speed 0"), "{warning}");
+        // A negative speed is still an error.
+        conn.execute(
+            "UPDATE movement_types SET forward_run=-1 WHERE id=847823",
+            [],
+        )
+        .unwrap();
+        let error = MovementTuning::from_world_database(&path).unwrap_err();
+        assert!(error.to_string().contains("SPED[5]"), "{error}");
+    }
+
+    #[test]
+    fn the_legacy_name_check_applies_only_to_the_fallback_not_to_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = generated_player_database(directory.path());
+        let conn = Connection::open(&path).unwrap();
+        add_slow_movement_type(&conn);
+        // A package from before the table: both slots link explicitly. One link names
+        // 0003580D under another editor ID, which is data and must load.
+        conn.execute_batch(
+            "DROP TABLE default_objects;
+             UPDATE movement_types SET editor_id='RenamedDefault_MT' WHERE id=219149;
+             UPDATE race_movement_links SET walk_movt_id=219149, run_movt_id=847823
+                 WHERE id=33556497;",
+        )
+        .unwrap();
+        let tuning = MovementTuning::from_world_database(&path).unwrap();
+        let speeds = tuning.record_speeds.unwrap();
+        assert!(speeds.source.contains("WKMV 0003580D: RenamedDefault_MT"));
+        assert!(speeds.warnings.is_empty(), "{:?}", speeds.warnings);
+        // An unset slot that falls back to the renamed 0003580D is rejected.
+        conn.execute("UPDATE race_movement_links SET run_movt_id=NULL", [])
+            .unwrap();
+        let error = MovementTuning::from_world_database(&path).unwrap_err();
+        assert!(
+            error.to_string().contains("expected NPC_Default_MT"),
+            "{error}"
         );
     }
 
@@ -1634,20 +3346,109 @@ pub struct WalkIntent {
 #[derive(Debug, Clone, Copy, Default, Resource)]
 pub(crate) struct SprintLatch(pub(crate) bool);
 
-/// Live walk state: horizontal velocity + vertical velocity (V10, V11).
+/// Horizontal motion and one owner of character flight history.
 #[derive(Debug, Clone, Copy, Default, Component)]
 pub struct WalkState {
     pub horizontal_velocity: Vec3,
-    pub vertical_velocity: f32,
-    pub grounded: bool,
-    pub jump_apex: f32,
-    pub jump_time: f32,
-    pub jump_active: bool,
+    vertical: VerticalMotion,
+    /// Retail's InAir state (RF-CC-013). False while walking, including while the unsupported cast
+    /// keeps hitting (a step down), so no fall state and no landing begin on a stair tread.
+    pub airborne: bool,
+    /// The height where the air state began (RF-CC-013, retail stores it for fall damage).
+    pub fall_start_height: f32,
+    /// True for the one tick in which support returned after the air state (retail flag 0x80,
+    /// RF-CC-015).
+    pub landed: bool,
+}
+
+impl WalkState {
+    pub fn vertical_velocity(&self) -> f32 {
+        self.vertical.velocity_creation()
+    }
+
+    pub fn grounded(&self) -> bool {
+        self.vertical.grounded()
+    }
+
+    pub fn jump_active(&self) -> bool {
+        self.vertical.jump_active()
+    }
+
+    fn jump_launched(&self) -> bool {
+        self.vertical.just_launched()
+    }
+
+    /// Apex from actual resolved positions, retained after landing.
+    pub fn jump_apex(&self) -> f32 {
+        self.vertical.jump_apex()
+    }
+
+    pub fn velocity(&self) -> Vec3 {
+        self.horizontal_velocity + Vec3::Y * self.vertical_velocity()
+    }
 }
 
 /// Upward search budget when entering WALK inside geometry (V8).
 pub const WALK_ENTRY_SEARCH_STEPS: u32 = 12;
 pub const WALK_ENTRY_STEP_HEIGHT: f32 = 28.0;
+
+/// Keeps the spawned `PlayerBody` collider, feet elevation, camera reference heights, and slope
+/// limits aligned with `MovementTuning` when a runtime race or scale change alters player sizing.
+fn sync_player_capsule_to_tuning(
+    tuning: Res<MovementTuning>,
+    mode: Res<MoveMode>,
+    mut pose: Option<ResMut<WalkViewPose>>,
+    mut follow: Option<ResMut<WalkCameraFollowState>>,
+    mut player: Query<
+        (
+            &mut Transform,
+            &mut Collider,
+            &mut KinematicCharacterController,
+            &mut WalkState,
+        ),
+        With<PlayerBody>,
+    >,
+) {
+    if !tuning.is_changed() {
+        return;
+    }
+    let new_half_height = tuning.capsule_half_height();
+    let new_radius = tuning.capsule_radius;
+    let new_climb = tuning.slope_climb_degrees.to_radians();
+    let new_slide = tuning.slope_slide_degrees.to_radians();
+    for (mut body, mut collider, mut controller, mut walk_state) in &mut player {
+        if let Some(capsule) = collider.as_capsule() {
+            let old_half_height = capsule.raw.half_height();
+            let old_radius = capsule.radius();
+            if (old_half_height - new_half_height).abs() > 1.0e-5
+                || (old_radius - new_radius).abs() > 1.0e-5
+            {
+                let old_body_height = old_half_height + old_radius;
+                let new_body_height = new_half_height + new_radius;
+                let delta_y = new_body_height - old_body_height;
+                *collider = Collider::capsule_y(new_half_height, new_radius);
+                if *mode == MoveMode::Walk {
+                    body.translation.y += delta_y;
+                    walk_state.fall_start_height += delta_y;
+                    walk_state.vertical.shift_heights(delta_y);
+                    if let Some(pose) = pose.as_deref_mut()
+                        && pose.valid
+                    {
+                        pose.previous.y += delta_y;
+                        pose.latest.y += delta_y;
+                    }
+                    if let Some(follow) = follow.as_deref_mut()
+                        && let Some(spring) = &mut follow.spring
+                    {
+                        spring.smoothed.y += delta_y;
+                    }
+                }
+            }
+        }
+        controller.max_slope_climb_angle = new_climb;
+        controller.min_slope_slide_angle = new_slide;
+    }
+}
 
 /// Build the upright player capsule + controller from tuning (V9, V12).
 pub fn player_controller_bundle(tuning: &MovementTuning) -> impl Bundle {
@@ -1668,7 +3469,9 @@ pub fn player_controller_bundle(tuning: &MovementTuning) -> impl Bundle {
             // NOTE: upstream Rapier 0.35 manifold-transfer panic (see T4 gate
             // hill test); re-enable with push validation once upgraded.
             apply_impulse_to_dynamic_bodies: false,
-            snap_to_ground: Some(CharacterLength::Absolute(tuning.ground_snap)),
+            // Retail has no ground snap. A step down is the unsupported cast of `walk_support`
+            // (RF-CC-013, RF-CC-014), which keeps the player walking and pulls it onto the surface.
+            snap_to_ground: None,
             ..default()
         },
     )
@@ -1681,12 +3484,8 @@ pub fn integrate_walk(
     intent: &WalkIntent,
     tuning: &MovementTuning,
     dt: f32,
-    grounded: bool,
+    resolved: ResolvedWalk,
 ) {
-    // Rapier's ground probe can remain true for several steps after takeoff.
-    // Upward jump velocity must survive that proximity signal until ascent ends.
-    let grounded = grounded && !(state.jump_active && state.vertical_velocity > 0.0);
-    state.grounded = grounded;
     let wish = intent.wish_dir * intent.target_speed;
     let current = state.horizontal_velocity;
     let max_delta = tuning.horizontal_acceleration * dt;
@@ -1696,26 +3495,9 @@ pub fn integrate_walk(
     } else {
         current + delta.normalize_or_zero() * max_delta
     };
-    if grounded {
-        state.vertical_velocity = 0.0;
-        if state.jump_active {
-            state.jump_active = false;
-        }
-        if intent.jump_pressed {
-            state.vertical_velocity = tuning.jump_launch;
-            state.jump_active = true;
-            state.jump_apex = 0.0;
-            state.jump_time = 0.0;
-        }
-    } else {
-        state.vertical_velocity -= tuning.gravity * dt;
-        if state.jump_active {
-            state.jump_time += dt;
-            state.jump_apex = state
-                .jump_apex
-                .max(state.vertical_velocity * state.jump_time);
-        }
-    }
+    state
+        .vertical
+        .advance(&tuning.jump_height, resolved, intent.jump_pressed, dt);
 }
 
 type WalkBodyQuery<'w, 's> = Query<
@@ -1731,8 +3513,21 @@ type WalkBodyQuery<'w, 's> = Query<
     ),
 >;
 
+/// Input ownership never gates gravity or safe placement. Clear stale wishes before fixed ticks,
+/// which run before the Update input sampler, including on menu opening/closing frames.
+fn neutralize_blocked_walk_input(
+    console: Option<Res<ConsoleState>>,
+    menu: Option<Res<crate::settings_ui::SettingsMenuState>>,
+    mut reset: MotionReset,
+) {
+    if !console_closed(console, menu) {
+        reset.clear_input();
+    }
+}
+
 /// Fixed-step walk integration + controller feed (V10, V11, V18).
 pub fn walk_movement_system(
+    fixed_time: Res<Time<Fixed>>,
     mode: Res<MoveMode>,
     hold: Option<Res<WalkSpawnHold>>,
     mut intent: ResMut<WalkIntent>,
@@ -1756,16 +3551,132 @@ pub fn walk_movement_system(
         controller.translation = None;
         return;
     }
-    let grounded = output.map(|o| o.grounded).unwrap_or(false);
-    integrate_walk(&mut state, &intent, &tuning, PHYSICS_TIMESTEP, grounded);
+    let dt = fixed_time.delta_secs();
+    // Rapier's grounded flag stands in for retail's kSupport.
+    let supported = output.map(|o| o.grounded).unwrap_or(false);
+    let rapier = context.single().ok();
+    // Walking state without support: a pending jump skips the unsupported cast, both the hit and
+    // the miss (RF-CC-013), so the state stays walking and the jump launches from it. Without a
+    // pending jump, the cast decides (RF-CC-013): a hit keeps walking and glides (RF-CC-014), a
+    // miss starts the air state.
+    let jump_pending = intent.jump_pressed;
+    let walking_unsupported = !supported && !state.airborne && !state.jump_active();
+    let glide = walking_unsupported
+        && !jump_pending
+        && rapier.as_ref().is_some_and(|context| {
+            walk_support::unsupported_cast_hits(context, entity, &body, capsule, &controller)
+        });
+    let jump_from_walking = walking_unsupported && jump_pending;
+    let previous_vertical = state.vertical_velocity();
+    // RF-CC-015: landing is the first supported step after the air state. It is decided from the
+    // state before this tick's integration, so a jump launched on the same tick keeps it: the
+    // integration clears the old jump and starts the new one.
+    let landing =
+        supported && state.airborne && !(state.jump_active() && state.vertical_velocity() > 0.0);
+    integrate_walk(
+        &mut state,
+        &intent,
+        &tuning,
+        dt,
+        ResolvedWalk {
+            y: body.translation.y,
+            grounded: supported || glide || jump_from_walking,
+        },
+    );
     intent.jump_pressed = false;
-    let mut displacement =
-        (state.horizontal_velocity + Vec3::Y * state.vertical_velocity) * PHYSICS_TIMESTEP;
-    if state.grounded
-        && !state.jump_active
-        && let Ok(context) = context.single()
+    state.landed = false;
+    // The tick that launches a jump starts the air state at the launch height (RF-CC-013), before
+    // this tick's displacement. Rapier can keep reporting support for a few ticks after take-off,
+    // so support does not count while the jump is rising (RF-CC-015: landing needs support).
+    // VerticalMotion records accepted launches, including a relaunch on the landing tick.
+    let launched = state.jump_launched();
+    let rising = state.jump_active() && state.vertical_velocity() > 0.0;
+    if launched {
+        state.airborne = true;
+        state.fall_start_height = body.translation.y;
+        state.landed = landing;
+    } else if supported && !rising {
+        // RF-CC-015: the first supported step ends the air state and sets the landing flag.
+        state.airborne = false;
+        state.landed = landing;
+    } else if supported {
+        // Still rising right after take-off: the air state continues.
+    } else if glide {
+        // RF-CC-013, RF-CC-014: a hit keeps the walking state; 4 x gravity accelerates the body
+        // onto the surface. No fall state, no fall start height, no landing. Retail clears
+        // carried vertical velocity at the start of any stationary OnGround substep (horizontal
+        // step move within 0.05 game units per axis), so glide speed builds only while moving.
+        let carried_vertical = if walk_support::is_stationary_step(state.horizontal_velocity, dt) {
+            0.0
+        } else {
+            previous_vertical
+        };
+        state
+            .vertical
+            .glide(body.translation.y, carried_vertical, dt);
+    } else if !state.airborne {
+        // RF-CC-013: a miss, or a jump launched from a cast hit, starts the air state.
+        state.airborne = true;
+        state.fall_start_height = body.translation.y;
+    }
+    if glide && let Some(context) = rapier.as_ref() {
+        // RF-CC-014: the 4 x gravity pull of a cast hit moves the body straight down. Resolve
+        // it from the glide velocity alone (separate from any downhill slope wish below), and
+        // override Rapier's query pose because the character controller runs before transform
+        // sync.
+        let glide_drop = (-state.vertical_velocity() * dt).max(0.0);
+        let drop = walk_support::drop_straight_down(
+            context,
+            entity,
+            &body,
+            capsule,
+            &controller,
+            glide_drop,
+        );
+        if drop.distance > 0.0 {
+            body.translation.y -= drop.distance;
+            controller.custom_shape = Some((
+                capsule.clone(),
+                body.rotation.inverse() * (Vec3::NEG_Y * drop.distance),
+                Quat::IDENTITY,
+            ));
+        }
+        if drop.landed {
+            // RF-CC-014: Havok's character proxy contact solve projects the velocity onto the
+            // contact plane on impact, removing downward velocity on level treads and keeping only
+            // surface-tangent velocity on slopes. Resetting to `Supported` prevents 4 x gravity
+            // from accumulating across treads or downhill ticks.
+            state.vertical.set_supported(body.translation.y);
+        }
+    }
+    // RF-CC-016, RF-CC-017: on a supported slope the wish lies in the support plane. A cast hit
+    // runs the same walking step (RF-CC-014), so the surface below gives the normal there too
+    // (sampled after any glide drop so the ray reaches the surface just landed on). While
+    // gliding without a landing, projecting the wish also adds `wish.y * dt` to the free drop
+    // (existing design choice, bounded by Rapier's collision step).
+    let mut wish = state.horizontal_velocity;
+    if (supported || glide)
+        && !state.jump_active()
+        && let Some(context) = rapier.as_ref()
+        && let Some(normal) =
+            walk_support::support_normal(context, entity, &body, &controller, &tuning)
+    {
+        wish = walk_support::slope_velocity(wish, normal, controller.max_slope_climb_angle.cos());
+    }
+    let mut displacement = if glide {
+        // The vertical glide pull was applied straight down above; preserve `wish.y * dt`
+        // (negative only when moving downhill on a walkable slope, zero on flat treads and when
+        // standing still) so Rapier follows the slope instead of stepping horizontally off it and
+        // looping back into `glide` every tick.
+        wish * dt
+    } else {
+        (wish + Vec3::Y * state.vertical_velocity()) * dt
+    };
+    if supported
+        && !state.jump_active()
+        && let Some(context) = rapier.as_ref()
         && let Some(rise) = walk_step_rise(
-            &context,
+            context,
             entity,
             &body,
             capsule,
@@ -1784,8 +3695,7 @@ pub fn walk_movement_system(
             body.rotation.inverse() * (Vec3::Y * rise),
             Quat::IDENTITY,
         ));
-        state.grounded = false;
-        state.vertical_velocity = 0.0;
+        state.vertical.leave_support();
         displacement.y = 0.0;
     }
     controller.translation = Some(displacement);
@@ -1911,23 +3821,506 @@ fn walk_step_rise(
     Some(lift)
 }
 
+/// Body position at the previous and the latest fixed tick, used to show the WALK view between ticks.
+///
+/// Physics runs at 60 Hz and a display can run faster. A camera that follows the body only
+/// repeats its position on every frame that ran no tick: on 50% of frames at 120 Hz, 59% at 144 Hz
+/// and 75% at 240 Hz in the controller-feel measurements (`physics/feel_measure.rs`). The view now
+/// shows the point between the previous and the latest tick that matches how far the frame is into
+/// the next tick (`Time<Fixed>::overstep_fraction`).
+///
+/// This is presentation only. The body, its collision and every physics query keep the latest tick
+/// position (the tankard spawn ray, the carry hold point and the door return point read the body,
+/// not this pose). The view trails it by 0 to one tick, at most 16.7 ms. Look rotation is not interpolated, so turning has no
+/// added latency.
+///
+/// The blended position is the input of the first-person follow spring
+/// ([`walk_camera_follow_system`]). Retail needs no blend: its player controller moves once per
+/// rendered frame with that frame's time, and the camera follows that position (RF-PHYS-003,
+/// RF-CAM-018). Mudcrab's WALK controller runs on a fixed 60 Hz tick, so the blend is a Mudcrab
+/// stand-in that gives the spring a position that moves on every frame, as retail's does. Without
+/// it the spring samples a staircase of tick positions and an uneven frame rate aliases into the
+/// view. The long-term fix is a per-frame controller; this blend is not a retail mechanism.
+///
+/// Behaviour source: the Mudcrab controller-feel report, which takes the idea of showing a blend of
+/// the last two tick poses from the spud re-audit (chasmlol/spud, MIT, used as a map). This code is
+/// written from that written description, not from spud source.
+#[derive(Debug, Clone, Copy, Default, Resource)]
+pub struct WalkViewPose {
+    previous: Vec3,
+    latest: Vec3,
+    valid: bool,
+    /// The floating origin the two positions are stored in.
+    origin: Option<IVec2>,
+}
+
+impl WalkViewPose {
+    fn snap(&mut self, position: Vec3) {
+        *self = Self {
+            previous: position,
+            latest: position,
+            valid: true,
+            origin: self.origin,
+        };
+    }
+
+    /// Moves both stored positions into the space of `origin`. A floating-origin rebase moves the
+    /// body by whole cells outside the tick. The streamer subtracts the same displacement from the
+    /// body, so the blend continues across a cell border instead of snapping.
+    fn rebase(&mut self, origin: Option<IVec2>) {
+        if let (Some(old), Some(new)) = (self.origin, origin)
+            && old != new
+        {
+            let displacement = render_origin_displacement(old, new);
+            self.previous -= displacement;
+            self.latest -= displacement;
+        }
+        self.origin = origin;
+    }
+
+    /// Whether `body` is where the last tick left it. Anything else moved the body outside the
+    /// fixed tick (teleport, door arrival, origin rebase, entering WALK): show it where it is.
+    fn follows(&self, body: Vec3) -> bool {
+        self.valid && body == self.latest
+    }
+
+    fn shown(&self, fraction: f32) -> Vec3 {
+        self.previous.lerp(self.latest, fraction.clamp(0.0, 1.0))
+    }
+}
+
+/// Before a tick moves the body: drop a stale pose if something else moved the body since.
+fn walk_view_begin_tick(
+    mut pose: ResMut<WalkViewPose>,
+    render_origin: Option<Res<crate::streaming::RenderOrigin>>,
+    player: Query<&Transform, (With<PlayerBody>, Without<StreamingCamera>)>,
+) {
+    let Ok(body) = player.single() else {
+        return;
+    };
+    pose.rebase(render_origin.as_ref().map(|origin| origin.0));
+    if !pose.follows(body.translation) {
+        pose.snap(body.translation);
+    }
+}
+
+/// After physics wrote the body back: the latest tick becomes the end of the blend.
+fn walk_view_end_tick(
+    mut pose: ResMut<WalkViewPose>,
+    render_origin: Option<Res<crate::streaming::RenderOrigin>>,
+    player: Query<&Transform, (With<PlayerBody>, Without<StreamingCamera>)>,
+) {
+    let Ok(body) = player.single() else {
+        return;
+    };
+    pose.rebase(render_origin.as_ref().map(|origin| origin.0));
+    pose.previous = pose.latest;
+    pose.latest = body.translation;
+    pose.valid = true;
+}
+
+/// State of the first-person camera follow spring between rendered frames.
+#[derive(Debug, Default, Resource)]
+struct WalkCameraFollowState {
+    /// `None` until the first WALK frame, and again after leaving WALK.
+    spring: Option<camera_follow::FollowSpring>,
+    initialized: bool,
+    previous_origin: Option<IVec2>,
+}
+
 /// Camera follows the capsule at eye height; yaw on body, pitch on view (V9).
-pub fn walk_camera_follow_system(
+///
+/// The view position is the eye node plus the retail follow spring's lag (RF-CAM-001 to
+/// RF-CAM-007). It is evaluated once per rendered frame with the frame delta. This system runs in
+/// `Update`, so the spring is not tied to the fixed physics step. The spring itself is
+/// [`camera_follow::follow_spring_step`]. Its input is the body position blended between the last
+/// two ticks ([`WalkViewPose`]), not the latest tick, so it moves on every rendered frame.
+///
+/// Pause also holds a door-staged camera pose until its queued body placement can commit. The
+/// spring state is kept unchanged while it holds.
+#[allow(clippy::too_many_arguments)]
+fn walk_camera_follow_system(
+    virtual_time: Res<Time<Virtual>>,
     mode: Res<MoveMode>,
     tuning: Res<MovementTuning>,
     look: Res<LookIntent>,
+    time: Res<Time>,
+    fixed: Res<Time<Fixed>>,
+    mut pose: ResMut<WalkViewPose>,
+    camera_space: Option<Res<crate::sky::CameraSpace>>,
+    render_origin: Option<Res<crate::streaming::RenderOrigin>>,
+    mut teleports: MessageReader<TeleportPlayer>,
+    crossing: Option<Res<crate::door_crossing::DoorCrossing>>,
+    hold: Option<Res<WalkSpawnHold>>,
+    mut follow: ResMut<WalkCameraFollowState>,
     player: Query<&Transform, (With<PlayerBody>, Without<StreamingCamera>)>,
     mut camera: Query<&mut Transform, With<StreamingCamera>>,
 ) {
+    let mut teleported = false;
+    for _ in teleports.read() {
+        teleported = true;
+    }
+    let space_changed = camera_space
+        .as_ref()
+        .is_some_and(|space| space.is_changed());
+    let current_origin = render_origin.as_ref().map(|origin| origin.0);
+    // A floating-origin rebase shifts the body and the view by whole cells. It is not a retail
+    // event. The spring state is shifted by the same displacement below, so the lag is unchanged.
+    let rebase = follow
+        .previous_origin
+        .zip(current_origin)
+        .filter(|(old, new)| old != new)
+        .map(|(old, new)| render_origin_displacement(old, new));
+    follow.previous_origin = current_origin;
+
+    if virtual_time.is_paused()
+        && crossing
+            .as_ref()
+            .is_some_and(|crossing| crossing.is_active())
+    {
+        return;
+    }
     if *mode != MoveMode::Walk {
+        follow.spring = None;
         return;
     }
     let (Ok(body), Ok(mut view)) = (player.single(), camera.single_mut()) else {
         return;
     };
+    pose.rebase(current_origin);
+    // A reset frame (below) shows the body itself, so the pose is snapped to it: a tick that moved
+    // the body while it settles must not leave the view up to one tick behind. Ordinary frames keep
+    // the blend.
+    let placing = hold.as_ref().is_some_and(|hold| hold.is_active())
+        || crossing
+            .as_ref()
+            .is_some_and(|crossing| crossing.is_active());
+    let reset = teleported || space_changed || placing;
+    if reset || !pose.follows(body.translation) {
+        pose.snap(body.translation);
+    }
+    let feet = pose.shown(fixed.overstep_fraction());
+    let target = feet + Vec3::Y * tuning.eye_height;
+    if !follow.initialized {
+        // The authored startup camera pose is authoritative for the first frame.
+        follow.initialized = true;
+        follow.spring = Some(camera_follow::FollowSpring::at_rest(feet, 0.0));
+        set_walk_camera_rotation(&mut view, body, look.pitch);
+        return;
+    }
+
+    // Engine plumbing, not retail behaviour. A teleport and a camera space change move the body
+    // and the view into a new frame, so the old smoothed point is meaningless there. Retail
+    // reaches the same result for a teleport over 300 units through the snap (RF-CAM-002). A door
+    // crossing and the safe-placement hold place the body without player control. They are
+    // plumbing for Mudcrab-only mechanisms that retail does not have, so the view follows the
+    // body directly until they end. The spring weight carries over. Entering WALK needs no reset:
+    // the spring is `None` outside WALK and starts at rest on the feet.
+    let mut previous = follow
+        .spring
+        .unwrap_or(camera_follow::FollowSpring::at_rest(feet, 0.0));
+    if let Some(displacement) = rebase {
+        // The smoothed point lives in the same render space as the feet. Move it with them.
+        previous.smoothed -= displacement;
+    }
+    let step = if reset {
+        camera_follow::FollowStep {
+            state: camera_follow::FollowSpring::at_rest(feet, previous.weight),
+            lag: Vec3::ZERO,
+        }
+    } else if time.delta_secs() <= 0.0 {
+        // Paused (focus pause, console, a held frame): no time passes, so the spring keeps its
+        // state. A step of zero length would scale the lag by the weight again on every paused
+        // frame, and clear the velocity (the momentum term would be lost on resume).
+        camera_follow::FollowStep {
+            state: previous,
+            lag: previous.smoothed - feet,
+        }
+    } else {
+        camera_follow::follow_spring_step(
+            previous,
+            camera_follow::FollowInput {
+                feet,
+                delta_secs: time.delta_secs(),
+                // RF-CAM-004: the player is controls-driven in normal play. Mudcrab has no
+                // AI-driven player movement.
+                controls_driven: true,
+                // RF-CAMW-001: Mudcrab has no mount state yet, so this stays false.
+                is_on_mount: false,
+                // The engine has no third-person camera. RF-CAM-006: it would get no spring.
+                view: camera_follow::FollowView::FirstPerson,
+            },
+        )
+    };
+    follow.spring = Some(step.state);
+    view.translation = target + step.lag;
+    set_walk_camera_rotation(&mut view, body, look.pitch);
+}
+
+/// Shift Rapier rigid bodies by `-displacement` during a floating-origin rebase, propagate their
+/// new poses to attached colliders, and immediately refresh the broad-phase BVH leaves.
+///
+/// `propagate_modified_body_positions_to_colliders` only updates `ColliderSet` poses; Rapier's
+/// `broad_phase` is otherwise not refreshed until `PhysicsSet::StepSimulation`. Without an
+/// immediate BVH update, the first `FixedUpdate` tick after a rebase runs `walk_movement_system`
+/// spatial queries against stale AABBs 4096 units away.
+/// external-name: bevy_rapier3d `update_character_controls` system
+/// Likewise, `update_character_controls` (`SyncBackend`) runs before `PhysicsSet::StepSimulation`,
+/// causing a one-tick collision dropout that can drop the player through thin terrain.
+pub(crate) fn rebase_rapier_bodies(
+    context: &mut bevy_rapier3d::prelude::RapierContextMut<'_>,
+    entities: impl IntoIterator<Item = Entity>,
+    displacement: Vec3,
+) {
+    let mut moved_colliders = Vec::new();
+    for entity in entities {
+        if let Some(handle) = context.entity2body().get(&entity).copied()
+            && let Some(body) = context.rigidbody_set.bodies.get_mut(handle)
+        {
+            body.set_translation(body.translation() - displacement, false);
+            moved_colliders.extend_from_slice(body.colliders());
+        }
+    }
+    context.propagate_modified_body_positions_to_colliders();
+    let params = context.simulation.integration_parameters;
+    for handle in moved_colliders {
+        if let Some(collider) = context.colliders.colliders.get(handle)
+            && collider.is_enabled()
+        {
+            let aabb = collider.compute_broad_phase_aabb(&params, &context.rigidbody_set.bodies);
+            if aabb.mins.is_finite() && aabb.maxs.is_finite() {
+                context
+                    .simulation
+                    .broad_phase
+                    .set_aabb(&params, handle, aabb);
+            }
+        }
+    }
+}
+
+/// The displacement of the floating origin from `old` to `new`, in render-space units. The
+/// streamer subtracts it from the body and the view when it rebases.
+fn render_origin_displacement(old: IVec2, new: IVec2) -> Vec3 {
+    let shift = new - old;
+    Vec3::new(
+        shift.x as f32 * crate::world::components::CELL_SIZE,
+        0.0,
+        -(shift.y as f32) * crate::world::components::CELL_SIZE,
+    )
+}
+
+fn set_walk_camera_rotation(view: &mut Transform, body: &Transform, pitch: f32) {
     let (yaw, _, _) = body.rotation.to_euler(EulerRot::YXZ);
-    view.translation = body.translation + Vec3::Y * tuning.eye_height;
-    view.rotation = Quat::from_euler(EulerRot::YXZ, yaw, look.pitch, 0.0);
+    view.rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+}
+
+#[cfg(test)]
+mod walk_camera_presentation_tests {
+    use super::*;
+
+    #[test]
+    fn camera_placement_resets_drop_the_smoothed_point_and_follow_full_position() {
+        let mut app = headless::fixture_app();
+        let (body, camera) = {
+            let mut bodies = app.world_mut().query_filtered::<Entity, With<PlayerBody>>();
+            let body = bodies.single(app.world()).unwrap();
+            let mut cameras = app
+                .world_mut()
+                .query_filtered::<Entity, With<StreamingCamera>>();
+            (body, cameras.single(app.world()).unwrap())
+        };
+        app.insert_resource(MoveMode::Walk);
+        app.world_mut().run_schedule(Update);
+        for case in 0..4 {
+            {
+                let mut follow = app.world_mut().resource_mut::<WalkCameraFollowState>();
+                follow.initialized = true;
+                follow.spring = Some(camera_follow::FollowSpring::at_rest(Vec3::ZERO, 1.0));
+            }
+            let destination = Vec3::new(500.0 + case as f32 * 100.0, 800.0, -900.0);
+            app.world_mut()
+                .get_mut::<Transform>(body)
+                .unwrap()
+                .translation = destination;
+            match case {
+                0 => {
+                    app.world_mut().write_message(TeleportPlayer {
+                        position: destination,
+                        sampled_ground_y: Some(destination.y),
+                        yaw: 0.4,
+                    });
+                }
+                1 => {
+                    app.insert_resource(crate::sky::CameraSpace::Interior);
+                }
+                2 => {
+                    app.insert_resource(MoveMode::Noclip);
+                    app.world_mut().run_schedule(Update);
+                    app.insert_resource(MoveMode::Walk);
+                }
+                _ => {
+                    // Engine plumbing: the safe-placement hold places the body without control.
+                    app.world_mut().resource_mut::<WalkSpawnHold>().active = true;
+                }
+            }
+            app.world_mut().run_schedule(Update);
+            let position = app.world().get::<Transform>(body).unwrap().translation;
+            let view = app.world().get::<Transform>(camera).unwrap().translation;
+            assert!(
+                view.distance(position + Vec3::Y * MovementTuning::default().eye_height) < 1.0e-3,
+                "reset case {case} retained an old camera coordinate: {view:?} vs {position:?}"
+            );
+            let spring = app
+                .world()
+                .resource::<WalkCameraFollowState>()
+                .spring
+                .expect("the spring is seeded after a reset");
+            assert_eq!(spring.smoothed, position);
+            assert_eq!(spring.velocity, Vec3::ZERO);
+            app.world_mut().resource_mut::<WalkSpawnHold>().active = false;
+        }
+    }
+
+    /// While no time passes (focus pause, console), the follow spring keeps its lag, velocity and
+    /// weight. A zero-length step would scale the lag by the weight on every paused frame.
+    #[test]
+    fn a_paused_frame_keeps_the_follow_spring() {
+        let mut app = headless::fixture_app();
+        let (body, camera) = {
+            let mut bodies = app.world_mut().query_filtered::<Entity, With<PlayerBody>>();
+            let body = bodies.single(app.world()).unwrap();
+            let mut cameras = app
+                .world_mut()
+                .query_filtered::<Entity, With<StreamingCamera>>();
+            (body, cameras.single(app.world()).unwrap())
+        };
+        let eye = Vec3::Y * MovementTuning::default().eye_height;
+        app.insert_resource(MoveMode::Walk);
+        app.insert_resource(crate::streaming::RenderOrigin(IVec2::ZERO));
+        app.world_mut().run_schedule(Update);
+        let feet = Vec3::new(1_000.0, 300.0, -500.0);
+        app.world_mut()
+            .get_mut::<Transform>(body)
+            .unwrap()
+            .translation = feet;
+        // A spring that has not reached full weight, with a lag and a velocity.
+        let running = camera_follow::FollowSpring {
+            smoothed: feet - Vec3::new(20.0, -6.0, 0.0),
+            velocity: Vec3::new(370.0, -100.0, 0.0),
+            weight: 0.5,
+        };
+        {
+            let mut follow = app.world_mut().resource_mut::<WalkCameraFollowState>();
+            follow.initialized = true;
+            follow.spring = Some(running);
+        }
+        for _ in 0..5 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::ZERO);
+            app.world_mut().run_schedule(Update);
+        }
+        let follow = app.world().resource::<WalkCameraFollowState>();
+        assert_eq!(
+            follow.spring,
+            Some(running),
+            "a paused frame changed the spring"
+        );
+        let view = app.world().get::<Transform>(camera).unwrap().translation;
+        let lag = running.smoothed - feet;
+        assert!(
+            (view - (feet + eye + lag)).length() < 1.0e-3,
+            "the paused view moved: view={view:?} expected lag {lag:?}"
+        );
+    }
+
+    /// A floating-origin rebase moves the body, the view and the smoothed point by the same
+    /// displacement. The lag, which is about 20 units while running, must not change in the world
+    /// frame, so the view does not pop forward at a cell border.
+    #[test]
+    fn a_render_origin_rebase_while_running_keeps_the_camera_offset() {
+        let mut app = headless::fixture_app();
+        let (body, camera) = {
+            let mut bodies = app.world_mut().query_filtered::<Entity, With<PlayerBody>>();
+            let body = bodies.single(app.world()).unwrap();
+            let mut cameras = app
+                .world_mut()
+                .query_filtered::<Entity, With<StreamingCamera>>();
+            (body, cameras.single(app.world()).unwrap())
+        };
+        let eye = Vec3::Y * MovementTuning::default().eye_height;
+        app.insert_resource(MoveMode::Walk);
+        app.insert_resource(crate::streaming::RenderOrigin(IVec2::ZERO));
+        app.world_mut().run_schedule(Update);
+        let feet = Vec3::new(1_000.0, 300.0, -500.0);
+        app.world_mut()
+            .get_mut::<Transform>(body)
+            .unwrap()
+            .translation = feet;
+        // A running spring: the smoothed point trails the feet and moves with them.
+        let running = camera_follow::FollowSpring {
+            smoothed: feet - Vec3::new(20.0, 0.0, 0.0),
+            velocity: Vec3::new(370.0, 0.0, 0.0),
+            weight: 1.0,
+        };
+        {
+            let mut follow = app.world_mut().resource_mut::<WalkCameraFollowState>();
+            follow.initialized = true;
+            follow.spring = Some(running);
+        }
+        // A running frame: the fixture's first frame has no elapsed time, and a frame with none is
+        // a paused frame that keeps the spring (see `a_paused_frame_keeps_the_follow_spring`).
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_secs_f32(PHYSICS_TIMESTEP));
+        // The same frame without a rebase is the control.
+        let delta_secs = app.world().resource::<Time>().delta_secs();
+        let expected = camera_follow::follow_spring_step(
+            running,
+            camera_follow::FollowInput {
+                feet,
+                delta_secs,
+                controls_driven: true,
+                is_on_mount: false,
+                view: camera_follow::FollowView::FirstPerson,
+            },
+        );
+        assert!(
+            expected.lag.x.abs() > 1.0,
+            "the fixture needs a visible lag: {:?}",
+            expected.lag
+        );
+        // The streamer rebases: the origin moves one cell in X and in Y, and the body and the view
+        // are shifted by the displacement.
+        let new_origin = IVec2::new(1, 1);
+        let displacement = render_origin_displacement(IVec2::ZERO, new_origin);
+        assert_ne!(displacement, Vec3::ZERO);
+        app.world_mut()
+            .resource_mut::<crate::streaming::RenderOrigin>()
+            .0 = new_origin;
+        for entity in [body, camera] {
+            app.world_mut()
+                .get_mut::<Transform>(entity)
+                .unwrap()
+                .translation -= displacement;
+        }
+        app.world_mut().run_schedule(Update);
+        let view = app.world().get::<Transform>(camera).unwrap().translation;
+        let shifted_feet = feet - displacement;
+        assert!(
+            (view - (shifted_feet + eye) - expected.lag).length() < 1.0e-3,
+            "the rebase changed the camera offset: view={view:?} lag={:?}",
+            expected.lag
+        );
+        let spring = app
+            .world()
+            .resource::<WalkCameraFollowState>()
+            .spring
+            .unwrap();
+        assert!((spring.smoothed - (shifted_feet + expected.lag)).length() < 1.0e-3);
+        assert_eq!(spring.velocity, expected.state.velocity);
+        assert_eq!(spring.weight, expected.state.weight);
+    }
 }
 
 /// Attempt NOCLIP->WALK at the camera pose; overlap pushes the search upward
@@ -2049,10 +4442,14 @@ type TeleportBodyQuery<'w, 's> = Query<
 
 /// Applies [`TeleportPlayer`]: places the body, zeroes its velocity and walk state, and holds WALK
 /// until bounded destination collision is available. In NOCLIP the body stays disabled and only
-/// the camera moves.
+/// the camera moves. Door placements queued before a pause are retained until world resume;
+/// explicit console teleports outside a crossing remain intentional paused-world edits.
 #[allow(clippy::too_many_arguments)]
 fn apply_teleport_player(
     mut teleports: MessageReader<TeleportPlayer>,
+    mut pending: Local<Option<TeleportPlayer>>,
+    time: Res<Time<Virtual>>,
+    crossing: Option<Res<crate::door_crossing::DoorCrossing>>,
     mut hold: ResMut<WalkSpawnHold>,
     mode: Res<MoveMode>,
     tuning: Res<MovementTuning>,
@@ -2062,7 +4459,14 @@ fn apply_teleport_player(
     mut camera: Query<&mut Transform, (With<StreamingCamera>, Without<PlayerBody>)>,
     mut commands: Commands,
 ) {
-    let Some(teleport) = teleports.read().last().copied() else {
+    let deferred = pending.is_some();
+    if let Some(teleport) = teleports.read().last().copied() {
+        *pending = Some(teleport);
+    }
+    if time.is_paused() && (deferred || crossing.is_some_and(|crossing| crossing.is_active())) {
+        return;
+    }
+    let Some(teleport) = pending.take() else {
         return;
     };
     *hold = WalkSpawnHold::default();
@@ -2118,6 +4522,9 @@ mod walk_tests {
             .insert_resource(SprintLatch::default());
         app.world_mut().spawn((PlayerBody, Transform::default()));
         let sample = |app: &mut App| {
+            app.world_mut()
+                .run_system_once(sprint_latch_system)
+                .unwrap();
             app.world_mut().run_system_once(walk_intent_system).unwrap();
             app.world().resource::<WalkIntent>().target_speed
         };
@@ -2203,11 +4610,29 @@ mod walk_tests {
             target_speed: tuning.run_speed,
             jump_pressed: false,
         };
-        integrate_walk(&mut state, &intent, &tuning, PHYSICS_TIMESTEP, true);
+        integrate_walk(
+            &mut state,
+            &intent,
+            &tuning,
+            PHYSICS_TIMESTEP,
+            ResolvedWalk {
+                y: 0.0,
+                grounded: true,
+            },
+        );
         let expected = tuning.horizontal_acceleration * PHYSICS_TIMESTEP;
         assert!((state.horizontal_velocity.x - expected).abs() < 0.01);
         for _ in 0..600 {
-            integrate_walk(&mut state, &intent, &tuning, PHYSICS_TIMESTEP, true);
+            integrate_walk(
+                &mut state,
+                &intent,
+                &tuning,
+                PHYSICS_TIMESTEP,
+                ResolvedWalk {
+                    y: 0.0,
+                    grounded: true,
+                },
+            );
         }
         assert!((state.horizontal_velocity.length() - tuning.run_speed).abs() < 0.5);
     }
@@ -2220,14 +4645,35 @@ mod walk_tests {
             jump_pressed: true,
             ..default()
         };
-        integrate_walk(&mut state, &air_jump, &tuning, PHYSICS_TIMESTEP, false);
-        assert!(state.vertical_velocity < 0.0);
+        integrate_walk(
+            &mut state,
+            &air_jump,
+            &tuning,
+            PHYSICS_TIMESTEP,
+            ResolvedWalk {
+                y: 0.0,
+                grounded: false,
+            },
+        );
+        assert!(state.vertical_velocity() < 0.0);
         let grounded_jump = WalkIntent {
             jump_pressed: true,
             ..default()
         };
-        integrate_walk(&mut state, &grounded_jump, &tuning, PHYSICS_TIMESTEP, true);
-        assert!((state.vertical_velocity - tuning.jump_launch).abs() < f32::EPSILON);
+        integrate_walk(
+            &mut state,
+            &grounded_jump,
+            &tuning,
+            PHYSICS_TIMESTEP,
+            ResolvedWalk {
+                y: 0.0,
+                grounded: true,
+            },
+        );
+        let expected = ((2.0_f32 * 9.81 * (76.0 * f32::from_bits(0x3c6a_161e))).sqrt()
+            - 9.81 * 1.35 * PHYSICS_TIMESTEP)
+            * f32::from_bits(0x428b_fb85);
+        assert!((state.vertical_velocity() - expected).abs() < 0.0001);
     }
 
     #[test]
@@ -2246,10 +4692,7 @@ mod walk_tests {
             (controller.max_slope_climb_angle - tuning.slope_climb_degrees.to_radians()).abs()
                 < 1.0e-6
         );
-        assert_eq!(
-            controller.snap_to_ground,
-            Some(CharacterLength::Absolute(tuning.ground_snap))
-        );
+        assert_eq!(controller.snap_to_ground, None, "retail has no ground snap");
     }
 }
 
@@ -2315,7 +4758,7 @@ pub(crate) mod headless {
         let (transform, state, output) = query.single(app.world()).expect("player body");
         (
             transform.translation,
-            state.grounded || output.map(|o| o.grounded).unwrap_or(false),
+            state.grounded() || output.map(|o| o.grounded).unwrap_or(false),
         )
     }
 }
@@ -2323,7 +4766,7 @@ pub(crate) mod headless {
 #[cfg(test)]
 mod world_startup_tests {
     use super::*;
-    use bevy::{mesh::MeshPlugin, time::TimeUpdateStrategy};
+    use bevy::{ecs::system::RunSystemOnce, mesh::MeshPlugin, time::TimeUpdateStrategy};
 
     fn world_app() -> App {
         let mut app = App::new();
@@ -2427,7 +4870,16 @@ mod world_startup_tests {
         let ground = floor(&mut app, true);
         {
             let mut state = app.world_mut().get_mut::<WalkState>(entity).unwrap();
-            state.vertical_velocity = -900.0;
+            integrate_walk(
+                &mut state,
+                &WalkIntent::default(),
+                &MovementTuning::default(),
+                1.0,
+                ResolvedWalk {
+                    y: 500.0,
+                    grounded: false,
+                },
+            );
             state.horizontal_velocity = Vec3::X * 300.0;
         }
         tick(&mut app, 20);
@@ -2715,7 +5167,7 @@ mod world_startup_tests {
         let entity = body(&mut app);
         let state = app.world().get::<WalkState>(entity).unwrap();
         assert_eq!(state.horizontal_velocity, Vec3::ZERO);
-        assert_eq!(state.vertical_velocity, 0.0);
+        assert_eq!(state.vertical_velocity(), 0.0);
         assert!(!app.world().resource::<SprintLatch>().0);
     }
 
@@ -2723,17 +5175,23 @@ mod world_startup_tests {
     fn tcl_cancels_hold_and_round_trips() {
         let mut app = world_app();
         let entity = body(&mut app);
-        app.world_mut()
-            .get_mut::<WalkState>(entity)
-            .unwrap()
-            .vertical_velocity = -900.0;
+        integrate_walk(
+            &mut app.world_mut().get_mut::<WalkState>(entity).unwrap(),
+            &WalkIntent::default(),
+            &MovementTuning::default(),
+            1.0,
+            ResolvedWalk {
+                y: 500.0,
+                grounded: false,
+            },
+        );
         app.world_mut().resource_mut::<SprintLatch>().0 = true;
         crate::console::execute_line(app.world_mut(), "tcl");
         assert_eq!(
             app.world()
                 .get::<WalkState>(entity)
                 .unwrap()
-                .vertical_velocity,
+                .vertical_velocity(),
             0.0
         );
         assert!(!app.world().resource::<SprintLatch>().0);
@@ -2744,8 +5202,9 @@ mod world_startup_tests {
         assert!(!app.world().resource::<WalkSpawnHold>().active);
     }
 
+    /// A live menu owns input but cannot suspend safe fixed-step placement.
     #[test]
-    fn startup_hold_and_walk_pause_with_console_and_door_crossing_guards() {
+    fn pause704_live_menu_releases_spawn_hold_but_unsafe_door_does_not() {
         let mut app = world_app();
         let elapsed = WALK_SPAWN_TIMEOUT_SECONDS - PHYSICS_TIMESTEP * 0.5;
         app.world_mut().resource_mut::<WalkSpawnHold>().elapsed = elapsed;
@@ -2753,22 +5212,325 @@ mod world_startup_tests {
             open: true,
             ..default()
         });
-        tick(&mut app, 1);
-        assert_mode(&mut app, MoveMode::Walk);
-        assert!(app.world().resource::<WalkSpawnHold>().active);
-        assert_eq!(app.world().resource::<WalkSpawnHold>().elapsed, elapsed);
-
-        app.insert_resource(crate::console::ConsoleState::default());
         app.insert_resource(crate::door_crossing::DoorCrossing::holding_for_test());
         tick(&mut app, 1);
-        assert_mode(&mut app, MoveMode::Walk);
-        assert!(app.world().resource::<WalkSpawnHold>().active);
         assert_eq!(app.world().resource::<WalkSpawnHold>().elapsed, elapsed);
-
         app.insert_resource(crate::door_crossing::DoorCrossing::default());
         tick(&mut app, 1);
         assert_mode(&mut app, MoveMode::Noclip);
         assert!(!app.world().resource::<WalkSpawnHold>().active);
+    }
+
+    /// Seed through the public walking system, which owns the integrator's resolved-input API.
+    fn seed_falling_motion(app: &mut App, entity: Entity, jumping: bool) {
+        app.world_mut()
+            .resource_mut::<Time<Fixed>>()
+            .advance_by(std::time::Duration::from_secs_f32(PHYSICS_TIMESTEP));
+        app.world_mut()
+            .entity_mut(entity)
+            .remove::<KinematicCharacterControllerOutput>();
+        if jumping {
+            app.world_mut()
+                .entity_mut(entity)
+                .insert(KinematicCharacterControllerOutput {
+                    grounded: true,
+                    desired_translation: Vec3::ZERO,
+                    effective_translation: Vec3::ZERO,
+                    collisions: Vec::new(),
+                    is_sliding_down_slope: false,
+                });
+            *app.world_mut().resource_mut::<WalkIntent>() = WalkIntent {
+                jump_pressed: true,
+                ..default()
+            };
+            app.world_mut()
+                .run_system_once(walk_movement_system)
+                .unwrap();
+            app.world_mut()
+                .entity_mut(entity)
+                .remove::<KinematicCharacterControllerOutput>();
+        }
+        *app.world_mut().resource_mut::<WalkIntent>() = WalkIntent {
+            wish_dir: if jumping { Vec3::X } else { Vec3::ZERO },
+            target_speed: if jumping { 200.0 } else { 0.0 },
+            ..default()
+        };
+        for _ in 0..if jumping { 120 } else { 6 } {
+            app.world_mut()
+                .run_system_once(walk_movement_system)
+                .unwrap();
+        }
+    }
+
+    /// Exercise the production schedule with stale input and an airborne body.
+    #[test]
+    fn pause704_live_menu_integrates_neutral_input_without_erasing_motion() {
+        let mut app = world_app();
+        app.world_mut().resource_mut::<WalkSpawnHold>().active = false;
+        let entity = body(&mut app);
+        app.world_mut()
+            .get_mut::<Transform>(entity)
+            .unwrap()
+            .translation
+            .y = 2000.0;
+        seed_falling_motion(&mut app, entity, true);
+        *app.world_mut().resource_mut::<WalkIntent>() = WalkIntent {
+            wish_dir: Vec3::Z,
+            target_speed: 300.0,
+            jump_pressed: true,
+        };
+        app.world_mut().resource_mut::<SprintLatch>().0 = true;
+        app.insert_resource(crate::console::ConsoleState {
+            open: true,
+            ..default()
+        });
+        app.insert_resource(CursorCapture::Released);
+        tick(&mut app, 2); // The first fixed tick registers the body with Rapier.
+        let state = app.world().get::<WalkState>(entity).unwrap();
+        let fallen_to = app.world().get::<Transform>(entity).unwrap().translation;
+        let falling_step = app
+            .world()
+            .get::<KinematicCharacterControllerOutput>(entity)
+            .unwrap()
+            .effective_translation
+            .y;
+        assert!(falling_step < 0.0, "menu must not suspend gravity");
+        assert!(state.horizontal_velocity.x > 0.0, "preserve inertia");
+        assert_eq!(state.horizontal_velocity.z, 0.0, "neutral wish");
+        assert!(!app.world().resource::<WalkIntent>().jump_pressed);
+        assert!(!app.world().resource::<SprintLatch>().0);
+        // Focus release must preserve the airborne state on a paused frame.
+        app.insert_resource(crate::console::ConsoleState::default());
+        app.insert_resource(CursorCapture::Captured);
+        let window = app
+            .world_mut()
+            .spawn((
+                Window {
+                    focused: false,
+                    ..default()
+                },
+                bevy::window::PrimaryWindow,
+            ))
+            .id();
+        app.world_mut().resource_mut::<Time<Virtual>>().pause();
+        tick(&mut app, 1);
+        assert_eq!(
+            app.world().get::<Transform>(entity).unwrap().translation,
+            fallen_to
+        );
+        assert_eq!(
+            *app.world().resource::<CursorCapture>(),
+            CursorCapture::Released
+        );
+        assert!(!app.world().get::<Window>(window).unwrap().focused);
+        app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
+        tick(&mut app, 1); // Release focus while preserving the earlier manual pause.
+        app.world_mut().resource_mut::<Time<Virtual>>().unpause();
+        tick(&mut app, 1);
+        let resumed_step = app
+            .world()
+            .get::<KinematicCharacterControllerOutput>(entity)
+            .unwrap()
+            .effective_translation
+            .y;
+        assert!(
+            resumed_step <= falling_step,
+            "focus release must preserve falling speed"
+        );
+    }
+
+    /// Paused console edits still synchronize the view when no crossing owns its staged pose.
+    #[test]
+    fn pause704_camera_follows_paused_console_edits_outside_crossings() {
+        let mut app = world_app();
+        let entity = body(&mut app);
+        let position = Vec3::new(123.0, 456.0, 789.0);
+        app.world_mut()
+            .get_mut::<Transform>(entity)
+            .unwrap()
+            .translation = position;
+        app.world_mut().resource_mut::<Time<Virtual>>().pause();
+        app.world_mut()
+            .run_system_once(walk_camera_follow_system)
+            .unwrap();
+        let view = app
+            .world_mut()
+            .query_filtered::<&Transform, With<StreamingCamera>>()
+            .single(app.world())
+            .unwrap();
+        assert_eq!(
+            view.translation,
+            position + Vec3::Y * app.world().resource::<MovementTuning>().eye_height
+        );
+    }
+
+    /// Door commands are consumed a frame after space switching; pause can start in between.
+    #[test]
+    fn pause704_queued_door_teleport_survives_message_expiry_without_committing() {
+        let mut app = world_app();
+        app.insert_resource(crate::door_crossing::DoorCrossing::holding_for_test());
+        let entity = body(&mut app);
+        let before = app.world().get::<Transform>(entity).unwrap().translation;
+        let camera = app
+            .world_mut()
+            .query_filtered::<Entity, With<StreamingCamera>>()
+            .single(app.world())
+            .unwrap();
+        // switch_space stages the camera before the next Update consumes the body teleport.
+        let staged_view = Vec3::new(123.0, 626.0, 789.0);
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .unwrap()
+            .translation = staged_view;
+        app.world_mut().resource_mut::<Time<Virtual>>().pause();
+        app.world_mut().write_message(TeleportPlayer {
+            position: Vec3::new(123.0, 456.0, 789.0),
+            sampled_ground_y: None,
+            yaw: 0.6,
+        });
+        tick(&mut app, 10);
+        assert_eq!(
+            app.world().get::<Transform>(entity).unwrap().translation,
+            before
+        );
+        assert_eq!(
+            app.world().get::<Transform>(camera).unwrap().translation,
+            staged_view,
+            "camera follow must not undo the door's staged view during pause"
+        );
+        app.world_mut().resource_mut::<Time<Virtual>>().unpause();
+        tick(&mut app, 1);
+        let expected = body_and_camera_for_feet(
+            app.world().resource::<MovementTuning>(),
+            Vec3::new(123.0, 456.0, 789.0),
+        )
+        .0;
+        assert_eq!(
+            app.world().get::<Transform>(entity).unwrap().translation,
+            expected
+        );
+    }
+
+    /// Secondary windows never own game focus; opting out releases input while physics runs.
+    #[test]
+    fn pause704_always_active_and_secondary_window_focus() {
+        let mut app = world_app();
+        let primary = app
+            .world_mut()
+            .spawn((Window::default(), PrimaryWindow, CursorOptions::default()))
+            .id();
+        let secondary = app
+            .world_mut()
+            .spawn((
+                Window {
+                    focused: false,
+                    ..default()
+                },
+                CursorOptions::default(),
+            ))
+            .id();
+        app.insert_resource(CursorCapture::Captured);
+        tick(&mut app, 1);
+        assert!(!app.world().resource::<Time<Virtual>>().is_paused());
+        assert_eq!(
+            *app.world().resource::<CursorCapture>(),
+            CursorCapture::Captured
+        );
+        assert_eq!(
+            app.world()
+                .get::<CursorOptions>(secondary)
+                .unwrap()
+                .grab_mode,
+            CursorGrabMode::None
+        );
+        assert!(app.world().get::<CursorOptions>(secondary).unwrap().visible);
+        assert_eq!(
+            app.world().get::<CursorOptions>(primary).unwrap().grab_mode,
+            CursorGrabMode::Locked
+        );
+        app.insert_resource(crate::config::EngineConfig {
+            always_active: true,
+            ..default()
+        });
+        app.world_mut().get_mut::<Window>(primary).unwrap().focused = false;
+        let entity = body(&mut app);
+        app.world_mut().resource_mut::<WalkSpawnHold>().active = false;
+        app.world_mut()
+            .get_mut::<Transform>(entity)
+            .unwrap()
+            .translation
+            .y = 2000.0;
+        seed_falling_motion(&mut app, entity, false);
+        tick(&mut app, 1);
+        assert!(!app.world().resource::<Time<Virtual>>().is_paused());
+        assert_eq!(
+            *app.world().resource::<CursorCapture>(),
+            CursorCapture::Released
+        );
+        assert!(app.world().get::<Transform>(entity).unwrap().translation.y < 2000.0);
+        app.world_mut()
+            .resource_mut::<crate::config::EngineConfig>()
+            .always_active = false;
+        tick(&mut app, 1);
+        assert!(app.world().resource::<Time<Virtual>>().is_paused());
+    }
+
+    /// The first background frame must be paused before the time system runs.
+    #[test]
+    fn pause704_primary_focus_pauses_before_fixed_ticks_and_discards_background_time() {
+        let mut app = world_app();
+        let window = app
+            .world_mut()
+            .spawn((
+                Window {
+                    focused: false,
+                    ..default()
+                },
+                bevy::window::PrimaryWindow,
+            ))
+            .id();
+        let before = app.world().resource::<Time<Virtual>>().elapsed();
+        tick(&mut app, 1);
+        assert!(
+            app.world().resource::<Time<Virtual>>().is_paused(),
+            "focus loss must pause"
+        );
+        assert_eq!(app.world().resource::<Time<Virtual>>().elapsed(), before);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs(90),
+        ));
+        tick(&mut app, 1);
+        app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
+        tick(&mut app, 1);
+        assert_eq!(
+            app.world().resource::<Time<Virtual>>().elapsed(),
+            before,
+            "no resume catch-up"
+        );
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(
+            std::time::Duration::from_secs_f32(PHYSICS_TIMESTEP),
+        ));
+        tick(&mut app, 1);
+        assert!(app.world().resource::<Time<Virtual>>().elapsed() > before);
+    }
+
+    #[test]
+    fn a_door_crossing_does_not_freeze_the_sprint_latch_under_the_mouse() {
+        // Look input is not paused by a crossing, so the latch it reads must keep updating.
+        let mut app = world_app();
+        app.insert_resource(CursorCapture::Captured);
+        app.insert_resource(crate::door_crossing::DoorCrossing::holding_for_test());
+        app.world_mut().resource_mut::<SprintLatch>().0 = true;
+        let yaw = |app: &App| app.world().resource::<LookIntent>().yaw;
+        let before = yaw(&app);
+        app.world_mut()
+            .write_message(bevy::input::mouse::MouseMotion {
+                delta: Vec2::new(100.0, 0.0),
+            });
+        tick(&mut app, 1);
+        // No movement key is held, so the latch is off and yaw uses the full walk rate.
+        assert!(!app.world().resource::<SprintLatch>().0);
+        assert!((before - yaw(&app) - 100.0 * 0.000_785).abs() < 1.0e-4);
     }
 
     #[test]
@@ -3182,7 +5944,7 @@ mod simulation_tests {
     }
 
     #[test]
-    fn jump_ascent_survives_ground_probe_and_lands_on_descent() {
+    fn jump_gravity_and_apex_follow_the_highest_resolved_position() {
         let tuning = MovementTuning::default();
         let mut state = WalkState::default();
         integrate_walk(
@@ -3193,27 +5955,41 @@ mod simulation_tests {
             },
             &tuning,
             PHYSICS_TIMESTEP,
-            true,
+            ResolvedWalk {
+                y: 100.0,
+                grounded: true,
+            },
         );
-        for step in 1..=10 {
+        // Each sample is the position returned by collision resolution on the preceding tick.
+        for (y, gravity_multiplier, apex) in [
+            (104.0, 1.0, 4.0),
+            (104.0, 1.35, 4.0),
+            (101.0, 1.35, 4.0),
+            (103.0, 1.35, 4.0),
+            (105.0, 1.0, 5.0),
+        ] {
+            let before = state.vertical_velocity();
             integrate_walk(
                 &mut state,
                 &WalkIntent::default(),
                 &tuning,
                 PHYSICS_TIMESTEP,
-                true,
+                ResolvedWalk { y, grounded: false },
             );
-            assert!(state.jump_active);
-            assert!(!state.grounded);
+            let expected_drop = 9.81 * 69.99125 * PHYSICS_TIMESTEP * gravity_multiplier;
             assert!(
-                (state.vertical_velocity
-                    - (tuning.jump_launch - tuning.gravity * PHYSICS_TIMESTEP * step as f32))
-                    .abs()
-                    < 0.01
+                (before - state.vertical_velocity() - expected_drop).abs() < 0.001,
+                "resolved y={y}"
             );
+            assert_eq!(state.jump_apex(), apex, "resolved y={y}");
         }
-        // A new press cannot relaunch while the ground probe overlaps ascent.
-        let before = state.vertical_velocity;
+    }
+
+    #[test]
+    fn jump_ascent_survives_ground_probe_and_lands_on_descent() {
+        let tuning = MovementTuning::default();
+        let mut state = WalkState::default();
+        let mut y = 0.0;
         integrate_walk(
             &mut state,
             &WalkIntent {
@@ -3222,16 +5998,36 @@ mod simulation_tests {
             },
             &tuning,
             PHYSICS_TIMESTEP,
-            true,
+            ResolvedWalk { y, grounded: true },
         );
-        assert!(state.vertical_velocity < before);
-        while state.vertical_velocity > 0.0 {
+        for _ in 0..10 {
+            y += state.vertical_velocity() * PHYSICS_TIMESTEP;
+            let before = state.vertical_velocity();
+            integrate_walk(
+                &mut state,
+                &WalkIntent {
+                    jump_pressed: true,
+                    ..default()
+                },
+                &tuning,
+                PHYSICS_TIMESTEP,
+                ResolvedWalk { y, grounded: true },
+            );
+            assert!(state.jump_active());
+            assert!(!state.grounded());
+            assert!(
+                state.vertical_velocity() < before,
+                "proximity support relaunched ascent"
+            );
+        }
+        while state.vertical_velocity() > 0.0 {
+            y += state.vertical_velocity() * PHYSICS_TIMESTEP;
             integrate_walk(
                 &mut state,
                 &WalkIntent::default(),
                 &tuning,
                 PHYSICS_TIMESTEP,
-                false,
+                ResolvedWalk { y, grounded: false },
             );
         }
         integrate_walk(
@@ -3239,11 +6035,14 @@ mod simulation_tests {
             &WalkIntent::default(),
             &tuning,
             PHYSICS_TIMESTEP,
-            true,
+            ResolvedWalk {
+                y: 0.0,
+                grounded: true,
+            },
         );
-        assert!(state.grounded);
-        assert!(!state.jump_active);
-        assert_eq!(state.vertical_velocity, 0.0);
+        assert!(state.grounded());
+        assert!(!state.jump_active());
+        assert_eq!(state.vertical_velocity(), 0.0);
     }
 
     #[test]
@@ -3271,7 +6070,6 @@ mod simulation_tests {
             apex = apex.max(headless::player_pose(&mut app).0.y);
         }
         let (landing, grounded) = headless::player_pose(&mut app);
-        // v^2/2g = 340^2/1800 ~ 64 units of apex above rest.
         assert!(
             apex - rest_y > 30.0,
             "jump apex {apex} too low above rest {rest_y}"
@@ -3292,10 +6090,27 @@ mod simulation_tests {
 /// Noclip flight tuning (V6).
 pub const NOCLIP_SPEED: f32 = 900.0;
 pub const NOCLIP_FAST_MULTIPLIER: f32 = 4.0;
-pub const MOUSE_SENSITIVITY: f32 = 0.0025;
-pub const MAX_PITCH_RADIANS: f32 = 1.5533;
-const SPRINT_FOV_BONUS_DEGREES: f32 = 8.0;
-const SPRINT_FOV_HALF_LIFE_SECS: f32 = 0.12;
+/// Retail INI `fMouseHeadingSensitivity` (executable default 0.0125; RF-CAM-010, RF-CAM-011;
+/// scaling at `0x1407aeba0`).
+pub const MOUSE_HEADING_SENSITIVITY: f32 = 0.0125;
+/// Retail INI `fMouseHeadingXScale` (executable default 0.02; RF-CAM-010; `0x1407aeba0`).
+pub const MOUSE_HEADING_X_SCALE: f32 = 0.02;
+/// Retail INI `fMouseHeadingYScale` (executable default 0.85; RF-CAM-011; `0x1407aeba0`).
+pub const MOUSE_HEADING_Y_SCALE: f32 = 0.85;
+/// Retail GMST `fLookingSpeed:Camera` (default 0.1; RF-CAM-011; `0x1408fb2e0`).
+pub const LOOKING_SPEED: f32 = 0.1;
+/// Yaw speed (rad/s) of MOVT `0003580D` NPC_Default_MT, the walk and run movement type: the
+/// SPED rotate-in-place and rotate-while-moving values are all pi (RF-CAM-010, RF-MOVE-003; yaw
+/// at `0x1407a3fd0`). The registered pack keeps the record bytes, not a parsed column.
+pub const ROTATE_SPEED_DEFAULT_MT: f32 = std::f32::consts::PI;
+/// Yaw speed (rad/s) of MOVT `00034D9C` NPC_Sprinting_MT: all three SPED rotate values are pi/2
+/// (RF-MOVE-003, RF-CAM-010; yaw at `0x1407a3fd0`). The registry rates the link from the yaw
+/// factor to the MOVT rotate speed as medium confidence (RF-CAM-010: formula high, factor
+/// source medium).
+pub const ROTATE_SPEED_SPRINTING_MT: f32 = std::f32::consts::FRAC_PI_2;
+/// Standing pitch limit, up and down: +-pi/2 (RF-CAM-012; `0x140693050`). The retail sitting,
+/// mounted and flying limits are not used: the engine has no such states yet.
+pub const MAX_PITCH_RADIANS: f32 = std::f32::consts::FRAC_PI_2;
 const SPEED_DISPLAY_DEADZONE: f32 = 5.0;
 
 /// Sampled look intent (V6, V18).
@@ -3326,13 +6141,43 @@ pub fn clamp_pitch(pitch: f32) -> f32 {
     pitch.clamp(-MAX_PITCH_RADIANS, MAX_PITCH_RADIANS)
 }
 
-/// Sample mouse motion into look intent; uncaptured pointer yields nothing (V6).
-pub fn sample_look_intent(capture: &CursorCapture, mouse_delta: Vec2, intent: &mut LookIntent) {
+/// Mouse yaw in radians per count: `fMouseHeadingSensitivity * fMouseHeadingXScale` times the
+/// movement type's rotate speed. 0.000785 for walk and run, half of that while sprinting
+/// (RF-CAM-010), at 1.0x. The multiplier scales only `fMouseHeadingSensitivity`.
+pub fn yaw_radians_per_count(sprinting: bool, sensitivity_multiplier: f32) -> f32 {
+    let rotate_speed = if sprinting {
+        ROTATE_SPEED_SPRINTING_MT
+    } else {
+        ROTATE_SPEED_DEFAULT_MT
+    };
+    let heading_sensitivity = MOUSE_HEADING_SENSITIVITY * sensitivity_multiplier;
+    heading_sensitivity * MOUSE_HEADING_X_SCALE * rotate_speed
+}
+
+/// Mouse pitch in radians per count: `fMouseHeadingSensitivity * fMouseHeadingYScale *
+/// fLookingSpeed`, 0.0010625 (RF-CAM-011). Retail also multiplies by a zoom ratio, which is 1
+/// outside zoom; the engine has no zoom state. The multiplier scales `fMouseHeadingSensitivity`.
+pub fn pitch_radians_per_count(sensitivity_multiplier: f32) -> f32 {
+    let heading_sensitivity = MOUSE_HEADING_SENSITIVITY * sensitivity_multiplier;
+    heading_sensitivity * MOUSE_HEADING_Y_SCALE * LOOKING_SPEED
+}
+
+/// Sample mouse motion into look intent; uncaptured pointer yields nothing (V6). Retail applies
+/// counts directly: no smoothing, no acceleration and no frame-time scaling (RF-CAM-010,
+/// RF-CAM-011). The sensitivity multiplier scales the heading setting before axis factors.
+pub fn sample_look_intent(
+    capture: &CursorCapture,
+    mouse_delta: Vec2,
+    sprinting: bool,
+    sensitivity_multiplier: f32,
+    intent: &mut LookIntent,
+) {
     if *capture != CursorCapture::Captured {
         return;
     }
-    intent.yaw -= mouse_delta.x * MOUSE_SENSITIVITY;
-    intent.pitch = clamp_pitch(intent.pitch - mouse_delta.y * MOUSE_SENSITIVITY);
+    intent.yaw -= mouse_delta.x * yaw_radians_per_count(sprinting, sensitivity_multiplier);
+    intent.pitch =
+        clamp_pitch(intent.pitch - mouse_delta.y * pitch_radians_per_count(sensitivity_multiplier));
 }
 
 /// Noclip displacement from held keys relative to the view (V6).
@@ -3512,178 +6357,89 @@ fn setup_controlled_player(
     ));
 }
 
-type PickupFilter = Or<(With<DebugTankard>, With<DynamicClutter>)>;
-
-/// Resolve a compound collider child to the authored dynamic-body root.
-fn pickup_root(
-    mut entity: Entity,
-    parents: &Query<&ChildOf>,
-    objects: &Query<(), PickupFilter>,
-) -> Option<Entity> {
-    loop {
-        if objects.get(entity).is_ok() {
-            return Some(entity);
-        }
-        entity = parents.get(entity).ok()?.parent();
-    }
-}
-
-/// T spawns a test tankard; E grabs or drops a tankard or authored dynamic clutter,
-/// only while the cursor is captured. Debug tankards stay in world coordinates and are never
-/// children of a streamed cell; authored bodies keep their streamed-cell parent.
+/// T spawns a test tankard in front of the player, only while the cursor is captured. Carrying
+/// (`E`) is in [`carry`]. Debug tankards stay in world coordinates and are never children of a
+/// streamed cell.
 #[allow(clippy::too_many_arguments)]
-fn world_tankard_input(
+fn tankard_spawn_input(
     keyboard: Res<ButtonInput<KeyCode>>,
     capture: Res<CursorCapture>,
+    mode: Res<MoveMode>,
+    tuning: Res<MovementTuning>,
+    player: Query<&Transform, (With<PlayerBody>, Without<StreamingCamera>)>,
     camera: Query<&Transform, (With<StreamingCamera>, With<ControlledCamera>)>,
     terrain: Query<(), With<TerrainCollider>>,
     tankards: Query<(), With<DebugTankard>>,
-    interactables: Query<(), PickupFilter>,
-    parents: Query<&ChildOf>,
-    player: Query<Entity, With<PlayerBody>>,
     visuals: Option<Res<TankardVisuals>>,
-    mut held: ResMut<HeldTankard>,
     context: ReadRapierContext,
     mut commands: Commands,
 ) {
-    if *capture != CursorCapture::Captured {
+    if *capture != CursorCapture::Captured || !keyboard.just_pressed(KeyCode::KeyT) {
         return;
     }
     let (Ok(camera), Ok(context)) = (camera.single(), context.single()) else {
         return;
     };
-    if keyboard.just_pressed(KeyCode::KeyT)
-        && tankards.iter().count() < MAX_LIVE_TANKARDS
-        && let Some(visuals) = visuals
-    {
-        let horizontal = camera.forward().as_vec3().with_y(0.0).normalize_or_zero();
-        let origin = camera.translation + horizontal * 140.0 + Vec3::Y * 300.0;
-        let is_terrain = |entity| terrain.get(entity).is_ok();
-        if let Some((_, distance)) = context.cast_ray(
-            origin,
-            Vec3::NEG_Y,
-            700.0,
-            true,
-            QueryFilter::default().predicate(&is_terrain),
-        ) {
-            spawn_debug_tankard(
-                &mut commands,
-                &visuals,
-                origin - Vec3::Y * distance + Vec3::Y * 120.0,
-            );
-        }
-    }
-    if !keyboard.just_pressed(KeyCode::KeyE) {
+    if tankards.iter().count() >= MAX_LIVE_TANKARDS {
         return;
     }
-    if let Some(entity) = held.0.take() {
-        if interactables.get(entity).is_ok() {
-            commands
-                .entity(entity)
-                .remove::<(RigidBodyDisabled, ColliderDisabled)>();
-            commands.entity(entity).insert((
-                Velocity::zero(),
-                Sleeping {
-                    sleeping: false,
-                    ..default()
-                },
-            ));
-        }
-        return;
-    }
-    let filter = if let Ok(player) = player.single() {
-        QueryFilter::default().exclude_rigid_body(player)
-    } else {
-        QueryFilter::default()
+    let Some(visuals) = visuals else { return };
+    let horizontal = camera.forward().as_vec3().with_y(0.0).normalize_or_zero();
+    // The ray starts at the eye of the body, not at the blended or lagging view, so the spawn
+    // point does not depend on the display's refresh rate. The body is shifted by a floating-origin
+    // rebase at once, unlike the view pose, which follows on the next sample. In NOCLIP the camera
+    // is authoritative.
+    let eye = match (*mode, player.single()) {
+        (MoveMode::Walk, Ok(body)) => body.translation + Vec3::Y * tuning.eye_height,
+        _ => camera.translation,
     };
-    let selected = context
-        .cast_ray(
-            camera.translation,
-            camera.forward().as_vec3(),
-            240.0,
-            true,
-            filter,
-        )
-        .and_then(|(entity, _)| pickup_root(entity, &parents, &interactables));
-    if let Some(entity) = selected {
-        commands
-            .entity(entity)
-            .insert((RigidBodyDisabled, ColliderDisabled, Velocity::zero()));
-        held.0 = Some(entity);
+    let origin = eye + horizontal * 140.0 + Vec3::Y * 300.0;
+    let is_terrain = |entity| terrain.get(entity).is_ok();
+    if let Some((_, distance)) = context.cast_ray(
+        origin,
+        Vec3::NEG_Y,
+        700.0,
+        true,
+        QueryFilter::default().predicate(&is_terrain),
+    ) {
+        spawn_debug_tankard(
+            &mut commands,
+            &visuals,
+            origin - Vec3::Y * distance + Vec3::Y * 120.0,
+        );
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn move_held_tankard(
-    mut held: ResMut<HeldTankard>,
-    camera: Query<
-        &Transform,
-        (
-            With<StreamingCamera>,
-            With<ControlledCamera>,
-            Without<DebugTankard>,
-            Without<DynamicClutter>,
-        ),
-    >,
-    mut tankards: Query<
-        (&mut Transform, Option<&ChildOf>),
-        (
-            Or<(With<DebugTankard>, With<DynamicClutter>)>,
-            Without<StreamingCamera>,
-        ),
-    >,
-    parents: Query<&GlobalTransform>,
-) {
-    let Some(entity) = held.0 else { return };
-    let (Ok(camera), Ok((mut tankard, parent))) = (camera.single(), tankards.get_mut(entity))
-    else {
-        held.0 = None;
-        return;
-    };
-    let position = camera.translation + camera.forward().as_vec3() * 110.0;
-    tankard.translation = match parent {
-        Some(parent) => {
-            let Ok(transform) = parents.get(parent.parent()) else {
-                return;
-            };
-            transform.affine().inverse().transform_point3(position)
-        }
-        None => position,
-    };
-}
-
+/// Release cursor/input ownership without altering the physical walking state.
 #[allow(clippy::too_many_arguments)]
 fn cursor_lifecycle_system(
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     keyboard: Res<ButtonInput<KeyCode>>,
-    windows: Query<&Window>,
+    windows: Query<&Window, With<PrimaryWindow>>,
     mut capture: ResMut<CursorCapture>,
-    mut cursor_options: Query<&mut CursorOptions>,
-    mut intent: ResMut<WalkIntent>,
-    mut sprint: ResMut<SprintLatch>,
-    mut states: Query<&mut WalkState>,
-    mut controllers: Query<&mut KinematicCharacterController>,
+    mut cursor_options: Query<&mut CursorOptions, With<PrimaryWindow>>,
+    mut motion: MotionReset,
     console: Option<Res<ConsoleState>>,
     menu: Option<Res<crate::settings_ui::SettingsMenuState>>,
 ) {
     // Focus loss or F3 releases; click recaptures (V6). The console and settings menu own capture
     // while open and on their closing frame; the cursor options below still follow that state.
-    let focused = windows.iter().all(|window| window.focused);
+    let focused = windows.single().map_or(true, |window| window.focused);
     let reporting_capture = console
         .as_ref()
         .is_some_and(|console| console.capture_suppressed);
     let console_owns_capture = console
         .is_some_and(|console| console.open || console.closing || console.capture_suppressed)
         || menu.is_some_and(|menu| menu.blocks_gameplay());
-    if reporting_capture {
+    if reporting_capture || !focused {
         *capture = CursorCapture::Released;
-        clear_motion_state(&mut intent, &mut sprint, &mut states, &mut controllers);
+        motion.clear_input();
     }
     if !console_owns_capture {
         if !focused || keyboard.just_pressed(KeyCode::F3) {
             if *capture == CursorCapture::Captured {
                 *capture = CursorCapture::Released;
-                clear_motion_state(&mut intent, &mut sprint, &mut states, &mut controllers);
+                motion.clear_input();
             }
         } else if mouse_buttons.just_pressed(MouseButton::Left)
             && *capture == CursorCapture::Released
@@ -3701,8 +6457,12 @@ fn cursor_lifecycle_system(
     }
 }
 
+/// Applies live heading sensitivity while retaining WALK sprint and NOCLIP movement types.
 fn look_input_system(
     capture: Res<CursorCapture>,
+    mode: Res<MoveMode>,
+    sprint: Res<SprintLatch>,
+    settings: Option<Res<crate::settings::RenderingSettings>>,
     mut mouse_motion: MessageReader<MouseMotion>,
     mut intent: ResMut<LookIntent>,
 ) {
@@ -3710,7 +6470,12 @@ fn look_input_system(
     for motion in mouse_motion.read() {
         delta += motion.delta;
     }
-    sample_look_intent(&capture, delta, &mut intent);
+    // Only WALK has a sprinting movement type; NOCLIP flight uses the default one.
+    let sprinting = *mode == MoveMode::Walk && sprint.0;
+    let sensitivity = settings
+        .as_deref()
+        .map_or(1.0, |settings| settings.mouse_sensitivity);
+    sample_look_intent(&capture, delta, sprinting, sensitivity, &mut intent);
 }
 
 fn noclip_flight_system(
@@ -3745,6 +6510,34 @@ fn noclip_flight_system(
     );
 }
 
+/// WASD movement input as (strafe, forward-back), each -1, 0 or 1; opposite keys cancel.
+fn movement_keys(keyboard: &ButtonInput<KeyCode>) -> Vec2 {
+    Vec2::new(
+        (keyboard.pressed(KeyCode::KeyD) as i8 - keyboard.pressed(KeyCode::KeyA) as i8) as f32,
+        (keyboard.pressed(KeyCode::KeyS) as i8 - keyboard.pressed(KeyCode::KeyW) as i8) as f32,
+    )
+}
+
+/// Updates the sprint latch. It runs before [`look_input_system`], so the mouse yaw of an
+/// update uses the sprint state of that same update (RF-CAM-010).
+fn sprint_latch_system(
+    mode: Res<MoveMode>,
+    capture: Res<CursorCapture>,
+    keyboard: Res<ButtonInput<KeyCode>>,
+    mut sprint: ResMut<SprintLatch>,
+    player: Query<(), (With<PlayerBody>, Without<StreamingCamera>)>,
+) {
+    if *mode != MoveMode::Walk || *capture != CursorCapture::Captured || player.single().is_err() {
+        sprint.0 = false;
+        return;
+    }
+    if movement_keys(&keyboard) == Vec2::ZERO {
+        sprint.0 = false;
+    } else if keyboard.just_pressed(KeyCode::AltLeft) || keyboard.just_pressed(KeyCode::AltRight) {
+        sprint.0 = !sprint.0;
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // Bevy system parameters are supplied independently.
 fn walk_intent_system(
     mode: Res<MoveMode>,
@@ -3753,36 +6546,35 @@ fn walk_intent_system(
     tuning: Res<MovementTuning>,
     look: Res<LookIntent>,
     mut intent: ResMut<WalkIntent>,
-    mut sprint: ResMut<SprintLatch>,
+    sprint: Res<SprintLatch>,
     mut player: Query<&mut Transform, (With<PlayerBody>, Without<StreamingCamera>)>,
+    held: Option<Res<carry::HeldObject>>,
+    carry_tuning: Option<Res<carry::CarryTuning>>,
 ) {
     if *mode != MoveMode::Walk || *capture != CursorCapture::Captured {
-        sprint.0 = false;
         return;
     }
     let Ok(mut body) = player.single_mut() else {
-        sprint.0 = false;
         return;
     };
     // Yaw moves body, pitch moves view (V9).
     body.rotation = Quat::from_axis_angle(Vec3::Y, look.yaw);
     let forward = Vec3::new(-look.yaw.sin(), 0.0, -look.yaw.cos());
     let right = Vec3::new(look.yaw.cos(), 0.0, -look.yaw.sin());
-    let strafe = Vec2::new(
-        (keyboard.pressed(KeyCode::KeyD) as i8 - keyboard.pressed(KeyCode::KeyA) as i8) as f32,
-        (keyboard.pressed(KeyCode::KeyS) as i8 - keyboard.pressed(KeyCode::KeyW) as i8) as f32,
-    );
+    let strafe = movement_keys(&keyboard);
     let wish = (right * strafe.x - forward * strafe.y).normalize_or_zero();
     let slow = keyboard.pressed(KeyCode::ShiftLeft) || keyboard.pressed(KeyCode::ShiftRight);
     let moving = wish.length_squared() > 0.0;
-    if !moving {
-        sprint.0 = false;
-    } else if keyboard.just_pressed(KeyCode::AltLeft) || keyboard.just_pressed(KeyCode::AltRight) {
-        sprint.0 = !sprint.0;
-    }
     intent.wish_dir = wish;
+    // Holding a body over `fZKeyHeavyWeight` makes the run speed equal the walk speed (the same
+    // block as over-encumbrance, `RF-CARRY-012`). Sprint is not traced and is left unchanged.
+    let heavy = held
+        .as_deref()
+        .and_then(|held| held.held)
+        .zip(carry_tuning.as_deref())
+        .is_some_and(|(held, carry)| carry.blocks_running(held.mass));
     intent.target_speed = if moving {
-        tuning.target_speed(strafe, slow, sprint.0)
+        tuning.target_speed(strafe, slow || heavy, sprint.0)
     } else {
         0.0
     };
@@ -4011,211 +6803,10 @@ fn actual_walk_speed(output: Option<&KinematicCharacterControllerOutput>) -> f32
     }
 }
 
-fn exponential_fov_step(current: f32, target: f32, delta_secs: f32) -> f32 {
-    let remaining = (-delta_secs / SPRINT_FOV_HALF_LIFE_SECS).exp2();
-    target + (current - target) * remaining
-}
-
-fn sprint_fov_system(
-    mode: Res<MoveMode>,
-    sprint: Res<SprintLatch>,
-    time: Res<Time>,
-    player: Query<Option<&KinematicCharacterControllerOutput>, With<PlayerBody>>,
-    mut camera: Query<&mut Projection, (With<StreamingCamera>, With<ControlledCamera>)>,
-    settings: Option<Res<crate::settings::RenderingSettings>>,
-) {
-    let Ok(mut projection) = camera.single_mut() else {
-        return;
-    };
-    let Projection::Perspective(perspective) = &mut *projection else {
-        return;
-    };
-    let base_fov = settings
-        .as_deref()
-        .map_or(PerspectiveProjection::default().fov, |settings| {
-            settings.fov_degrees.to_radians()
-        });
-    let moving = actual_walk_speed(player.single().ok().flatten()) > 1.0;
-    let target_fov = if *mode == MoveMode::Walk && sprint.0 && moving {
-        base_fov + SPRINT_FOV_BONUS_DEGREES.to_radians()
-    } else {
-        base_fov
-    };
-    perspective.fov = exponential_fov_step(perspective.fov, target_fov, time.delta_secs());
-}
-
 #[cfg(test)]
 mod noclip_tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
-
-    #[test]
-    fn authored_compound_clutter_grab_uses_parent_space_and_wakes_on_drop() {
-        let mut app = headless::fixture_app();
-        app.init_resource::<HeldTankard>();
-        app.insert_resource(CursorCapture::Captured);
-        let parent = app
-            .world_mut()
-            .spawn((
-                Transform::from_xyz(500.0, 0.0, 0.0),
-                GlobalTransform::default(),
-            ))
-            .id();
-        let body = app
-            .world_mut()
-            .spawn((
-                DynamicClutter {
-                    max_linear_velocity: 2000.0,
-                    max_angular_velocity: 20.0,
-                },
-                RigidBody::Dynamic,
-                Velocity::zero(),
-                Sleeping {
-                    sleeping: true,
-                    ..default()
-                },
-                Transform::from_xyz(0.0, 200.0, -160.0),
-                GlobalTransform::default(),
-                ChildOf(parent),
-            ))
-            .id();
-        app.world_mut().spawn((
-            Collider::cuboid(10.0, 10.0, 10.0),
-            clutter_collision_groups(),
-            Transform::default(),
-            GlobalTransform::default(),
-            ChildOf(body),
-        ));
-        let camera = app
-            .world_mut()
-            .query_filtered::<Entity, With<ControlledCamera>>()
-            .single(app.world())
-            .unwrap();
-        *app.world_mut()
-            .entity_mut(camera)
-            .get_mut::<Transform>()
-            .unwrap() = Transform::from_xyz(500.0, 200.0, 0.0);
-        app.update();
-        app.insert_resource(CursorCapture::Captured);
-        *app.world_mut()
-            .entity_mut(camera)
-            .get_mut::<Transform>()
-            .unwrap() = Transform::from_xyz(500.0, 200.0, 0.0);
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::KeyE);
-        app.world_mut()
-            .run_system_once(world_tankard_input)
-            .unwrap();
-        assert_eq!(app.world().resource::<HeldTankard>().0, Some(body));
-        assert!(app.world().entity(body).contains::<RigidBodyDisabled>());
-        app.world_mut()
-            .entity_mut(camera)
-            .get_mut::<Transform>()
-            .unwrap()
-            .translation
-            .x += 40.0;
-        app.world_mut().run_system_once(move_held_tankard).unwrap();
-        let position = app
-            .world()
-            .entity(body)
-            .get::<Transform>()
-            .unwrap()
-            .translation;
-        assert!(
-            position.abs_diff_eq(Vec3::new(40.0, 200.0, -110.0), 0.01),
-            "{position:?}"
-        );
-        {
-            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.release(KeyCode::KeyE);
-            keys.clear();
-            keys.press(KeyCode::KeyE);
-        }
-        app.world_mut()
-            .run_system_once(world_tankard_input)
-            .unwrap();
-        assert_eq!(app.world().resource::<HeldTankard>().0, None);
-        assert!(!app.world().entity(body).contains::<RigidBodyDisabled>());
-        assert!(!app.world().entity(body).get::<Sleeping>().unwrap().sleeping);
-        for _ in 0..10 {
-            app.update();
-        }
-        assert!(
-            app.world()
-                .entity(body)
-                .get::<Transform>()
-                .unwrap()
-                .translation
-                .y
-                < position.y
-        );
-    }
-
-    #[test]
-    fn sprint_fov_interpolation_is_exponential_and_returns_to_base() {
-        let base = PerspectiveProjection::default().fov;
-        let sprint = base + SPRINT_FOV_BONUS_DEGREES.to_radians();
-        let mut at_30_hz = base;
-        let mut at_120_hz = base;
-        for _ in 0..30 {
-            at_30_hz = exponential_fov_step(at_30_hz, sprint, 1.0 / 30.0);
-        }
-        for _ in 0..120 {
-            at_120_hz = exponential_fov_step(at_120_hz, sprint, 1.0 / 120.0);
-        }
-        assert!((at_30_hz - at_120_hz).abs() < 0.0001);
-        assert!((at_30_hz - sprint).abs() < 0.001);
-        for _ in 0..60 {
-            at_30_hz = exponential_fov_step(at_30_hz, base, 1.0 / 60.0);
-        }
-        assert!((at_30_hz - base).abs() < 0.001);
-    }
-
-    #[test]
-    fn sprint_fov_changes_only_the_controlled_camera_during_actual_motion() {
-        let mut app = App::new();
-        app.insert_resource(MoveMode::Walk)
-            .insert_resource(SprintLatch(true))
-            .insert_resource(Time::<()>::default());
-        app.world_mut()
-            .resource_mut::<Time<()>>()
-            .advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
-        let base = PerspectiveProjection::default().fov;
-        let controlled = app
-            .world_mut()
-            .spawn((
-                StreamingCamera,
-                ControlledCamera,
-                Projection::Perspective(PerspectiveProjection::default()),
-            ))
-            .id();
-        let unrelated = app
-            .world_mut()
-            .spawn(Projection::Perspective(PerspectiveProjection::default()))
-            .id();
-        app.world_mut().spawn((
-            PlayerBody,
-            KinematicCharacterControllerOutput {
-                grounded: true,
-                desired_translation: Vec3::ZERO,
-                effective_translation: Vec3::new(0.0, 0.0, -10.0),
-                collisions: Vec::new(),
-                is_sliding_down_slope: false,
-            },
-        ));
-        app.world_mut().run_system_once(sprint_fov_system).unwrap();
-        let fov = |app: &App, entity| match app.world().get::<Projection>(entity).unwrap() {
-            Projection::Perspective(perspective) => perspective.fov,
-            _ => panic!("expected perspective camera"),
-        };
-        let widened = fov(&app, controlled);
-        assert!(widened > base);
-        assert_eq!(fov(&app, unrelated), base);
-        app.insert_resource(MoveMode::Noclip);
-        app.world_mut().run_system_once(sprint_fov_system).unwrap();
-        assert!(fov(&app, controlled) < widened);
-    }
 
     #[test]
     fn collision_debug_keeps_shapes_crossing_view_plane() {
@@ -4277,20 +6868,326 @@ mod noclip_tests {
 
     #[test]
     fn pitch_clamps_inside_bounded_range() {
+        // RF-CAM-012: the standing limit is +-pi/2.
+        assert_eq!(MAX_PITCH_RADIANS, std::f32::consts::FRAC_PI_2);
         assert_eq!(clamp_pitch(5.0), MAX_PITCH_RADIANS);
         assert_eq!(clamp_pitch(-5.0), -MAX_PITCH_RADIANS);
         assert_eq!(clamp_pitch(0.3), 0.3);
     }
 
+    /// The default multiplier preserves main's walk/run and sprint movement-type yaw rates.
+    #[test]
+    fn mouse_yaw_per_count_follows_retail_rates() {
+        // RF-CAM-010: 0.0125 * 0.02 * pi = 0.000785 rad per count walking and running,
+        // 0.0125 * 0.02 * pi / 2 = 0.0003925 sprinting.
+        assert!((yaw_radians_per_count(false, 1.0) - 0.000_785).abs() < 1.0e-6);
+        assert!((yaw_radians_per_count(true, 1.0) - 0.000_392_5).abs() < 1.0e-6);
+        assert!(
+            (yaw_radians_per_count(true, 1.0) * 2.0 - yaw_radians_per_count(false, 1.0)).abs()
+                < 1.0e-9
+        );
+    }
+
+    /// The default multiplier preserves main's retail vertical rate.
+    #[test]
+    fn mouse_pitch_per_count_follows_retail_rate() {
+        // RF-CAM-011: 0.0125 * 0.85 * 0.1 = 0.0010625 rad per count.
+        assert!((pitch_radians_per_count(1.0) - 0.001_062_5).abs() < 1.0e-7);
+    }
+
+    /// Default-sensitivity counts retain distinct normal and sprint yaw rates.
+    #[test]
+    fn sampled_counts_turn_by_the_retail_rates() {
+        let mut intent = LookIntent::default();
+        sample_look_intent(
+            &CursorCapture::Captured,
+            Vec2::new(100.0, 200.0),
+            false,
+            1.0,
+            &mut intent,
+        );
+        assert!((intent.yaw + 100.0 * 0.000_785).abs() < 1.0e-4);
+        assert!((intent.pitch + 200.0 * 0.001_062_5).abs() < 1.0e-4);
+        let mut sprinting = LookIntent::default();
+        sample_look_intent(
+            &CursorCapture::Captured,
+            Vec2::new(100.0, 0.0),
+            true,
+            1.0,
+            &mut sprinting,
+        );
+        assert!((sprinting.yaw + 100.0 * 0.000_392_5).abs() < 1.0e-4);
+    }
+
+    /// Default-sensitivity input retains both exact standing pitch bounds.
+    #[test]
+    fn sampled_pitch_stops_at_plus_or_minus_ninety_degrees() {
+        let mut intent = LookIntent::default();
+        sample_look_intent(
+            &CursorCapture::Captured,
+            Vec2::new(0.0, 1.0e6),
+            false,
+            1.0,
+            &mut intent,
+        );
+        assert_eq!(intent.pitch, -std::f32::consts::FRAC_PI_2);
+        sample_look_intent(
+            &CursorCapture::Captured,
+            Vec2::new(0.0, -2.0e6),
+            false,
+            1.0,
+            &mut intent,
+        );
+        assert_eq!(intent.pitch, std::f32::consts::FRAC_PI_2);
+    }
+
+    #[test]
+    fn look_input_system_has_no_smoothing_or_frame_time_scaling() {
+        // RF-CAM-010, RF-CAM-011: the same counts give the same rotation at any frame time.
+        let turn = |frame_secs: f32, mode: MoveMode, sprinting: bool| {
+            let mut app = App::new();
+            app.add_message::<bevy::input::mouse::MouseMotion>()
+                .insert_resource(CursorCapture::Captured)
+                .insert_resource(mode)
+                .insert_resource(SprintLatch(sprinting))
+                .insert_resource(LookIntent::default())
+                .insert_resource(Time::<()>::default());
+            app.world_mut()
+                .resource_mut::<Time<()>>()
+                .advance_by(std::time::Duration::from_secs_f32(frame_secs));
+            app.world_mut()
+                .write_message(bevy::input::mouse::MouseMotion {
+                    delta: Vec2::new(1.0, 1.0),
+                });
+            app.world_mut().run_system_once(look_input_system).unwrap();
+            let look = app.world().resource::<LookIntent>();
+            (look.yaw, look.pitch)
+        };
+        let fast = turn(1.0 / 240.0, MoveMode::Walk, false);
+        let slow = turn(1.0 / 20.0, MoveMode::Walk, false);
+        assert_eq!(fast, slow);
+        assert!((fast.0 + 0.000_785).abs() < 1.0e-6);
+        assert!((fast.1 + 0.001_062_5).abs() < 1.0e-7);
+        // Sprinting halves yaw only, and only in WALK.
+        let sprint = turn(1.0 / 60.0, MoveMode::Walk, true);
+        assert!((sprint.0 + 0.000_392_5).abs() < 1.0e-6);
+        assert_eq!(sprint.1, fast.1);
+        assert_eq!(turn(1.0 / 60.0, MoveMode::Noclip, true), fast);
+    }
+
+    #[test]
+    fn the_first_update_of_a_sprint_change_uses_that_updates_yaw_rate() {
+        use bevy::input::mouse::MouseMotion;
+        let mut app = App::new();
+        app.add_message::<MouseMotion>()
+            .insert_resource(MoveMode::Walk)
+            .insert_resource(CursorCapture::Captured)
+            .insert_resource(ButtonInput::<KeyCode>::default())
+            .insert_resource(SprintLatch::default())
+            .insert_resource(LookIntent::default())
+            .add_systems(Update, (sprint_latch_system, look_input_system).chain());
+        app.world_mut().spawn((PlayerBody, Transform::default()));
+        let update_with_counts = |app: &mut App| {
+            let before = app.world().resource::<LookIntent>().yaw;
+            app.world_mut().write_message(MouseMotion {
+                delta: Vec2::new(100.0, 0.0),
+            });
+            app.update();
+            before - app.world().resource::<LookIntent>().yaw
+        };
+        // Sprint starts (Alt pressed with W held) in this update: half rate at once.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::KeyW);
+            keys.press(KeyCode::AltLeft);
+        }
+        let starting = update_with_counts(&mut app);
+        assert!(
+            (starting - 100.0 * 0.000_392_5).abs() < 1.0e-4,
+            "{starting}"
+        );
+        // Sprint continues.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .clear();
+        let continuing = update_with_counts(&mut app);
+        assert!(
+            (continuing - 100.0 * 0.000_392_5).abs() < 1.0e-4,
+            "{continuing}"
+        );
+        // The last movement key is released in this update: full rate at once.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear();
+            keys.release(KeyCode::KeyW);
+        }
+        let stopping = update_with_counts(&mut app);
+        assert!((stopping - 100.0 * 0.000_785).abs() < 1.0e-4, "{stopping}");
+    }
+
+    /// Cursor release blocks look input even when sensitivity is explicitly supplied.
     #[test]
     fn uncaptured_pointer_yields_no_look_intent() {
         let mut intent = LookIntent::default();
-        sample_look_intent(&CursorCapture::Released, Vec2::new(40.0, 20.0), &mut intent);
+        sample_look_intent(
+            &CursorCapture::Released,
+            Vec2::new(40.0, 20.0),
+            false,
+            1.0,
+            &mut intent,
+        );
         assert_eq!(intent.yaw, 0.0);
         assert_eq!(intent.pitch, 0.0);
-        sample_look_intent(&CursorCapture::Captured, Vec2::new(40.0, 20.0), &mut intent);
+        sample_look_intent(
+            &CursorCapture::Captured,
+            Vec2::new(40.0, 20.0),
+            false,
+            1.0,
+            &mut intent,
+        );
         assert!(intent.yaw < 0.0);
         assert!(intent.pitch < 0.0);
+    }
+
+    /// The default look input preserves the unrounded retail rates used by #709.
+    #[test]
+    fn mouse_sensitivity_default_uses_retail_axis_rates() {
+        let mut intent = LookIntent::default();
+        sample_look_intent(
+            &CursorCapture::Captured,
+            Vec2::new(100.0, 200.0),
+            false,
+            1.0,
+            &mut intent,
+        );
+        assert!((intent.yaw + 0.078_539_82).abs() < 1.0e-7, "{}", intent.yaw);
+        assert!((intent.pitch + 0.212_5).abs() < 1.0e-7, "{}", intent.pitch);
+    }
+
+    /// Scaling heading sensitivity retains sprint's half yaw and NOCLIP's default movement type.
+    #[test]
+    fn mouse_sensitivity_scales_heading_for_each_movement_type() {
+        let turn = |mode: MoveMode, sprinting: bool, mouse_sensitivity: f32| {
+            let mut app = App::new();
+            app.add_message::<MouseMotion>()
+                .insert_resource(CursorCapture::Captured)
+                .insert_resource(mode)
+                .insert_resource(SprintLatch(sprinting))
+                .insert_resource(LookIntent::default())
+                .insert_resource(crate::settings::RenderingSettings {
+                    mouse_sensitivity,
+                    ..default()
+                });
+            app.world_mut().write_message(MouseMotion {
+                delta: Vec2::new(100.0, 200.0),
+            });
+            app.world_mut().run_system_once(look_input_system).unwrap();
+            let look = app.world().resource::<LookIntent>();
+            Vec2::new(look.yaw, look.pitch)
+        };
+        for multiplier in [0.8, 1.0, 2.0, 4.0] {
+            let walk = turn(MoveMode::Walk, false, multiplier);
+            let sprint = turn(MoveMode::Walk, true, multiplier);
+            let noclip = turn(MoveMode::Noclip, true, multiplier);
+            let expected_walk = Vec2::new(-0.078_539_82, -0.212_5) * multiplier;
+            let expected_sprint = Vec2::new(-0.039_269_91, -0.212_5) * multiplier;
+            assert!((walk - expected_walk).length() < 1.0e-6, "{walk:?}");
+            assert!((sprint - expected_sprint).length() < 1.0e-6, "{sprint:?}");
+            assert_eq!(sprint.y, walk.y);
+            assert_eq!(noclip, walk, "NOCLIP must not use the WALK sprint latch");
+        }
+    }
+
+    /// Every multiplier retains the same exact retail standing pitch bounds.
+    #[test]
+    fn mouse_sensitivity_keeps_retail_pitch_limits_at_every_scale() {
+        assert_eq!(MAX_PITCH_RADIANS, std::f32::consts::FRAC_PI_2);
+        for multiplier in [0.8, 1.0, 2.0, 4.0] {
+            for sprinting in [false, true] {
+                let mut intent = LookIntent::default();
+                sample_look_intent(
+                    &CursorCapture::Captured,
+                    Vec2::new(0.0, 1.0e6),
+                    sprinting,
+                    multiplier,
+                    &mut intent,
+                );
+                assert_eq!(intent.pitch, -std::f32::consts::FRAC_PI_2);
+                sample_look_intent(
+                    &CursorCapture::Captured,
+                    Vec2::new(0.0, -2.0e6),
+                    sprinting,
+                    multiplier,
+                    &mut intent,
+                );
+                assert_eq!(intent.pitch, std::f32::consts::FRAC_PI_2);
+            }
+        }
+    }
+
+    /// Actual mouse input reads live preferences without a renderer or frame-time scaling.
+    #[test]
+    fn mouse_sensitivity_live_edits_scale_both_axes_without_time_scaling() {
+        let turn = |sensitivity: Option<f32>, seconds: f32| {
+            let mut app = App::new();
+            app.add_message::<MouseMotion>()
+                .insert_resource(CursorCapture::Captured)
+                .insert_resource(MoveMode::Walk)
+                .insert_resource(SprintLatch(false))
+                .insert_resource(LookIntent::default())
+                .insert_resource(Time::<()>::default());
+            if let Some(mouse_sensitivity) = sensitivity {
+                app.insert_resource(crate::settings::RenderingSettings {
+                    mouse_sensitivity,
+                    ..default()
+                });
+            }
+            app.world_mut()
+                .resource_mut::<Time<()>>()
+                .advance_by(std::time::Duration::from_secs_f32(seconds));
+            app.world_mut().write_message(MouseMotion {
+                delta: Vec2::new(100.0, 200.0),
+            });
+            app.world_mut().run_system_once(look_input_system).unwrap();
+            let intent = app.world().resource::<LookIntent>();
+            Vec2::new(intent.yaw, intent.pitch)
+        };
+        let baseline = turn(Some(1.0), 1.0 / 240.0);
+        assert_eq!(baseline, turn(Some(1.0), 1.0 / 20.0));
+        assert_eq!(baseline, turn(None, 1.0 / 60.0));
+        let double = turn(Some(2.0), 1.0 / 60.0);
+        assert!((double.x + 0.157_079_64).abs() < 1.0e-7);
+        assert!((double.y + 0.425).abs() < 1.0e-7);
+        assert!((turn(Some(0.8), 1.0 / 60.0) - baseline * 0.8).length() < 1.0e-7);
+
+        let mut app = App::new();
+        app.add_message::<MouseMotion>()
+            .insert_resource(CursorCapture::Captured)
+            .insert_resource(MoveMode::Walk)
+            .insert_resource(SprintLatch(false))
+            .insert_resource(LookIntent::default())
+            .insert_resource(crate::settings::RenderingSettings::default())
+            .add_systems(Update, look_input_system);
+        app.world_mut().write_message(MouseMotion {
+            delta: Vec2::new(100.0, 200.0),
+        });
+        app.update();
+        app.world_mut()
+            .resource_mut::<crate::settings::RenderingSettings>()
+            .mouse_sensitivity = 2.0;
+        app.world_mut().write_message(MouseMotion {
+            delta: Vec2::new(100.0, 200.0),
+        });
+        app.update();
+        let intent = app.world().resource::<LookIntent>();
+        assert!((Vec2::new(intent.yaw, intent.pitch) - baseline * 3.0).length() < 1.0e-7);
+        app.insert_resource(CursorCapture::Released);
+        app.world_mut().write_message(MouseMotion {
+            delta: Vec2::splat(100.0),
+        });
+        app.update();
+        let stopped = app.world().resource::<LookIntent>();
+        assert!((Vec2::new(stopped.yaw, stopped.pitch) - baseline * 3.0).length() < 1.0e-7);
     }
 
     #[test]
@@ -4394,9 +7291,8 @@ mod gate_tests {
     }
 
     #[test]
-    fn riverwood_tankard_spawn_pickup_and_drop() {
+    fn riverwood_tankard_spawns_on_the_terrain() {
         let mut app = headless::fixture_app();
-        app.init_resource::<HeldTankard>();
         let visuals = {
             let world = app.world_mut();
             world.resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
@@ -4476,7 +7372,7 @@ mod gate_tests {
             "fixture terrain ray must hit; nearest={any_hit:?}, ground={ground:?}"
         );
         app.world_mut()
-            .run_system_once(world_tankard_input)
+            .run_system_once(tankard_spawn_input)
             .unwrap();
         let spawned = {
             let mut query = app
@@ -4499,64 +7395,9 @@ mod gate_tests {
             .get::<Transform>()
             .unwrap()
             .translation;
-        app.world_mut()
-            .entity_mut(camera)
-            .get_mut::<Transform>()
-            .unwrap()
-            .look_at(spawned_pose, Vec3::Y);
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::KeyE);
-        app.world_mut()
-            .run_system_once(world_tankard_input)
-            .unwrap();
-        assert_eq!(app.world().resource::<HeldTankard>().0, Some(spawned.0));
         assert!(
-            app.world()
-                .entity(spawned.0)
-                .contains::<RigidBodyDisabled>()
-        );
-        assert!(app.world().entity(spawned.0).contains::<ColliderDisabled>());
-        app.world_mut()
-            .entity_mut(camera)
-            .get_mut::<Transform>()
-            .unwrap()
-            .translation
-            .x += 100.0;
-        app.world_mut().run_system_once(move_held_tankard).unwrap();
-        let held_pose = app
-            .world()
-            .entity(spawned.0)
-            .get::<Transform>()
-            .unwrap()
-            .translation;
-        assert!(held_pose.x > 90.0, "held tankard did not follow the view");
-        {
-            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.release(KeyCode::KeyE);
-            keys.clear();
-            keys.press(KeyCode::KeyE);
-        }
-        app.world_mut()
-            .run_system_once(world_tankard_input)
-            .unwrap();
-        assert_eq!(app.world().resource::<HeldTankard>().0, None);
-        assert!(
-            !app.world()
-                .entity(spawned.0)
-                .contains::<RigidBodyDisabled>()
-        );
-        assert!(!app.world().entity(spawned.0).contains::<ColliderDisabled>());
-        app.update();
-        let dropped_pose = app
-            .world()
-            .entity(spawned.0)
-            .get::<Transform>()
-            .unwrap()
-            .translation;
-        assert!(
-            (dropped_pose - held_pose).length() < 10.0,
-            "drop teleported tankard: {held_pose:?} -> {dropped_pose:?}"
+            spawned_pose.y > 0.0 && spawned_pose.is_finite(),
+            "spawned tankard pose {spawned_pose:?}"
         );
     }
 
@@ -5370,9 +8211,17 @@ mod teleport_tests {
             .query_filtered::<&mut WalkState, With<PlayerBody>>();
         {
             let mut state = query.single_mut(app.world_mut()).unwrap();
-            state.vertical_velocity = -900.0;
+            integrate_walk(
+                &mut state,
+                &WalkIntent::default(),
+                &MovementTuning::default(),
+                1.0,
+                ResolvedWalk {
+                    y: 500.0,
+                    grounded: false,
+                },
+            );
             state.horizontal_velocity = Vec3::new(300.0, 0.0, 0.0);
-            state.grounded = true;
         }
         let target = Vec3::new(40_000.0, 900.0, -2_000.0);
         app.world_mut().write_message(TeleportPlayer {
@@ -5382,9 +8231,9 @@ mod teleport_tests {
         });
         app.update();
         let state = *query.single(app.world()).unwrap();
-        assert_eq!(state.vertical_velocity, 0.0);
+        assert_eq!(state.vertical_velocity(), 0.0);
         assert_eq!(state.horizontal_velocity, Vec3::ZERO);
-        assert!(!state.grounded);
+        assert!(!state.grounded());
         let mut body = app
             .world_mut()
             .query_filtered::<&Transform, With<PlayerBody>>();

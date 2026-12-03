@@ -6,10 +6,11 @@ use crate::{
         SkyrimSkinMaterial, facegen_texture_indices, gltf_sampler, hair_material, is_skin_tint,
         load_linear_twin, nif_hair_tint, skin_material, specular_color_texture_index,
     },
+    texture_fallback::{FallbackKind, record},
 };
 use ::gltf::material::AlphaMode as GltfAlphaMode;
 use bevy::{
-    asset::{LoadContext, embedded_asset},
+    asset::{AssetPath, LoadContext, embedded_asset},
     gltf::{
         DefaultGltfImageSampler, GltfMaterial,
         extensions::{ErasedGltfExtensionHandler, GltfExtensionHandler, GltfExtensionHandlers},
@@ -22,11 +23,20 @@ use bevy::{
     render::render_resource::{AsBindGroup, ShaderType},
     shader::{ShaderRef, load_shader_library},
 };
+use shared::material_values::{MATERIAL_VALUES_FILE, MaterialValuesFile};
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
+    path::Path,
     sync::{Arc, Mutex},
 };
+
+/// The retail inputs of a lighting material under `skyrim`.
+mod retail;
+mod retail_environment;
+pub(crate) mod technique;
+pub(crate) use retail::{EMPTY_BASE_TEXEL, EMPTY_HEIGHT_TEXEL, texel_image};
+use technique::{Technique, technique};
 
 /// Register after `DefaultPlugins`; applies converter-tagged native material semantics.
 pub struct NifMaterialPlugin;
@@ -37,6 +47,7 @@ impl Plugin for NifMaterialPlugin {
         // Bevy 0.19's MaterialPlugin::build calls init_asset unconditionally.
         // Keep this plugin's registrations conditional so it can also support headless
         // NIF loading without replacing stores initialized by the rendering plugin.
+        app.init_resource::<MissingNifAlphaData>();
         init_asset_if_missing::<EffectPaletteImage>(app);
         init_asset_if_missing::<EffectPaletteMaterial>(app);
         init_asset_if_missing::<EffectPaletteDepthMaterial>(app);
@@ -45,6 +56,7 @@ impl Plugin for NifMaterialPlugin {
         }
         crate::skin_material::build(app);
         app.register_type::<NifSourceMaterial>()
+            .register_type::<crate::object_materials::ObjectGeometryIndex>()
             .register_type::<NifNativeMaterialSource>()
             .register_type::<EffectPaletteDepthSource>()
             .register_type::<ExternalEmittance>()
@@ -59,12 +71,30 @@ impl Plugin for NifMaterialPlugin {
             .world()
             .get_resource::<DefaultGltfImageSampler>()
             .map(DefaultGltfImageSampler::get_internal);
+        let profile = app
+            .world()
+            .get_resource::<crate::visual_profile::VisualProfile>()
+            .copied()
+            .unwrap_or_default();
+        let missing_alpha = app.world().resource::<MissingNifAlphaData>().clone();
+        let raw_colour_texels = !profile.decodes_colour_srgb();
+        let material_values = app
+            .world()
+            .get_resource::<crate::config::EngineConfig>()
+            .filter(|_| raw_colour_texels)
+            .and_then(|config| load_material_values(&config.assets_dir));
+        if raw_colour_texels {
+            retail_environment::build(app);
+        }
         app.world_mut()
             .resource_mut::<GltfExtensionHandlers>()
             .0
             .write_blocking()
             .push(Box::new(NativeMaterialHandler {
                 default_sampler,
+                missing_alpha,
+                raw_colour_texels,
+                material_values,
                 ..default()
             }));
     }
@@ -113,17 +143,35 @@ pub(crate) struct EffectPaletteDepthSource(pub Handle<EffectPaletteMaterial>);
 /// The palette half of an [`EffectPaletteMaterial`]; the standard half carries the source
 /// texture, base colour, UV transform and blending as for every other converted material.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+#[bind_group_data(EffectPaletteKey)]
 pub struct EffectPalette {
     #[uniform(100)]
     settings: EffectPaletteSettings,
     #[texture(101)]
     #[sampler(102)]
     #[dependency]
-    palette: Handle<Image>,
+    palette: Option<Handle<Image>>,
+    /// The source texture (the palette index) holds authored bytes rather than an sRGB-decoded
+    /// colour, so the shader must not encode it again before indexing the palette.
+    raw_colour_texels: bool,
     // Keep the labeled dependency alive while this material is alive. The loader
     // scope records the edge; ExtendedMaterial does not visit its fields.
     #[dependency]
     image_holder: Option<Handle<EffectPaletteImage>>,
+}
+
+/// The part of an [`EffectPalette`] its pipelines specialise on.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub struct EffectPaletteKey {
+    raw_colour_texels: bool,
+}
+
+impl From<&EffectPalette> for EffectPaletteKey {
+    fn from(extension: &EffectPalette) -> Self {
+        Self {
+            raw_colour_texels: extension.raw_colour_texels,
+        }
+    }
 }
 
 #[derive(ShaderType, Reflect, Debug, Clone, Copy, PartialEq)]
@@ -136,7 +184,13 @@ struct EffectPaletteSettings {
 impl EffectPalette {
     /// `color` and `alpha` say which channels the palette supplies; `scale` is the shader's base
     /// colour scale.
-    pub fn new(palette: Handle<Image>, color: bool, alpha: bool, scale: f32) -> Self {
+    pub fn new(
+        palette: Handle<Image>,
+        color: bool,
+        alpha: bool,
+        scale: f32,
+        raw_colour_texels: bool,
+    ) -> Self {
         Self {
             settings: EffectPaletteSettings {
                 lookup: Vec4::new(
@@ -146,13 +200,37 @@ impl EffectPalette {
                     0.0,
                 ),
             },
-            palette,
+            palette: Some(palette),
+            raw_colour_texels,
             image_holder: None,
         }
     }
 
-    pub fn palette(&self) -> &Handle<Image> {
-        &self.palette
+    pub fn palette(&self) -> Option<&Handle<Image>> {
+        self.palette.as_ref()
+    }
+
+    /// Checks the palette texture against a flat 2D filterable float binding. On mismatch, logs
+    /// once, unbinds the palette, and turns off the palette lookup flags so the shader falls back
+    /// to the unpaletted source colour and alpha.
+    pub(crate) fn sanitize_palette(&mut self, images: &Assets<Image>, model: &str) -> bool {
+        let ok = crate::texture_binding::sanitize_slot(
+            &mut self.palette,
+            images,
+            model,
+            "effect.palette",
+            crate::texture_binding::TextureSlotExpectation::FLAT_2D_FLOAT,
+        );
+        if !ok {
+            self.settings.lookup.x = 0.0;
+            self.settings.lookup.y = 0.0;
+        }
+        ok
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lookup_flags(&self) -> (f32, f32) {
+        (self.settings.lookup.x, self.settings.lookup.y)
     }
 }
 
@@ -163,6 +241,18 @@ impl MaterialExtension for EffectPalette {
 
     fn prepass_fragment_shader() -> ShaderRef {
         "embedded://engine/shaders/effect_palette_prepass.wgsl".into()
+    }
+
+    fn specialize(
+        _pipeline: &bevy::pbr::MaterialExtensionPipeline,
+        descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
+        _layout: &bevy::render::mesh::MeshVertexBufferLayoutRef,
+        key: bevy::pbr::MaterialExtensionKey<Self>,
+    ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        if key.bind_group_data.raw_colour_texels {
+            crate::raw_texel::specialize_raw_colour_texels(descriptor);
+        }
+        Ok(())
     }
 }
 
@@ -236,11 +326,101 @@ fn effect_palette_material(
     lookup: PaletteLookup,
     base: StandardMaterial,
     palette: Handle<Image>,
+    raw_colour_texels: bool,
 ) -> EffectPaletteMaterial {
     let scale = base_color_scale(&base);
     EffectPaletteMaterial {
         base,
-        extension: EffectPalette::new(palette, lookup.color, lookup.alpha, scale),
+        extension: EffectPalette::new(
+            palette,
+            lookup.color,
+            lookup.alpha,
+            scale,
+            raw_colour_texels,
+        ),
+    }
+}
+
+/// The stand-ins a primitive may render with, as (kind, slot) pairs. They are candidates: a
+/// placed reference's texture swap (`object_materials`) can supply the missing image or hide the
+/// shape, and this load-time hook cannot see that.
+///
+/// A lighting material with no base-colour image draws its flat colour. Skin and face tint
+/// materials are exempt: the actor systems supply their images at runtime. A primitive with a
+/// textured material and no `TEXCOORD_0` skips that texture's sample (Bevy 0.19) and draws the
+/// base colour.
+fn texture_fallbacks(
+    material: &gltf::Material<'_>,
+    has_uvs: bool,
+) -> Vec<(FallbackKind, &'static str)> {
+    let mut found = Vec::new();
+    let has_base_color = material
+        .pbr_metallic_roughness()
+        .base_color_texture()
+        .is_some();
+    let tinted_by_actor = native_tag(material, "lightingShaderType", "skin_tint")
+        || native_tag(material, "lightingShaderType", "face_tint");
+    if native_tag(material, "shaderFamily", "lighting") && !has_base_color && !tinted_by_actor {
+        found.push((FallbackKind::UntexturedMaterial, "base_color"));
+    }
+    if !has_uvs && (has_base_color || material.normal_texture().is_some()) {
+        found.push((
+            FallbackKind::PrimitiveWithoutUvs,
+            if has_base_color {
+                "base_color"
+            } else {
+                "normal"
+            },
+        ));
+    }
+    found
+}
+
+/// Logs each fallback candidate of a primitive once per model, with the model path and the slot.
+fn record_texture_fallbacks(
+    context: &LoadContext<'_>,
+    primitive: &gltf::Primitive<'_>,
+    mesh: &gltf::Mesh<'_>,
+    material: &gltf::Material<'_>,
+) {
+    let has_uvs = primitive.get(&::gltf::Semantic::TexCoords(0)).is_some();
+    let found = texture_fallbacks(material, has_uvs);
+    if found.is_empty() {
+        return;
+    }
+    let path = context.path().to_string();
+    let shape = mesh.name().or_else(|| material.name()).unwrap_or("unnamed");
+    for (kind, slot) in found {
+        record(kind, &path, &format!("{slot} ({shape})"));
+    }
+}
+
+/// Counts distinct legacy meshes encountered during one streamed pack run.
+#[derive(Clone, Default, Resource)]
+pub(crate) struct MissingNifAlphaData(Arc<Mutex<HashSet<(AssetPath<'static>, usize)>>>);
+
+impl MissingNifAlphaData {
+    fn record(&self, path: &AssetPath<'_>, mesh: usize) {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .insert((path.clone_owned(), mesh));
+    }
+
+    fn count(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .len()
+    }
+
+    pub(crate) fn report(&self) {
+        let count = self.count();
+        if count != 0 {
+            warn!(
+                "loaded {count} NIF meshes without alpha property metadata; re-export the meshes"
+            );
+        }
     }
 }
 
@@ -257,12 +437,89 @@ struct NativeMaterialHandler {
     // Scene hooks use a child LoadContext, which cannot read the parent's material assets.
     // Bevy clones a handler per glTF load, so this cache also isolates concurrent loads.
     depth_states: HashMap<String, NifDepthState>,
+    reported_alpha_meshes: HashSet<usize>,
+    missing_alpha: MissingNifAlphaData,
     /// Materials given a `"{label}/skin"` [`SkyrimSkinMaterial`], or with a depth state a
     /// `"{label}/skin-depth"` [`SkyrimSkinDepthMaterial`].
     skin_labels: HashSet<String>,
+    /// The profile reads colour textures as authored bytes, so the materials built here must tell
+    /// their shaders not to undo an sRGB decode that never happened.
+    raw_colour_texels: bool,
+    /// The pack's material values sidecar, read once under `skyrim`.
+    material_values: Option<Arc<MaterialValuesFile>>,
+    /// The images of empty texture slots, added to this load when a surface first needs one.
+    empty_slots: HashMap<[u8; 4], Handle<Image>>,
+    /// Whether this load has logged a surface that the material values file does not cover.
+    reported_missing_values: bool,
+}
+
+/// What to log for a lit surface without NIF material values.
+#[derive(Debug, PartialEq, Eq)]
+enum MissingValues {
+    /// The pack has no material values file: one line for the whole run.
+    NoFile,
+    /// The file has no entry for this mesh: one line for the mesh.
+    NoEntry,
+    /// This mesh is already logged.
+    Logged,
+}
+
+fn missing_values(has_file: bool, mesh_logged: &mut bool) -> MissingValues {
+    if !has_file {
+        MissingValues::NoFile
+    } else if std::mem::replace(mesh_logged, true) {
+        MissingValues::Logged
+    } else {
+        MissingValues::NoEntry
+    }
+}
+
+/// The sidecar at the root of the pack in `assets`, when the pack has one.
+fn load_material_values(assets: &Path) -> Option<Arc<MaterialValuesFile>> {
+    let path = assets.join(MATERIAL_VALUES_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            warn!("cannot read {}: {error}", path.display());
+            return None;
+        }
+    };
+    match MaterialValuesFile::parse(&bytes) {
+        Ok(file) => {
+            info!(
+                "read the material values of {} meshes from {MATERIAL_VALUES_FILE}",
+                file.meshes.len()
+            );
+            Some(Arc::new(file))
+        }
+        Err(error) => {
+            warn!("ignoring {}: {error:#}", path.display());
+            None
+        }
+    }
 }
 
 impl NativeMaterialHandler {
+    fn report_alpha_data(
+        &mut self,
+        path: &AssetPath<'_>,
+        mesh_index: usize,
+        material: &gltf::Material<'_>,
+    ) -> bool {
+        match alpha_data_status(material) {
+            AlphaDataStatus::Missing => self.missing_alpha.record(path, mesh_index),
+            AlphaDataStatus::Invalid if self.reported_alpha_meshes.insert(mesh_index) => {
+                warn!(
+                    "invalid NIF alpha blend data or shader flags in {path} mesh {mesh_index}; re-export the mesh"
+                );
+                return true;
+            }
+            _ => {}
+        }
+        false
+    }
+
     /// The linear twin of glTF texture `index`, loaded with that texture's sampler.
     fn linear_texture(&self, context: &mut LoadContext<'_>, index: usize) -> Option<Handle<Image>> {
         let sampler = self
@@ -271,6 +528,30 @@ impl NativeMaterialHandler {
             .cloned()
             .unwrap_or_else(ImageSamplerDescriptor::linear);
         load_linear_twin(context, self.textures.get(index)?, sampler)
+    }
+
+    /// Whether the surface can take the inputs of technique `wanted`. Under `skyrim` one
+    /// technique draws a surface, selected by its property flags and not by the shader type the
+    /// NIF names (SPEC-1 section 9.1, [near-lighting.md](../../../docs/specs/engine/near-lighting.md)).
+    /// `mudcrab` and a pack without flag words follow the shader type alone.
+    fn technique_allows(&self, material: &gltf::Material<'_>, wanted: Technique) -> bool {
+        !self.raw_colour_texels
+            || native_depth_flags(material)
+                .is_none_or(|(flags_1, flags_2)| technique(flags_1, flags_2) == wanted)
+    }
+
+    /// The one-texel image an empty slot samples, stored bytes with no decode.
+    fn empty_slot(&mut self, context: &mut LoadContext<'_>, texel: [u8; 4]) -> Handle<Image> {
+        self.empty_slots
+            .entry(texel)
+            .or_insert_with(|| {
+                let [red, green, blue, alpha] = texel;
+                context.add_labeled_asset(
+                    format!("mudcrab/empty_slot_{red}_{green}_{blue}_{alpha}"),
+                    retail::texel_image(texel),
+                )
+            })
+            .clone()
     }
 
     fn palette(&self, material: &gltf::Material<'_>) -> Option<(PaletteLookup, Handle<Image>)> {
@@ -296,13 +577,15 @@ impl NativeMaterialHandler {
             .unwrap_or_else(ImageSamplerDescriptor::linear);
         let shader_flags_1 = native_depth_flags(source).map_or(0, |(flags_1, _)| flags_1);
         let holder = format!("{label}/skin_images");
+        let face = self.technique_allows(source, Technique::Face);
         let mut specular = None;
         let mut facegen = None;
         let Ok(_) = context.labeled_asset_scope(holder.clone(), |scope| {
             specular = specular_srgb
                 .as_ref()
                 .and_then(|srgb| load_linear_twin(scope, srgb, sampler));
-            facegen = facegen_texture_indices(source).and_then(|(tint, detail)| {
+            let maps = facegen_texture_indices(source).filter(|_| face);
+            facegen = maps.and_then(|(tint, detail)| {
                 Some(FacegenMaps {
                     tint: self.linear_texture(scope, tint)?,
                     detail: self.linear_texture(scope, detail)?,
@@ -323,12 +606,67 @@ impl NativeMaterialHandler {
             // QNAM enables SKIN_TINT; actor_skin_tone derives that material per actor.
             None,
             shader_flags_1,
+            self.raw_colour_texels,
         );
-        let Ok(_) = context.labeled_asset_scope(format!("{label}/skin"), |scope| {
-            material.extension.images = Some(scope.get_label_handle::<SkyrimSkinImages>(holder));
-            Ok::<_, Infallible>(material)
-        });
+        if let Some(state) = self.depth_states.get(label).copied() {
+            let Ok(_) = context.labeled_asset_scope(format!("{label}/skin-depth"), |scope| {
+                material.extension.images =
+                    Some(scope.get_label_handle::<SkyrimSkinImages>(holder));
+                Ok::<_, Infallible>(depth_material(material, state))
+            });
+        } else {
+            let Ok(_) = context.labeled_asset_scope(format!("{label}/skin"), |scope| {
+                material.extension.images =
+                    Some(scope.get_label_handle::<SkyrimSkinImages>(holder));
+                Ok::<_, Infallible>(material)
+            });
+        }
         self.skin_labels.insert(label.to_owned());
+    }
+
+    /// Whether this profile draws a material through a native one: always the converter-tagged
+    /// cases, and under `skyrim` every lighting material, which takes the retail surface.
+    fn needs_native(&self, material: &gltf::Material<'_>) -> bool {
+        let alpha_mode = match material.alpha_mode() {
+            GltfAlphaMode::Blend => AlphaMode::Blend,
+            _ => AlphaMode::Opaque,
+        };
+        needs_native_material(material)
+            || (self.raw_colour_texels
+                && (retail::is_lighting(material)
+                    || self.depth_state(material, alpha_mode).is_some()))
+    }
+
+    /// The authored depth and blend state this profile draws a material with. Under `skyrim` the
+    /// blend pair is retail's.
+    fn depth_state(
+        &self,
+        material: &gltf::Material<'_>,
+        alpha_mode: AlphaMode,
+    ) -> Option<NifDepthState> {
+        if !self.raw_colour_texels {
+            return native_depth_state(material, alpha_mode);
+        }
+        let (flags_1, flags_2) = native_depth_flags(material)?;
+        // SPEC-2 §4.2: with blending disabled, fractional property alpha selects mode 1.
+        // Older packs without alpha metadata use glTF BLEND as their fallback.
+        let unpaired_blend = material.pbr_metallic_roughness().base_color_factor()[3] < 1.0
+            || (matches!(alpha_mode, AlphaMode::Blend) && alpha_property_extra(material).is_none());
+        let state = NifDepthState::retail_from_material(
+            flags_1,
+            flags_2,
+            alpha_mode,
+            unpaired_blend,
+            authored_blend_factors(material),
+        )?;
+        if !retail::is_lighting(material) {
+            return Some(state);
+        }
+        // SPEC-2 §1 stage 1 and §3: keep the stock cutout prepass and its alpha test.
+        if state.alpha_mask && state.depth_write && !state.decal {
+            return None;
+        }
+        Some(state.retail_first_stage(alpha_mode))
     }
 }
 
@@ -441,12 +779,73 @@ fn native_depth_flags(material: &gltf::Material<'_>) -> Option<(u32, u32)> {
     Some((flags_1, flags_2))
 }
 
+fn alpha_property_extra(material: &gltf::Material<'_>) -> Option<serde_json::Value> {
+    // silent-ok: glTF provides validated raw JSON. The mesh hook reports missing native data.
+    let extras: serde_json::Value = serde_json::from_str(material.extras().as_ref()?.get()).ok()?;
+    extras.get("openSkyrim")?.get("alphaProperty").cloned()
+}
+
+fn authored_blend_factors(material: &gltf::Material<'_>) -> Option<[u8; 2]> {
+    // silent-ok: the mesh hook reports invalid alpha metadata once per mesh.
+    let property: shared::nif_alpha::NifAlphaProperty =
+        serde_json::from_value(alpha_property_extra(material)?).ok()?;
+    let factors = [property.source_factor, property.destination_factor];
+    (property.blend_enabled && crate::nif_depth::valid_blend_factors(factors)).then_some(factors)
+}
+
+enum AlphaDataStatus {
+    Current,
+    Missing,
+    Invalid,
+}
+
+fn alpha_data_status(material: &gltf::Material<'_>) -> AlphaDataStatus {
+    let valid_flags = native_depth_flags(material).is_some();
+    let Some(value) = alpha_property_extra(material) else {
+        return if valid_flags {
+            AlphaDataStatus::Missing
+        } else {
+            AlphaDataStatus::Current
+        };
+    };
+    if !valid_flags {
+        return AlphaDataStatus::Invalid;
+    }
+    if value.is_null() {
+        return AlphaDataStatus::Current;
+    }
+    match serde_json::from_value::<shared::nif_alpha::NifAlphaProperty>(value) {
+        Ok(property)
+            if !property.blend_enabled
+                || crate::nif_depth::valid_blend_factors([
+                    property.source_factor,
+                    property.destination_factor,
+                ]) =>
+        {
+            AlphaDataStatus::Current
+        }
+        _ => AlphaDataStatus::Invalid,
+    }
+}
+
+fn is_additive_emittance_decal(source: &gltf::Material<'_>, state: NifDepthState) -> bool {
+    state.decal
+        && state.blend_factors == Some(crate::nif_depth::SOURCE_ALPHA_ADDITIVE)
+        && native_tag(source, "shaderFamily", "effect")
+        && has_external_emittance(source)
+}
+
 fn native_depth_state(
     material: &gltf::Material<'_>,
     alpha_mode: AlphaMode,
 ) -> Option<NifDepthState> {
     let (flags_1, flags_2) = native_depth_flags(material)?;
-    NifDepthState::from_flags(flags_1, flags_2, alpha_mode)
+    NifDepthState::from_material(
+        flags_1,
+        flags_2,
+        alpha_mode,
+        authored_blend_factors(material),
+    )
 }
 
 fn native_material(
@@ -519,20 +918,102 @@ impl GltfExtensionHandler for NativeMaterialHandler {
         label: &str,
     ) {
         let palette = self.palette(source);
-        if !needs_native_material(source) && palette.is_none() {
+        if !self.needs_native(source) && palette.is_none() {
             return;
         }
         // Reuse Bevy's fully constructed standard material instead of duplicating
-        // its field conversion. This handler registers after the stock PBR handler.
+        // its field conversion. This handler registers after the stock PBR handler. A copy, so
+        // the load context is free for the assets this handler adds.
         let standard = context
             .get_labeled(format!("{label}/std"))
             .and_then(|asset| asset.get::<StandardMaterial>())
-            .expect("NifMaterialPlugin requires the stock PBR glTF handler before it");
-        let material = native_material(source, standard).unwrap_or_else(|| standard.clone());
-        // `native_material` drops a model-space map from the base; the skin material takes it
-        // from the stock material instead.
-        let model_space_normal = standard.normal_map_texture.clone();
-        let specular_srgb = standard.specular_tint_texture.clone();
+            .expect("NifMaterialPlugin requires the stock PBR glTF handler before it")
+            .clone();
+        let mut material = native_material(source, &standard).unwrap_or_else(|| standard.clone());
+        // The raw colour space belongs to the `skyrim` profile, and so does the retail surface.
+        if self.raw_colour_texels && retail::is_lighting(source) {
+            let values = retail::material_values(
+                source,
+                self.material_values.as_deref(),
+                &context.path().path().to_string_lossy(),
+            );
+            if values.is_none() {
+                match missing_values(
+                    self.material_values.is_some(),
+                    &mut self.reported_missing_values,
+                ) {
+                    // An older pack publishes no values and has no sidecar.
+                    MissingValues::NoFile => warn_once!(
+                        "no NIF material values for {}: lit surfaces without them keep the \
+                         clamped glTF specular and draw no reflection (`converter \
+                         derive-material-values` writes them for an existing pack)",
+                        context.path().path().display()
+                    ),
+                    // A derived file has no entry for a composed actor mesh, for example.
+                    MissingValues::NoEntry => warn!(
+                        "the material values file has no entry for a lit surface of {}: it keeps \
+                         the clamped glTF specular and draws no reflection",
+                        context.path().path().display()
+                    ),
+                    MissingValues::Logged => {}
+                }
+            }
+            retail::apply(source, &standard, values, &self.textures, &mut material);
+            if retail::empty_base_slot(source, &material) {
+                material.base_color_texture =
+                    Some(self.empty_slot(context, retail::EMPTY_BASE_TEXEL));
+            }
+            if retail::empty_height_slot(source, &material) {
+                material.depth_map = Some(self.empty_slot(context, retail::EMPTY_HEIGHT_TEXEL));
+            }
+        }
+        let mut depth = self.depth_state(source, material.alpha_mode);
+        if let Some(state) = depth
+            && !state.first_stage
+            && state.retail_blend_mode == Some(1)
+            && material.alpha_mode == AlphaMode::Opaque
+        {
+            // The sorted pass already owns the pipeline mode. Keep the fragment alpha available.
+            material.alpha_mode = AlphaMode::Blend;
+        }
+        if palette.is_none()
+            && let Some(state) = depth.as_mut()
+            && !has_model_space_normals(source)
+            && is_additive_emittance_decal(source, *state)
+            && material.base_color_texture.is_some()
+        {
+            state.uses_effect_emittance = true;
+            // Sample the source colour and alpha without lighting the overlay as a solid wall.
+            // STAND-IN(#984): Use the packed emission as the source multiplier and skip
+            // surface fog until the retail effect's tint and fog evaluation are traced.
+            let alpha = material.base_color.to_linear().alpha;
+            material.base_color = Color::LinearRgba(LinearRgba {
+                alpha,
+                ..material.emissive
+            });
+            material.unlit = true;
+            material.fog_enabled = false;
+        }
+        if let Some(state) = depth {
+            self.depth_states.insert(label.to_owned(), state);
+        }
+        // The skin shader decodes the model-space normal and FaceGen maps.
+        if palette.is_none()
+            && has_model_space_normals(source)
+            && let Some(model_space_normal) = standard.normal_map_texture.clone()
+        {
+            let specular_srgb = standard.specular_tint_texture.clone();
+            self.add_skin_material(
+                context,
+                source,
+                label,
+                material.clone(),
+                model_space_normal,
+                specular_srgb,
+            );
+            context.add_labeled_asset(format!("{label}/nif"), material);
+            return;
+        }
         match palette {
             Some((lookup, image)) => {
                 let holder = format!("{label}/nif_palette_image");
@@ -542,11 +1023,10 @@ impl GltfExtensionHandler for NativeMaterialHandler {
                         image: image.clone(),
                     },
                 );
-                let depth = native_depth_state(source, material.alpha_mode);
-                let mut material = effect_palette_material(lookup, material, image);
+                let mut material =
+                    effect_palette_material(lookup, material, image, self.raw_colour_texels);
                 material.extension.image_holder = Some(image_holder);
                 if let Some(state) = depth {
-                    self.depth_states.insert(label.to_owned(), state);
                     let depth_material = depth_material(material.clone(), state);
                     let Ok(_) = context.labeled_asset_scope(
                         format!("{label}/nif_palette_depth"),
@@ -562,20 +1042,25 @@ impl GltfExtensionHandler for NativeMaterialHandler {
                 });
             }
             None => {
-                let hair_tint = nif_hair_tint(source).filter(|_| !has_model_space_normals(source));
-                if let Some(state) = native_depth_state(source, material.alpha_mode) {
-                    self.depth_states.insert(label.to_owned(), state);
+                let hair_tint = nif_hair_tint(source).filter(|_| {
+                    !has_model_space_normals(source)
+                        && self.technique_allows(source, Technique::Hair)
+                });
+                if let Some(state) = depth {
                     if let Some(tint) = hair_tint {
                         // Retail brows and hairlines are authored decals.
                         self.skin_labels.insert(label.to_owned());
                         context.add_labeled_asset(
                             format!("{label}/skin-depth"),
-                            depth_material(hair_material(material.clone(), tint), state),
+                            depth_material(
+                                retail::hair_decal(
+                                    source,
+                                    hair_material(material.clone(), tint, self.raw_colour_texels),
+                                ),
+                                state,
+                            ),
                         );
                     } else {
-                        // A model-space surface among these keeps the vertex-normal shading of
-                        // `native_material`: of the retail pack's model-space materials only two
-                        // load-screen heads carry a depth state.
                         context.add_labeled_asset(
                             format!("{label}/nif-depth"),
                             depth_material(material.clone(), state),
@@ -585,18 +1070,7 @@ impl GltfExtensionHandler for NativeMaterialHandler {
                     self.skin_labels.insert(label.to_owned());
                     context.add_labeled_asset(
                         format!("{label}/skin"),
-                        hair_material(material.clone(), tint),
-                    );
-                } else if has_model_space_normals(source)
-                    && let Some(model_space_normal) = model_space_normal
-                {
-                    self.add_skin_material(
-                        context,
-                        source,
-                        label,
-                        material.clone(),
-                        model_space_normal,
-                        specular_srgb,
+                        hair_material(material.clone(), tint, self.raw_colour_texels),
                     );
                 }
                 context.add_labeled_asset(format!("{label}/nif"), material);
@@ -607,17 +1081,51 @@ impl GltfExtensionHandler for NativeMaterialHandler {
     fn on_spawn_mesh_and_material(
         &mut self,
         context: &mut LoadContext<'_>,
-        _primitive: &gltf::Primitive<'_>,
-        _mesh: &gltf::Mesh<'_>,
+        primitive: &gltf::Primitive<'_>,
+        mesh: &gltf::Mesh<'_>,
         material: &gltf::Material<'_>,
         entity: &mut EntityWorldMut,
         label: &str,
     ) {
+        record_texture_fallbacks(context, primitive, mesh, material);
+        self.report_alpha_data(context.path(), mesh.index(), material);
+        let palette = self.palette(material).is_some();
+        if let Some(state) = self.depth_states.get(label)
+            && !palette
+            && !has_model_space_normals(material)
+            && is_additive_emittance_decal(material, *state)
+            && !material
+                .pbr_metallic_roughness()
+                .base_color_texture()
+                .is_some_and(|texture| {
+                    primitive
+                        .get(&::gltf::Semantic::TexCoords(texture.tex_coord()))
+                        .is_some()
+                })
+        {
+            error!(
+                "additive effect with external emittance needs a source texture and UVs: {}",
+                context.path()
+            );
+            // An untextured effect keeps its normal material. Hide only when the
+            // texture-dependent tint was applied but the primitive cannot sample it.
+            if state.uses_effect_emittance {
+                entity.insert(Visibility::Hidden);
+            }
+        }
+        if let Some(shape) = crate::object_materials::ObjectGeometryIndex::from_primitive(primitive)
+        {
+            entity.insert(shape);
+        }
         if has_external_emittance(material) {
             entity.insert(ExternalEmittance);
         }
-        let palette = self.palette(material).is_some();
-        if palette || needs_native_material(material) {
+        // A refraction surface has no retail `Lighting` pass (SPEC-1 section 9.2). Its own
+        // frame effect is not drawn.
+        if self.raw_colour_texels && retail::refracts(material) {
+            entity.insert(Visibility::Hidden);
+        }
+        if palette || self.needs_native(material) {
             let source = entity
                 .get::<MeshMaterial3d<StandardMaterial>>()
                 .expect("NifMaterialPlugin requires the stock PBR glTF handler before it")
@@ -652,6 +1160,11 @@ impl GltfExtensionHandler for NativeMaterialHandler {
                             "{label}/skin-depth"
                         )),
                     ));
+                    if is_skin_tint(material)
+                        && self.technique_allows(material, Technique::FaceTint)
+                    {
+                        entity.insert(SkinTintSurface);
+                    }
                 } else {
                     entity.insert(MeshMaterial3d(
                         context.get_label_handle::<NifDepthMaterial>(format!("{label}/nif-depth")),
@@ -669,7 +1182,7 @@ impl GltfExtensionHandler for NativeMaterialHandler {
                         context.get_label_handle::<SkyrimSkinMaterial>(format!("{label}/skin")),
                     ),
                 ));
-                if is_skin_tint(material) {
+                if is_skin_tint(material) && self.technique_allows(material, Technique::FaceTint) {
                     entity.insert(SkinTintSurface);
                 }
             } else {
@@ -686,8 +1199,12 @@ impl GltfExtensionHandler for NativeMaterialHandler {
 mod palette_shader_check;
 
 #[cfg(test)]
+#[path = "nif_material/pass_audit.rs"]
+mod pass_audit;
+
+#[cfg(test)]
 #[path = "nif_material/skin_load_tests.rs"]
-mod skin_load_tests;
+pub(crate) mod skin_load_tests;
 
 #[cfg(test)]
 #[path = "nif_material/skin_shader_check.rs"]
@@ -703,6 +1220,25 @@ mod tests {
         let asset_server = app.world().resource::<AssetServer>();
         let handle = asset_server.load::<A>(path);
         assert_eq!(asset_server.get_path(handle.id()), Some(path.into()));
+    }
+
+    /// One line for a pack without the file, and one for each mesh that the file leaves out.
+    #[test]
+    fn a_surface_without_material_values_is_logged_once_per_mesh() {
+        let mut logged = false;
+        assert_eq!(missing_values(false, &mut logged), MissingValues::NoFile);
+        assert_eq!(missing_values(true, &mut logged), MissingValues::NoEntry);
+        assert_eq!(missing_values(true, &mut logged), MissingValues::Logged);
+        // Bevy clones the handler for each glTF load, so the next mesh logs again.
+        assert_eq!(missing_values(true, &mut false), MissingValues::NoEntry);
+    }
+
+    #[test]
+    fn raw_colour_texels_reaches_the_palette_pipeline() {
+        let raw = EffectPalette::new(Handle::default(), true, true, 1.0, true);
+        assert!(EffectPaletteKey::from(&raw).raw_colour_texels);
+        let decoded = EffectPalette::new(Handle::default(), true, true, 1.0, false);
+        assert!(!EffectPaletteKey::from(&decoded).raw_colour_texels);
     }
 
     #[test]
@@ -756,6 +1292,7 @@ mod tests {
                 },
                 StandardMaterial::default(),
                 Handle::default(),
+                false,
             ));
         let palette_asset = app
             .world()
@@ -814,6 +1351,7 @@ mod tests {
             },
             StandardMaterial::default(),
             Handle::default(),
+            false,
         );
         let material = app
             .world_mut()
@@ -865,6 +1403,7 @@ mod tests {
             },
             StandardMaterial::default(),
             Handle::default(),
+            false,
         );
         let image = app
             .world_mut()
@@ -934,6 +1473,92 @@ mod tests {
                 assert_eq!(state.cast_shadows, casts);
                 assert_eq!(state.excludes_shadow(), !casts);
             }
+        }
+    }
+
+    #[test]
+    fn missing_native_alpha_data_is_counted_across_mesh_loads() {
+        let old = first_material(serde_json::json!({
+            "alphaMode": "BLEND",
+            "extras": {"openSkyrim": {"shaderFlags1": DEPTH_TEST, "shaderFlags2": 0}}
+        }));
+        let current = first_material(serde_json::json!({
+            "extras": {"openSkyrim": {
+                "shaderFlags1": DEPTH_TEST, "shaderFlags2": 0, "alphaProperty": null
+            }}
+        }));
+        let generic = first_material(serde_json::json!({"alphaMode": "BLEND"}));
+        let old = old.materials().next().unwrap();
+        let current = current.materials().next().unwrap();
+        let generic = generic.materials().next().unwrap();
+        let path = AssetPath::from("meshes/fixture.glb");
+        let mut handler = NativeMaterialHandler::default();
+
+        assert!(!handler.report_alpha_data(&path, 0, &generic));
+        assert!(!handler.report_alpha_data(&path, 0, &current));
+        assert!(!handler.report_alpha_data(&path, 0, &old));
+        assert!(!handler.report_alpha_data(&path, 0, &old));
+        let mut another_load = handler.clone();
+        assert!(!another_load.report_alpha_data(&path, 0, &old));
+        assert!(!another_load.report_alpha_data(&path, 1, &old));
+        let another_path = AssetPath::from("meshes/other.glb");
+        assert!(!another_load.report_alpha_data(&another_path, 0, &old));
+        assert_eq!(handler.missing_alpha.count(), 3);
+        assert!(handler.reported_alpha_meshes.is_empty());
+        assert_eq!(authored_blend_factors(&old), None);
+    }
+
+    #[test]
+    fn explicit_null_alpha_data_still_requires_valid_shader_flags() {
+        for flags in [
+            serde_json::json!({}),
+            serde_json::json!({"shaderFlags2": "invalid"}),
+        ] {
+            let mut flags = flags;
+            flags["shaderFlags1"] = serde_json::json!(DEPTH_TEST);
+            flags["alphaProperty"] = serde_json::Value::Null;
+            let document = first_material(serde_json::json!({"extras": {"openSkyrim": flags}}));
+            let material = document.materials().next().unwrap();
+            let path = AssetPath::from("meshes/fixture.glb");
+            let mut handler = NativeMaterialHandler::default();
+            assert!(handler.report_alpha_data(&path, 0, &material));
+            assert!(!handler.report_alpha_data(&path, 0, &material));
+            assert_eq!(handler.missing_alpha.count(), 0);
+        }
+    }
+
+    #[test]
+    fn invalid_blend_factors_and_missing_shader_flags_are_reported() {
+        use serde_json::json;
+        let path = AssetPath::from("meshes/fixture.glb");
+        for (source, destination, flags, reported) in [
+            (10, 8, json!(0), false),
+            (10, 10, json!(0), true),
+            (11, 0, json!(0), true),
+            (6, 0, json!("invalid"), true),
+            (6, 0, serde_json::Value::Null, true),
+        ] {
+            let mut extras = json!({
+                "shaderFlags1": DEPTH_TEST | DECAL,
+                "alphaProperty": {
+                    "blendEnabled": true, "sourceFactor": source, "destinationFactor": destination,
+                    "testEnabled": false, "testFunction": 4, "threshold": 128
+                }
+            });
+            if !flags.is_null() {
+                extras["shaderFlags2"] = flags;
+            }
+            let document = first_material(json!({"extras": {"openSkyrim": extras}}));
+            let material = document.materials().next().unwrap();
+            let mut handler = NativeMaterialHandler::default();
+            assert_eq!(handler.report_alpha_data(&path, 0, &material), reported);
+            assert!(!handler.report_alpha_data(&path, 0, &material));
+            let state = native_depth_state(&material, AlphaMode::Blend);
+            assert_eq!(state.is_some(), native_depth_flags(&material).is_some());
+            assert_eq!(
+                state.and_then(|state| state.blend_factors),
+                (!reported).then_some([10, 8])
+            );
         }
     }
 
@@ -1189,13 +1814,144 @@ mod tests {
             ..default()
         };
         let wrapped = depth_material(
-            effect_palette_material(lookup, base, palette.clone()),
+            effect_palette_material(lookup, base, palette.clone(), false),
             state,
         );
         assert_eq!(wrapped.extension.state, state);
-        assert_eq!(wrapped.base.extension.palette(), &palette);
+        assert_eq!(wrapped.base.extension.palette(), Some(&palette));
         assert_eq!(wrapped.base.base.alpha_mode, AlphaMode::Mask(0.5));
         assert_eq!(bevy::pbr::Material::alpha_mode(&wrapped), AlphaMode::Blend);
+    }
+
+    /// The Whiterun wall-top cap: a lit decal with an alpha test and no depth-write flag. Under
+    /// `skyrim` it draws before the fog composite (SPEC-1 section 9.3); under `mudcrab` it keeps
+    /// the sorted draw.
+    #[test]
+    fn only_skyrim_draws_a_lit_cutout_decal_in_the_first_stage() {
+        let document = |family: &str| {
+            first_material(serde_json::json!({
+                "alphaMode": "MASK",
+                "extras": {"openSkyrim": {"shaderFamily": family,
+                    "shaderFlags1": DEPTH_TEST | DECAL, "shaderFlags2": 0}}
+            }))
+        };
+        let skyrim = NativeMaterialHandler {
+            raw_colour_texels: true,
+            ..default()
+        };
+        let mudcrab = NativeMaterialHandler::default();
+        let mode = AlphaMode::Mask(0.5);
+        let lighting = document("lighting");
+        let source = lighting.materials().next().unwrap();
+        let state = skyrim.depth_state(&source, mode).unwrap();
+        assert!(state.first_stage && state.depth_write);
+        let state = mudcrab.depth_state(&source, mode).unwrap();
+        assert!(!state.first_stage && !state.depth_write);
+        // An effect surface keeps the sorted draw: its retail stage is not a lit decal's.
+        let effect = document("effect");
+        let source = effect.materials().next().unwrap();
+        assert!(!skyrim.depth_state(&source, mode).unwrap().first_stage);
+    }
+
+    #[test]
+    fn skyrim_sorted_material_uses_property_alpha_when_blending_is_disabled() {
+        let skyrim = NativeMaterialHandler {
+            raw_colour_texels: true,
+            ..default()
+        };
+        let mudcrab = NativeMaterialHandler::default();
+        for (alpha, expected) in [(0.0, 1), (0.5, 1), (0.999, 1), (1.0, 0)] {
+            for (gltf_mode, mode) in [
+                ("OPAQUE", AlphaMode::Opaque),
+                ("MASK", AlphaMode::Mask(0.5)),
+                ("BLEND", AlphaMode::Blend),
+            ] {
+                let doc = first_material(serde_json::json!({
+                    "alphaMode": gltf_mode,
+                    "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, alpha]},
+                    "extras": {"openSkyrim": {
+                        "shaderFamily": "lighting",
+                        "shaderFlags1": 0,
+                        "shaderFlags2": 0,
+                        "alphaProperty": shared::nif_alpha::NifAlphaProperty::from_nif(0, 0)
+                    }}
+                }));
+                let material = doc.materials().next().unwrap();
+                let state = skyrim.depth_state(&material, mode).unwrap();
+                assert!(!state.first_stage);
+                assert_eq!(state.retail_blend_mode, Some(expected));
+                assert_eq!(
+                    mudcrab
+                        .depth_state(&material, mode)
+                        .unwrap()
+                        .retail_blend_mode,
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn skyrim_blended_lighting_cutouts_keep_stock_prepass_or_first_stage_decal() {
+        let skyrim = NativeMaterialHandler {
+            raw_colour_texels: true,
+            ..default()
+        };
+        for (gltf_mode, mode, alpha, flags, flags_1, flags_2) in [
+            ("OPAQUE", AlphaMode::Opaque, 0.5, 0, DEPTH_TEST, DEPTH_WRITE),
+            (
+                "MASK",
+                AlphaMode::Mask(0.5),
+                1.0,
+                1 | (6 << 1) | (7 << 5) | (1 << 9),
+                DEPTH_TEST,
+                DEPTH_WRITE,
+            ),
+            (
+                "MASK",
+                AlphaMode::Mask(0.5),
+                1.0,
+                1 | (6 << 1) | (7 << 5) | (1 << 9),
+                DEPTH_TEST | CAST_SHADOWS,
+                DEPTH_WRITE,
+            ),
+            (
+                "MASK",
+                AlphaMode::Mask(0.5),
+                1.0,
+                1 | (6 << 1) | (7 << 5) | (1 << 9),
+                DEPTH_TEST | DECAL,
+                0,
+            ),
+        ] {
+            let doc = first_material(serde_json::json!({
+                "alphaMode": gltf_mode,
+                "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, alpha]},
+                "extras": {"openSkyrim": {
+                    "shaderFamily": "lighting",
+                    "shaderFlags1": flags_1,
+                    "shaderFlags2": flags_2,
+                    "alphaProperty": shared::nif_alpha::NifAlphaProperty::from_nif(flags, 128)
+                }}
+            }));
+            let material = doc.materials().next().unwrap();
+            let state = skyrim.depth_state(&material, mode);
+            let cutout = matches!(mode, AlphaMode::Mask(_));
+            if cutout && flags_2 == DEPTH_WRITE {
+                // No depth extension means the standard alpha-mask prepass is enabled.
+                assert_eq!(state, native_depth_state(&material, mode));
+                assert!(state.is_none());
+                continue;
+            }
+            let state = state.unwrap();
+            assert_eq!(state.retail_blend_mode, Some(1));
+            assert_eq!(state.first_stage, cutout);
+            assert_eq!(state.depth_write, cutout);
+            assert_eq!(state.alpha_mask, cutout);
+            if cutout {
+                assert_eq!(state.blend_factors, None);
+            }
+        }
     }
 
     #[test]
@@ -1211,7 +1967,7 @@ mod tests {
             .register_type::<NotShadowCaster>();
         let palette = EffectPaletteMaterial {
             base: StandardMaterial::default(),
-            extension: EffectPalette::new(Handle::default(), true, true, 1.0),
+            extension: EffectPalette::new(Handle::default(), true, true, 1.0, false),
         };
         let state = NifDepthState::from_flags(DEPTH_TEST | DECAL, 0, AlphaMode::Opaque).unwrap();
         let wrapped = app
@@ -1248,6 +2004,56 @@ mod tests {
         assert!(no_shadow.is_some());
     }
 
+    #[test]
+    fn texture_fallbacks_name_untextured_lighting_and_uv_less_textured_primitives() {
+        fn kinds(material: serde_json::Value, has_uvs: bool) -> Vec<FallbackKind> {
+            let gltf = gltf::Gltf::from_slice(
+                serde_json::to_string(&serde_json::json!({
+                    "asset": {"version": "2.0"},
+                    "images": [{"uri": "a.ktx2"}],
+                    "textures": [{"source": 0}],
+                    "materials": [material]
+                }))
+                .unwrap()
+                .as_bytes(),
+            )
+            .unwrap();
+            let material = gltf.materials().next().expect("one material");
+            texture_fallbacks(&material, has_uvs)
+                .into_iter()
+                .map(|(kind, _)| kind)
+                .collect()
+        }
+        let lighting = |shader_type: &str| {
+            serde_json::json!({
+                "extras": {"openSkyrim": {"shaderFamily": "lighting", "lightingShaderType": shader_type}}
+            })
+        };
+        // No base-colour image on a default lighting material: flat colour.
+        assert_eq!(
+            kinds(lighting("default"), true),
+            vec![FallbackKind::UntexturedMaterial]
+        );
+        // Skin tint is filled in by the actor systems, so it is not a miss.
+        assert!(kinds(lighting("skin_tint"), true).is_empty());
+        // An effect material is not a lighting material.
+        assert!(
+            kinds(
+                serde_json::json!({"extras": {"openSkyrim": {"shaderFamily": "effect"}}}),
+                true
+            )
+            .is_empty()
+        );
+        // A textured material on a primitive with no UVs skips its texture sample.
+        let mut textured = lighting("default");
+        textured["pbrMetallicRoughness"] = serde_json::json!({"baseColorTexture": {"index": 0}});
+        assert_eq!(
+            kinds(textured.clone(), false),
+            vec![FallbackKind::PrimitiveWithoutUvs]
+        );
+        assert!(kinds(textured, true).is_empty());
+    }
+
     fn first_material(material: serde_json::Value) -> gltf::Gltf {
         gltf::Gltf::from_slice(
             serde_json::to_string(&serde_json::json!({
@@ -1257,6 +2063,44 @@ mod tests {
             .as_bytes(),
         )
         .unwrap()
+    }
+
+    /// SPEC-1 section 9.1: the property flags select the technique, whatever shader type the NIF
+    /// names. Hair is flag 18, face tint flag 21 and face flag 10; hair is the highest of them.
+    #[test]
+    fn the_skyrim_profile_selects_the_skin_inputs_by_property_flags() {
+        let skyrim = NativeMaterialHandler {
+            raw_colour_texels: true,
+            ..default()
+        };
+        let mudcrab = NativeMaterialHandler::default();
+        let allowed = |handler: &NativeMaterialHandler, flags: u32, wanted| {
+            let document = first_material(serde_json::json!({"extras":{"openSkyrim":{
+                "shaderFamily":"lighting", "shaderFlags1": flags, "shaderFlags2": 0
+            }}}));
+            handler.technique_allows(&document.materials().next().unwrap(), wanted)
+        };
+        let (face, hair, tint) = (1 << 10, 1 << 18, 1 << 21);
+        for (flags, selected) in [
+            (face, Technique::Face),
+            (hair, Technique::Hair),
+            (tint, Technique::FaceTint),
+            (hair | tint, Technique::Hair),
+            (tint | face, Technique::FaceTint),
+        ] {
+            for wanted in [Technique::Face, Technique::Hair, Technique::FaceTint] {
+                assert_eq!(
+                    allowed(&skyrim, flags, wanted),
+                    wanted == selected,
+                    "flags {flags:#x}, {wanted:?}"
+                );
+                assert!(allowed(&mudcrab, flags, wanted));
+            }
+        }
+        // A pack without flag words follows the shader type.
+        let document = first_material(serde_json::json!({}));
+        let bare = document.materials().next().unwrap();
+        assert!(skyrim.technique_allows(&bare, Technique::Hair));
     }
 
     #[test]
@@ -1372,7 +2216,7 @@ mod tests {
             (effect(0xC000_0008, "effect", greyscale.clone()), None),
             (effect(0, "effect", greyscale.clone()), None),
             // Bits 4 and 5 mean other things on a lighting shader.
-            (effect(0xC000_0078, "lighting", greyscale.clone()), None),
+            (effect(0xC000_0078, "lighting", greyscale), None),
             (
                 effect(
                     0xC000_0078,

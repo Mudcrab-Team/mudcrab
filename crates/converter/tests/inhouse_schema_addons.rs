@@ -8,6 +8,150 @@ use rusqlite::Connection;
 use serde_json::json;
 use std::{fs, io::Write, path::Path};
 
+/// Exercise the shipped read-only auditor on a real procedural publication after its
+/// configured add-on disappears. Changing one source occurrence changes only its receipt.
+#[tokio::test]
+async fn fidelity_audit_replays_retained_addons_without_configured_files() {
+    fn audit(output: &Path) -> serde_json::Value {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_record-fidelity"))
+            .args(["audit", output.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        serde_json::from_slice(&result.stdout).unwrap()
+    }
+    fn pack_hashes(output: &Path) -> std::collections::BTreeMap<std::path::PathBuf, String> {
+        walkdir::WalkDir::new(output)
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| {
+                (
+                    entry.path().strip_prefix(output).unwrap().to_path_buf(),
+                    converter::cache::hash_file(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("Data");
+    let output = temp.path().join("pack");
+    generate(&data);
+    let original = fs::read(data.join("Skyrim.esm")).unwrap();
+    let addon = temp.path().join("retained-only.json");
+    let authored = serde_json::to_vec(&json!({"version":1,"name":"retained-audit","records":[
+        {"signature":"KYWD","extends":true,"fields":[{"signature":"XVAL","name":"mod_value","kind":"u32","repeat":true}]},
+        {"signature":"ZNEW","fields":[{"signature":"ZBYT","name":"empty_payload","kind":"bytes"}]}
+    ]})).unwrap();
+    let mut previous = None;
+    for value in [7u32, 13u32] {
+        let keyword = record(
+            b"KYWD",
+            0x1800,
+            &[
+                (*b"XVAL", 0u32.to_le_bytes().to_vec()),
+                (*b"EDID", b"RetainedAuditControl\0".to_vec()),
+                (*b"CNAM", vec![3, 7, 11, 0]),
+                (*b"XVAL", value.to_le_bytes().to_vec()),
+            ],
+        );
+        let custom = record(b"ZNEW", 0x1801, &[(*b"ZBYT", Vec::new())]);
+        fs::write(
+            data.join("Skyrim.esm"),
+            [original.as_slice(), &keyword, &custom].concat(),
+        )
+        .unwrap();
+        fs::write(&addon, &authored).unwrap();
+        let mut config = PipelineConfig::new(&data, &output);
+        config.schema_addons = vec![addon.clone()];
+        config.no_lod = true;
+        config.cpu_jobs = 2;
+        config.lod_texture_encoder = converter::TextureEncoder::Cpu;
+        publish_config(config, false).await;
+        fs::remove_file(&addon).unwrap();
+        let before = pack_hashes(&output);
+        let report = audit(&output);
+        assert_eq!(report["format_version"], 3);
+        assert_eq!(report["coverage"]["canonical_only_records"], 0);
+        assert_ne!(report["coverage"]["status"], "empty");
+        assert_eq!(
+            before,
+            pack_hashes(&output),
+            "auditing must preserve the entire published pack"
+        );
+        let values = &report["storage"]["occurrences"]["4B595744/5856414C"];
+        assert_eq!(values["source_occurrences"], 2);
+        assert_eq!(values["canonical_occurrences"], 2);
+        assert_eq!(values["exact_byte_matches"], 2);
+        assert_eq!(values["canonical_occurrence_deficit"], 0);
+        assert_eq!(values["declared_signature"], true);
+        assert_eq!(
+            values["samples"][0]["sha256"],
+            converter::cache::hash_bytes(&0u32.to_le_bytes())
+        );
+        assert_eq!(
+            values["samples"][1]["sha256"],
+            converter::cache::hash_bytes(&value.to_le_bytes())
+        );
+        let empty = &report["storage"]["occurrences"]["5A4E4557/5A425954"];
+        assert_eq!(empty["source_occurrences"], 1);
+        assert_eq!(empty["source_bytes"], 0);
+        assert_eq!(empty["declared_signature"], true);
+        assert_eq!(
+            report["schema_addons"][0]["sha256"],
+            converter::cache::hash_bytes(&authored)
+        );
+        assert!(
+            report["addon_declarations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field["id"] == "extension/KYWD/0:XVAL:mod_value")
+        );
+        if let Some(previous) = previous {
+            let previous: serde_json::Value = previous;
+            assert_ne!(
+                values["samples"][1]["sha256"],
+                previous["storage"]["occurrences"]["4B595744/5856414C"]["samples"][1]["sha256"]
+            );
+            assert_eq!(
+                report["storage"]["occurrences"]["4B595744/45444944"],
+                previous["storage"]["occurrences"]["4B595744/45444944"]
+            );
+            assert_eq!(
+                empty,
+                &previous["storage"]["occurrences"]["5A4E4557/5A425954"]
+            );
+            assert_eq!(report["schema_sha256"], previous["schema_sha256"]);
+        }
+        previous = Some(report);
+    }
+    // Remove one real published source row while leaving its canonical record intact.
+    let conn = Connection::open(output.join("skyrim_world.db")).unwrap();
+    assert_eq!(
+        conn.execute("DELETE FROM inhouse_source_records WHERE form_id=6144", [])
+            .unwrap(),
+        1
+    );
+    drop(conn);
+    let before = pack_hashes(&output);
+    let rejected = std::process::Command::new(env!("CARGO_BIN_EXE_record-fidelity"))
+        .args(["audit", output.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert!(
+        rejected.stdout.is_empty(),
+        "missing evidence must not produce a success report"
+    );
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("incomplete source evidence"));
+    assert_eq!(pack_hashes(&output), before);
+}
+
 /// Independently frame a native record with fields kept in the supplied file order.
 fn record(signature: &[u8; 4], form_id: u32, fields: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     let mut payload = Vec::new();
@@ -403,6 +547,15 @@ async fn localized_union_definitions_publish_selected_banks_and_valid_neighbors(
     // Public replay reports rejected-field records as undecodable, preserving source provenance.
     assert_eq!(history.versions[0].decode_status, "undecodable");
     assert!(history.versions[0].record.is_none());
+    let diagnostic: serde_json::Value =
+        serde_json::from_slice(&fs::read(output.join("inhouse-reader-diagnostics.json")).unwrap())
+            .unwrap();
+    assert_eq!(diagnostic["decoder"]["bankprobe.esp"]["skipped_fields"], 1);
+    let warning = diagnostic["decoder"]["bankprobe.esp"]["first_by_category"]["field"]
+        .as_str()
+        .unwrap();
+    assert!(warning.contains("01001811"), "{warning}");
+    assert!(warning.contains("ZTXT"), "{warning}");
     assert_eq!(fs::read(data.join("BankProbe.esp")).unwrap(), bytes);
 }
 
@@ -665,6 +818,178 @@ async fn opaque_reference_fields_do_not_enter_scalar_or_spatial_projections() {
         original_plugin,
         "publication changed source input"
     );
+}
+
+/// A malformed (too short) FNAM or XRDS is rejected by the in-house decoder before export. Both
+/// readers must still publish the same "malformed" status (2), not "absent" (0) for that reader.
+#[tokio::test]
+async fn short_light_fade_and_radius_publish_the_same_status_for_both_readers() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("Data");
+    generate(&data);
+    let plugin = data.join("Skyrim.esm");
+    let light_data = |radius: u32| -> Vec<u8> {
+        let mut bytes = (-1i32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(&radius.to_le_bytes());
+        bytes.extend_from_slice(&[255, 200, 120, 0]);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&1.0f32.to_le_bytes());
+        bytes.extend_from_slice(&[0; 28]);
+        assert_eq!(bytes.len(), 48);
+        bytes
+    };
+    let (short_fade_light, valid_fade_light) = (0x1A00u32, 0x1A01u32);
+    // Repeated FNAM: the first occurrence decides in both readers. Repeated XRDS: the first four-byte one wins in both.
+    let (short_then_valid_light, valid_then_short_light) = (0x1A02u32, 0x1A03u32);
+    append(
+        &plugin,
+        &[
+            record(
+                b"LIGH",
+                short_fade_light,
+                &[
+                    (*b"EDID", b"ShortFadeLight\0".to_vec()),
+                    (*b"DATA", light_data(256)),
+                    (*b"FNAM", vec![0xAE, 0x18]),
+                ],
+            ),
+            record(
+                b"LIGH",
+                valid_fade_light,
+                &[
+                    (*b"EDID", b"ValidFadeLight\0".to_vec()),
+                    (*b"DATA", light_data(256)),
+                    (*b"FNAM", 1.0f32.to_le_bytes().to_vec()),
+                ],
+            ),
+            record(
+                b"LIGH",
+                short_then_valid_light,
+                &[
+                    (*b"EDID", b"ShortThenValidLight\0".to_vec()),
+                    (*b"DATA", light_data(256)),
+                    (*b"FNAM", vec![0xAE, 0x18]),
+                    (*b"FNAM", 2.5f32.to_le_bytes().to_vec()),
+                ],
+            ),
+            record(
+                b"LIGH",
+                valid_then_short_light,
+                &[
+                    (*b"EDID", b"ValidThenShortLight\0".to_vec()),
+                    (*b"DATA", light_data(256)),
+                    (*b"FNAM", 3.5f32.to_le_bytes().to_vec()),
+                    (*b"FNAM", vec![0xAE, 0x18]),
+                ],
+            ),
+        ]
+        .concat(),
+    );
+    let transform: Vec<u8> = [10.0f32, 20.0, 30.0, 0.0, 0.0, 0.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    // (reference id, base light, XRDS bytes). The last two references repeat XRDS.
+    let references = [
+        (0x1A10u32, short_fade_light, Some(vec![0xAE, 0x18])),
+        (0x1A11, valid_fade_light, None),
+        (
+            0x1A12,
+            valid_fade_light,
+            Some(25.0f32.to_le_bytes().to_vec()),
+        ),
+    ];
+    // (reference id, XRDS occurrences in file order)
+    let repeated_references = [
+        (
+            0x1A13u32,
+            vec![vec![0xAE, 0x18], 32.0f32.to_le_bytes().to_vec()],
+        ),
+        (
+            0x1A14,
+            vec![48.0f32.to_le_bytes().to_vec(), vec![0xAE, 0x18]],
+        ),
+    ];
+    let cell_id = 0x1A20u32;
+    let mut cell_children = Vec::new();
+    for (id, base, radius) in &references {
+        let mut fields = vec![(*b"NAME", base.to_le_bytes().to_vec())];
+        if let Some(radius) = radius {
+            fields.push((*b"XRDS", radius.clone()));
+        }
+        fields.push((*b"DATA", transform.clone()));
+        cell_children.extend(record(b"REFR", *id, &fields));
+    }
+    for (id, occurrences) in &repeated_references {
+        let mut fields = vec![(*b"NAME", valid_fade_light.to_le_bytes().to_vec())];
+        fields.extend(occurrences.iter().map(|bytes| (*b"XRDS", bytes.clone())));
+        fields.push((*b"DATA", transform.clone()));
+        cell_children.extend(record(b"REFR", *id, &fields));
+    }
+    let mut world_children = record(
+        b"CELL",
+        cell_id,
+        &[
+            (*b"EDID", b"ShortLightFieldsCell\0".to_vec()),
+            (
+                *b"XCLC",
+                [12i32.to_le_bytes(), (-9i32).to_le_bytes()].concat(),
+            ),
+        ],
+    );
+    world_children.extend(group(9, cell_id, &cell_children));
+    append(&plugin, &group(1, 1, &world_children));
+
+    for reader in [RecordReader::Legacy, RecordReader::Inhouse] {
+        let output = temp.path().join(format!("pack-{reader:?}"));
+        publish_with_reader(&data, &output, reader).await;
+        let db = Connection::open(output.join("skyrim_world.db")).unwrap();
+        let fade = |id: u32| -> (Option<f64>, i64) {
+            db.query_row(
+                "SELECT fade, fade_status FROM lights WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        let radius = |id: u32| -> (Option<f64>, i64) {
+            db.query_row(
+                "SELECT radius_override, radius_status FROM \"references\" WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(fade(short_fade_light), (None, 2), "{reader:?} short FNAM");
+        assert_eq!(
+            fade(valid_fade_light),
+            (Some(1.0), 1),
+            "{reader:?} valid FNAM"
+        );
+        assert_eq!(radius(0x1A10), (None, 2), "{reader:?} short XRDS");
+        assert_eq!(radius(0x1A11), (None, 0), "{reader:?} absent XRDS");
+        assert_eq!(radius(0x1A12), (Some(25.0), 1), "{reader:?} valid XRDS");
+        assert_eq!(
+            fade(short_then_valid_light),
+            (None, 2),
+            "{reader:?} FNAM short, then valid"
+        );
+        assert_eq!(
+            fade(valid_then_short_light),
+            (Some(3.5), 1),
+            "{reader:?} FNAM valid, then short"
+        );
+        assert_eq!(
+            radius(0x1A13),
+            (Some(32.0), 1),
+            "{reader:?} XRDS short, then valid"
+        );
+        assert_eq!(
+            radius(0x1A14),
+            (Some(48.0), 1),
+            "{reader:?} XRDS valid, then short"
+        );
+    }
 }
 
 /// Author the runtime extension independently of the compiled schema and its builder.
@@ -1366,13 +1691,13 @@ async fn adapter10_metadata_rebuild_preserves_original_assets_and_saved_addons_a
     )
     .unwrap();
 
-    let first = temp.path().join("adapter12-first");
+    let first = temp.path().join("current-adapter-first");
     rebuild_config(mod_config(&data, &first, &[]), &source, false).await;
-    let second = temp.path().join("adapter12-second");
+    let second = temp.path().join("current-adapter-second");
     rebuild_config(mod_config(&data, &second, &[]), &first, false).await;
     for output in [&first, &second] {
         let reader = json_artifact(output, "record-reader.json");
-        assert_eq!(reader["adapter_version"], 12);
+        assert_eq!(reader["adapter_version"], 16);
         let manifest = json_artifact(output, "conversion-manifest.json");
         let provenance = json_artifact(output, "metadata-rebuild.json");
         assert_ne!(
@@ -1437,7 +1762,14 @@ async fn metadata_rebuilds_replay_saved_addons_and_preserve_original_asset_produ
     let original = temp.path().join("original-pack");
     publish_config(mod_config(&data, &original, &[&original_addon]), false).await;
     let original_manifest = json_artifact(&original, "conversion-manifest.json");
-    assert!(original_manifest["entries"].as_object().unwrap().is_empty());
+    assert_eq!(
+        original_manifest["entries"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        vec!["derived/grass-cache"]
+    );
     let original_reader = json_artifact(&original, "record-reader.json");
     let runtime_path = "scripts/papyrus_runtime.luau";
     let original_runtime = fs::read(original.join(runtime_path)).unwrap();

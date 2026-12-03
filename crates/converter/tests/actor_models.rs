@@ -444,6 +444,60 @@ fn additional_race_armature_matches_in_authored_order_before_default() {
     );
 }
 
+/// #811 F4: an armature with no `RNAM` that matches through an additional race keeps its part
+/// but stores NULL, not race 0, and the export reports the armature.
+#[test]
+fn armature_without_rnam_stores_a_null_race_and_is_reported() {
+    let directory = tempfile::tempdir().unwrap();
+    let raceless = items::record(
+        b"ARMA",
+        0x400,
+        &[
+            (b"EDID", items::text("NoRace")),
+            (b"BOD2", items::body_template(items::BIPED_BODY)),
+            (b"MODL", 0x200u32.to_le_bytes().to_vec()),
+            (b"MOD2", items::text(OTHER_BODY)),
+        ],
+    );
+    let records = vec![
+        items::npc(0x100, 0x200, false),
+        items::race(0x200, "RaceA", Some(0x300), false),
+        items::skin_armor(0x300, &[0x400]),
+        raceless,
+    ];
+    let path = write_plugin(directory.path(), "Skyrim.esm", &records);
+
+    let catalog = resolve(&path);
+    let part = catalog
+        .parts
+        .iter()
+        .find(|part| part.npc_id == 0x100)
+        .unwrap();
+    assert_eq!(part.model_path, OTHER_BODY);
+    assert_eq!(part.armature_race_id, None);
+
+    let connection = export(directory.path(), &path);
+    let stored: Option<u32> = connection
+        .query_row(
+            "SELECT armature_race_id FROM actor_model_parts WHERE npc_id = 256",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, None, "no race 0 is stored");
+    let reported: Vec<(String, u32)> = connection
+        .prepare(
+            "SELECT category, form_id FROM projection_omission_samples \
+             WHERE category = 'armature_missing_race'",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(reported, [("armature_missing_race".to_owned(), 0x400)]);
+}
+
 #[test]
 fn female_acbs_bit_selects_mod3() {
     let directory = tempfile::tempdir().unwrap();
@@ -902,7 +956,7 @@ fn shifted_patch_body_chain_matches_across_frontends() {
         ),
     )
     .unwrap();
-    let paths = [skyrim.clone(), unrelated, patch];
+    let paths = [skyrim, unrelated, patch];
 
     let legacy_path = root.path().join("legacy.db");
     EsmParser::convert_plugins(&paths, &legacy_path).unwrap();
@@ -1096,7 +1150,7 @@ fn shifted_light_patch_template_skin_and_additional_race_links_match_frontends()
     );
     patch_bytes[8..12].copy_from_slice(&0x200u32.to_le_bytes());
     fs::write(&patch, patch_bytes).unwrap();
-    let paths = [skyrim.clone(), unrelated, patch];
+    let paths = [skyrim, unrelated, patch];
 
     let legacy_path = root.path().join("legacy.db");
     EsmParser::convert_plugins(&paths, &legacy_path).unwrap();
@@ -1483,16 +1537,21 @@ fn parts_carry_the_armature_race_and_the_sex_skin_texture_set() {
     assert_eq!(
         parts,
         [
-            (0x100, "body", 0x200, Some(0x500)),
-            (0x100, "hands", items::DEFAULT_RACE_FORM_ID, Some(0x502)),
-            (0x101, "body", 0x200, Some(0x501)),
+            (0x100, "body", Some(0x200), Some(0x500)),
+            (
+                0x100,
+                "hands",
+                Some(items::DEFAULT_RACE_FORM_ID),
+                Some(0x502)
+            ),
+            (0x101, "body", Some(0x200), Some(0x501)),
             // NAM1 is absent: the female hands keep the NIF's own textures.
-            (0x101, "hands", items::DEFAULT_RACE_FORM_ID, None),
+            (0x101, "hands", Some(items::DEFAULT_RACE_FORM_ID), None),
         ]
     );
 
     let connection = export(directory.path(), &path);
-    let stored: Vec<(u32, String, u32, Option<u32>)> = connection
+    let stored: Vec<(u32, String, Option<u32>, Option<u32>)> = connection
         .prepare(
             "SELECT npc_id, slot, armature_race_id, skin_texture_set_id FROM actor_model_parts \
              ORDER BY npc_id, slot",
@@ -1504,7 +1563,7 @@ fn parts_carry_the_armature_race_and_the_sex_skin_texture_set() {
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
-    let expected: Vec<(u32, String, u32, Option<u32>)> = parts
+    let expected: Vec<(u32, String, Option<u32>, Option<u32>)> = parts
         .iter()
         .map(|(npc, slot, race, set)| (*npc, (*slot).to_owned(), *race, *set))
         .collect();
@@ -1768,4 +1827,138 @@ fn referenced_npc_bases_resolve_facegen_heads() {
         referenced.len()
     );
     assert!(facegen > 0);
+}
+
+fn creature_head_slot_race(project: &str, facegen: bool) -> Vec<u8> {
+    let mut data = vec![0; 36];
+    if facegen {
+        data[32..36].copy_from_slice(&2_u32.to_le_bytes());
+    }
+    items::record(
+        b"RACE",
+        0x200,
+        &[
+            (b"EDID", items::text("SyntheticCreature")),
+            (b"WNAM", 0x300_u32.to_le_bytes().to_vec()),
+            (b"DATA", data),
+            (b"MNAM", Vec::new()),
+            (b"ANAM", items::text("Actors/Custom/skeleton.nif")),
+            (b"FNAM", Vec::new()),
+            (b"ANAM", items::text("Actors/Custom/skeleton.nif")),
+            (b"NAM3", Vec::new()),
+            (b"MNAM", Vec::new()),
+            (b"MODL", items::text(project)),
+            (b"FNAM", Vec::new()),
+            (b"MODL", items::text(project)),
+        ],
+    )
+}
+
+fn head_slot_armature(id: u32, path: &str) -> Vec<u8> {
+    let mut bod = vec![0; 12];
+    bod[..4].copy_from_slice(&1_u32.to_le_bytes());
+    items::record(
+        b"ARMA",
+        id,
+        &[
+            (b"BODT", bod),
+            (b"RNAM", 0x200_u32.to_le_bytes().to_vec()),
+            (b"MOD2", items::text(path)),
+        ],
+    )
+}
+
+#[test]
+fn creature_whole_skin_in_retail_head_slot_becomes_its_body() {
+    for female in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let records = vec![
+            items::npc(0x100, 0x200, female),
+            creature_head_slot_race("Actors/Custom/CreatureProject.hkx", false),
+            items::skin_armor(0x300, &[0x400]),
+            head_slot_armature(0x400, "Actors/Custom/whole_creature.nif"),
+        ];
+        let path = write_plugin(directory.path(), "Skyrim.esm", &records);
+        let catalog = resolve(&path);
+        let part = catalog
+            .parts
+            .iter()
+            .find(|row| row.npc_id == 0x100 && row.slot.as_str() == "body")
+            .unwrap();
+        assert_eq!(part.model_path, "Actors/Custom/whole_creature.nif");
+        assert_eq!(
+            catalog
+                .models
+                .iter()
+                .find(|row| row.id == 0x100)
+                .unwrap()
+                .resolution,
+            "body"
+        );
+        let db = export(directory.path(), &path);
+        assert_eq!(
+            db.query_row(
+                "SELECT model_path FROM actor_model_parts WHERE npc_id=256 AND slot='body'",
+                [],
+                |row| row.get::<_, String>(0)
+            )
+            .unwrap(),
+            part.model_path
+        );
+    }
+}
+
+#[test]
+fn creature_head_slot_never_displaces_a_body_or_guesses_between_models() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = || {
+        vec![
+            items::npc(0x100, 0x200, false),
+            creature_head_slot_race("Actors/Custom/CreatureProject.hkx", false),
+            items::skin_armor(0x300, &[0x400, 0x401]),
+            head_slot_armature(0x400, "Actors/Custom/head.nif"),
+        ]
+    };
+    let mut records = base();
+    records.push(items::armature(
+        0x401,
+        0x200,
+        items::BIPED_BODY,
+        Some(OTHER_BODY),
+        None,
+    ));
+    let path = write_plugin(directory.path(), "body.esm", &records);
+    assert_eq!(resolve(&path).parts[0].model_path, OTHER_BODY);
+    let mut records = base();
+    records.push(head_slot_armature(0x401, "Actors/Custom/another.nif"));
+    let path = write_plugin(directory.path(), "ambiguous.esm", &records);
+    let catalog = resolve(&path);
+    assert!(catalog.parts.is_empty());
+    assert!(
+        catalog
+            .diagnostics
+            .iter()
+            .any(|row| row.reason == UnresolvedReason::AmbiguousCreatureBody)
+    );
+}
+
+#[test]
+fn facegen_and_shared_human_projects_do_not_treat_a_head_as_a_body() {
+    let directory = tempfile::tempdir().unwrap();
+    for (project, facegen) in [
+        ("Actors/Custom/CreatureProject.hkx", true),
+        ("Actors/Character/DefaultMale.hkx", false),
+    ] {
+        let path = write_plugin(
+            directory.path(),
+            "human.esm",
+            &[
+                items::npc(0x100, 0x200, false),
+                creature_head_slot_race(project, facegen),
+                items::skin_armor(0x300, &[0x400]),
+                head_slot_armature(0x400, "Actors/Custom/head.nif"),
+            ],
+        );
+        assert!(resolve(&path).parts.is_empty());
+    }
 }

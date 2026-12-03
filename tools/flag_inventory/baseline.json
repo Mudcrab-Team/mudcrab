@@ -1,0 +1,5 @@
+{
+  "format_version": 1,
+  "dropped_plus_partial": 302,
+  "raise_reason": "Near-lighting reclassification (#435): SLSF1 bit 30 and SLSF2 bit 28 were listed as not implemented and not applicable. The skyrim profile reads both for the object snow rule, whose rim and composite term are not drawn, so they are partial."
+}

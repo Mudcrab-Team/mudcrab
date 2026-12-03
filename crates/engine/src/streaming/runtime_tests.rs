@@ -44,6 +44,7 @@ fn fixture(enabled: bool) -> (App, tempfile::TempDir) {
     .init_resource::<StaticCollisionCache>()
     .init_resource::<ProfilingState>()
     .init_resource::<requests::SceneSchedulingState>()
+    .init_resource::<crate::visual_profile::VisualProfile>()
     .init_resource::<StreamingRuntime>();
     (app, directory)
 }
@@ -180,6 +181,7 @@ fn returned_cell(generation: u64, key: CellKey) -> DatabaseResponse {
             key,
             cell_id: 1,
             references: vec![],
+            land_hide_flags: 0,
         }),
         query_micros: 0,
         queue_wait_micros: 0,
@@ -556,6 +558,10 @@ fn orphan_watch_accounts_for_depth_and_skin_material_lifetimes() {
                     decal: false,
                     alpha_mask: false,
                     cast_shadows: true,
+                    blend_factors: None,
+                    retail_blend_mode: None,
+                    uses_effect_emittance: false,
+                    first_stage: false,
                 },
             },
         });
@@ -581,6 +587,10 @@ fn orphan_watch_accounts_for_depth_and_skin_material_lifetimes() {
                     decal: false,
                     alpha_mask: false,
                     cast_shadows: true,
+                    blend_factors: None,
+                    retail_blend_mode: None,
+                    uses_effect_emittance: false,
+                    first_stage: false,
                 },
             },
         });
@@ -1727,6 +1737,7 @@ fn unfit_deferred_cell_does_not_block_affordable_cells_or_fresh_stale_responses(
             key,
             cell_id,
             references: vec![],
+            land_hide_flags: 0,
         }),
         query_micros: 0,
         queue_wait_micros: 0,
@@ -1892,6 +1903,10 @@ impl bevy::asset::AssetLoader for CatalogSceneLoader {
                             decal: false,
                             alpha_mask: false,
                             cast_shadows: true,
+                            blend_factors: None,
+                            retail_blend_mode: None,
+                            uses_effect_emittance: false,
+                            first_stage: false,
                         },
                     },
                 },

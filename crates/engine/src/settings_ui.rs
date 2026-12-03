@@ -19,6 +19,7 @@ use bevy::{
     },
     prelude::*,
     render::renderer::RenderAdapterInfo,
+    ui::RelativeCursorPosition,
     window::{CursorGrabMode, CursorOptions, PrimaryWindow},
 };
 
@@ -28,7 +29,8 @@ pub struct SettingsMenuState {
     pub closing: bool,
     pub page: SettingsPage,
     previous_capture: CursorCapture,
-    was_paused: bool,
+    /// Pause that existed before this menu, excluding the independent focus reason.
+    pub(crate) was_paused: bool,
 }
 
 impl Default for SettingsMenuState {
@@ -48,25 +50,34 @@ impl SettingsMenuState {
         self.open || self.closing
     }
 
+    /// Acquire menu input and pause, preserving motion and any pause independent of focus.
     fn show(
         &mut self,
         capture: &mut CursorCapture,
         time: &mut Time<Virtual>,
         motion: &mut MotionReset,
+        focus_pause: Option<&crate::focus_pause::FocusPause>,
     ) {
         self.open = true;
         self.previous_capture = *capture;
-        self.was_paused = time.is_paused();
+        self.was_paused =
+            focus_pause.map_or_else(|| time.is_paused(), |focus| focus.without_focus(time));
         *capture = CursorCapture::Released;
         time.pause();
         motion.clear_input();
     }
 
-    fn close(&mut self, capture: &mut CursorCapture, time: &mut Time<Virtual>) {
+    /// Release only the menu pause; an unfocused primary window still owns its reason.
+    fn close(
+        &mut self,
+        capture: &mut CursorCapture,
+        time: &mut Time<Virtual>,
+        focus_pause: Option<&crate::focus_pause::FocusPause>,
+    ) {
         self.open = false;
         self.closing = true;
         *capture = CursorCapture::Released;
-        if !self.was_paused {
+        if !self.was_paused && !focus_pause.is_some_and(|focus| focus.active) {
             time.unpause();
         }
     }
@@ -78,6 +89,7 @@ pub(crate) struct SettingsUiSet;
 pub struct SettingsPlugin;
 
 impl Plugin for SettingsPlugin {
+    /// Registers menu input, the live sensitivity slider and the existing rendering consumers.
     fn build(&self, app: &mut App) {
         app.init_resource::<RenderingSettings>()
             .init_resource::<SettingsMenuState>()
@@ -101,6 +113,7 @@ impl Plugin for SettingsPlugin {
                 Update,
                 (
                     menu_actions,
+                    setting_sliders,
                     apply_render_settings,
                     refresh_menu,
                     style_rows,
@@ -173,6 +186,12 @@ struct SettingValue(usize);
 /// Accent bar at the start of a row whose value differs from the defaults.
 #[derive(Component)]
 struct SettingMark(usize);
+/// Track accepting mouse sensitivity drag input; MenuAction supplies keyboard adjustment.
+#[derive(Component)]
+struct SettingSlider;
+/// The filled portion of the sensitivity track follows edits, file loads and Reset defaults.
+#[derive(Component)]
+struct SettingSliderFill(usize);
 #[derive(Component)]
 struct StatusText;
 #[derive(Component)]
@@ -240,6 +259,7 @@ fn menu_keyboard(
     mut capture: ResMut<CursorCapture>,
     mut time: ResMut<Time<Virtual>>,
     mut motion: MotionReset,
+    focus_pause: Option<Res<crate::focus_pause::FocusPause>>,
     mut options: Query<&mut CursorOptions, With<PrimaryWindow>>,
     mut focus: ResMut<InputFocus>,
 ) {
@@ -252,10 +272,10 @@ fn menu_keyboard(
     }
     if keys.just_pressed(KeyCode::Escape) {
         if menu.open {
-            menu.close(&mut capture, &mut time);
+            menu.close(&mut capture, &mut time, focus_pause.as_deref());
             focus.clear();
         } else {
-            menu.show(&mut capture, &mut time, &mut motion);
+            menu.show(&mut capture, &mut time, &mut motion, focus_pause.as_deref());
         }
     }
     if menu.blocks_gameplay() {
@@ -288,6 +308,7 @@ fn menu_actions(
     mut debug: Option<ResMut<bevy_rapier3d::prelude::DebugRenderContext>>,
     mut pages: Query<&mut ScrollPosition, With<PageRoot>>,
     mut motion: MotionReset,
+    focus_pause: Option<Res<crate::focus_pause::FocusPause>>,
     console: Option<Res<ConsoleState>>,
 ) {
     let keyboard_activation = keys.just_pressed(KeyCode::Enter)
@@ -340,7 +361,7 @@ fn menu_actions(
     for action in actions {
         match action {
             MenuAction::Open => {
-                menu.show(&mut capture, &mut time, &mut motion);
+                menu.show(&mut capture, &mut time, &mut motion, focus_pause.as_deref());
             }
             MenuAction::Page(page) => {
                 menu.page = page;
@@ -349,8 +370,12 @@ fn menu_actions(
                 }
             }
             MenuAction::Adjust(index, direction) => {
+                let drawing_before = (settings.indirect_drawing, settings.occlusion_culling);
                 SETTING_SPECS[index].adjust(&mut settings, direction);
-                file.status = "Changed for this session. Choose Save to keep settings.".into();
+                if drawing_before != (settings.indirect_drawing, settings.occlusion_culling) {
+                    file.note_drawing_selection();
+                }
+                file.status = "Changed. Settings marked restart apply on the next start; other changes apply now. Choose Save to keep settings.".into();
             }
             MenuAction::CollisionDebug => {
                 if let Some(debug) = debug.as_deref_mut() {
@@ -364,7 +389,7 @@ fn menu_actions(
                 file.restore_defaults(&mut settings);
             }
             MenuAction::Resume => {
-                menu.close(&mut capture, &mut time);
+                menu.close(&mut capture, &mut time, focus_pause.as_deref());
                 focus.clear();
             }
         }
@@ -485,6 +510,7 @@ fn note(parent: &mut ChildSpawnerCommands, text: &str) -> Entity {
         .id()
 }
 
+/// Renders one inventoried setting, with a drag track for mouse sensitivity.
 fn setting_row(
     parent: &mut ChildSpawnerCommands,
     index: usize,
@@ -538,6 +564,12 @@ fn setting_row(
                     ("-", "+")
                 };
                 button(controls, less, MenuAction::Adjust(index, -1), 36.0);
+                if matches!(
+                    spec.label,
+                    "Mouse sensitivity (x)" | crate::settings::SKYRIM_BRIGHTNESS_LABEL
+                ) {
+                    spawn_setting_slider(controls, index);
+                }
                 controls.spawn((
                     SettingValue(index),
                     text_bundle(value, 16.0),
@@ -554,16 +586,145 @@ fn setting_row(
         });
 }
 
+/// A focusable track complements the existing minus/plus buttons and numeric value.
+fn spawn_setting_slider(parent: &mut ChildSpawnerCommands, index: usize) {
+    parent
+        .spawn((
+            Button,
+            SettingSlider,
+            RelativeCursorPosition::default(),
+            MenuAction::Adjust(index, 0),
+            TabIndex(0),
+            Node {
+                width: Val::Px(96.0),
+                height: Val::Px(32.0),
+                flex_shrink: 0.0,
+                border: UiRect::all(Val::Px(1.0)),
+                ..default()
+            },
+            BackgroundColor(NEUTRAL.0),
+            BorderColor::all(BORDER),
+        ))
+        .with_children(|track| {
+            track
+                .spawn((
+                    SettingSliderFill(index),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        top: Val::Px(14.0),
+                        left: Val::Px(0.0),
+                        height: Val::Px(4.0),
+                        ..default()
+                    },
+                    BackgroundColor(ACCENT_DIM),
+                ))
+                .with_children(|fill| {
+                    fill.spawn((
+                        Node {
+                            position_type: PositionType::Absolute,
+                            right: Val::Px(-4.0),
+                            top: Val::Px(-6.0),
+                            width: Val::Px(8.0),
+                            height: Val::Px(16.0),
+                            ..default()
+                        },
+                        BackgroundColor(ACCENT),
+                    ));
+                });
+        });
+}
+
+/// Maps a normalized track position to the same bounds and step as keyboard adjustment.
+fn sensitivity_at_position(min: f64, max: f64, step: f64, fraction: f64) -> f64 {
+    let value = min + (max - min) * fraction.clamp(0.0, 1.0);
+    (min + ((value - min) / step).round() * step).clamp(min, max)
+}
+
+/// Drags the active settings track and refreshes its fill after any edit.
+#[allow(clippy::too_many_arguments)] // Bevy supplies each input resource and track query independently.
+fn setting_sliders(
+    menu: Res<SettingsMenuState>,
+    console: Option<Res<ConsoleState>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    tracks: Query<
+        (Entity, &Interaction, &RelativeCursorPosition, &MenuAction),
+        With<SettingSlider>,
+    >,
+    mut fills: Query<(&SettingSliderFill, &mut Node)>,
+    mut settings: ResMut<RenderingSettings>,
+    mut file: ResMut<SettingsFile>,
+    mut dragging: Local<Option<Entity>>,
+) {
+    if !menu.open
+        || menu.closing
+        || console.is_some_and(|console| console.open || console.closing)
+        || !mouse.pressed(MouseButton::Left)
+    {
+        *dragging = None;
+    } else {
+        for (entity, interaction, cursor, action) in &tracks {
+            let MenuAction::Adjust(index, _) = action else {
+                continue;
+            };
+            let spec = &SETTING_SPECS[*index];
+            if spec.page != menu.page || spec.requires.is_some_and(|enabled| !enabled(&settings)) {
+                continue;
+            }
+            if *interaction == Interaction::Pressed {
+                *dragging = Some(entity);
+            }
+            if *dragging == Some(entity)
+                && let Some(position) = cursor.normalized
+                && position.x.is_finite()
+            {
+                let SettingKind::Number { min, max, step } = spec.kind else {
+                    continue;
+                };
+                let fraction = f64::from(position.x) + 0.5;
+                let value = if spec.label == crate::settings::SKYRIM_BRIGHTNESS_LABEL {
+                    fraction.clamp(0.0, 1.0)
+                } else {
+                    sensitivity_at_position(min, max, step, fraction)
+                };
+                if ((spec.read)(&settings) - value).abs() > 1.0e-6 {
+                    (spec.write)(&mut settings, value);
+                    file.status = "Changed for this session. Choose Save to keep settings.".into();
+                }
+            }
+        }
+    }
+    for (_, _, _, action) in &tracks {
+        let MenuAction::Adjust(index, _) = action else {
+            continue;
+        };
+        let spec = &SETTING_SPECS[*index];
+        let SettingKind::Number { min, max, .. } = spec.kind else {
+            continue;
+        };
+        let percent = (((spec.read)(&settings) - min) / (max - min) * 100.0).clamp(0.0, 100.0);
+        for (_, mut node) in fills.iter_mut().filter(|(fill, _)| fill.0 == *index) {
+            let width = Val::Percent(percent as f32);
+            if node.width != width {
+                node.width = width;
+            }
+        }
+    }
+}
+
 /// Context shown after the last setting of a group.
 fn group_note(group: &str) -> Option<&'static str> {
     match group {
         "Culling and drawing" => Some(
-            "Room culling: not available yet (#188). Occlusion culling needs depth prepass \
-             and indirect drawing; enabling it enables both.",
+            "Room culling applies to interiors. Occlusion culling needs depth prepass \
+             and indirect drawing; enabling it enables both. Drawing and occlusion changes \
+             require Save and a restart. Active occlusion keeps depth prepass on until restart.",
         ),
         "Image" => Some(
             "HDR composition stays on. Material colors, texture tiling, and per-water factors \
              come from converted assets. Visual profile requires Save and a restart.",
+        ),
+        "Mouse look" => Some(
+            "1.00x uses retail mouse-look rates. Drag the slider or use minus/plus and Left/Right. Save keeps the setting.",
         ),
         "Threads" => Some(
             "Distance changes update streaming around the current camera. IO threads require \
@@ -584,11 +745,10 @@ fn spawn_settings(
             note(body, text);
         }
     };
-    for (index, spec) in SETTING_SPECS
-        .iter()
-        .enumerate()
-        .filter(|(_, spec)| spec.page == page)
-    {
+    for (index, spec) in SETTING_SPECS.iter().enumerate().filter(|(_, spec)| {
+        spec.page == page
+            && (settings.running_skyrim || spec.label != crate::settings::SKYRIM_BRIGHTNESS_LABEL)
+    }) {
         if current != Some(spec.group) {
             close_group(body, current);
             group_heading(body, spec.group);
@@ -670,6 +830,7 @@ fn spawn_tabs(panel: &mut ChildSpawnerCommands) {
         });
 }
 
+/// Adds a scrollable page of settings followed by the Controls binding reference.
 fn spawn_page(panel: &mut ChildSpawnerCommands, page: SettingsPage, settings: &RenderingSettings) {
     panel
         .spawn((
@@ -703,10 +864,9 @@ fn spawn_page(panel: &mut ChildSpawnerCommands, page: SettingsPage, settings: &R
                     },
                 ))
                 .with_children(|body| {
+                    spawn_settings(body, page, settings);
                     if page == SettingsPage::Controls {
                         spawn_controls(body);
-                    } else {
-                        spawn_settings(body, page, settings);
                     }
                 });
             frame.spawn((
@@ -1285,11 +1445,12 @@ mod tests {
         },
     };
 
+    /// The real menu/console schedules with a headless focus-reason adapter.
     fn menu_app() -> App {
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, bevy::input::InputPlugin, ConsolePlugin))
             .insert_resource(EngineConfig::default())
-            .add_plugins(SettingsPlugin);
+            .add_plugins((SettingsPlugin, crate::focus_pause::FocusPausePlugin));
         app.finish();
         app.update();
         app
@@ -1394,21 +1555,73 @@ mod tests {
     #[test]
     fn opening_menu_mid_jump_keeps_the_airborne_state_for_resume() {
         let mut app = menu_app();
-        let body = app
-            .world_mut()
-            .spawn(crate::physics::WalkState {
-                vertical_velocity: 200.0,
-                grounded: false,
-                jump_active: true,
+        let mut flight = crate::physics::WalkState::default();
+        crate::physics::integrate_walk(
+            &mut flight,
+            &crate::physics::WalkIntent {
+                jump_pressed: true,
                 ..default()
-            })
-            .id();
+            },
+            &crate::physics::MovementTuning::default(),
+            crate::physics::PHYSICS_TIMESTEP,
+            crate::physics::ResolvedWalk {
+                y: 0.0,
+                grounded: true,
+            },
+        );
+        let before = flight.vertical_velocity();
+        let body = app.world_mut().spawn(flight).id();
         key(&mut app, KeyCode::Escape, ButtonState::Pressed);
         assert!(app.world().resource::<SettingsMenuState>().open);
         let state = app.world().get::<crate::physics::WalkState>(body).unwrap();
-        assert_eq!(state.vertical_velocity, 200.0);
-        assert!(state.jump_active);
-        assert!(!state.grounded);
+        assert_eq!(state.vertical_velocity(), before);
+        assert!(state.jump_active());
+        assert!(!state.grounded());
+    }
+
+    /// Closing either menu must release only that menu, regardless of focus acquisition order.
+    #[test]
+    fn pause704_menu_close_cannot_release_focus_or_latch_a_stale_focus_pause() {
+        for code in [KeyCode::Escape, KeyCode::Backquote] {
+            for blur_first in [false, true] {
+                for prepaused in [false, true] {
+                    let mut app = menu_app();
+                    app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                        std::time::Duration::from_millis(20),
+                    ));
+                    let window = app
+                        .world_mut()
+                        .spawn((Window::default(), PrimaryWindow))
+                        .id();
+                    if prepaused {
+                        app.world_mut().resource_mut::<Time<Virtual>>().pause();
+                    }
+                    if blur_first {
+                        app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
+                        app.update();
+                    }
+                    key(&mut app, code, ButtonState::Pressed);
+                    key(&mut app, code, ButtonState::Released);
+                    if !blur_first {
+                        app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
+                        app.update();
+                    }
+                    key(&mut app, code, ButtonState::Pressed);
+                    assert!(
+                        app.world().resource::<Time<Virtual>>().is_paused(),
+                        "menu close while unfocused"
+                    );
+                    key(&mut app, code, ButtonState::Released);
+                    app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
+                    app.update();
+                    assert_eq!(
+                        app.world().resource::<Time<Virtual>>().is_paused(),
+                        prepaused,
+                        "code={code:?}, blur_first={blur_first}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1445,6 +1658,10 @@ mod tests {
     #[test]
     fn button_press_changes_setting_once_and_keyboard_can_activate_a_focused_button() {
         let mut app = menu_app();
+        // Point lights default to on (#955); this test toggles them from off.
+        app.world_mut()
+            .resource_mut::<RenderingSettings>()
+            .point_lights = false;
         key(&mut app, KeyCode::Escape, ButtonState::Pressed);
         key(&mut app, KeyCode::Escape, ButtonState::Released);
         let button = app
@@ -1471,9 +1688,125 @@ mod tests {
         assert!(!app.world().resource::<RenderingSettings>().point_lights);
     }
 
+    /// Controls offers a drag track, keyboard adjustment and a reset to the retail baseline.
+    #[test]
+    fn mouse_sensitivity_slider_drags_adjusts_and_resets_only_on_controls() {
+        let mut app = menu_app();
+        key(&mut app, KeyCode::Escape, ButtonState::Pressed);
+        key(&mut app, KeyCode::Escape, ButtonState::Released);
+        app.world_mut().resource_mut::<SettingsMenuState>().page = SettingsPage::Controls;
+        let slider = app
+            .world_mut()
+            .query_filtered::<Entity, With<SettingSlider>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut().entity_mut(slider).insert((
+            Interaction::Pressed,
+            RelativeCursorPosition {
+                cursor_over: true,
+                normalized: Some(Vec2::ZERO),
+            },
+        ));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(
+            (app.world()
+                .resource::<RenderingSettings>()
+                .mouse_sensitivity
+                - 2.4)
+                .abs()
+                < 1.0e-6
+        );
+        app.world_mut()
+            .entity_mut(slider)
+            .insert(RelativeCursorPosition {
+                cursor_over: true,
+                normalized: Some(Vec2::new(0.25, 0.0)),
+            });
+        app.update();
+        assert!(
+            (app.world()
+                .resource::<RenderingSettings>()
+                .mouse_sensitivity
+                - 3.2)
+                .abs()
+                < 1.0e-6
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.world_mut().entity_mut(slider).insert(Interaction::None);
+        app.update();
+        app.world_mut()
+            .resource_mut::<InputFocus>()
+            .set(slider, FocusCause::Navigated);
+        key(&mut app, KeyCode::ArrowLeft, ButtonState::Pressed);
+        assert!(
+            (app.world()
+                .resource::<RenderingSettings>()
+                .mouse_sensitivity
+                - 3.15)
+                .abs()
+                < 1.0e-6
+        );
+        key(&mut app, KeyCode::ArrowLeft, ButtonState::Released);
+        app.world_mut().resource_mut::<SettingsMenuState>().page = SettingsPage::Graphics;
+        app.world_mut().entity_mut(slider).insert((
+            Interaction::Pressed,
+            RelativeCursorPosition {
+                cursor_over: true,
+                normalized: Some(Vec2::new(0.5, 0.0)),
+            },
+        ));
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        assert!(
+            (app.world()
+                .resource::<RenderingSettings>()
+                .mouse_sensitivity
+                - 3.15)
+                .abs()
+                < 1.0e-6
+        );
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.world_mut().entity_mut(slider).insert(Interaction::None);
+        let reset = app
+            .world_mut()
+            .query::<(Entity, &MenuAction)>()
+            .iter(app.world())
+            .find_map(|(entity, action)| matches!(action, MenuAction::Defaults).then_some(entity))
+            .unwrap();
+        app.world_mut()
+            .entity_mut(reset)
+            .insert(Interaction::Pressed);
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<RenderingSettings>()
+                .mouse_sensitivity,
+            1.0
+        );
+        let fill = app
+            .world_mut()
+            .query_filtered::<&Node, With<SettingSliderFill>>()
+            .single(app.world())
+            .unwrap();
+        assert!(matches!(fill.width, Val::Percent(value) if (value - 6.25).abs() < 1.0e-4));
+    }
+
     #[test]
     fn arrow_keys_adjust_the_focused_setting_and_step_between_tabs() {
         let mut app = menu_app();
+        // Point lights default to on (#955); this test toggles them from off.
+        app.world_mut()
+            .resource_mut::<RenderingSettings>()
+            .point_lights = false;
         key(&mut app, KeyCode::Escape, ButtonState::Pressed);
         key(&mut app, KeyCode::Escape, ButtonState::Released);
         let find = |app: &mut App, wanted: fn(&MenuAction) -> bool| {

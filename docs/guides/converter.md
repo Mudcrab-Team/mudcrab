@@ -22,6 +22,13 @@ cargo run --release -p converter --bin converter -- "<Skyrim Data>" "<output dir
 ```
 
 The output directory defaults to `modern_assets`, which is also where the engine looks by default.
+Conversion continues past inaccessible source subfolders and failed loose inputs, recording skipped
+inputs in the manifest and leaving the pack incomplete. `--fail-fast` stops at the first such error.
+If an inaccessible source subfolder would replace a complete pack with an incomplete one, the run
+stops before any conversion work. It names the unreadable paths and leaves the previous pack as it
+is. Fix the permissions and run again, or convert to a different output folder.
+An unusable previous manifest triggers a rebuild without reusing that pack's assets; successful
+publication preserves the original pack in a sibling backup directory named in the run's notices.
 Check an existing pack with:
 
 ```bash
@@ -59,7 +66,7 @@ This reads the original manifest and stages failed inputs, assets from failed ar
 
 The default is a preview: inspect `repair-report.json` and the staged `assets/` folder; the published pack is unchanged except when recovering an earlier interrupted publication. Repeat with `--apply` to validate existing artifact hashes and publish the repairs. Conversion and repair share exclusive output locking and cannot run while the engine holds its runtime read lock. Publication writes a rollback journal before replacing files and updates the manifest last; the next conversion or repair recovers an interrupted repair. Publication is recoverable, not atomic for readers that do not acquire the lock.
 
-The configuration must match the original conversion, and unresolved failures or failed integration prevent publication. Supply the original encoding settings when needed: `--texture-encoder`, `--texture-fallback-quality`, `--texture-uastc-level`, and `--texture-zstd-level` (and the corresponding GPU options). GPU repair uses the same GPU encoding worker as conversion, including configured quality and CPU fallback. Changes to MO2 window settings or disabled mod entries do not invalidate the whole conversion cache; winning asset and plugin changes are tracked separately.
+The configuration must match the original conversion, and unresolved failures or failed integration prevent publication. For MO2 conversions, the profile name and enabled-mod list are part of that configuration match; run a normal conversion before repair if the enabled-mod list changed or the pack was created with an older path-based MO2 identity. Supply the original encoding settings when needed: `--texture-encoder`, `--texture-fallback-quality`, `--texture-uastc-level`, and `--texture-zstd-level` (and the corresponding GPU options). GPU repair uses the same GPU encoding worker as conversion, including configured quality and CPU fallback. Changes to MO2 window settings or disabled mod entries do not invalidate the whole conversion cache; winning asset and plugin changes are tracked separately.
 
 ## GPU texture encoding
 
@@ -81,9 +88,9 @@ The CPU timings were measured before the CPU path wrote native BC for uncompress
 On the author's 20 sample textures, quality was about 0.3–0.5 dB PSNR below the CPU encoder's UASTC level 2, both after BC7 transcoding (desktop) and as ASTC (mobile). The comparison tool is not part of this repository, so treat these figures as indicative.
 
 Those samples do not demonstrate mobile/browser pack loading. Native BC still bypasses GPU
-encoding, and CPU fallback can emit BC7. See the [desktop texture contract and proposed
-portable-output deferral](../adr/0014-phase1-desktop-texture-contract.md), pending approval in
-[#274](https://github.com/Mudcrab-Team/mudcrab/issues/274).
+encoding, and CPU fallback can emit BC7. See the [desktop texture contract and
+portable-output deferral](../adr/0014-phase1-desktop-texture-contract.md). Portable-profile work is
+tracked in [#548](https://github.com/Mudcrab-Team/mudcrab/issues/548).
 
 - `--gpu-quality N` — endpoint refinement passes, 0–8 (default 2).
 - `--gpu-batch-mb N` — source megabytes packed into one GPU dispatch (default 256).
