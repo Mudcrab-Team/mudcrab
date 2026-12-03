@@ -615,6 +615,19 @@ pub const ULTRA_SUN_SHADOW_MAP_SIZE: usize = 4096;
 /// 3000 / 3000 / 8000.
 pub const ULTRA_SUN_SHADOW_DISTANCE: f32 = 10_000.0;
 
+/// The sun-shadow distance `--acceptance-screenshot` pins: `None`, the range fitted to the drawn
+/// grid and the camera height (`sun::sun_shadow_cascades`). With default command-line settings,
+/// where default grass widens the stream radius, the last cascade of the default acceptance camera
+/// ends at about 35,200 units. The fit changes with the radius and the camera offset.
+///
+/// The Ultra default ([`ULTRA_SUN_SHADOW_DISTANCE`]) is measured from the camera, and this
+/// scenario's camera is 20,000 units above the ground (`EngineConfig::camera_offset`), so 10,000
+/// would put the whole ground outside every cascade and the capture would show no sun shadows.
+/// Pinning `None` keeps overhead acceptance captures shadowed. The pin applies to every run that
+/// passes the flag, whatever its camera offset. It is applied before `--ini` files, so an explicit
+/// `[Display] fShadowDistance` still replaces it.
+pub const ACCEPTANCE_SCREENSHOT_SUN_SHADOW_DISTANCE: Option<f32> = None;
+
 /// `[Display] iNumSplits=2`. No shipped INI sets it, so this is the compiled default (the
 /// skyrim_decomp sun-shadow finding, PR 806, verified; the community dump agrees, unverified).
 pub const RETAIL_SUN_SHADOW_CASCADES: usize = 2;
@@ -1400,6 +1413,15 @@ impl EngineConfig {
             return Ok(ConfigAction::Version);
         }
         let mut config = Self::default();
+        // The overhead acceptance camera states its own sun-shadow distance, so it does not lose
+        // its ground shadows past `ULTRA_SUN_SHADOW_DISTANCE`. `--ini` is applied after it and
+        // still wins.
+        if args
+            .iter()
+            .any(|argument| argument == "--acceptance-screenshot")
+        {
+            config.sun_shadow_distance_limit = ACCEPTANCE_SCREENSHOT_SUN_SHADOW_DISTANCE;
+        }
         let mut ini = SkyrimIni::default();
         for pair in args.windows(2) {
             if pair[0] == "--ini" {
@@ -4326,6 +4348,41 @@ mod tests {
         assert!(!run_config(&["--lights", "--no-lights"]).lights);
         assert!(run_config(&["--no-lights", "--lights"]).lights);
         assert!(HELP_TEXT.contains("--no-lights"));
+    }
+
+    /// Play and the streaming route benchmark keep Ultra's 10,000; the overhead acceptance camera
+    /// pins `None` (grid-fitted), and an INI `fShadowDistance` wins over the pin.
+    #[test]
+    fn overhead_acceptance_camera_pins_grid_fitted_sun_shadows_and_ini_overrides() {
+        assert_eq!(
+            run_config(&["--headless"]).sun_shadow_distance_limit,
+            Some(ULTRA_SUN_SHADOW_DISTANCE),
+            "play keeps the Ultra default"
+        );
+        assert_eq!(
+            run_config(&[
+                "--streaming-benchmark-route-speed",
+                "100",
+                "--benchmark-duration",
+                "5",
+            ])
+            .sun_shadow_distance_limit,
+            Some(ULTRA_SUN_SHADOW_DISTANCE),
+            "the route benchmark draws play's shadow range"
+        );
+        assert_eq!(
+            run_config(&["--acceptance-screenshot", "shot.png"]).sun_shadow_distance_limit,
+            ACCEPTANCE_SCREENSHOT_SUN_SHADOW_DISTANCE
+        );
+        assert_eq!(ACCEPTANCE_SCREENSHOT_SUN_SHADOW_DISTANCE, None);
+
+        // An explicit INI value replaces the pin, as it replaces the default.
+        let directory = tempfile::tempdir().unwrap();
+        let ini = directory.path().join("SkyrimPrefs.ini");
+        std::fs::write(&ini, "[Display]\nfShadowDistance=9000\n").unwrap();
+        let ini = ini.display().to_string();
+        let config = run_config(&["--acceptance-screenshot", "shot.png", "--ini", &ini]);
+        assert_eq!(config.sun_shadow_distance_limit, Some(9_000.0));
     }
 
     #[test]
