@@ -18,4 +18,4 @@ pub(crate) mod reuse;
 pub mod terrain;
 
 /// Explicit LOD producer revision; ordinary conversion bytes are unchanged.
-pub(crate) const TERRAIN_COMPILER_VERSION: u32 = 4;
+pub(crate) const TERRAIN_COMPILER_VERSION: u32 = 5;

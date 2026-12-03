@@ -833,7 +833,8 @@ pub(crate) fn validate_terrain_glb(bytes: &[u8]) -> Result<()> {
         .get(5)
         .ok_or_else(|| color_eyre::eyre::eyre!("terrain albedo bufferView is missing"))?;
     let image = &bytes[binary_start + image_offset..binary_start + image_offset + image_length];
-    let metadata = crate::texture::inspect_ktx2(image, crate::texture::TextureEncoding::ColorSrgb)?;
+    let metadata =
+        crate::texture::inspect_ktx2(image, crate::texture::TextureEncoding::DataLinear)?;
     color_eyre::eyre::ensure!(
         metadata.width <= 1024
             && metadata.height == metadata.width
