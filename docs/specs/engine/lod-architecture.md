@@ -116,8 +116,9 @@ object path (`streaming/lod_objects.rs`) works as follows.
 - **Rule (RF-LOD-004, RF-LOD-005, RF-LOD-006).** A block is dropped when its box distance is at or beyond
   `fBlockMaximumDistance`, checked at every visited block and never scaled. Otherwise a level-16
   block splits under `fBlockLevel1Distance` x sqrt(NAMA) and a level-8 block under
-  `fBlockLevel0Distance` x sqrt(NAMA), or whenever it overlaps the active large-reference square
-  (`uLargeRefLODGridSize` around the camera cell when `uLargeRefLODGridSize / 2 > stream_radius`).
+  `fBlockLevel0Distance` x sqrt(NAMA), or whenever its closed cell-edge rectangle overlaps
+  `[camera_cell - floor(uLargeRefLODGridSize / 2), + uLargeRefLODGridSize]` on both axes
+  (counting boundary contact, while exterior LOD draws and `uLargeRefLODGridSize > 0`).
   `NAMA` is read from the active worldspace's `WRLD NAMA` (falling back to `1.0` when absent or
   invalid; retail uses `0.25` for Whiterun, Markarth, Windhelm and Alftand), while block selection
   follows `WRLD PNAM` bit `0x02` to the parent worldspace when set.
@@ -228,7 +229,7 @@ The camera far plane follows the largest configured reach.
 
 Not yet honoured: level-32 terrain (no compiled tier), `fTreeLoadDistance`
 (Phase 3), the `[LOD]` fade-out multipliers, the mesh LOD fade distances, and retail's
-flag 0x8000 (RF-LOD-006) on terrain chunks (already honoured on object LOD chunks, whereas
+flag 0x8000 (RF-LOD-006) on terrain chunks (#1195; already honoured on object LOD chunks, whereas
 terrain selection does not yet force level 4 at low `fSplitDistanceMult`), and the
 Skyrim quality presets themselves. The engine does not search for the user's
 `My Games` INI files; a launcher or script passes them explicitly.

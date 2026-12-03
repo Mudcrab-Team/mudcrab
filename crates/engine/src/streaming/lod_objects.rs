@@ -178,7 +178,7 @@ fn prioritize_object_chunks(
     camera: Option<DVec2>,
     distances: &TerrainLodDistances,
     nama: f32,
-    large_ref_radius: Option<i32>,
+    large_ref_grid_size: Option<i32>,
 ) {
     let Some(camera) = camera.filter(|pos| pos.is_finite()) else {
         chunks.sort_by_key(|chunk| chunk.key);
@@ -190,7 +190,7 @@ fn prioritize_object_chunks(
             let (x, y) = chunk_min_grid(chunk.key, chunk.origin);
             let cell = DVec2::new(x as f64, y as f64);
             let origin = IVec2::new(chunk.origin.grid_x, chunk.origin.grid_y);
-            let not_wanted = distances.object_tier(camera, cell, origin, nama, large_ref_radius)
+            let not_wanted = distances.object_tier(camera, cell, origin, nama, large_ref_grid_size)
                 != Some(chunk.key.tier);
             let min = cell * cell_size;
             let max = min + DVec2::splat(f64::from(chunk.key.tier.side_cells()) * cell_size);
@@ -265,12 +265,12 @@ pub struct LodObjects {
     atlas_handle: Option<Handle<Image>>,
     /// The pack (assets folder) the state above belongs to.
     pack: Option<PathBuf>,
-    /// The camera position, distances, NAMA multiplier and effective large-reference radius used
-    /// for the current selection.
+    /// The camera position, distances, NAMA multiplier and effective large-reference grid width
+    /// used for the current selection.
     last_camera: Option<DVec2>,
     last_distances: Option<TerrainLodDistances>,
     last_nama: Option<f32>,
-    last_large_ref_radius: Option<Option<i32>>,
+    last_large_ref_grid_size: Option<Option<i32>>,
     failure: Option<String>,
 }
 
@@ -539,7 +539,7 @@ impl LodObjects {
         self.last_camera = None;
         self.last_distances = None;
         self.last_nama = None;
-        self.last_large_ref_radius = None;
+        self.last_large_ref_grid_size = None;
     }
 
     /// Submits the one-time row request. `requested` is set only after the worker accepted it, so
@@ -556,25 +556,25 @@ impl LodObjects {
     }
 
     /// Recompute when the camera position, distance settings, `WRLD NAMA` multiplier or
-    /// large-ref radius change.
+    /// large-ref grid width change.
     fn selection_changed(
         &mut self,
         camera: DVec2,
         distances: &TerrainLodDistances,
         nama: f32,
-        large_ref_radius: Option<i32>,
+        large_ref_grid_size: Option<i32>,
     ) -> bool {
         if self.last_camera == Some(camera)
             && self.last_distances.as_ref() == Some(distances)
             && self.last_nama == Some(nama)
-            && self.last_large_ref_radius == Some(large_ref_radius)
+            && self.last_large_ref_grid_size == Some(large_ref_grid_size)
         {
             return false;
         }
         self.last_camera = Some(camera);
         self.last_distances = Some(*distances);
         self.last_nama = Some(nama);
-        self.last_large_ref_radius = Some(large_ref_radius);
+        self.last_large_ref_grid_size = Some(large_ref_grid_size);
         true
     }
 
@@ -589,7 +589,7 @@ impl LodObjects {
         camera: Option<DVec2>,
         distances: &TerrainLodDistances,
         nama: f32,
-        large_ref_radius: Option<i32>,
+        large_ref_grid_size: Option<i32>,
         max_workers: usize,
     ) {
         self.cancel_checks();
@@ -605,7 +605,7 @@ impl LodObjects {
         if chunks.is_empty() {
             return;
         }
-        prioritize_object_chunks(&mut chunks, camera, distances, nama, large_ref_radius);
+        prioritize_object_chunks(&mut chunks, camera, distances, nama, large_ref_grid_size);
         let worker_count = max_workers.clamp(1, chunks.len());
         let pending = Arc::new(Mutex::new(PendingObjectChecks {
             queue: VecDeque::from(chunks),
@@ -722,7 +722,7 @@ pub fn wanted_object_chunks(
     camera: DVec2,
     distances: &TerrainLodDistances,
     nama: f32,
-    large_ref_radius: Option<i32>,
+    large_ref_grid_size: Option<i32>,
 ) -> Vec<ChunkKey> {
     chunks
         .iter()
@@ -730,7 +730,7 @@ pub fn wanted_object_chunks(
             let (x, y) = chunk_min_grid(chunk.key, chunk.origin);
             let cell = DVec2::new(x as f64, y as f64);
             let origin = IVec2::new(chunk.origin.grid_x, chunk.origin.grid_y);
-            distances.object_tier(camera, cell, origin, nama, large_ref_radius)
+            distances.object_tier(camera, cell, origin, nama, large_ref_grid_size)
                 == Some(chunk.key.tier)
         })
         .map(|chunk| chunk.key)
@@ -814,7 +814,7 @@ pub(super) fn update_lod_objects(
         MAX_IDLE_CHECK_WORKERS
     };
 
-    let large_ref_radius = config.effective_large_ref_grid_radius();
+    let large_ref_grid_size = config.effective_large_ref_grid_size();
     // Rows arrive from the database worker; a failure turns object LOD off for this pack. A
     // response of an older generation belongs to a worldspace that is no longer streamed.
     while let Some(response) = database.try_lod_object_response() {
@@ -839,7 +839,7 @@ pub(super) fn update_lod_objects(
                 Some(camera),
                 &config.terrain_lod,
                 nama,
-                large_ref_radius,
+                large_ref_grid_size,
                 max_check_workers,
             ),
             (Err(failure), _) => {
@@ -861,13 +861,13 @@ pub(super) fn update_lod_objects(
         objects.atlas_handle = Some(asset_server.load(atlas.payload_path.clone()));
     }
     let now = Instant::now();
-    if objects.selection_changed(camera, &config.terrain_lod, nama, large_ref_radius) {
+    if objects.selection_changed(camera, &config.terrain_lod, nama, large_ref_grid_size) {
         let wanted = wanted_object_chunks(
             &objects.chunks,
             camera,
             &config.terrain_lod,
             nama,
-            large_ref_radius,
+            large_ref_grid_size,
         )
         .into_iter()
         .collect();
@@ -1446,7 +1446,8 @@ mod tests {
             .into_iter()
             .map(|(x, y)| chunk(x, y))
             .collect();
-        let wanted = wanted_object_chunks(&chunks, camera, &distances, DEFAULT_OBJECT_LOD_NAMA, None);
+        let wanted =
+            wanted_object_chunks(&chunks, camera, &distances, DEFAULT_OBJECT_LOD_NAMA, None);
         let at = |x: i32, y: i32| {
             wanted
                 .iter()
@@ -1518,7 +1519,7 @@ mod tests {
         );
         assert!(
             !objects.selection_changed(camera, &distances, 1.0, Some(5)),
-            "same position, distances and large-ref radius keep the selection"
+            "same position, distances and large-ref grid width keep the selection"
         );
         // A NAMA change re-selects although the camera and distances stay the same.
         assert!(objects.selection_changed(camera, &distances, 0.25, Some(5)));
@@ -1637,7 +1638,8 @@ mod tests {
         // A tier-8 chunk beside the camera is not wanted: the rule picks tier 4 there.
         let near8 = chunk_of(LodTier::Tier8, 13, 10);
         assert!(
-            wanted_object_chunks(&[near8], camera, &distances, DEFAULT_OBJECT_LOD_NAMA, None).is_empty()
+            wanted_object_chunks(&[near8], camera, &distances, DEFAULT_OBJECT_LOD_NAMA, None)
+                .is_empty()
         );
     }
 
@@ -2787,19 +2789,18 @@ mod tests {
     }
 
     #[test]
-    fn wanted_object_chunks_forces_overlapping_tier_four_and_respects_low_preset() {
+    fn wanted_object_chunks_forces_overlapping_tier_four_at_boundary_and_low_preset() {
         let low_split = TerrainLodDistances {
             block_level0_distance: 100.0,
             block_level1_distance: 200.0,
             ..TerrainLodDistances::high_preset()
         };
-        // Camera at cell (4, -12): origin (-96, -96).
-        // With radius 5 (`uLargeRefLODGridSize = 11`), square is [-1..=9] x [-17..=-7].
-        // Level-8 block [8, 16) x [-16, -8) (anchor (13, 10)) and its tier-4 child
-        // [8, 12) x [-12, -8) (anchor (26, 21)) overlap the square.
-        // Outside level-8 block [16, 24) x [-16, -8) (anchor (14, 10)) and level-16 block
-        // [16, 32) x [-16, 0) (anchor (7, 5)) lie beyond split distances outside the square.
-        let camera = DVec2::new(4.5, -11.5) * f64::from(CELL_SIZE);
+        // Camera in cell (2, -12) with `uLargeRefLODGridSize = 11`: closed square is
+        // [-3, 8] x [-17, -6] in Tamriel (origin (-96, -96)).
+        // Level-8 block [8, 16) x [-16, -8) (anchor (13, 10)) touches at min_x = 8 == hi_x, so
+        // its tier-4 child [8, 12) x [-12, -8) (anchor (26, 21)) is selected.
+        // Outside level-16 block [16, 32) x [-16, 0) (anchor (7, 5)) stays at Tier16.
+        let camera_c2 = DVec2::new(2.5, -11.5) * f64::from(CELL_SIZE);
         let overlap_tier4 = chunk_of(LodTier::Tier4, 26, 21);
         let overlap_tier8 = chunk_of(LodTier::Tier8, 13, 10);
         let outside_tier8 = chunk_of(LodTier::Tier8, 14, 10);
@@ -2821,35 +2822,62 @@ mod tests {
         };
         let active = wanted_object_chunks(
             &rows,
-            camera,
+            camera_c2,
             &low_split,
             DEFAULT_OBJECT_LOD_NAMA,
-            active_config.effective_large_ref_grid_radius(),
+            active_config.effective_large_ref_grid_size(),
         );
         assert!(active.contains(&overlap_tier4.key));
         assert!(!active.contains(&overlap_tier8.key));
         assert!(!active.contains(&outside_tier4.key));
-        // Outside level-16 block [16, 32) x [-16, 0) overlaps [-1..=9]? No, min_x = 16 > 9, so
-        // outside level-16 stays at Tier16 while [16, 24) Tier8 is unselected.
         assert!(active.contains(&outside_tier16.key));
         assert!(!active.contains(&outside_tier8.key));
 
-        // Low preset (`uLargeRefLODGridSize = 5`, effective radius `None`): overlapping [8, 16)
-        // reverts to Tier8 because low split distances do not split it and promotion is off.
+        // Low preset (`15,000 / 25,000 / 100,000`, `uLargeRefLODGridSize = 5`, `uGridsToLoad = 5`):
+        // promotion is off, yet 0x8000 stays active. From camera (5, 5), square is [3, 8] x [3, 8];
+        // level-8 block [8, 16) x [8, 16) (anchor (13, 13)) is ~17,378 units away (> 15,000) and
+        // touches (8, 8), so retail forces its tier-4 child [8, 12) x [8, 12) (anchor (26, 26)).
+        let low_preset = TerrainLodDistances {
+            block_level0_distance: 15_000.0,
+            block_level1_distance: 25_000.0,
+            block_maximum_distance: 100_000.0,
+            ..TerrainLodDistances::high_preset()
+        };
         let low_preset_config = EngineConfig {
             stream_radius: 2,
             large_ref_grid_size: 5,
-            terrain_lod: low_split,
+            terrain_lod: low_preset,
             ..Default::default()
         };
+        let low_tier4 = chunk_of(LodTier::Tier4, 26, 26);
+        let low_tier8 = chunk_of(LodTier::Tier8, 13, 13);
+        let low_rows = [low_tier4.clone(), low_tier8.clone()];
+        let camera_c5_5 = DVec2::new(5.0, 5.0) * f64::from(CELL_SIZE);
         let low = wanted_object_chunks(
-            &rows,
-            camera,
-            &low_split,
+            &low_rows,
+            camera_c5_5,
+            &low_preset,
             DEFAULT_OBJECT_LOD_NAMA,
-            low_preset_config.effective_large_ref_grid_radius(),
+            low_preset_config.effective_large_ref_grid_size(),
         );
-        assert!(!low.contains(&overlap_tier4.key));
-        assert!(low.contains(&overlap_tier8.key));
+        assert!(low.contains(&low_tier4.key));
+        assert!(!low.contains(&low_tier8.key));
+
+        // With `uLargeRefLODGridSize = 0` (`None`), [8, 16) x [8, 16) falls back to Tier8.
+        let disabled_config = EngineConfig {
+            stream_radius: 2,
+            large_ref_grid_size: 0,
+            terrain_lod: low_preset,
+            ..Default::default()
+        };
+        let disabled = wanted_object_chunks(
+            &low_rows,
+            camera_c5_5,
+            &low_preset,
+            DEFAULT_OBJECT_LOD_NAMA,
+            disabled_config.effective_large_ref_grid_size(),
+        );
+        assert!(!disabled.contains(&low_tier4.key));
+        assert!(disabled.contains(&low_tier8.key));
     }
 }
