@@ -135,8 +135,12 @@ impl Default for LodFadeSettings {
 /// dump, unverified for 1.7.104); the presets use 5, 7, 9 and 11.
 pub const ULTRA_LARGE_REF_LOD_GRID_SIZE: i32 = 11;
 
-/// Retail `fLODLandDropAmount:LOD` (`230.0`): local Z drop applied in the LOD land vertex shader
-/// inside the loaded near-terrain rectangle (verified facts, skyrim_decomp#822 G07/G08).
+/// Retail `fLODLandDropAmount:LOD` (`230.0`): base model-space Z drop subtracted in the LOD land
+/// vertex shader before the model-to-world transform (static retail findings:
+/// `terrain-lod-shading-retail-facts.md` G07, `terrain-block-edges-retail-facts.md` G01/G03).
+/// Retail `.btr` land shapes carry local `scale = width` (4, 8, or 16 cells), whereas Mudcrab's
+/// converter pre-scales chunk meshes to world units with runtime `Transform` scale `1.0`, so the
+/// engine passes `LOD_LAND_DROP_AMOUNT * tier.side_cells() as f32` (`920.0`, `1840.0`, `3680.0`).
 pub const LOD_LAND_DROP_AMOUNT: f32 = 230.0;
 
 /// The block levels the terrain rule tests, coarse to fine, with the tier that draws when a block
@@ -188,18 +192,33 @@ impl TerrainLodDistances {
     /// `fBlockMaximumDistance` x `fSplitDistanceMult` from the cell's own box (the previous
     /// reach of tier 16), because retail's far plane (353,840, RF-FOG-003) is not applied yet.
     pub fn terrain_tier(&self, camera: DVec2, cell: IVec2, origin: IVec2) -> Option<LodTier> {
+        self.terrain_tier_with_margin(camera, cell, origin).0
+    }
+
+    /// Computes [`Self::terrain_tier`] together with the minimum Euclidean camera movement distance
+    /// required to cross any outer or split threshold for `cell`.
+    pub fn terrain_tier_with_margin(
+        &self,
+        camera: DVec2,
+        cell: IVec2,
+        origin: IVec2,
+    ) -> (Option<LodTier>, f64) {
         let outer = f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult);
-        if f64::from(Self::terrain_block_distance(camera, cell, origin, 1)) >= outer {
-            return None;
+        let cell_distance = f64::from(Self::terrain_block_distance(camera, cell, origin, 1));
+        let mut margin = (cell_distance - outer).abs();
+        if cell_distance >= outer {
+            return (None, margin);
         }
         for (level, tier) in TERRAIN_LEVELS {
-            if Self::terrain_block_distance(camera, cell, origin, level)
-                >= self.terrain_split_distance(level)
-            {
-                return Some(tier);
+            let block_distance =
+                f64::from(Self::terrain_block_distance(camera, cell, origin, level));
+            let split = f64::from(self.terrain_split_distance(level));
+            margin = margin.min((block_distance - split).abs());
+            if block_distance >= split {
+                return (Some(tier), margin);
             }
         }
-        Some(LodTier::Tier4)
+        (Some(LodTier::Tier4), margin)
     }
 
     /// The object LOD (`.bto`) tier retail draws for `cell`, or `None` when the block is dropped

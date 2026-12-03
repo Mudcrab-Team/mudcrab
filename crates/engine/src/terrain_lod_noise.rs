@@ -21,7 +21,8 @@ pub(crate) struct TerrainLodSettings {
     /// `zw`: half extents minus 15.0 (negative when no lowering rectangle is active).
     pub overlap_rect: Vec4,
     /// `x`: 1.0 when land noise is enabled, else 0.0.
-    /// `y`: local Z drop amount (`230.0`, retail `fLODLandDropAmount`).
+    /// `y`: base local Z drop (`230.0`, retail `fLODLandDropAmount`).
+    /// `z`: chunk tier width scale in cells (`4.0`, `8.0`, or `16.0`).
     pub flags: Vec4,
 }
 
@@ -272,28 +273,40 @@ mod tests {
     #[test]
     fn lod_land_drop_lowers_only_strictly_inside_overlap_rect() {
         // Rect covering [-10240, 10240]^2 minus 15 => centre (0, 0), half extent 10225.
-        let rect = "const overlap_rect = vec4<f32>(0.0, 0.0, 10225.0, 10225.0); const drop_amount: f32 = 230.0;";
-        let inside = evaluate(
-            "lod_land_drop",
-            &format!(
-                "{rect} const creation_xy = vec2<f32>(5000.0, -5000.0); const view_depth: f32 = 1000.0;"
-            ),
-            "",
-        );
-        assert!((inside - 230.000001).abs() < 1e-4, "inside={inside}");
-        // On the cell boundary (10240 >= 10225): un-lowered so the skirt edge meets near land.
-        let boundary = evaluate(
-            "lod_land_drop",
-            &format!(
-                "{rect} const creation_xy = vec2<f32>(10240.0, 0.0); const view_depth: f32 = 1000.0;"
-            ),
-            "",
-        );
-        assert_eq!(boundary, 0.0);
+        let rect = "const overlap_rect = vec4<f32>(0.0, 0.0, 10225.0, 10225.0);";
+        // Retail drops (230 + transformedZ / 1e9) before multiplying by chunk width (4, 8, 16, 32).
+        for width in [4.0f32, 8.0, 16.0, 32.0] {
+            let drop_amount = crate::config::LOD_LAND_DROP_AMOUNT;
+            let expected = width * (drop_amount + 1e-6);
+            let inside = evaluate(
+                "lod_land_drop",
+                &format!(
+                    "{rect} const drop_amount: f32 = {drop_amount:.1}; \
+                     const width_scale: f32 = {width:.1}; \
+                     const creation_xy = vec2<f32>(5000.0, -5000.0); const transformed_z: f32 = 1000.0;"
+                ),
+                "",
+            );
+            assert!(
+                (inside - f64::from(expected)).abs() < 1e-3,
+                "width={width} inside={inside} expected={expected}"
+            );
+            // On the cell boundary (10240 >= 10225): un-lowered so the skirt edge meets near land.
+            let boundary = evaluate(
+                "lod_land_drop",
+                &format!(
+                    "{rect} const drop_amount: f32 = {drop_amount:.1}; \
+                     const width_scale: f32 = {width:.1}; \
+                     const creation_xy = vec2<f32>(10240.0, 0.0); const transformed_z: f32 = 1000.0;"
+                ),
+                "",
+            );
+            assert_eq!(boundary, 0.0, "width={width} boundary={boundary}");
+        }
         // Empty rect (-1, -1): nothing lowers.
         let empty = evaluate(
             "lod_land_drop",
-            "const overlap_rect = vec4<f32>(0.0, 0.0, -1.0, -1.0); const drop_amount: f32 = 230.0; const creation_xy = vec2<f32>(0.0, 0.0); const view_depth: f32 = 1000.0;",
+            "const overlap_rect = vec4<f32>(0.0, 0.0, -1.0, -1.0); const drop_amount: f32 = 230.0; const width_scale: f32 = 4.0; const creation_xy = vec2<f32>(0.0, 0.0); const transformed_z: f32 = 1000.0;",
             "",
         );
         assert_eq!(empty, 0.0);
@@ -309,7 +322,7 @@ mod tests {
         assert_eq!(near, 15.0);
         let far = evaluate(
             "lod_clip_z_bias",
-            "const clip_z: f32 = 15.0; const clip_w: f32 = 80000.0;",
+            "const clip_z: f32 = 15.0; const clip_w: f32 = 81000.0;",
             "",
         );
         assert_eq!(far, 14.5);
@@ -319,5 +332,20 @@ mod tests {
             "",
         );
         assert_eq!(ortho, 0.5);
+
+        // Verify sign/space equivalence against forward-Z projection (near=15, far=353840):
+        // forward-Z NDC = clipZ / clipW moves farther by +bias / d;
+        // Bevy infinite reverse-Z NDC = near / d moves farther by -bias / d.
+        let near_plane = 15.0_f64;
+        let far_plane = 353_840.0_f64;
+        let depth = 81_000.0_f64;
+        let fwd_clip_z = (far_plane / (far_plane - near_plane)) * depth
+            - (near_plane * far_plane) / (far_plane - near_plane);
+        let fwd_bias = 0.5 * ((fwd_clip_z - 70_000.0) * 0.0001).clamp(0.0, 1.0);
+        let fwd_ndc_delta = fwd_bias / depth;
+        let rev_ndc_before = near_plane / depth;
+        let rev_ndc_after = far / depth;
+        let rev_ndc_delta = rev_ndc_before - rev_ndc_after;
+        assert!((rev_ndc_delta - fwd_ndc_delta).abs() < 1e-12);
     }
 }

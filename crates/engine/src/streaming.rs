@@ -205,6 +205,11 @@ impl Plugin for StreamingPlugin {
                     .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
             )
             .add_systems(
+                PostUpdate,
+                lod::update_terrain_lod_overlap
+                    .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+            )
+            .add_systems(
                 Update,
                 apply_land_shadow_policy.after(lod::update_terrain_lod_visibility),
             )
@@ -243,7 +248,7 @@ impl Plugin for StreamingPlugin {
                         )
                             .chain(),
                         finish_streaming_commit_budget,
-                        (update_render_origin, lod::update_terrain_lod_overlap).chain(),
+                        update_render_origin,
                         validate_streaming_lifecycle,
                         runtime::observe_streaming_ownership,
                     )
@@ -1984,7 +1989,9 @@ fn spawn_cell(
     ));
     if let CellKey::Exterior { grid_x, grid_y, .. } = payload.key {
         root_commands.insert(ExteriorCellGrid(IVec2::new(grid_x, grid_y)));
-        if merged_cell.is_none() && terrain_hide_flags != 0 {
+        // Insert for both unmerged and merged terrain so LOD tiles stay suppressed in partial
+        // `XCLC` land holes where the merged mesh already omits those quadrants.
+        if terrain_hide_flags != 0 {
             root_commands.insert(HiddenTerrainQuadrants {
                 grid: IVec2::new(grid_x, grid_y),
                 mask: terrain_hide_flags,

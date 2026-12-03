@@ -92,10 +92,11 @@ would draw level 16 or 32, out to `fBlockMaximumDistance` x `fSplitDistanceMult`
 (375,000 units, 92 cells) as an engineering guard. Retail has no such cut for
 terrain. A coarser ready tier stands in until the wanted tier is ready.
 
-Engineering guard: the camera position is the centre of its cell, because the
-selection refreshes when the camera crosses a cell. The position error in the
-plane is up to 2,048 x sqrt(2) = 2,896 units, 8.3% of the smallest default split
-distance (34,756).
+Near-to-LOD overlap uses retail's vertex-shader lowering rule: LOD land vertices stay in the
+drawn scene and drop inside the loaded near-terrain rectangle minus 15 units, while distant LOD
+beyond 70,000 units receives retail's clip-depth bias. Tier selection evaluates continuous
+planar camera coordinates (`update_terrain_lod_visibility`), refreshing only when camera motion
+crosses a cell boundary or the nearest active split or outer reach margin.
 
 The query and keep radius of a tier is its parent's split distance plus the
 parent's cells: 17 / 33 / 92 cells at the defaults

@@ -7,7 +7,7 @@
     pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
-    view_transformations::{position_world_to_clip, position_world_to_view},
+    view_transformations::position_world_to_clip,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var land_noise: texture_2d<f32>;
@@ -23,12 +23,12 @@ fn vertex(in: Vertex) -> VertexOutput {
 #endif
 #ifdef VERTEX_POSITIONS
     out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(in.position, 1.0));
-    let view_depth = -position_world_to_view(out.world_position.xyz).z;
     let drop = lod_land_drop(
         vec2<f32>(out.world_position.x, -out.world_position.z),
-        view_depth,
+        out.world_position.y,
         lod_settings.overlap_rect,
         lod_settings.flags.y,
+        lod_settings.flags.z,
     );
     out.world_position.y -= drop;
     var clip = position_world_to_clip(out.world_position.xyz);

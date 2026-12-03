@@ -4,7 +4,7 @@
     mesh_bindings::mesh,
     mesh_functions,
     prepass_io::{Vertex, VertexOutput},
-    view_transformations::{position_world_to_clip, position_world_to_view},
+    view_transformations::position_world_to_clip,
 }
 #ifdef MOTION_VECTOR_PREPASS
 #import bevy_pbr::prepass_bindings
@@ -17,12 +17,12 @@ fn vertex(in: Vertex) -> VertexOutput {
     var out: VertexOutput;
     let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
     out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(in.position, 1.0));
-    let view_depth = -position_world_to_view(out.world_position.xyz).z;
     let drop = lod_land_drop(
         vec2<f32>(out.world_position.x, -out.world_position.z),
-        view_depth,
+        out.world_position.y,
         lod_settings.overlap_rect,
         lod_settings.flags.y,
+        lod_settings.flags.z,
     );
     out.world_position.y -= drop;
     var clip = position_world_to_clip(out.world_position.xyz);
