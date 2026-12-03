@@ -2087,7 +2087,10 @@ mod tests {
         for ((tall, short), base) in altmer.into_iter().zip(bosmer).zip([160.0, 300.0, 450.0]) {
             assert!((tall - base * 1.5 * 1.08).abs() < 1.0e-3, "{tall}");
             assert!((short - base * 1.5 * 0.98).abs() < 1.0e-3, "{short}");
-            assert!((tall / short - 1.08 / 0.98).abs() < 1.0e-5, "{tall} / {short}");
+            assert!(
+                (tall / short - 1.08 / 0.98).abs() < 1.0e-5,
+                "{tall} / {short}"
+            );
         }
     }
 
