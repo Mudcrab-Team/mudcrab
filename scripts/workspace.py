@@ -370,7 +370,7 @@ class Workspace:
         cache.mkdir(exist_ok=True)
         wrapped = {"SCCACHE_DIR": str(cache),
                    "SCCACHE_CACHE_SIZE": env.get("SCCACHE_CACHE_SIZE")
-                   or os.environ.get("MUDCRAB_SCCACHE_SIZE", "30G"),
+                   or os.environ.get("MUDCRAB_SCCACHE_SIZE", "15G"),
                    "SCCACHE_BASEDIRS": str(self.repo)}
         # sccache runs one background server, and the server keeps the cache directory it started
         # with. A server that another command started with other settings would ignore ours, so
