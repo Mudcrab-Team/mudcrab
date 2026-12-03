@@ -18,8 +18,11 @@ use crate::{
     },
 };
 use bevy::{
-    asset::{AssetLoadError, LoadState, RecursiveDependencyLoadState, io::AssetReaderError},
-    camera::visibility::VisibleEntities,
+    asset::{
+        AssetEventSystems, AssetLoadError, LoadState, RecursiveDependencyLoadState,
+        io::AssetReaderError,
+    },
+    camera::visibility::{VisibilitySystems, VisibleEntities},
     gltf::{GltfAssetLabel, GltfMaterialName},
     light::{NotShadowCaster, NotShadowReceiver},
     math::DVec2,
@@ -48,6 +51,9 @@ const TERRAIN_BATCH_FRAME_BUDGET_MICROS: u64 = 4_000;
 const TERRAIN_BATCH_FINALIZE_MAX_PATCHES_PER_FRAME: usize = 4_096;
 /// Debounces outer-ring tier refreshes during continuous camera motion to 256 world units (1/16 cell)
 /// when exact active boundary slack is smaller.
+///
+/// STAND-IN(#1205): Mudcrab chose this floor for refresh cost; no retail value is known. A tier
+/// change can be up to this distance late, while the near-terrain blend reads the live camera.
 const MIN_VISIBILITY_CAMERA_STEP_UNITS: f64 = 256.0;
 
 #[path = "terrain_batching.rs"]
@@ -83,6 +89,9 @@ pub(super) struct LodStreaming {
     visibility_camera_pos: Option<DVec2>,
     visibility_safe_margin: f64,
     pub(super) overlap_rect: Vec4,
+    /// The inclusive cell bounds behind `overlap_rect`. Absolute cells, so a render-origin
+    /// rebase does not change them.
+    overlap_bounds: Option<(IVec2, IVec2)>,
     applied_overlap_rect: Option<Vec4>,
     overlap_admitted: HashSet<Entity>,
     /// The worldspace's LOD origin, in cells, taken from its chunks. LOD blocks align to it
@@ -118,6 +127,7 @@ impl Default for LodStreaming {
             visibility_camera_pos: None,
             visibility_safe_margin: 0.0,
             overlap_rect: TerrainLodSettings::EMPTY_RECT,
+            overlap_bounds: None,
             applied_overlap_rect: None,
             overlap_admitted: HashSet::new(),
             grid_origin: IVec2::ZERO,
@@ -1411,6 +1421,8 @@ pub(super) struct TerrainLodIndex {
     quadrants: HashMap<(IVec2, u8), QuadrantPatches>,
     /// Quadrants whose patches changed since their visibility was last applied.
     changed: HashSet<(IVec2, u8)>,
+    /// Quadrants that retained batches covered at the last refresh: the next refresh's capacity.
+    batch_quadrants: usize,
     ready_lod_patches: usize,
     visible_lod_patches: usize,
 }
@@ -1639,13 +1651,9 @@ pub(super) fn update_terrain_lod_visibility(
     if refresh {
         // Retained batches keep drawing their members' tiers until finalize; for quadrants the
         // index no longer holds, their member masks are the only availability left.
-        let estimated_batch_patches = match usize::try_from(metrics.lod_chunks_ready) {
-            Ok(chunks) => chunks.saturating_mul(256),
-            Err(_) => 0,
-        };
         let mut batch_available: HashMap<(IVec2, u8), u8, bevy::platform::hash::FixedHasher> =
             HashMap::with_capacity_and_hasher(
-                estimated_batch_patches,
+                index.batch_quadrants,
                 bevy::platform::hash::FixedHasher,
             );
         let mut batch_ready_patches = 0usize;
@@ -1670,6 +1678,7 @@ pub(super) fn update_terrain_lod_visibility(
             })
             .collect();
         let index = &mut *index;
+        index.batch_quadrants = batch_available.len();
         let changed = std::mem::take(&mut index.changed);
         let mut visible_patches = index.visible_lod_patches;
         let mut cell_tiers: HashMap<IVec2, Option<LodTier>, bevy::platform::hash::FixedHasher> =
@@ -2228,140 +2237,97 @@ fn overlap_rect_for_bounds(bounds: Option<(IVec2, IVec2)>, origin: IVec2) -> Vec
     Vec4::new(rect_centre.x, rect_centre.y, half_extents.x, half_extents.y)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn update_terrain_lod_overlap(
-    config: Res<EngineConfig>,
-    origin: Res<RenderOrigin>,
-    space: Option<Res<ActiveSpace>>,
-    full_streaming: Option<Res<StreamingWorld>>,
-    camera: Query<(&Transform, Option<&VisibleEntities>), With<StreamingCamera>>,
-    quadrant_patches: Query<NearTerrainQuadrantItem, With<super::TerrainPatch>>,
-    merged_patches: Query<NearMergedTerrainItem, With<super::TerrainPatch>>,
-    hidden_terrain: Query<&HiddenTerrainQuadrants>,
+/// What both lowering-rectangle passes read.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct TerrainOverlapInputs<'w, 's> {
+    config: Res<'w, EngineConfig>,
+    origin: Res<'w, RenderOrigin>,
+    space: Option<Res<'w, ActiveSpace>>,
+    full_streaming: Option<Res<'w, StreamingWorld>>,
+    camera: Query<
+        'w,
+        's,
+        (&'static Transform, Option<&'static VisibleEntities>),
+        With<StreamingCamera>,
+    >,
+    quadrant_patches: Query<'w, 's, NearTerrainQuadrantItem<'static>, With<super::TerrainPatch>>,
+    merged_patches: Query<'w, 's, NearMergedTerrainItem<'static>, With<super::TerrainPatch>>,
+    hidden_terrain: Query<'w, 's, &'static HiddenTerrainQuadrants>,
+}
+
+/// Adds the two passes that own the LOD land lowering rectangle.
+///
+/// The asset events of a frame leave in [`AssetEventSystems`], which Bevy runs before
+/// `CalculateBounds` and therefore before `CheckVisibility`. A material that changes after them
+/// reaches the render world one frame late. [`shrink_terrain_lod_overlap`] runs before the events
+/// and delivers everything that must not be late. [`update_terrain_lod_overlap`] needs this
+/// frame's visibility, so it runs after `CheckVisibility`; what it adds may be one frame late.
+pub(super) fn register_terrain_lod_overlap(app: &mut App) {
+    app.add_systems(
+        PostUpdate,
+        (
+            shrink_terrain_lod_overlap.before(AssetEventSystems),
+            update_terrain_lod_overlap.after(VisibilitySystems::CheckVisibility),
+        ),
+    );
+}
+
+/// Takes cells out of the lowering rectangle, and moves it to a new render origin, in the frame
+/// that unloads near terrain or rebases the origin. Without this pass the render world would hold
+/// the previous rectangle for one frame: lowered LOD land under a cell whose near terrain is gone,
+/// or a rectangle expressed from the previous origin while every transform uses the new one.
+///
+/// The result is the part of the previous rectangle that is still allowed without a visibility
+/// result, from the patches that are latched or drawn. It never adds a cell.
+pub(super) fn shrink_terrain_lod_overlap(
+    inputs: TerrainOverlapInputs,
     mut lod: ResMut<LodStreaming>,
     materials: Option<ResMut<Assets<NoisyTerrainLodMaterial>>>,
 ) {
-    let interior = space
-        .as_deref()
-        .is_some_and(|space| space.interior.is_some());
-    // silent-ok: test worlds and pre-camera frames have no StreamingCamera yet
-    let camera_entry = camera.single().ok();
-    let centre = if config.stream_radius < 0 || interior {
-        None
-    } else {
-        full_streaming
-            .as_deref()
-            .and_then(|streaming| streaming.planned_center)
-            .or_else(|| {
-                camera_entry.map(|(cam, _)| {
-                    streaming_center(config.acceptance_screenshot.is_some(), origin.0, cam)
-                })
-            })
-    };
-    let mut next_admitted = HashSet::new();
-    let overlap_rect = if let Some(centre) = centre {
-        let worldspace_id =
-            lod_worldspace(config.stream_radius, space.as_deref(), config.worldspace_id);
-        let needs_visibility_check =
-            |entity: Entity, ready: bool, waiting: bool, prepared: bool, drawn: bool| {
-                ready && waiting && prepared && !drawn && !lod.overlap_admitted.contains(&entity)
-            };
-        let any_unadmitted_waiting_prepared =
-            quadrant_patches
-                .iter()
-                .any(|(entity, _, ready, waiting, prepared, drawn)| {
-                    needs_visibility_check(entity, ready, waiting, prepared, drawn)
-                })
-                || merged_patches
-                    .iter()
-                    .any(|(entity, _, ready, waiting, prepared, drawn)| {
-                        needs_visibility_check(entity, ready, waiting, prepared, drawn)
-                    });
-        let visible_entities: Option<HashSet<Entity>> = any_unadmitted_waiting_prepared
-            .then(|| {
-                camera_entry
-                    .and_then(|(_, visible)| visible)
-                    .map(|visible| {
-                        visible
-                            .get(TypeId::of::<Mesh3d>())
-                            .iter()
-                            .copied()
-                            .collect()
-                    })
-            })
-            .flatten();
-        // Visible near patches must wait for SwapDrawn / SwapWaiting removal before lowering LOD
-        // underneath them; frustum-culled patches only need GPU assets prepared (SwapPrepared)
-        // since early lowering inside a culled cell is outside the camera frustum. Once a ready
-        // patch is admitted, keep it admitted while it remains ready so turning a culled waiting
-        // quadrant into view does not flicker lowering off before SwapDrawn arrives.
-        let mut admit_for_overlap =
-            |entity: Entity, ready: bool, waiting: bool, prepared: bool, drawn: bool| -> bool {
-                if !ready {
-                    return false;
-                }
-                let in_view = visible_entities
-                    .as_ref()
-                    .is_none_or(|set| set.contains(&entity));
-                let admitted = lod.overlap_admitted.contains(&entity)
-                    || !waiting
-                    || drawn
-                    || (prepared && !in_view);
-                if admitted {
-                    next_admitted.insert(entity);
-                }
-                admitted
-            };
-        let mut has_terrain = HashSet::new();
-        let mut quadrant_mask: HashMap<IVec2, u8> = HashMap::new();
-        for (entity, coverage, ready, waiting, prepared, drawn) in &quadrant_patches {
-            if coverage.tier.is_some() || coverage.quadrant >= 4 {
-                continue;
-            }
-            has_terrain.insert(coverage.grid);
-            if admit_for_overlap(entity, ready, waiting, prepared, drawn) {
-                *quadrant_mask.entry(coverage.grid).or_default() |= 1 << coverage.quadrant;
-            }
-        }
-        for coverage in &hidden_terrain {
-            let masked = coverage.mask & 0x0F;
-            if masked != 0 {
-                has_terrain.insert(coverage.grid);
-                *quadrant_mask.entry(coverage.grid).or_default() |= masked;
-            }
-        }
-        let mut merged_ready = HashSet::new();
-        for (entity, coverage, ready, waiting, prepared, drawn) in &merged_patches {
-            has_terrain.insert(coverage.grid);
-            if admit_for_overlap(entity, ready, waiting, prepared, drawn) {
-                merged_ready.insert(coverage.grid);
-            }
-        }
-        let cell_ready = |cell: IVec2| {
-            merged_ready.contains(&cell) || quadrant_mask.get(&cell).copied() == Some(0x0F)
-        };
-        let cell_no_land = |cell: IVec2| {
-            !has_terrain.contains(&cell)
-                && worldspace_id.is_some_and(|worldspace_id| {
-                    full_streaming.as_deref().is_some_and(|streaming| {
-                        let key = CellKey::Exterior {
-                            worldspace_id,
-                            grid_x: cell.x,
-                            grid_y: cell.y,
-                        };
-                        streaming.resident_root(key).is_some() || streaming.is_failed(key)
-                    })
-                })
-        };
-        let bounds =
-            compute_overlap_cell_bounds(centre, config.stream_radius, cell_ready, |cell| {
-                cell_ready(cell) || cell_no_land(cell)
-            });
-        overlap_rect_for_bounds(bounds, origin.0)
-    } else {
-        TerrainLodSettings::EMPTY_RECT
-    };
-    lod.overlap_admitted = next_admitted;
+    let (allowed, _) = inputs.overlap_bounds(&lod.overlap_admitted, CulledPatches::Wait);
+    let bounds = intersect_cell_bounds(lod.overlap_bounds, allowed);
+    publish_overlap_bounds(&mut lod, bounds, inputs.origin.0, materials);
+}
+
+/// Computes the lowering rectangle from this frame's visibility and latches the admitted patches.
+pub(super) fn update_terrain_lod_overlap(
+    inputs: TerrainOverlapInputs,
+    mut lod: ResMut<LodStreaming>,
+    materials: Option<ResMut<Assets<NoisyTerrainLodMaterial>>>,
+) {
+    let (bounds, admitted) =
+        inputs.overlap_bounds(&lod.overlap_admitted, CulledPatches::LowerWhenPrepared);
+    lod.overlap_admitted = admitted;
+    publish_overlap_bounds(&mut lod, bounds, inputs.origin.0, materials);
+}
+
+/// How a prepared patch that still waits for its swap counts when the camera culls it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CulledPatches {
+    /// It does not count yet: no visibility result of this frame exists.
+    Wait,
+    /// It counts: it is outside this frame's `VisibleEntities`.
+    LowerWhenPrepared,
+}
+
+fn intersect_cell_bounds(
+    left: Option<(IVec2, IVec2)>,
+    right: Option<(IVec2, IVec2)>,
+) -> Option<(IVec2, IVec2)> {
+    let ((left_min, left_max), (right_min, right_max)) = left.zip(right)?;
+    let min = left_min.max(right_min);
+    let max = left_max.min(right_max);
+    min.cmple(max).all().then_some((min, max))
+}
+
+fn publish_overlap_bounds(
+    lod: &mut LodStreaming,
+    bounds: Option<(IVec2, IVec2)>,
+    origin: IVec2,
+    materials: Option<ResMut<Assets<NoisyTerrainLodMaterial>>>,
+) {
+    let overlap_rect = overlap_rect_for_bounds(bounds, origin);
+    lod.overlap_bounds = bounds;
     lod.overlap_rect = overlap_rect;
     if let Some(mut materials) = materials
         && lod.applied_overlap_rect != Some(overlap_rect)
@@ -2370,6 +2336,144 @@ pub(super) fn update_terrain_lod_overlap(
             material.extension.settings.overlap_rect = overlap_rect;
         }
         lod.applied_overlap_rect = Some(overlap_rect);
+    }
+}
+
+impl TerrainOverlapInputs<'_, '_> {
+    /// The inclusive cell bounds that may be lowered now, and the patches admitted for them.
+    /// `latched` are patches that an earlier pass admitted.
+    fn overlap_bounds(
+        &self,
+        latched: &HashSet<Entity>,
+        culled: CulledPatches,
+    ) -> (Option<(IVec2, IVec2)>, HashSet<Entity>) {
+        let Self {
+            config,
+            origin,
+            space,
+            full_streaming,
+            camera,
+            quadrant_patches,
+            merged_patches,
+            hidden_terrain,
+        } = self;
+        let interior = space
+            .as_deref()
+            .is_some_and(|space| space.interior.is_some());
+        // silent-ok: test worlds and pre-camera frames have no StreamingCamera yet
+        let camera_entry = camera.single().ok();
+        let centre = if config.stream_radius < 0 || interior {
+            None
+        } else {
+            full_streaming
+                .as_deref()
+                .and_then(|streaming| streaming.planned_center)
+                .or_else(|| {
+                    camera_entry.map(|(cam, _)| {
+                        streaming_center(config.acceptance_screenshot.is_some(), origin.0, cam)
+                    })
+                })
+        };
+        let mut next_admitted = HashSet::new();
+        let bounds = if let Some(centre) = centre {
+            let worldspace_id =
+                lod_worldspace(config.stream_radius, space.as_deref(), config.worldspace_id);
+            let needs_visibility_check =
+                |entity: Entity, ready: bool, waiting: bool, prepared: bool, drawn: bool| {
+                    ready && waiting && prepared && !drawn && !latched.contains(&entity)
+                };
+            let any_unadmitted_waiting_prepared = culled == CulledPatches::LowerWhenPrepared
+                && (quadrant_patches
+                    .iter()
+                    .any(|(entity, _, ready, waiting, prepared, drawn)| {
+                        needs_visibility_check(entity, ready, waiting, prepared, drawn)
+                    })
+                    || merged_patches.iter().any(
+                        |(entity, _, ready, waiting, prepared, drawn)| {
+                            needs_visibility_check(entity, ready, waiting, prepared, drawn)
+                        },
+                    ));
+            let visible_entities: Option<HashSet<Entity>> = any_unadmitted_waiting_prepared
+                .then(|| {
+                    camera_entry
+                        .and_then(|(_, visible)| visible)
+                        .map(|visible| {
+                            visible
+                                .get(TypeId::of::<Mesh3d>())
+                                .iter()
+                                .copied()
+                                .collect()
+                        })
+                })
+                .flatten();
+            // Visible near patches must wait for SwapDrawn / SwapWaiting removal before lowering LOD
+            // underneath them; frustum-culled patches only need GPU assets prepared (SwapPrepared)
+            // since early lowering inside a culled cell is outside the camera frustum. Once a ready
+            // patch is admitted, keep it admitted while it remains ready so turning a culled waiting
+            // quadrant into view does not flicker lowering off before SwapDrawn arrives.
+            let mut admit_for_overlap =
+                |entity: Entity, ready: bool, waiting: bool, prepared: bool, drawn: bool| -> bool {
+                    if !ready {
+                        return false;
+                    }
+                    let in_view = visible_entities
+                        .as_ref()
+                        .is_none_or(|set| set.contains(&entity));
+                    let admitted =
+                        latched.contains(&entity) || !waiting || drawn || (prepared && !in_view);
+                    if admitted {
+                        next_admitted.insert(entity);
+                    }
+                    admitted
+                };
+            let mut has_terrain = HashSet::new();
+            let mut quadrant_mask: HashMap<IVec2, u8> = HashMap::new();
+            for (entity, coverage, ready, waiting, prepared, drawn) in quadrant_patches {
+                if coverage.tier.is_some() || coverage.quadrant >= 4 {
+                    continue;
+                }
+                has_terrain.insert(coverage.grid);
+                if admit_for_overlap(entity, ready, waiting, prepared, drawn) {
+                    *quadrant_mask.entry(coverage.grid).or_default() |= 1 << coverage.quadrant;
+                }
+            }
+            for coverage in hidden_terrain {
+                let masked = coverage.mask & 0x0F;
+                if masked != 0 {
+                    has_terrain.insert(coverage.grid);
+                    *quadrant_mask.entry(coverage.grid).or_default() |= masked;
+                }
+            }
+            let mut merged_ready = HashSet::new();
+            for (entity, coverage, ready, waiting, prepared, drawn) in merged_patches {
+                has_terrain.insert(coverage.grid);
+                if admit_for_overlap(entity, ready, waiting, prepared, drawn) {
+                    merged_ready.insert(coverage.grid);
+                }
+            }
+            let cell_ready = |cell: IVec2| {
+                merged_ready.contains(&cell) || quadrant_mask.get(&cell).copied() == Some(0x0F)
+            };
+            let cell_no_land = |cell: IVec2| {
+                !has_terrain.contains(&cell)
+                    && worldspace_id.is_some_and(|worldspace_id| {
+                        full_streaming.as_deref().is_some_and(|streaming| {
+                            let key = CellKey::Exterior {
+                                worldspace_id,
+                                grid_x: cell.x,
+                                grid_y: cell.y,
+                            };
+                            streaming.resident_root(key).is_some() || streaming.is_failed(key)
+                        })
+                    })
+            };
+            compute_overlap_cell_bounds(centre, config.stream_radius, cell_ready, |cell| {
+                cell_ready(cell) || cell_no_land(cell)
+            })
+        } else {
+            None
+        };
+        (bounds, next_admitted)
     }
 }
 
@@ -4609,6 +4713,180 @@ mod tests {
         assert_eq!(seam.visibility(lod[0]), Visibility::Hidden);
     }
 
+    /// The rectangle the render world holds: `ExtractSchedule` copies a material only in a frame
+    /// whose asset events name it, and it copies the value the frame ends with.
+    #[derive(Resource)]
+    struct UploadedRect(Vec4);
+
+    fn record_uploaded_rect(
+        mut uploaded: ResMut<UploadedRect>,
+        mut events: bevy::ecs::message::MessageReader<AssetEvent<NoisyTerrainLodMaterial>>,
+        materials: Res<Assets<NoisyTerrainLodMaterial>>,
+    ) {
+        for event in events.read() {
+            if let AssetEvent::Added { id } | AssetEvent::Modified { id } = event
+                && let Some(material) = materials.get(*id)
+            {
+                uploaded.0 = material.extension.settings.overlap_rect;
+            }
+        }
+    }
+
+    /// Nine prepared cells around cell (0, 0). Their quadrants still wait for the swap and the
+    /// camera does not see them, so only latched admission keeps them lowered.
+    fn upload_timing_app(register: fn(&mut App)) -> (App, Entity, Vec<Entity>) {
+        use bevy::{asset::AssetPlugin, camera::CameraPlugin, mesh::MeshPlugin};
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            MeshPlugin,
+            TransformPlugin,
+            CameraPlugin,
+        ))
+        .init_asset::<NoisyTerrainLodMaterial>()
+        .insert_resource(EngineConfig {
+            stream_radius: 1,
+            ..default()
+        })
+        .insert_resource(RenderOrigin(IVec2::ZERO))
+        .insert_resource(LodStreaming::default())
+        .insert_resource(UploadedRect(TerrainLodSettings::EMPTY_RECT))
+        .add_systems(Last, record_uploaded_rect);
+        register(&mut app);
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<NoisyTerrainLodMaterial>>()
+            .add(NoisyTerrainLodMaterial {
+                base: StandardMaterial::default(),
+                extension: LandNoise::default(),
+            });
+        // The strong handle keeps the material alive for the whole test.
+        app.world_mut().spawn(MeshMaterial3d(material));
+        let camera = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                StreamingCamera,
+                Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
+            ))
+            .id();
+        let mut east = Vec::new();
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for quadrant in 0..4u8 {
+                    let patch = app
+                        .world_mut()
+                        .spawn((
+                            super::super::TerrainPatch,
+                            TerrainCoverage {
+                                grid: IVec2::new(x, y),
+                                quadrant,
+                                tier: None,
+                            },
+                            TerrainSurfaceReady,
+                            SwapWaiting,
+                            SwapPrepared {
+                                stand_in: None,
+                                since: 1,
+                            },
+                        ))
+                        .id();
+                    if x == 1 && y == 0 {
+                        east.push(patch);
+                    }
+                }
+            }
+        }
+        for _ in 0..3 {
+            app.update();
+        }
+        (app, camera, east)
+    }
+
+    /// The asset events of a frame leave before `CheckVisibility`, so a rectangle that only the
+    /// visibility pass writes reaches the render world one frame late. A render-origin rebase and
+    /// a lost near cell must reach it in their own frame. The second app, with the visibility pass
+    /// alone, shows that the probe sees that delay.
+    #[test]
+    fn a_rebase_or_a_lost_near_cell_reaches_the_lod_materials_in_the_same_frame() {
+        fn visibility_pass_only(app: &mut App) {
+            app.add_systems(
+                PostUpdate,
+                update_terrain_lod_overlap.after(VisibilitySystems::CheckVisibility),
+            );
+        }
+        let all = (IVec2::splat(-1), IVec2::splat(1));
+        let without_east = (IVec2::splat(-1), IVec2::new(0, 1));
+        let rebased = IVec2::new(1, 0);
+        for (register, same_frame) in [
+            (register_terrain_lod_overlap as fn(&mut App), true),
+            (visibility_pass_only as fn(&mut App), false),
+        ] {
+            let (mut app, camera, east) = upload_timing_app(register);
+            let mut held = overlap_rect_for_bounds(Some(all), IVec2::ZERO);
+            assert_eq!(app.world().resource::<UploadedRect>().0, held);
+
+            // A render-origin rebase, as `update_render_origin` applies it in `Update`.
+            app.world_mut().resource_mut::<RenderOrigin>().0 = rebased;
+            app.world_mut()
+                .get_mut::<Transform>(camera)
+                .unwrap()
+                .translation
+                .x -= CELL_SIZE;
+            let after_rebase = overlap_rect_for_bounds(Some(all), rebased);
+            assert_ne!(after_rebase, held);
+            app.update();
+            let uploaded = app.world().resource::<UploadedRect>().0;
+            assert_eq!(uploaded, if same_frame { after_rebase } else { held });
+            app.update();
+            assert_eq!(app.world().resource::<UploadedRect>().0, after_rebase);
+            held = after_rebase;
+
+            // Near terrain unloads under the east edge of the rectangle.
+            app.world_mut().despawn(east[0]);
+            let after_loss = overlap_rect_for_bounds(Some(without_east), rebased);
+            app.update();
+            let uploaded = app.world().resource::<UploadedRect>().0;
+            assert_eq!(uploaded, if same_frame { after_loss } else { held });
+            app.update();
+            assert_eq!(app.world().resource::<UploadedRect>().0, after_loss);
+
+            // The whole grid unloads, as a teleport or a space change does.
+            let mut patches = app
+                .world_mut()
+                .query_filtered::<Entity, With<super::super::TerrainPatch>>();
+            let patches: Vec<Entity> = patches.iter(app.world()).collect();
+            for patch in patches {
+                app.world_mut().despawn(patch);
+            }
+            app.update();
+            let uploaded = app.world().resource::<UploadedRect>().0;
+            assert_eq!(
+                uploaded,
+                if same_frame {
+                    TerrainLodSettings::EMPTY_RECT
+                } else {
+                    after_loss
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn the_shrink_pass_only_keeps_cells_of_the_previous_rectangle() {
+        let rect = |min: (i32, i32), max: (i32, i32)| Some((IVec2::from(min), IVec2::from(max)));
+        let previous = rect((-1, -1), (1, 1));
+        assert_eq!(
+            intersect_cell_bounds(previous, rect((0, -2), (2, 2))),
+            rect((0, -1), (1, 1))
+        );
+        assert_eq!(intersect_cell_bounds(previous, rect((3, 3), (4, 4))), None);
+        assert_eq!(intersect_cell_bounds(None, previous), None);
+        assert_eq!(intersect_cell_bounds(previous, None), None);
+    }
+
     #[test]
     fn terrain_overlap_uses_real_camera3d_visibility_and_latches_admission() {
         use bevy::{
@@ -4630,12 +4908,8 @@ mod tests {
             ..default()
         })
         .insert_resource(RenderOrigin(IVec2::ZERO))
-        .insert_resource(LodStreaming::default())
-        .add_systems(
-            PostUpdate,
-            update_terrain_lod_overlap
-                .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
-        );
+        .insert_resource(LodStreaming::default());
+        register_terrain_lod_overlap(&mut app);
 
         let mesh = app
             .world_mut()

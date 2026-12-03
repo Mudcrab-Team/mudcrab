@@ -124,8 +124,9 @@ pub(crate) struct MergedTerrainCoverage {
 }
 
 /// Quadrants of an exterior cell hidden by its `XCLC` land-hide flags (`bit q` hides quadrant
-/// `q`), spawned when no `TerrainPatch` or `MergedTerrainCoverage` already covers them so near
-/// terrain LOD tiles do not show through hidden quadrants.
+/// `q`). The cell root carries it whenever a flag is set, also when a merged mesh covers the cell,
+/// so LOD land does not show through the hole. The LOD selector suppresses these quadrants and
+/// the lowering rectangle counts them as covered.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HiddenTerrainQuadrants {
     pub(crate) grid: IVec2,
@@ -205,11 +206,6 @@ impl Plugin for StreamingPlugin {
                     .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
             )
             .add_systems(
-                PostUpdate,
-                lod::update_terrain_lod_overlap
-                    .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
-            )
-            .add_systems(
                 Update,
                 apply_land_shadow_policy.after(lod::update_terrain_lod_visibility),
             )
@@ -269,6 +265,7 @@ impl Plugin for StreamingPlugin {
                 ),
             );
         register_lod_shadow_policy(app);
+        lod::register_terrain_lod_overlap(app);
         // The world-ready scan walks the whole stream window every frame and only feeds the pacing
         // report, so an ordinary play session installs none of it.
         if app

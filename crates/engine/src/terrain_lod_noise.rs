@@ -333,20 +333,46 @@ mod tests {
             "",
         );
         assert_eq!(ortho, 0.5);
+    }
 
-        // Verify sign/space equivalence against forward-Z projection (near=15, far=353840):
-        // forward-Z NDC = clipZ / clipW moves farther by +bias / d;
-        // Bevy infinite reverse-Z NDC = near / d moves farther by -bias / d.
-        let near_plane = 15.0_f64;
+    /// Retail adds `0.5 * saturate((clipZ - 70000) * 0.0001)` to the clip Z of a forward-Z
+    /// projection, `clipZ = f / (f - n) * (d - n)`. Mudcrab's shader takes the view depth `d`
+    /// (`clip.w`) for `clipZ`, so its ramp starts about 12 units early. This compares the view
+    /// depth that each form moves a vertex to, on the ramp and past it.
+    #[test]
+    fn lod_clip_z_bias_follows_the_retail_forward_clip_z_on_the_ramp() {
+        let near_plane = f64::from(crate::config::RETAIL_NEAR_DISTANCE);
         let far_plane = 353_840.0_f64;
-        let depth = 81_000.0_f64;
-        let fwd_clip_z = (far_plane / (far_plane - near_plane)) * depth
-            - (near_plane * far_plane) / (far_plane - near_plane);
-        let fwd_bias = 0.5 * ((fwd_clip_z - 70_000.0) * 0.0001).clamp(0.0, 1.0);
-        let fwd_ndc_delta = fwd_bias / depth;
-        let rev_ndc_before = near_plane / depth;
-        let rev_ndc_after = far / depth;
-        let rev_ndc_delta = rev_ndc_before - rev_ndc_after;
-        assert!((rev_ndc_delta - fwd_ndc_delta).abs() < 1e-12);
+        let scale = far_plane / (far_plane - near_plane);
+        // View depth units. The approximation is largest on the ramp, about 3 units.
+        let tolerance = 4.0;
+        for (depth, shader_bias) in [(72_000.0, 0.1), (75_000.0, 0.25), (81_000.0, 0.5)] {
+            // Bevy's infinite reverse-Z projection has `clip.z = near` and `clip.w = depth`.
+            let biased = evaluate(
+                "lod_clip_z_bias",
+                &format!("const clip_z: f32 = {near_plane:?}; const clip_w: f32 = {depth:?};"),
+                "",
+            );
+            assert!(
+                (near_plane - biased - shader_bias).abs() < 1e-5,
+                "{depth}: {biased}"
+            );
+            let shader_depth = near_plane * depth / biased;
+
+            let clip_z = scale * (depth - near_plane);
+            let retail_bias = 0.5 * ((clip_z - 70_000.0) * 0.0001).clamp(0.0, 1.0);
+            // Forward-Z depth buffer value, then back to a view depth.
+            let ndc = (clip_z + retail_bias) / depth;
+            let retail_depth = near_plane / (1.0 - ndc / scale);
+
+            assert!(
+                retail_depth > depth,
+                "{depth}: retail moves the vertex away"
+            );
+            assert!(
+                (shader_depth - retail_depth).abs() < tolerance,
+                "{depth}: shader {shader_depth}, retail {retail_depth}"
+            );
+        }
     }
 }

@@ -69,8 +69,9 @@ fn lod_land_drop(
 }
 
 // Beyond 70,000 units, bias LOD clip Z slightly farther away (`+0.5 * saturate((clipZ - 70000) * 0.0001)`).
-// Retail forward-Z pre-divide `clipZ` tracks view depth (`clip.w` in Bevy's infinite reverse-Z),
-// and Bevy depth precision runs in the opposite direction (0 is far), so subtract `bias` from `clip.z`.
+// `clip.w` (the view depth in Bevy's infinite reverse-Z) approximates retail's forward-Z pre-divide
+// `clipZ`, which is about 12 units lower at 70,000, so this ramp starts that much early. Bevy depth
+// precision runs in the opposite direction (0 is far), so subtract `bias` from `clip.z`.
 fn lod_clip_z_bias(clip_z: f32, clip_w: f32) -> f32 {
     let bias = 0.5 * clamp((clip_w - 70000.0) * 0.0001, 0.0, 1.0);
     return max(clip_z - bias, 0.0);
