@@ -531,7 +531,7 @@ fn object_lighting(
     lighting.sun_rgb *= sunlight_scale;
     let direction = world_sun_direction(config, hour, Some(catalog), world);
     lighting.sun_direction = if config.sun_position.is_some() {
-        crate::app::sun_rotation(config, direction) * Vec3::Z
+        crate::sun::sun_rotation(config, direction) * Vec3::Z
     } else {
         direction.unwrap_or(Vec3::ZERO)
     }
@@ -956,7 +956,7 @@ mod tests {
             ..default()
         };
         let lighting = object_lighting(&catalog, &config, 12.0, WORLD).unwrap();
-        let expected = crate::app::sun_rotation(&config, None) * Vec3::Z;
+        let expected = crate::sun::sun_rotation(&config, None) * Vec3::Z;
         assert_near(
             lighting.sun_direction,
             [expected.x, expected.y, expected.z, 0.0],

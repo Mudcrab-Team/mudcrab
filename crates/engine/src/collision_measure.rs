@@ -12,7 +12,7 @@ pub fn disabled() -> bool {
 #[cfg(feature = "collision-measure")]
 mod measurement {
     use crate::{
-        app::{StreamingBenchmarkPhase, StreamingBenchmarkRoute},
+        pacing::{StreamingBenchmarkPhase, StreamingBenchmarkRoute},
         streaming::StreamingMetrics,
     };
     use bevy::prelude::*;

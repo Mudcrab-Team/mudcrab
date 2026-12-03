@@ -4,11 +4,14 @@
 //! RF-SUN-001 to RF-SUN-004, `rea-20261114/q4-sun.md`). Every value is read from the pack: the five
 //! sun GMSTs (RF-SUN-003) and the worldspace climate TNAM (RF-SUN-001). A GMST the pack lacks takes
 //! the retail exe default (`EXE_SUN_DEFAULTS`), so the same retail formula still runs. A world with
-//! no climate timing has no sunrise or sunset: it gets no sun path and `app::sun_rotation` gives its
+//! no climate timing has no sunrise or sunset: it gets no sun path and [`sun_rotation`] gives its
 //! sun no authored direction (identity rotation).
 
 use crate::{config::EngineConfig, streaming::ActiveSpace, world::environment::EnvironmentCatalog};
-use bevy::prelude::*;
+use bevy::{
+    light::{CascadeShadowConfig, CascadeShadowConfigBuilder},
+    prelude::*,
+};
 
 /// Retail `GameHour` (GLOB record, form id 0x38, editor id `GameHour`): 8.0 in the registered pack
 /// data. It is the default start hour and the replacement for a non-finite hour. The matching
@@ -225,6 +228,175 @@ pub struct SunLight;
 /// timing, so this is not retail behaviour (a fixture and benchmark path). Setup and the runtime
 /// update both use it, so lighting never depends on travel history.
 pub const NO_SUN_ROTATION: Quat = Quat::IDENTITY;
+
+/// Creation units in a metre. A Creation unit is about 1.43 cm, and this engine renders one
+/// Creation unit as one Bevy world unit, so a distance a renderer's default expresses in metres
+/// is this many times larger here.
+pub(crate) const CREATION_UNITS_PER_METRE: f32 = 70.0;
+
+/// The widest cascade count Bevy supports for one light (`MAX_CASCADES_PER_LIGHT`,
+/// `bevy_pbr-0.19.0` `src/render/light.rs:228`).
+const MAX_SUN_SHADOW_CASCADES: usize = 4;
+
+/// The most cells, from the camera's cell to the far edge of the drawn grid, that
+/// [`sun_shadow_cascades`] fits the sun's shadow range to. `--stream-radius` accepts any integer,
+/// and a radius of 100000 would ask for a range of hundreds of millions of units, in which the
+/// outermost cascade's texels are wider than the cells they are meant to shadow. The engine's own
+/// worlds are a handful of cells across, so the cap is far past anything that streams at a usable
+/// frame rate: it only keeps a nonsense radius from asking for gigametre cascades.
+pub(crate) const SUN_SHADOW_MAX_GRID_CELLS: i32 = 256;
+
+/// The sun's shadow cascades, fitted to a world whose unit is about 1.43 cm.
+///
+/// # Why the sun cast no shadows
+///
+/// `DirectionalLight::shadow_maps_enabled` is already true, but without a [`CascadeShadowConfig`]
+/// of its own the sun gets Bevy's default, which is built for a metre-scale world: four cascades
+/// with a first far bound of 10 and a maximum distance of 150, split geometrically into the far
+/// bounds 10 / 24.7 / 60.8 / 150. Read in Creation units that is a shadow map spent on the two
+/// metres of ground around the camera, with every house, tree and cell of the streamed world
+/// outside the last cascade - the sun lights the scene and none of it falls in shadow.
+///
+/// # The defaults (#949, #857)
+///
+/// Retail's count is `iNumSplits=2`, its range is `[Display] fShadowDistance`, its map is
+/// `iShadowMapResolution`, and its split starts from `fFirstSliceDistance`. The Mudcrab defaults
+/// are in `config.rs`: 2 cascades, 10000 units (`Ultra.ini`), 4096 texels (`Ultra.ini`) and a
+/// first slice of 2000 (`Skyrim_Default.ini`). The far bounds come from the retail split
+/// ([`retail_cascade_bounds`]), not from Bevy's geometric split.
+///
+/// # The range
+///
+/// The range starts as a property of the drawn world:
+/// `streaming::plan_cells` requests `config.stream_radius` cells around the camera's cell and keeps
+/// them until they leave `config.unload_radius`, which the command line sets one ring wider, so
+/// cells - and the geometry they carry - keep drawing out to the unload ring rather than to the
+/// requested radius. The camera stands somewhere inside its own cell, so that grid is at most
+/// `unload_radius + 1` cells from it to the edge and [sqrt(2)] times that to the far corner, and
+/// the grid range is the distance from the camera to that corner, the camera being
+/// `config.camera_offset()` above the point it looks at. `[Display] fShadowDistance` caps that
+/// range, as it caps retail's. Where the grid is smaller than the distance, it stops at the drawn
+/// grid: nothing is drawn past the corner, so a wider range would only spend the same shadow map
+/// on coarser cascades. Terrain standing above the ground plane at the corner is further from the
+/// camera than the corner and is not accounted for.
+/// [SUN_SHADOW_MAX_GRID_CELLS] caps the fit for radii the command line accepts but nothing could
+/// stream. At the default `unload_radius` of 3 the grid range is about 23,200 units, so the
+/// default 10000-unit distance is the limit.
+///
+/// # The cost
+///
+/// The shadow pass draws the union of the cascades, which is the camera's view out to the range, so
+/// it draws on the order of what the main pass draws again. A frame rate that suffers is turned back
+/// up by, in order of how much they give, the range, the cascade count, and the map size, which is
+/// fill rate rather than geometry. The biases are left at Bevy's defaults. Measure that cost rather
+/// than assume it: the synthetic scenario (`scripts/phase2-profile.ps1 -Scenario synthetic`) runs
+/// this setup without game data, and `docs/roadmap/02-profiling.md` holds the campaign and its
+/// regression thresholds.
+///
+/// [sqrt(2)]: std::f32::consts::SQRT_2
+pub(crate) fn sun_shadow_cascades(config: &EngineConfig) -> CascadeShadowConfig {
+    sun_shadow_cascades_for(config, config.sun_shadow_cascades, 1.0)
+}
+
+/// [`sun_shadow_cascades`] with an explicit cascade count and a multiplier on the whole range, as
+/// the settings menu's "Sun shadow cascades" and "Sun shadow-distance multiplier" give them. The
+/// count is clamped to 1 through [`MAX_SUN_SHADOW_CASCADES`].
+pub(crate) fn sun_shadow_cascades_for(
+    config: &EngineConfig,
+    cascades: usize,
+    distance_scale: f32,
+) -> CascadeShadowConfig {
+    // Cells draw out to `unload_radius`, one ring past the requested `stream_radius`, and the
+    // `+ 1` is the camera's own cell: the grid is `unload_radius` cells around that cell rather
+    // than around the camera, which may stand at the far edge of its own. The radius is clamped
+    // at both ends: a negative one, which the command line allows, streams nothing and the range
+    // derived from it would fall under the first cascade's near distance, while one past
+    // [SUN_SHADOW_MAX_GRID_CELLS] is more grid than the shadow map can usefully cover.
+    let unload_cells = config.unload_radius.saturating_add(1);
+    let cells = unload_cells.clamp(1, SUN_SHADOW_MAX_GRID_CELLS);
+    let corner = crate::world::components::CELL_SIZE * cells as f32 * std::f32::consts::SQRT_2;
+    let grid_distance = corner.hypot(config.camera_offset().y);
+    // `D` of the retail split: the exterior shadow distance, or the grid where code sets none.
+    let nominal = config.sun_shadow_distance_limit.unwrap_or(grid_distance);
+    let range = grid_distance.min(nominal);
+    let scaled_range = range * distance_scale;
+    CascadeShadowConfig {
+        bounds: retail_cascade_bounds(
+            cascades.clamp(1, MAX_SUN_SHADOW_CASCADES),
+            config.sun_first_slice_distance,
+            nominal * distance_scale,
+            scaled_range,
+            // A Mudcrab-only cap, to keep the bounds increasing: the split needs the near
+            // distance below the range, and `fNearDistance` accepts up to 1000.
+            config.near_distance.min(scaled_range * 0.5),
+        ),
+        // The overlap stays at Bevy's default. Retail's `fSplitOverlap=100` is in units; its
+        // fraction for this layout is not derived yet (#949 audit row 8).
+        overlap_proportion: CascadeShadowConfigBuilder::default().overlap_proportion,
+        minimum_distance: 0.1 * CREATION_UNITS_PER_METRE,
+    }
+}
+
+/// The far bound of each sun shadow cascade, from retail's split (verified by static reading of
+/// 1.7.104, high confidence; skyrim_decomp PR 806, section 2,
+/// <https://github.com/Mudcrab-Team/skyrim_decomp/pull/806>).
+///
+/// `count` is `N` (`iNumSplits`), `first_slice` is `fFirstSliceDistance`, `distance` is `D`
+/// (`fShadowDistance`), `range` is `F` (the farthest distance shadowed) and `near` is `n`, the
+/// camera near distance (`EngineConfig::near_distance`, `[Display] fNearDistance`). The
+/// split fraction is `t0 = min(D / N, max(first_slice, 500)) / D`, and for `N >= 2`
+/// `t_i = t0 + (1 - t0) * i / (N - 1)`. The far bound is
+/// `E_i = 0.5 * (n * (F / n)^t_i + n + (F - n) * t_i)`, an even mix of a geometric and a linear
+/// split. The last bound is `F`. Retail adds `fSplitOverlap` to each bound; Mudcrab uses Bevy's
+/// `overlap_proportion` instead, since the units-to-fraction derivation is open (row 8).
+///
+/// `fFirstSliceDistance` is therefore not the first cascade's end: with `D = 10000`, a first slice
+/// of 2000 and `n = 15`, the first bound is about 1030 units. One cascade reaches `range` (retail
+/// does not trace that case).
+fn retail_cascade_bounds(
+    count: usize,
+    first_slice: f32,
+    distance: f32,
+    range: f32,
+    near: f32,
+) -> Vec<f32> {
+    if count <= 1 {
+        return vec![range];
+    }
+    let n = count as f32;
+    let t0 = (distance / n).min(first_slice.max(500.0)) / distance;
+    (0..count)
+        .map(|i| {
+            let t = t0 + (1.0 - t0) * i as f32 / (n - 1.0);
+            0.5 * (near * (range / near).powf(t) + near + (range - near) * t)
+        })
+        .collect()
+}
+
+/// Rotate toward the evaluated sun unless an explicit Creation bearing/elevation overrides it.
+/// Directional lights emit along local -Z, opposite the toward-sun direction. Without an evaluated
+/// sun (a world with no climate timing, so no sunrise or sunset) the sun has no authored direction
+/// and keeps the identity rotation; no direction is invented. Retail worlds always carry climate
+/// timing, so this is not retail behaviour: it affects only fixtures and benchmarks (a test-only
+/// path).
+pub(crate) fn sun_rotation(config: &EngineConfig, direction: Option<Vec3>) -> Quat {
+    let Some((azimuth_degrees, elevation_degrees)) = config.sun_position else {
+        return match direction {
+            Some(direction) => Quat::from_rotation_arc(Vec3::Z, direction),
+            None => NO_SUN_ROTATION,
+        };
+    };
+    let azimuth = azimuth_degrees.to_radians();
+    let elevation = elevation_degrees.to_radians();
+    let (sin_azimuth, cos_azimuth) = azimuth.sin_cos();
+    let (sin_elevation, cos_elevation) = elevation.sin_cos();
+    let sun_direction = Vec3::new(
+        sin_azimuth * cos_elevation,
+        sin_elevation,
+        -cos_azimuth * cos_elevation,
+    );
+    Quat::from_rotation_arc(Vec3::NEG_Z, -sun_direction)
+}
 
 /// The climate form id, timing and settings that decide the active world's sun path: the pack's
 /// five GMSTs (retail exe defaults for a missing GMST) with explicit INI keys applied. `None` means
@@ -727,5 +899,332 @@ mod tests {
         let mut clock = GameClock::from_config(&config);
         clock.advance(1234.0);
         assert_eq!(clock.hour, 9.25);
+    }
+
+    /// A configuration whose sun shadow range is the drawn grid, with no `fShadowDistance` cap.
+    fn grid_fitted(config: EngineConfig) -> EngineConfig {
+        EngineConfig {
+            sun_shadow_distance_limit: None,
+            ..config
+        }
+    }
+
+    /// The default sun shadows are retail's: two cascades out to Ultra's 10000 units, with the
+    /// first far bound from the retail split rather than the first slice distance itself. The
+    /// far bounds are usable for the shader, which takes the first bound a fragment is inside, so
+    /// a bound out of order hands everything beyond it to a cascade that cannot see it.
+    #[test]
+    fn the_default_sun_shadows_are_retails_two_cascades_to_ultras_distance() {
+        let config = EngineConfig::default();
+        let cascades = sun_shadow_cascades(&config);
+        assert_eq!(cascades.bounds.len(), 2, "iNumSplits");
+        assert!(
+            (cascades.bounds[1] - 10_000.0).abs() < 0.01,
+            "fShadowDistance from Ultra.ini: {:?}",
+            cascades.bounds
+        );
+        // t0 = min(10000 / 2, max(2000, 500)) / 10000 = 0.2;
+        // E_0 = 0.5 * (15 * (10000 / 15)^0.2 + 15 + 9985 * 0.2) = 1033.5 (retail, without overlap).
+        let expected = 0.5 * (15.0 * (10_000.0_f32 / 15.0).powf(0.2) + 15.0 + 9_985.0 * 0.2);
+        assert!(
+            (cascades.bounds[0] - expected).abs() < 0.01,
+            "the first far bound is {} against the retail split's {expected}",
+            cascades.bounds[0]
+        );
+        assert!((cascades.bounds[0] - 1_033.5).abs() < 0.5);
+        assert_eq!(
+            cascades.minimum_distance,
+            0.1 * CREATION_UNITS_PER_METRE,
+            "Bevy's 10 cm near clamp, in Creation units"
+        );
+        assert_eq!(
+            cascades.overlap_proportion,
+            CascadeShadowConfigBuilder::default().overlap_proportion,
+            "the cascade overlap is the builder's default until retail's is derived (row 8)"
+        );
+        assert!(cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(cascades.minimum_distance < cascades.bounds[0]);
+    }
+
+    /// The split's near distance is the camera's (`fNearDistance`), so an INI value moves the first
+    /// bound and not the last, and a large one cannot make the bounds decrease.
+    #[test]
+    fn an_ini_near_distance_moves_the_first_cascade_bound() {
+        let with_near = |near: &str, distance: &str| {
+            let mut ini = crate::skyrim_ini::SkyrimIni::default();
+            ini.merge_str(&format!(
+                "[Display]\nfNearDistance={near}\nfShadowDistance={distance}\n"
+            ));
+            let mut config = EngineConfig::default();
+            ini.apply(&mut config);
+            sun_shadow_cascades(&config).bounds
+        };
+        let default = sun_shadow_cascades(&EngineConfig::default()).bounds;
+        let moved = with_near("200", "10000");
+        assert_eq!(with_near("15", "10000"), default, "15 is the default");
+        assert!(moved[0] > default[0], "{moved:?} against {default:?}");
+        assert_eq!(moved[1], default[1], "the range does not move");
+        // E_0 = 0.5 * (200 * (10000 / 200)^0.2 + 200 + 9800 * 0.2), by hand.
+        let expected = 0.5 * (200.0 * (10_000.0_f32 / 200.0).powf(0.2) + 200.0 + 9_800.0 * 0.2);
+        assert!(
+            (moved[0] - expected).abs() < 0.01,
+            "{} against {expected}",
+            moved[0]
+        );
+        // The largest accepted near distance on the shortest accepted range still gives increasing
+        // bounds, because the split caps the near distance at half the range.
+        let extreme = with_near("1000", "700");
+        assert!(
+            extreme.windows(2).all(|pair| pair[0] < pair[1]),
+            "{extreme:?}"
+        );
+        assert!(extreme[0] > 7.0, "{extreme:?}");
+    }
+
+    /// The first slice distance feeds the retail split as its first fraction, floored at 500 and
+    /// capped at an even share of the distance, and the last bound is always the range.
+    #[test]
+    fn the_retail_split_uses_the_first_slice_as_a_fraction() {
+        let bounds = |count, first, distance: f32, range| {
+            retail_cascade_bounds(count, first, distance, range, 15.0)
+        };
+        // A first slice of 1250 (the compiled value) moves the first bound down from 2000's.
+        let template = bounds(2, 2_000.0, 8_000.0, 8_000.0);
+        let compiled = bounds(2, 1_250.0, 8_000.0, 8_000.0);
+        assert!(compiled[0] < template[0]);
+        // The fraction is floored at 500 and capped at distance / count.
+        assert_eq!(
+            bounds(2, 100.0, 8_000.0, 8_000.0),
+            bounds(2, 500.0, 8_000.0, 8_000.0)
+        );
+        assert_eq!(
+            bounds(2, 9_000.0, 8_000.0, 8_000.0),
+            bounds(2, 4_000.0, 8_000.0, 8_000.0)
+        );
+        for count in 2..=4 {
+            let bounds = bounds(count, 2_000.0, 10_000.0, 10_000.0);
+            assert_eq!(bounds.len(), count);
+            assert!((bounds[count - 1] - 10_000.0).abs() < 0.01);
+            assert!(
+                bounds.windows(2).all(|pair| pair[0] < pair[1]),
+                "{bounds:?}"
+            );
+        }
+        assert_eq!(bounds(1, 2_000.0, 10_000.0, 7_000.0), vec![7_000.0]);
+    }
+
+    /// The sun's shadows reach the grid the streamer draws, whichever way the camera faces, when no
+    /// `fShadowDistance` caps them. The near distance is Bevy's default read in metres; the last
+    /// bound is this engine's drawn grid.
+    #[test]
+    fn the_sun_shadows_cover_the_drawn_grid() {
+        let config = grid_fitted(EngineConfig {
+            sun_shadow_cascades: 4,
+            ..EngineConfig::default()
+        });
+        let cascades = sun_shadow_cascades(&config);
+        let last = *cascades.bounds.last().unwrap();
+        let cell = crate::world::components::CELL_SIZE;
+        assert_eq!(config.stream_radius, 2);
+        // Cells are requested inside the stream radius and kept until they leave the unload ring,
+        // one wider, so the unload ring is the grid that keeps drawing.
+        assert_eq!(config.unload_radius, 3);
+        assert_eq!(cascades.bounds.len(), 4);
+
+        // The camera stands somewhere inside its own cell and cells stay resident - and keep
+        // drawing - out to `unload_radius` cells around that cell, so the grid is
+        // `unload_radius + 1` cells from the camera to its edge and sqrt(2) times that to its far
+        // corner.
+        let axis = cell * (config.unload_radius as f32 + 1.0);
+        let corner = axis * std::f32::consts::SQRT_2;
+        let reach = corner.hypot(config.camera_offset().y);
+        assert!(
+            last > axis,
+            "the grid straight ahead is shadowed: {last} covers {axis}"
+        );
+        assert!(
+            (last - reach).abs() < 1.0,
+            "and the far corner is inside the last cascade too: {last} against {reach}"
+        );
+        // The requested radius is not the drawn grid: a range fitted to `stream_radius` alone would
+        // leave the ring the streamer keeps beyond it lit flat.
+        let requested = cell * (config.stream_radius as f32 + 1.0) * std::f32::consts::SQRT_2;
+        assert!(
+            last > requested,
+            "the unload ring is covered as well: {last} against {requested}"
+        );
+
+        assert!(
+            cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]),
+            "the far bounds increase: {:?}",
+            cascades.bounds
+        );
+        assert!(cascades.minimum_distance < cascades.bounds[0]);
+
+        // "Not metre-scale" is what this fix is for: the first cascade on its own reaches further
+        // than everything Bevy's default covered, 150 of its world units away.
+        let metre_scale = CascadeShadowConfig::default();
+        assert!(
+            cascades.bounds[0] > *metre_scale.bounds.last().unwrap(),
+            "a first cascade of {} units against Bevy's whole default range of {:?}",
+            cascades.bounds[0],
+            metre_scale.bounds
+        );
+    }
+
+    #[test]
+    fn the_skyrim_ini_shadow_distance_caps_the_grid_range() {
+        let last = |limit| {
+            let config = EngineConfig {
+                sun_shadow_distance_limit: Some(limit),
+                ..EngineConfig::default()
+            };
+            let cascades = sun_shadow_cascades(&config);
+            assert!(cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]));
+            *cascades.bounds.last().unwrap()
+        };
+        assert!((last(8_000.0) - 8_000.0).abs() < 0.01);
+        // The grid is smaller than 23,200 + 1: the cap is the drawn grid beyond it.
+        let grid = *sun_shadow_cascades(&grid_fitted(EngineConfig::default()))
+            .bounds
+            .last()
+            .unwrap();
+        assert!((last(1.0e6) - grid).abs() < 0.01);
+        assert!((last(700.0) - 700.0).abs() < 0.01);
+    }
+
+    /// Explicit CLI bearings retain their calibrated Creation-to-engine ray mapping.
+    #[test]
+    fn sun_position_maps_clockwise_bearing_and_elevation_to_light_rays() {
+        for (azimuth, elevation, expected) in [
+            (0.0, 0.0, Vec3::Z),
+            (90.0, 0.0, Vec3::NEG_X),
+            (180.0, 0.0, Vec3::NEG_Z),
+            (270.0, 0.0, Vec3::X),
+            (0.0, 90.0, Vec3::NEG_Y),
+        ] {
+            let config = EngineConfig {
+                sun_position: Some((azimuth, elevation)),
+                ..EngineConfig::default()
+            };
+            let rays = sun_rotation(&config, Some(Vec3::Y)) * Vec3::NEG_Z;
+            assert!(
+                rays.distance(expected) < 1.0e-5,
+                "{azimuth},{elevation}: {rays:?}"
+            );
+        }
+    }
+
+    /// Without the CLI override, use the clock/climate evaluator rather than fixed Euler angles.
+    #[test]
+    fn absent_sun_position_uses_the_evaluated_direction() {
+        let direction = Vec3::new(0.3, 0.8, -0.1).normalize();
+        assert!(
+            (sun_rotation(&EngineConfig::default(), Some(direction)) * Vec3::Z).distance(direction)
+                < 1e-6
+        );
+    }
+
+    /// A world with no climate timing has no authored sun direction: identity, nothing invented.
+    #[test]
+    fn no_evaluated_sun_has_no_authored_direction() {
+        assert_eq!(sun_rotation(&EngineConfig::default(), None), Quat::IDENTITY);
+    }
+
+    /// The range is the camera's own distance to the far corner of the drawn grid, not the corner's
+    /// distance from the grid centre: the acceptance screenshot camera is 20,000 units above the
+    /// grid it looks at, and its shadows have to reach as far down and out as it looks.
+    #[test]
+    fn the_shadow_range_counts_the_camera_height() {
+        let overhead = EngineConfig {
+            acceptance_screenshot: Some(std::path::PathBuf::from("acceptance.png")),
+            ..EngineConfig::default()
+        };
+        let cell = crate::world::components::CELL_SIZE;
+        let corner = cell * (overhead.unload_radius as f32 + 1.0) * std::f32::consts::SQRT_2;
+        let walk_around = corner.hypot(EngineConfig::default().camera_offset().y);
+        let above = corner.hypot(overhead.camera_offset().y);
+        assert!(above > walk_around, "the camera's height counts");
+
+        let cascades = sun_shadow_cascades(&grid_fitted(overhead));
+        let last = *cascades.bounds.last().unwrap();
+        assert!(
+            (last - above).abs() < 1.0,
+            "the overhead camera's range reaches its own corner: {last} against {above}"
+        );
+
+        let walk_around_cascades = sun_shadow_cascades(&grid_fitted(EngineConfig::default()));
+        let last = *walk_around_cascades.bounds.last().unwrap();
+        assert!(
+            (last - walk_around).abs() < 1.0,
+            "and the walk-around camera's reaches its: {last} against {walk_around}"
+        );
+    }
+
+    /// The range follows the grid the streamer draws: at each stream radius the command line takes,
+    /// the far corner of the unload ring is inside the last cascade when no `fShadowDistance` caps
+    /// the range.
+    #[test]
+    fn the_shadow_range_follows_the_drawn_grid() {
+        let cell = crate::world::components::CELL_SIZE;
+        let mut previous = 0.0;
+        for radius in [0, 1, 2, 4, 8, 16] {
+            // `--stream-radius` takes one radius and keeps cells a ring wider than it.
+            let args = ["--stream-radius".to_owned(), radius.to_string()];
+            let config = grid_fitted(EngineConfig::run_from_args(args));
+            assert_eq!(
+                (config.stream_radius, config.unload_radius),
+                (radius, radius + 1)
+            );
+            let cascades = sun_shadow_cascades(&config);
+            assert_eq!(cascades.bounds.len(), config.sun_shadow_cascades);
+            let last = *cascades.bounds.last().unwrap();
+            assert!(cascades.minimum_distance < cascades.bounds[0]);
+            assert!(
+                cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]),
+                "the far bounds increase at radius {radius}: {:?}",
+                cascades.bounds
+            );
+
+            // The unload ring is what is still drawn: one ring wider than `stream_radius`.
+            let axis = cell * (config.unload_radius as f32 + 1.0);
+            let corner = axis * std::f32::consts::SQRT_2;
+            let reach = corner.hypot(config.camera_offset().y);
+            assert!(
+                last > axis,
+                "radius {radius} shadows the grid straight ahead: {last} covers {axis}"
+            );
+            assert!(
+                (last - reach).abs() < 1.0,
+                "radius {radius} reaches the far corner: {last} against {reach}"
+            );
+            assert!(last > previous, "a wider grid is more world to shadow");
+            previous = last;
+        }
+
+        // The command line refuses a negative stream radius, but a configuration built in code can
+        // still hold one. It streams nothing, and the range derived from it would fall under the
+        // cascade near distance. The engine clamps it and starts.
+        let nothing = EngineConfig {
+            stream_radius: -4,
+            unload_radius: -3,
+            ..EngineConfig::default()
+        };
+        let cascades = sun_shadow_cascades(&nothing);
+        assert!(*cascades.bounds.last().unwrap() > 10.0 * CREATION_UNITS_PER_METRE);
+        assert!(cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]));
+
+        // A radius no engine could stream is capped rather than asked for: the range is fitted to
+        // the widest grid `sun_shadow_cascades` will fit one to.
+        let args = ["--stream-radius".to_owned(), "100000".to_owned()];
+        let gigametres = grid_fitted(EngineConfig::run_from_args(args));
+        let widest = cell * SUN_SHADOW_MAX_GRID_CELLS as f32 * std::f32::consts::SQRT_2;
+        let reach = widest.hypot(gigametres.camera_offset().y);
+        let cascades = sun_shadow_cascades(&gigametres);
+        let last = *cascades.bounds.last().unwrap();
+        assert!(
+            (last - reach).abs() < 1.0,
+            "a radius of 100000 cells is capped at {SUN_SHADOW_MAX_GRID_CELLS}: {last} against {reach}"
+        );
     }
 }

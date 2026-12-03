@@ -7,7 +7,7 @@ use crate::{
     world::imagespace::{ImageSpaceSelection, ImageSpaceSlot},
 };
 use bevy::{
-    math::DVec2,
+    math::{DVec2, Vec3},
     prelude::{IVec2, Msaa, Resource},
 };
 use shared::lod::LodTier;
@@ -1296,6 +1296,23 @@ impl EngineConfig {
             && !self.renderer_fixture
             && !self.streaming_fixture
             && !self.physics_fixture
+    }
+
+    /// Where `setup_world` stands the camera relative to the point it looks at, the centre of
+    /// the cell at the origin of the world grid: the acceptance screenshot is taken from far
+    /// above it, the walk-around view from behind and above it. `sun_shadow_cascades` and
+    /// `benchmark_jump_position` measure from the same height, so the offsets live here rather
+    /// than in two places.
+    pub(crate) fn camera_offset(&self) -> Vec3 {
+        if self.streaming_benchmark_route_speed.is_some() {
+            Vec3::new(0.0, 6000.0, 0.0)
+        } else if self.acceptance_screenshot.is_some() {
+            self.screenshot_camera_offset
+                .map(Vec3::from)
+                .unwrap_or(Vec3::new(0.0, 20_000.0, 1000.0))
+        } else {
+            Vec3::new(0.0, 1200.0, 2500.0)
+        }
     }
 
     pub fn from_env() -> Result<ConfigAction, ConfigError> {

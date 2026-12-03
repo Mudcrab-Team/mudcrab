@@ -3,7 +3,8 @@ use crate::{
     config::{EngineConfig, MAX_IO_THREADS},
     console::{ConsolePlugin, console_closed},
     extensions::{open_features, read_data_extensions},
-    metrics::AcceptanceMetricsPlugin,
+    metrics::{AcceptanceCapture, AcceptanceMetricsPlugin, save_acceptance_screenshot},
+    pacing::{StreamingBenchmarkPhase, StreamingBenchmarkRoute},
     physics::{MovementTuning, PhysicsFixturePlugin, WorldPlayerPlugin},
     profiling::{ProfilingPlugin, ProfilingState},
     render::{
@@ -36,16 +37,15 @@ use bevy::{
     camera::visibility::RenderLayers,
     core_pipeline::prepass::DepthPrepass,
     diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin},
-    light::{CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLightShadowMap},
+    light::DirectionalLightShadowMap,
     log::{Level, LogPlugin},
-    math::DVec3,
     prelude::*,
     render::diagnostic::RenderDiagnosticsPlugin,
     render::error_handler::{ErrorType, RenderError, RenderErrorHandler, RenderErrorPolicy},
     render::occlusion_culling::OcclusionCulling,
     render::render_asset::RenderAssetBytesPerFrame,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
+    render::view::screenshot::Screenshot,
     tasks::{IoTaskPool, TaskPoolBuilder},
     window::{MonitorSelection, PresentMode, WindowLevel, WindowPlugin, WindowPosition},
     winit::WinitSettings,
@@ -2693,192 +2693,6 @@ fn setup_synthetic_benchmark(
     profiler.record_elapsed("startup/synthetic_scene", started);
 }
 
-/// Creation units in a metre. A Creation unit is about 1.43 cm, and this engine renders one
-/// Creation unit as one Bevy world unit, so a distance a renderer's default expresses in metres
-/// is this many times larger here.
-const CREATION_UNITS_PER_METRE: f32 = 70.0;
-
-/// The widest cascade count Bevy supports for one light (`MAX_CASCADES_PER_LIGHT`,
-/// `bevy_pbr-0.19.0` `src/render/light.rs:228`).
-const MAX_SUN_SHADOW_CASCADES: usize = 4;
-
-/// The most cells, from the camera's cell to the far edge of the drawn grid, that
-/// [`sun_shadow_cascades`] fits the sun's shadow range to. `--stream-radius` accepts any integer,
-/// and a radius of 100000 would ask for a range of hundreds of millions of units, in which the
-/// outermost cascade's texels are wider than the cells they are meant to shadow. The engine's own
-/// worlds are a handful of cells across, so the cap is far past anything that streams at a usable
-/// frame rate: it only keeps a nonsense radius from asking for gigametre cascades.
-const SUN_SHADOW_MAX_GRID_CELLS: i32 = 256;
-
-/// The sun's shadow cascades, fitted to a world whose unit is about 1.43 cm.
-///
-/// # Why the sun cast no shadows
-///
-/// `DirectionalLight::shadow_maps_enabled` is already true, but without a [`CascadeShadowConfig`]
-/// of its own the sun gets Bevy's default, which is built for a metre-scale world: four cascades
-/// with a first far bound of 10 and a maximum distance of 150, split geometrically into the far
-/// bounds 10 / 24.7 / 60.8 / 150. Read in Creation units that is a shadow map spent on the two
-/// metres of ground around the camera, with every house, tree and cell of the streamed world
-/// outside the last cascade - the sun lights the scene and none of it falls in shadow.
-///
-/// # The defaults (#949, #857)
-///
-/// Retail's count is `iNumSplits=2`, its range is `[Display] fShadowDistance`, its map is
-/// `iShadowMapResolution`, and its split starts from `fFirstSliceDistance`. The Mudcrab defaults
-/// are in `config.rs`: 2 cascades, 10000 units (`Ultra.ini`), 4096 texels (`Ultra.ini`) and a
-/// first slice of 2000 (`Skyrim_Default.ini`). The far bounds come from the retail split
-/// ([`retail_cascade_bounds`]), not from Bevy's geometric split.
-///
-/// # The range
-///
-/// The range starts as a property of the drawn world:
-/// `streaming::plan_cells` requests `config.stream_radius` cells around the camera's cell and keeps
-/// them until they leave `config.unload_radius`, which the command line sets one ring wider, so
-/// cells - and the geometry they carry - keep drawing out to the unload ring rather than to the
-/// requested radius. The camera stands somewhere inside its own cell, so that grid is at most
-/// `unload_radius + 1` cells from it to the edge and [sqrt(2)] times that to the far corner, and
-/// the grid range is the distance from the camera to that corner, the camera being
-/// [`camera_offset`] above the point it looks at. `[Display] fShadowDistance` caps that range, as
-/// it caps retail's. Where the grid is smaller than the distance, it stops at the drawn grid:
-/// nothing is drawn past the corner, so a wider range would only spend the same shadow map on
-/// coarser cascades. Terrain standing above the ground plane at the corner is further from the
-/// camera than the corner and is not accounted for.
-/// [SUN_SHADOW_MAX_GRID_CELLS] caps the fit for radii the command line accepts but nothing could
-/// stream. At the default `unload_radius` of 3 the grid range is about 23,200 units, so the
-/// default 10000-unit distance is the limit.
-///
-/// # The cost
-///
-/// The shadow pass draws the union of the cascades, which is the camera's view out to the range, so
-/// it draws on the order of what the main pass draws again. A frame rate that suffers is turned back
-/// up by, in order of how much they give, the range, the cascade count, and the map size, which is
-/// fill rate rather than geometry. The biases are left at Bevy's defaults. Measure that cost rather
-/// than assume it: the synthetic scenario (`scripts/phase2-profile.ps1 -Scenario synthetic`) runs
-/// this setup without game data, and `docs/roadmap/02-profiling.md` holds the campaign and its
-/// regression thresholds.
-///
-/// [sqrt(2)]: std::f32::consts::SQRT_2
-pub(crate) fn sun_shadow_cascades(config: &EngineConfig) -> CascadeShadowConfig {
-    sun_shadow_cascades_for(config, config.sun_shadow_cascades, 1.0)
-}
-
-/// [`sun_shadow_cascades`] with an explicit cascade count and a multiplier on the whole range, as
-/// the settings menu's "Sun shadow cascades" and "Sun shadow-distance multiplier" give them. The
-/// count is clamped to 1 through [`MAX_SUN_SHADOW_CASCADES`].
-pub(crate) fn sun_shadow_cascades_for(
-    config: &EngineConfig,
-    cascades: usize,
-    distance_scale: f32,
-) -> CascadeShadowConfig {
-    // Cells draw out to `unload_radius`, one ring past the requested `stream_radius`, and the
-    // `+ 1` is the camera's own cell: the grid is `unload_radius` cells around that cell rather
-    // than around the camera, which may stand at the far edge of its own. The radius is clamped
-    // at both ends: a negative one, which the command line allows, streams nothing and the range
-    // derived from it would fall under the first cascade's near distance, while one past
-    // [SUN_SHADOW_MAX_GRID_CELLS] is more grid than the shadow map can usefully cover.
-    let unload_cells = config.unload_radius.saturating_add(1);
-    let cells = unload_cells.clamp(1, SUN_SHADOW_MAX_GRID_CELLS);
-    let corner = crate::world::components::CELL_SIZE * cells as f32 * std::f32::consts::SQRT_2;
-    let grid_distance = corner.hypot(camera_offset(config).y);
-    // `D` of the retail split: the exterior shadow distance, or the grid where code sets none.
-    let nominal = config.sun_shadow_distance_limit.unwrap_or(grid_distance);
-    let range = grid_distance.min(nominal);
-    let scaled_range = range * distance_scale;
-    CascadeShadowConfig {
-        bounds: retail_cascade_bounds(
-            cascades.clamp(1, MAX_SUN_SHADOW_CASCADES),
-            config.sun_first_slice_distance,
-            nominal * distance_scale,
-            scaled_range,
-            // A Mudcrab-only cap, to keep the bounds increasing: the split needs the near
-            // distance below the range, and `fNearDistance` accepts up to 1000.
-            config.near_distance.min(scaled_range * 0.5),
-        ),
-        // The overlap stays at Bevy's default. Retail's `fSplitOverlap=100` is in units; its
-        // fraction for this layout is not derived yet (#949 audit row 8).
-        overlap_proportion: CascadeShadowConfigBuilder::default().overlap_proportion,
-        minimum_distance: 0.1 * CREATION_UNITS_PER_METRE,
-    }
-}
-
-/// The far bound of each sun shadow cascade, from retail's split (verified by static reading of
-/// 1.7.104, high confidence; skyrim_decomp PR 806, section 2,
-/// <https://github.com/Mudcrab-Team/skyrim_decomp/pull/806>).
-///
-/// `count` is `N` (`iNumSplits`), `first_slice` is `fFirstSliceDistance`, `distance` is `D`
-/// (`fShadowDistance`), `range` is `F` (the farthest distance shadowed) and `near` is `n`, the
-/// camera near distance (`EngineConfig::near_distance`, `[Display] fNearDistance`). The
-/// split fraction is `t0 = min(D / N, max(first_slice, 500)) / D`, and for `N >= 2`
-/// `t_i = t0 + (1 - t0) * i / (N - 1)`. The far bound is
-/// `E_i = 0.5 * (n * (F / n)^t_i + n + (F - n) * t_i)`, an even mix of a geometric and a linear
-/// split. The last bound is `F`. Retail adds `fSplitOverlap` to each bound; Mudcrab uses Bevy's
-/// `overlap_proportion` instead, since the units-to-fraction derivation is open (row 8).
-///
-/// `fFirstSliceDistance` is therefore not the first cascade's end: with `D = 10000`, a first slice
-/// of 2000 and `n = 15`, the first bound is about 1030 units. One cascade reaches `range` (retail
-/// does not trace that case).
-fn retail_cascade_bounds(
-    count: usize,
-    first_slice: f32,
-    distance: f32,
-    range: f32,
-    near: f32,
-) -> Vec<f32> {
-    if count <= 1 {
-        return vec![range];
-    }
-    let n = count as f32;
-    let t0 = (distance / n).min(first_slice.max(500.0)) / distance;
-    (0..count)
-        .map(|i| {
-            let t = t0 + (1.0 - t0) * i as f32 / (n - 1.0);
-            0.5 * (near * (range / near).powf(t) + near + (range - near) * t)
-        })
-        .collect()
-}
-
-/// Rotate toward the evaluated sun unless an explicit Creation bearing/elevation overrides it.
-/// Directional lights emit along local -Z, opposite the toward-sun direction. Without an evaluated
-/// sun (a world with no climate timing, so no sunrise or sunset) the sun has no authored direction
-/// and keeps the identity rotation; no direction is invented. Retail worlds always carry climate
-/// timing, so this is not retail behaviour: it affects only fixtures and benchmarks (a test-only
-/// path).
-pub(crate) fn sun_rotation(config: &EngineConfig, direction: Option<Vec3>) -> Quat {
-    let Some((azimuth_degrees, elevation_degrees)) = config.sun_position else {
-        return match direction {
-            Some(direction) => Quat::from_rotation_arc(Vec3::Z, direction),
-            None => crate::sun::NO_SUN_ROTATION,
-        };
-    };
-    let azimuth = azimuth_degrees.to_radians();
-    let elevation = elevation_degrees.to_radians();
-    let (sin_azimuth, cos_azimuth) = azimuth.sin_cos();
-    let (sin_elevation, cos_elevation) = elevation.sin_cos();
-    let sun_direction = Vec3::new(
-        sin_azimuth * cos_elevation,
-        sin_elevation,
-        -cos_azimuth * cos_elevation,
-    );
-    Quat::from_rotation_arc(Vec3::NEG_Z, -sun_direction)
-}
-
-/// Where `setup_world` stands the camera relative to the point it looks at, the centre of the cell
-/// at the origin of the world grid: the acceptance screenshot is taken from far above it, the
-/// walk-around view from behind and above it. [`sun_shadow_cascades`] measures its range from the
-/// camera, so the offsets live here rather than in two places.
-fn camera_offset(config: &EngineConfig) -> Vec3 {
-    if config.streaming_benchmark_route_speed.is_some() {
-        Vec3::new(0.0, 6000.0, 0.0)
-    } else if config.acceptance_screenshot.is_some() {
-        config
-            .screenshot_camera_offset
-            .map(Vec3::from)
-            .unwrap_or(Vec3::new(0.0, 20_000.0, 1000.0))
-    } else {
-        Vec3::new(0.0, 1200.0, 2500.0)
-    }
-}
-
 /// Spawn the world camera and its clock/climate driven directional sun.
 fn setup_world(
     mut commands: Commands,
@@ -2895,7 +2709,7 @@ fn setup_world(
         let tuning = tuning.as_deref().cloned().unwrap_or_default();
         Vec3::Y * (tuning.eye_height + tuning.capsule_standing_height * 0.5 + 16.0)
     } else {
-        camera_offset(&config)
+        config.camera_offset()
     };
     let camera_position = target + camera_offset;
     let far = crate::world::components::CELL_SIZE * (config.stream_radius.max(1) + 2) as f32 * 2.0;
@@ -2951,7 +2765,7 @@ fn setup_world(
     // The sun's shadows. `shadow_maps_enabled` was never the missing piece - the cascades were:
     // without a configuration of its own the sun gets Bevy's, which reaches 150 metres of a world
     // whose unit is 1.43 cm, and a shadow map spent on that patch is a world lit flat
-    // (`sun_shadow_cascades`).
+    // (`crate::sun::sun_shadow_cascades`).
     commands.insert_resource(DirectionalLightShadowMap {
         size: config.sun_shadow_map_size,
     });
@@ -2979,10 +2793,10 @@ fn setup_world(
             shadow_maps_enabled: true,
             ..default()
         },
-        sun_shadow_cascades(&config),
+        crate::sun::sun_shadow_cascades(&config),
         crate::world::environment::interior::WorldSun,
         RenderLayers::from_layers(LIGHT_LAYERS),
-        Transform::from_rotation(sun_rotation(
+        Transform::from_rotation(crate::sun::sun_rotation(
             &config,
             crate::sun::world_sun_direction(
                 &config,
@@ -3021,7 +2835,7 @@ fn initial_camera_ground_height(
     database_path: &std::path::Path,
     cache: &CellCache,
 ) -> Result<f32> {
-    Ok(cell_centre_ground_height(
+    Ok(crate::pacing::cell_centre_ground_height(
         config.worldspace_id,
         config.start_grid,
         database_path,
@@ -3081,148 +2895,8 @@ fn initial_walk_ground_height(
     Ok(height.filter(|height| height.is_finite()))
 }
 
-/// The terrain height at the middle of one exterior cell, or `None` when the cell has no terrain
-/// (or the cache has no height there).
-fn cell_centre_ground_height(
-    worldspace_id: u32,
-    grid: (i32, i32),
-    database_path: &std::path::Path,
-    cache: &CellCache,
-) -> Result<Option<f32>> {
-    let connection = Connection::open_with_flags(database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .wrap_err_with(|| format!("failed to open {}", database_path.display()))?;
-    let cell_id = connection
-        .query_row(
-            crate::world::database::EXTERIOR_CELL_ID_SQL,
-            params![worldspace_id, grid.0, grid.1],
-            |row| row.get::<_, u32>(0),
-        )
-        .optional()?;
-    Ok(cell_id.and_then(|cell_id| cache.centre_height(cell_id)))
-}
-
-/// Where `--benchmark-jump` puts the camera: the middle of exterior cell `grid`, at that cell's
-/// ground height plus the same height offset `setup_world` gives the start position, in the
-/// coordinates of the current render `origin`.
-pub(crate) fn benchmark_jump_position(
-    config: &EngineConfig,
-    cache: &CellCache,
-    origin: IVec2,
-    grid: (i32, i32),
-) -> Vec3 {
-    let database_path = config.assets_dir.join("skyrim_world.db");
-    let ground_height =
-        match cell_centre_ground_height(config.worldspace_id, grid, &database_path, cache) {
-            Ok(Some(height)) => height,
-            // A jump target with no terrain is legitimate (a cell past the map edge the run may
-            // still want to view), but a silent 0 puts the camera at the wrong height, so say so.
-            Ok(None) => {
-                warn!(
-                    grid_x = grid.0,
-                    grid_y = grid.1,
-                    "benchmark jump: no terrain at the target cell, using ground height 0"
-                );
-                0.0
-            }
-            Err(error) => {
-                warn!(%error, "benchmark jump: ground height unavailable, using 0");
-                0.0
-            }
-        };
-    jump_camera_position(grid, origin, ground_height + camera_offset(config).y)
-}
-
-/// The middle of grid square `grid` at height `y`, in the render space around `origin`: +x is east,
-/// +grid_y runs towards -z.
-fn jump_camera_position(grid: (i32, i32), origin: IVec2, y: f32) -> Vec3 {
-    Vec3::new(
-        ((grid.0 - origin.x) as f32 + 0.5) * crate::world::components::CELL_SIZE,
-        y,
-        -((grid.1 - origin.y) as f32 + 0.5) * crate::world::components::CELL_SIZE,
-    )
-}
-
 const CELL_SIZE_HALF: f32 = crate::world::components::CELL_SIZE * 0.5;
 const AUTO_FLIGHT_HALF_SPAN: f32 = crate::world::components::CELL_SIZE * 4.0;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum StreamingBenchmarkPhase {
-    #[default]
-    Waiting,
-    Moving,
-    Tail,
-    Finished,
-}
-
-/// An opt-in real-clock camera workload. CPU settlement plus a fixed quiet
-/// interval does not certify GPU preparation or collision safety.
-#[derive(Resource, Debug, Default)]
-pub(crate) struct StreamingBenchmarkRoute {
-    pub phase: StreamingBenchmarkPhase,
-    pub cpu_settled_real_seconds: Option<f64>,
-    pub movement_started_real_seconds: Option<f64>,
-    pub movement_finished_real_seconds: Option<f64>,
-    pub tail_finished_real_seconds: Option<f64>,
-    pub latest_real_seconds: f64,
-    pub route_distance_units: f64,
-    pub start_world_position: Option<[f64; 3]>,
-}
-
-impl StreamingBenchmarkRoute {
-    fn advance(&mut self, now: f64, cpu_ready: bool, config: &EngineConfig) {
-        self.latest_real_seconds = now;
-        let speed = config.streaming_benchmark_route_speed.unwrap_or(0.0);
-        if self.phase == StreamingBenchmarkPhase::Waiting {
-            if !cpu_ready {
-                self.cpu_settled_real_seconds = None;
-                return;
-            }
-            let settled = *self.cpu_settled_real_seconds.get_or_insert(now);
-            if now - settled + f64::EPSILON < config.streaming_benchmark_settle_secs {
-                return;
-            }
-            self.movement_started_real_seconds = Some(now);
-            self.phase = if speed == 0.0 {
-                self.movement_finished_real_seconds = Some(now);
-                StreamingBenchmarkPhase::Tail
-            } else {
-                StreamingBenchmarkPhase::Moving
-            };
-        }
-        let Some(started) = self.movement_started_real_seconds else {
-            return;
-        };
-        let moving_seconds = if speed == 0.0 {
-            0.0
-        } else {
-            (now - started).clamp(0.0, config.streaming_benchmark_route_secs)
-        };
-        self.route_distance_units = speed * moving_seconds;
-        if self.phase == StreamingBenchmarkPhase::Moving
-            && now - started >= config.streaming_benchmark_route_secs
-        {
-            self.movement_finished_real_seconds =
-                Some(started + config.streaming_benchmark_route_secs);
-            self.phase = StreamingBenchmarkPhase::Tail;
-        }
-        if self.phase == StreamingBenchmarkPhase::Tail
-            && let Some(finished) = self.movement_finished_real_seconds
-            && now - finished >= config.streaming_benchmark_tail_secs
-        {
-            self.tail_finished_real_seconds = Some(finished + config.streaming_benchmark_tail_secs);
-            self.phase = StreamingBenchmarkPhase::Finished;
-        }
-    }
-
-    fn local_position(&self, origin: IVec2) -> Option<Vec3> {
-        let mut position = DVec3::from_array(self.start_world_position?);
-        position.z -= self.route_distance_units;
-        position.x -= f64::from(origin.x) * f64::from(crate::world::components::CELL_SIZE);
-        position.z += f64::from(origin.y) * f64::from(crate::world::components::CELL_SIZE);
-        Some(position.as_vec3())
-    }
-}
 
 fn streaming_benchmark_cpu_ready(
     config: &EngineConfig,
@@ -3554,100 +3228,8 @@ fn screenshot_assets_ready(
         && (!config.physics_fixture || metrics.physics_fixture_validated)
 }
 
-#[derive(Resource, Default, PartialEq, Eq)]
-pub(crate) enum AcceptanceCapture {
-    #[default]
-    Waiting,
-    Requested,
-    Saved,
-}
-
-impl AcceptanceCapture {
-    pub(crate) fn ready(&self, config: &EngineConfig) -> bool {
-        config
-            .acceptance_screenshot
-            .as_ref()
-            .is_none_or(|path| *self == Self::Saved && path.is_file())
-    }
-}
-
-pub(crate) fn save_acceptance_screenshot(
-    path: PathBuf,
-) -> impl FnMut(On<ScreenshotCaptured>, ResMut<AcceptanceCapture>) {
-    move |event, mut capture| match write_acceptance_screenshot(event.image.clone(), &path) {
-        Ok(()) => {
-            *capture = AcceptanceCapture::Saved;
-            info!(path = %path.display(), "saved acceptance screenshot");
-        }
-        Err(error) => {
-            error!(%error, path = %path.display(), "failed to save acceptance screenshot")
-        }
-    }
-}
-
-fn write_acceptance_screenshot(image: Image, path: &Path) -> Result<()> {
-    let format = image::ImageFormat::from_path(path)?;
-    let rgb = crate::shots::decode_shot(image).map_err(color_eyre::eyre::Error::msg)?;
-    // Finish encoding before opening the destination. Writing in place follows symlinks
-    // and preserves the existing file's ownership and access permissions.
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    rgb.write_to(&mut encoded, format)?;
-    fs::write(path, encoded.into_inner())?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    #[test]
-    fn acceptance_screenshot_follows_links_and_preserves_access_modes() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-
-        let dir = tempfile::tempdir().unwrap();
-        let target_dir = dir.path().join("frames");
-        fs::create_dir(&target_dir).unwrap();
-        let reference = target_dir.join("reference");
-        fs::File::create(&reference).unwrap();
-        let target = target_dir.join("frame.png");
-        let link = dir.path().join("latest.png");
-        let intermediate = target_dir.join("current");
-        symlink("frames/current", &link).unwrap();
-        symlink("frame.png", &intermediate).unwrap();
-        write_acceptance_screenshot(Image::default(), &link).unwrap();
-        assert!(image::open(&target).is_ok());
-        assert_eq!(
-            fs::read_link(&intermediate).unwrap(),
-            Path::new("frame.png")
-        );
-        assert_eq!(
-            target.metadata().unwrap().permissions().mode(),
-            reference.metadata().unwrap().permissions().mode()
-        );
-
-        let inode = target.metadata().unwrap().ino();
-        fs::write(&target, b"old frame").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
-        write_acceptance_screenshot(Image::default(), &link).unwrap();
-        assert_eq!(target.metadata().unwrap().ino(), inode);
-        assert_eq!(fs::read_link(&link).unwrap(), Path::new("frames/current"));
-        assert!(image::open(&target).is_ok());
-        assert_eq!(
-            target.metadata().unwrap().permissions().mode() & 0o777,
-            0o640
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn acceptance_screenshot_leaves_a_socket_in_place() {
-        use std::os::unix::{fs::FileTypeExt, net::UnixListener};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("acceptance.png");
-        let _listener = UnixListener::bind(&path).unwrap();
-        assert!(write_acceptance_screenshot(Image::default(), &path).is_err());
-        assert!(path.metadata().unwrap().file_type().is_socket());
-    }
-
     /// Hidden macOS runs skip Bevy's GPU timing recorder. Visible runs, other platforms and the
     /// existing flag keep their behaviour.
     #[test]
@@ -3714,103 +3296,12 @@ mod tests {
     use bevy::asset::{AssetApp, AssetPlugin};
     use bevy::input::ButtonState;
     use bevy::input::keyboard::{Key, KeyboardInput};
+    use bevy::light::CascadeShadowConfig;
+    use bevy::render::view::screenshot::ScreenshotCaptured;
     use bevy::time::TimeUpdateStrategy;
     use bevy::window::{PrimaryWindow, Window};
     use bevy::world_serialization::WorldSerializationPlugin;
     use std::time::Duration;
-
-    #[test]
-    fn benchmark_route_requires_an_uninterrupted_cpu_settled_interval() {
-        let config = EngineConfig {
-            streaming_benchmark_route_speed: Some(370.0),
-            ..default()
-        };
-        let mut route = StreamingBenchmarkRoute::default();
-        route.advance(1.0, false, &config);
-        route.advance(2.0, true, &config);
-        route.advance(6.0, true, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Waiting);
-        assert_eq!(route.cpu_settled_real_seconds, Some(2.0));
-        route.advance(6.5, false, &config);
-        assert_eq!(route.cpu_settled_real_seconds, None);
-        route.advance(8.0, true, &config);
-        route.advance(13.0, true, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Moving);
-        assert_eq!(route.cpu_settled_real_seconds, Some(8.0));
-        assert_eq!(route.movement_started_real_seconds, Some(13.0));
-        // New streaming demand during the route must not restart the wait.
-        route.advance(14.0, false, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Moving);
-        assert_eq!(route.route_distance_units, 370.0);
-    }
-
-    #[test]
-    fn benchmark_route_uses_absolute_real_time_across_large_deltas_and_rebases() {
-        let config = EngineConfig {
-            streaming_benchmark_route_speed: Some(3000.0),
-            streaming_benchmark_settle_secs: 0.0,
-            ..default()
-        };
-        let mut route = StreamingBenchmarkRoute {
-            start_world_position: Some([22_528.0, 5976.0, 47_104.0]),
-            ..default()
-        };
-        route.advance(10.0, true, &config);
-        let mut partitioned = StreamingBenchmarkRoute {
-            start_world_position: route.start_world_position,
-            ..default()
-        };
-        partitioned.advance(10.0, true, &config);
-        for now in [10.1, 10.4, 10.7, 11.0] {
-            partitioned.advance(now, false, &config);
-        }
-        // A one-second real interval is not reduced to virtual time's 250 ms cap.
-        route.advance(11.0, false, &config);
-        assert_eq!(route.route_distance_units, 3000.0);
-        assert_eq!(route.route_distance_units, partitioned.route_distance_units);
-        let before = route.local_position(IVec2::new(5, -12)).unwrap();
-        let after = route.local_position(IVec2::new(5, -11)).unwrap();
-        assert_eq!(before.x, after.x);
-        assert_eq!(before.y, after.y);
-        assert_eq!(after.z - before.z, crate::world::components::CELL_SIZE);
-        let stable = |position: Vec3, origin: IVec2| {
-            f64::from(position.z)
-                - f64::from(origin.y) * f64::from(crate::world::components::CELL_SIZE)
-        };
-        assert_eq!(
-            stable(before, IVec2::new(5, -12)),
-            stable(after, IVec2::new(5, -11))
-        );
-        // A long stalled frame clamps at the planned endpoint and crosses both
-        // phase boundaries without extending the route or the tail.
-        route.advance(1000.0, false, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Finished);
-        assert_eq!(route.route_distance_units, 135_000.0);
-        assert_eq!(route.movement_finished_real_seconds, Some(55.0));
-        assert_eq!(route.tail_finished_real_seconds, Some(65.0));
-    }
-
-    #[test]
-    fn stationary_benchmark_route_enters_tail_without_movement() {
-        let config = EngineConfig {
-            streaming_benchmark_route_speed: Some(0.0),
-            streaming_benchmark_settle_secs: 0.0,
-            streaming_benchmark_tail_secs: 3.0,
-            ..default()
-        };
-        let mut route = StreamingBenchmarkRoute::default();
-        route.advance(4.0, true, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Tail);
-        assert_eq!(route.movement_started_real_seconds, Some(4.0));
-        assert_eq!(route.movement_finished_real_seconds, Some(4.0));
-        assert_eq!(route.route_distance_units, 0.0);
-        route.advance(6.0, false, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Tail);
-        route.advance(7.0, false, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Finished);
-        assert_eq!(route.tail_finished_real_seconds, Some(7.0));
-        assert_eq!(route.route_distance_units, 0.0);
-    }
 
     #[test]
     fn benchmark_cpu_gate_checks_expected_counts_and_pending_database_payloads() {
@@ -4166,7 +3657,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                jump_camera_position(grid, origin, 9.0),
+                crate::pacing::jump_camera_position(grid, origin, 9.0),
                 expected,
                 "grid {grid:?} origin {origin:?}"
             );
@@ -5260,332 +4751,6 @@ mod tests {
             Some(&render)
         ));
     }
-    /// A configuration whose sun shadow range is the drawn grid, with no `fShadowDistance` cap.
-    fn grid_fitted(config: EngineConfig) -> EngineConfig {
-        EngineConfig {
-            sun_shadow_distance_limit: None,
-            ..config
-        }
-    }
-
-    /// The default sun shadows are retail's: two cascades out to Ultra's 10000 units, with the
-    /// first far bound from the retail split rather than the first slice distance itself. The
-    /// far bounds are usable for the shader, which takes the first bound a fragment is inside, so
-    /// a bound out of order hands everything beyond it to a cascade that cannot see it.
-    #[test]
-    fn the_default_sun_shadows_are_retails_two_cascades_to_ultras_distance() {
-        let config = EngineConfig::default();
-        let cascades = sun_shadow_cascades(&config);
-        assert_eq!(cascades.bounds.len(), 2, "iNumSplits");
-        assert!(
-            (cascades.bounds[1] - 10_000.0).abs() < 0.01,
-            "fShadowDistance from Ultra.ini: {:?}",
-            cascades.bounds
-        );
-        // t0 = min(10000 / 2, max(2000, 500)) / 10000 = 0.2;
-        // E_0 = 0.5 * (15 * (10000 / 15)^0.2 + 15 + 9985 * 0.2) = 1033.5 (retail, without overlap).
-        let expected = 0.5 * (15.0 * (10_000.0_f32 / 15.0).powf(0.2) + 15.0 + 9_985.0 * 0.2);
-        assert!(
-            (cascades.bounds[0] - expected).abs() < 0.01,
-            "the first far bound is {} against the retail split's {expected}",
-            cascades.bounds[0]
-        );
-        assert!((cascades.bounds[0] - 1_033.5).abs() < 0.5);
-        assert_eq!(
-            cascades.minimum_distance,
-            0.1 * CREATION_UNITS_PER_METRE,
-            "Bevy's 10 cm near clamp, in Creation units"
-        );
-        assert_eq!(
-            cascades.overlap_proportion,
-            CascadeShadowConfigBuilder::default().overlap_proportion,
-            "the cascade overlap is the builder's default until retail's is derived (row 8)"
-        );
-        assert!(cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(cascades.minimum_distance < cascades.bounds[0]);
-    }
-
-    /// The split's near distance is the camera's (`fNearDistance`), so an INI value moves the first
-    /// bound and not the last, and a large one cannot make the bounds decrease.
-    #[test]
-    fn an_ini_near_distance_moves_the_first_cascade_bound() {
-        let with_near = |near: &str, distance: &str| {
-            let mut ini = crate::skyrim_ini::SkyrimIni::default();
-            ini.merge_str(&format!(
-                "[Display]\nfNearDistance={near}\nfShadowDistance={distance}\n"
-            ));
-            let mut config = EngineConfig::default();
-            ini.apply(&mut config);
-            sun_shadow_cascades(&config).bounds
-        };
-        let default = sun_shadow_cascades(&EngineConfig::default()).bounds;
-        let moved = with_near("200", "10000");
-        assert_eq!(with_near("15", "10000"), default, "15 is the default");
-        assert!(moved[0] > default[0], "{moved:?} against {default:?}");
-        assert_eq!(moved[1], default[1], "the range does not move");
-        // E_0 = 0.5 * (200 * (10000 / 200)^0.2 + 200 + 9800 * 0.2), by hand.
-        let expected = 0.5 * (200.0 * (10_000.0_f32 / 200.0).powf(0.2) + 200.0 + 9_800.0 * 0.2);
-        assert!(
-            (moved[0] - expected).abs() < 0.01,
-            "{} against {expected}",
-            moved[0]
-        );
-        // The largest accepted near distance on the shortest accepted range still gives increasing
-        // bounds, because the split caps the near distance at half the range.
-        let extreme = with_near("1000", "700");
-        assert!(
-            extreme.windows(2).all(|pair| pair[0] < pair[1]),
-            "{extreme:?}"
-        );
-        assert!(extreme[0] > 7.0, "{extreme:?}");
-    }
-
-    /// The first slice distance feeds the retail split as its first fraction, floored at 500 and
-    /// capped at an even share of the distance, and the last bound is always the range.
-    #[test]
-    fn the_retail_split_uses_the_first_slice_as_a_fraction() {
-        let bounds = |count, first, distance: f32, range| {
-            retail_cascade_bounds(count, first, distance, range, 15.0)
-        };
-        // A first slice of 1250 (the compiled value) moves the first bound down from 2000's.
-        let template = bounds(2, 2_000.0, 8_000.0, 8_000.0);
-        let compiled = bounds(2, 1_250.0, 8_000.0, 8_000.0);
-        assert!(compiled[0] < template[0]);
-        // The fraction is floored at 500 and capped at distance / count.
-        assert_eq!(
-            bounds(2, 100.0, 8_000.0, 8_000.0),
-            bounds(2, 500.0, 8_000.0, 8_000.0)
-        );
-        assert_eq!(
-            bounds(2, 9_000.0, 8_000.0, 8_000.0),
-            bounds(2, 4_000.0, 8_000.0, 8_000.0)
-        );
-        for count in 2..=4 {
-            let bounds = bounds(count, 2_000.0, 10_000.0, 10_000.0);
-            assert_eq!(bounds.len(), count);
-            assert!((bounds[count - 1] - 10_000.0).abs() < 0.01);
-            assert!(
-                bounds.windows(2).all(|pair| pair[0] < pair[1]),
-                "{bounds:?}"
-            );
-        }
-        assert_eq!(bounds(1, 2_000.0, 10_000.0, 7_000.0), vec![7_000.0]);
-    }
-
-    /// The sun's shadows reach the grid the streamer draws, whichever way the camera faces, when no
-    /// `fShadowDistance` caps them. The near distance is Bevy's default read in metres; the last
-    /// bound is this engine's drawn grid.
-    #[test]
-    fn the_sun_shadows_cover_the_drawn_grid() {
-        let config = grid_fitted(EngineConfig {
-            sun_shadow_cascades: 4,
-            ..EngineConfig::default()
-        });
-        let cascades = sun_shadow_cascades(&config);
-        let last = *cascades.bounds.last().unwrap();
-        let cell = crate::world::components::CELL_SIZE;
-        assert_eq!(config.stream_radius, 2);
-        // Cells are requested inside the stream radius and kept until they leave the unload ring,
-        // one wider, so the unload ring is the grid that keeps drawing.
-        assert_eq!(config.unload_radius, 3);
-        assert_eq!(cascades.bounds.len(), 4);
-
-        // The camera stands somewhere inside its own cell and cells stay resident - and keep
-        // drawing - out to `unload_radius` cells around that cell, so the grid is
-        // `unload_radius + 1` cells from the camera to its edge and sqrt(2) times that to its far
-        // corner.
-        let axis = cell * (config.unload_radius as f32 + 1.0);
-        let corner = axis * std::f32::consts::SQRT_2;
-        let reach = corner.hypot(camera_offset(&config).y);
-        assert!(
-            last > axis,
-            "the grid straight ahead is shadowed: {last} covers {axis}"
-        );
-        assert!(
-            (last - reach).abs() < 1.0,
-            "and the far corner is inside the last cascade too: {last} against {reach}"
-        );
-        // The requested radius is not the drawn grid: a range fitted to `stream_radius` alone would
-        // leave the ring the streamer keeps beyond it lit flat.
-        let requested = cell * (config.stream_radius as f32 + 1.0) * std::f32::consts::SQRT_2;
-        assert!(
-            last > requested,
-            "the unload ring is covered as well: {last} against {requested}"
-        );
-
-        assert!(
-            cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]),
-            "the far bounds increase: {:?}",
-            cascades.bounds
-        );
-        assert!(cascades.minimum_distance < cascades.bounds[0]);
-
-        // "Not metre-scale" is what this fix is for: the first cascade on its own reaches further
-        // than everything Bevy's default covered, 150 of its world units away.
-        let metre_scale = CascadeShadowConfig::default();
-        assert!(
-            cascades.bounds[0] > *metre_scale.bounds.last().unwrap(),
-            "a first cascade of {} units against Bevy's whole default range of {:?}",
-            cascades.bounds[0],
-            metre_scale.bounds
-        );
-    }
-
-    #[test]
-    fn the_skyrim_ini_shadow_distance_caps_the_grid_range() {
-        let last = |limit| {
-            let config = EngineConfig {
-                sun_shadow_distance_limit: Some(limit),
-                ..EngineConfig::default()
-            };
-            let cascades = sun_shadow_cascades(&config);
-            assert!(cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]));
-            *cascades.bounds.last().unwrap()
-        };
-        assert!((last(8_000.0) - 8_000.0).abs() < 0.01);
-        // The grid is smaller than 23,200 + 1: the cap is the drawn grid beyond it.
-        let grid = *sun_shadow_cascades(&grid_fitted(EngineConfig::default()))
-            .bounds
-            .last()
-            .unwrap();
-        assert!((last(1.0e6) - grid).abs() < 0.01);
-        assert!((last(700.0) - 700.0).abs() < 0.01);
-    }
-
-    /// Explicit CLI bearings retain their calibrated Creation-to-engine ray mapping.
-    #[test]
-    fn sun_position_maps_clockwise_bearing_and_elevation_to_light_rays() {
-        for (azimuth, elevation, expected) in [
-            (0.0, 0.0, Vec3::Z),
-            (90.0, 0.0, Vec3::NEG_X),
-            (180.0, 0.0, Vec3::NEG_Z),
-            (270.0, 0.0, Vec3::X),
-            (0.0, 90.0, Vec3::NEG_Y),
-        ] {
-            let config = EngineConfig {
-                sun_position: Some((azimuth, elevation)),
-                ..EngineConfig::default()
-            };
-            let rays = sun_rotation(&config, Some(Vec3::Y)) * Vec3::NEG_Z;
-            assert!(
-                rays.distance(expected) < 1.0e-5,
-                "{azimuth},{elevation}: {rays:?}"
-            );
-        }
-    }
-
-    /// Without the CLI override, use the clock/climate evaluator rather than fixed Euler angles.
-    #[test]
-    fn absent_sun_position_uses_the_evaluated_direction() {
-        let direction = Vec3::new(0.3, 0.8, -0.1).normalize();
-        assert!(
-            (sun_rotation(&EngineConfig::default(), Some(direction)) * Vec3::Z).distance(direction)
-                < 1e-6
-        );
-    }
-
-    /// A world with no climate timing has no authored sun direction: identity, nothing invented.
-    #[test]
-    fn no_evaluated_sun_has_no_authored_direction() {
-        assert_eq!(sun_rotation(&EngineConfig::default(), None), Quat::IDENTITY);
-    }
-
-    /// The range is the camera's own distance to the far corner of the drawn grid, not the corner's
-    /// distance from the grid centre: the acceptance screenshot camera is 20,000 units above the
-    /// grid it looks at, and its shadows have to reach as far down and out as it looks.
-    #[test]
-    fn the_shadow_range_counts_the_camera_height() {
-        let overhead = EngineConfig {
-            acceptance_screenshot: Some(std::path::PathBuf::from("acceptance.png")),
-            ..EngineConfig::default()
-        };
-        let cell = crate::world::components::CELL_SIZE;
-        let corner = cell * (overhead.unload_radius as f32 + 1.0) * std::f32::consts::SQRT_2;
-        let walk_around = corner.hypot(camera_offset(&EngineConfig::default()).y);
-        let above = corner.hypot(camera_offset(&overhead).y);
-        assert!(above > walk_around, "the camera's height counts");
-
-        let cascades = sun_shadow_cascades(&grid_fitted(overhead));
-        let last = *cascades.bounds.last().unwrap();
-        assert!(
-            (last - above).abs() < 1.0,
-            "the overhead camera's range reaches its own corner: {last} against {above}"
-        );
-
-        let walk_around_cascades = sun_shadow_cascades(&grid_fitted(EngineConfig::default()));
-        let last = *walk_around_cascades.bounds.last().unwrap();
-        assert!(
-            (last - walk_around).abs() < 1.0,
-            "and the walk-around camera's reaches its: {last} against {walk_around}"
-        );
-    }
-
-    /// The range follows the grid the streamer draws: at each stream radius the command line takes,
-    /// the far corner of the unload ring is inside the last cascade when no `fShadowDistance` caps
-    /// the range.
-    #[test]
-    fn the_shadow_range_follows_the_drawn_grid() {
-        let cell = crate::world::components::CELL_SIZE;
-        let mut previous = 0.0;
-        for radius in [0, 1, 2, 4, 8, 16] {
-            // `--stream-radius` takes one radius and keeps cells a ring wider than it.
-            let args = ["--stream-radius".to_owned(), radius.to_string()];
-            let config = grid_fitted(EngineConfig::run_from_args(args));
-            assert_eq!(
-                (config.stream_radius, config.unload_radius),
-                (radius, radius + 1)
-            );
-            let cascades = sun_shadow_cascades(&config);
-            assert_eq!(cascades.bounds.len(), config.sun_shadow_cascades);
-            let last = *cascades.bounds.last().unwrap();
-            assert!(cascades.minimum_distance < cascades.bounds[0]);
-            assert!(
-                cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]),
-                "the far bounds increase at radius {radius}: {:?}",
-                cascades.bounds
-            );
-
-            // The unload ring is what is still drawn: one ring wider than `stream_radius`.
-            let axis = cell * (config.unload_radius as f32 + 1.0);
-            let corner = axis * std::f32::consts::SQRT_2;
-            let reach = corner.hypot(camera_offset(&config).y);
-            assert!(
-                last > axis,
-                "radius {radius} shadows the grid straight ahead: {last} covers {axis}"
-            );
-            assert!(
-                (last - reach).abs() < 1.0,
-                "radius {radius} reaches the far corner: {last} against {reach}"
-            );
-            assert!(last > previous, "a wider grid is more world to shadow");
-            previous = last;
-        }
-
-        // The command line refuses a negative stream radius, but a configuration built in code can
-        // still hold one. It streams nothing, and the range derived from it would fall under the
-        // cascade near distance. The engine clamps it and starts.
-        let nothing = EngineConfig {
-            stream_radius: -4,
-            unload_radius: -3,
-            ..EngineConfig::default()
-        };
-        let cascades = sun_shadow_cascades(&nothing);
-        assert!(*cascades.bounds.last().unwrap() > 10.0 * CREATION_UNITS_PER_METRE);
-        assert!(cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]));
-
-        // A radius no engine could stream is capped rather than asked for: the range is fitted to
-        // the widest grid `sun_shadow_cascades` will fit one to.
-        let args = ["--stream-radius".to_owned(), "100000".to_owned()];
-        let gigametres = grid_fitted(EngineConfig::run_from_args(args));
-        let widest = cell * SUN_SHADOW_MAX_GRID_CELLS as f32 * std::f32::consts::SQRT_2;
-        let reach = widest.hypot(camera_offset(&gigametres).y);
-        let cascades = sun_shadow_cascades(&gigametres);
-        let last = *cascades.bounds.last().unwrap();
-        assert!(
-            (last - reach).abs() < 1.0,
-            "a radius of 100000 cells is capped at {SUN_SHADOW_MAX_GRID_CELLS}: {last} against {reach}"
-        );
-    }
 
     #[test]
     fn v1_world_and_visual_fixture_cameras_have_explicit_hdr_output() {
@@ -5629,7 +4794,7 @@ mod tests {
         };
         assert!(light.shadow_maps_enabled);
 
-        let expected = sun_shadow_cascades(&config);
+        let expected = crate::sun::sun_shadow_cascades(&config);
         assert_eq!(cascades.bounds, expected.bounds);
         assert_eq!(cascades.minimum_distance, expected.minimum_distance);
 
