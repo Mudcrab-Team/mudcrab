@@ -14,7 +14,7 @@ use crate::{
     terrain_lod_noise::LandNoiseImage,
     terrain_merge::material::MergedTerrainMaterial,
     visual_profile::VisualProfile,
-    world::{components::CELL_SIZE, database::CellKey},
+    world::{components::CELL_SIZE, database::CellKey, environment::EnvironmentCatalog},
 };
 use bevy::{prelude::*, render::render_resource::ShaderType};
 
@@ -115,6 +115,7 @@ pub(super) fn update_near_terrain_blend(
     mut commands: Commands,
     config: Res<EngineConfig>,
     space: Res<ActiveSpace>,
+    environment: Option<Res<EnvironmentCatalog>>,
     streaming: Res<StreamingWorld>,
     mut metrics: ResMut<StreamingMetrics>,
     lod: Res<LodStreaming>,
@@ -179,6 +180,7 @@ pub(super) fn update_near_terrain_blend(
                 let overlay = lod.near_terrain_overlay(
                     &overlays,
                     worldspace,
+                    environment.as_deref(),
                     cell,
                     grid,
                     &config.terrain_lod,

@@ -12,6 +12,7 @@ use crate::{
     world::{
         components::{CELL_SIZE, StreamingCamera},
         database::{LodChunkMetadata, LodChunkQuery, WorldDatabase},
+        environment::EnvironmentCatalog,
     },
 };
 use bevy::{
@@ -27,6 +28,7 @@ use shared::lod::{ChunkKey, LodOrigin, LodTier, TERRAIN_QUADRANT_INDEX_COUNT, no
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -87,17 +89,19 @@ impl LodStreaming {
         &self,
         overlays: &'a Query<&TerrainLodOverlay>,
         worldspace: u32,
+        environment: Option<&EnvironmentCatalog>,
         centre: IVec2,
         cell: IVec2,
         distances: &TerrainLodDistances,
     ) -> Option<(&'a Handle<Image>, IVec2, f32)> {
+        let lod_worldspace = lod_data_worldspace(worldspace, environment)?;
         // stand-in(#939): The seam pairing is inferred. Query the loaded LOD tree at the
         // land cell centre using Mudcrab's tier selector before full-detail visibility hides it.
         let wanted = distances.terrain_tier(centre, cell, self.grid_origin)?;
         let origin = LodOrigin::new(self.grid_origin.x, self.grid_origin.y);
         for tier in LodTier::ALL.into_iter().filter(|tier| *tier >= wanted) {
             let anchor = origin.chunk_for_cell(tier, cell.x, cell.y);
-            let key = ChunkKey::new(worldspace, tier, anchor);
+            let key = ChunkKey::new(lod_worldspace, tier, anchor);
             if let Some(LodChunkStatus::Ready { root, .. }) = self.chunks.get(&key) {
                 let Ok(atlas) = overlays.get(*root) else {
                     continue;
@@ -292,6 +296,39 @@ pub(super) fn lod_worldspace(
     Some(space.map_or(configured, |space| space.exterior_worldspace(configured)))
 }
 
+/// Resolve `WRLD PNAM` bit `0x02` (`Use LOD Data`) from the active exterior worldspace to the
+/// worldspace whose LOD chunks and origin apply. Falls back to `active` when no catalog or
+/// `worldspace_environment` row exists for legacy databases and minimal tests.
+pub(super) fn lod_data_worldspace(
+    active: u32,
+    environment: Option<&EnvironmentCatalog>,
+) -> Option<u32> {
+    let Some(environment) = environment else {
+        return Some(active);
+    };
+    if environment.worldspace(active).is_none() {
+        return Some(active);
+    }
+    let resolved = environment.worldspace_lod(active);
+    if resolved.is_none() {
+        warn_unresolved_lod_parent_once(active);
+    }
+    resolved
+}
+
+fn warn_unresolved_lod_parent_once(worldspace: u32) {
+    static WARNED: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+    let set = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut guard) = set.lock()
+        && guard.insert(worldspace)
+    {
+        warn!(
+            worldspace = format_args!("{worldspace:08X}"),
+            "WRLD PNAM bit 0x2 inheritance failed due to a missing parent worldspace or cycle; LOD is disabled for this worldspace"
+        );
+    }
+}
+
 /// Whether a resident chunk stays: it must belong to the streamed worldspace and lie within its
 /// tier's unload radius of the camera's cell.
 fn keep_resident_chunk(
@@ -332,6 +369,7 @@ pub(super) fn plan_lod_chunks(
     mut commands: Commands,
     config: Res<EngineConfig>,
     space: Option<Res<ActiveSpace>>,
+    environment: Option<Res<EnvironmentCatalog>>,
     database: Res<WorldDatabase>,
     origin: Res<RenderOrigin>,
     camera: Query<&Transform, With<StreamingCamera>>,
@@ -349,6 +387,7 @@ pub(super) fn plan_lod_chunks(
     };
     let Some(worldspace_id) =
         lod_worldspace(config.stream_radius, space.as_deref(), config.worldspace_id)
+            .and_then(|active| lod_data_worldspace(active, environment.as_deref()))
     else {
         if streaming.center.take().is_some() {
             streaming.generation = streaming.generation.wrapping_add(1);
@@ -2246,7 +2285,7 @@ mod tests {
         let mut state = SystemState::<Query<&TerrainLodOverlay>>::new(&mut world);
         let overlays = state.get(&world).expect("the overlay query is valid");
         assert_eq!(
-            streaming.near_terrain_overlay(&overlays, worldspace, centre, cell, &distances),
+            streaming.near_terrain_overlay(&overlays, worldspace, None, centre, cell, &distances),
             Some((&coarse_atlas, centre, 8.0))
         );
 
@@ -2255,9 +2294,44 @@ mod tests {
             .insert(TerrainLodOverlay(fine_atlas.clone()));
         let overlays = state.get(&world).expect("the overlay query is valid");
         assert_eq!(
-            streaming.near_terrain_overlay(&overlays, worldspace, centre, cell, &distances),
+            streaming.near_terrain_overlay(&overlays, worldspace, None, centre, cell, &distances),
             Some((&fine_atlas, cell, 4.0))
         );
+
+        let catalog = EnvironmentCatalog::with_worldspace_lod_for_tests([
+            (worldspace, None, Some(0), Some(1.0)),
+            (107119, Some(worldspace), Some(0x7f), Some(0.25)),
+            (93553, Some(worldspace), Some(0x44), Some(0.25)),
+        ]);
+        assert_eq!(
+            streaming.near_terrain_overlay(
+                &overlays,
+                107119,
+                Some(&catalog),
+                centre,
+                cell,
+                &distances
+            ),
+            Some((&fine_atlas, cell, 4.0))
+        );
+        assert_eq!(
+            streaming.near_terrain_overlay(
+                &overlays,
+                93553,
+                Some(&catalog),
+                centre,
+                cell,
+                &distances
+            ),
+            None
+        );
+
+        let broken = EnvironmentCatalog::with_worldspace_lod_for_tests([
+            (201, Some(9999), Some(0x02), Some(1.0)),
+            (202, Some(202), Some(0x02), Some(1.0)),
+        ]);
+        assert_eq!(lod_data_worldspace(201, Some(&broken)), None);
+        assert_eq!(lod_data_worldspace(202, Some(&broken)), None);
     }
 
     /// A quadrant mesh the way the `.btr` importer writes it: any vertex count, a reference
@@ -2754,6 +2828,21 @@ mod tests {
             interior: Some(7),
         };
         assert_eq!(lod_worldspace(3, Some(&inside), 60), None);
+    }
+
+    #[test]
+    fn lod_data_worldspace_follows_pnam_use_lod_data() {
+        let catalog = EnvironmentCatalog::with_worldspace_lod_for_tests([
+            (60, None, Some(0), Some(1.0)),
+            (107119, Some(60), Some(0x7f), Some(0.25)),
+            (93553, Some(60), Some(0x44), Some(0.25)),
+            (998, Some(998), Some(0x02), Some(1.0)),
+        ]);
+        assert_eq!(lod_data_worldspace(107119, None), Some(107119));
+        assert_eq!(lod_data_worldspace(999, Some(&catalog)), Some(999));
+        assert_eq!(lod_data_worldspace(107119, Some(&catalog)), Some(60));
+        assert_eq!(lod_data_worldspace(93553, Some(&catalog)), Some(93553));
+        assert_eq!(lod_data_worldspace(998, Some(&catalog)), None);
     }
 
     #[test]

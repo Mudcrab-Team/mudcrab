@@ -40578,7 +40578,7 @@
           "path": "crates/engine/src/world/environment.rs"
         },
         {
-          "anchor": "pub fn worldspace_climate(&self, mut worldspace: u32) -> Option<u32> {",
+          "anchor": "pub fn worldspace_climate(&self, worldspace: u32) -> Option<u32> {",
           "path": "crates/engine/src/world/environment.rs"
         }
       ],
@@ -40597,44 +40597,42 @@
       "reason": "Unused WRLD parent use flag (TESWorldSpace::ParentUseFlag::kUseImageSpaceData)."
     },
     "WRLD.PNAM.use_land_data": {
-      "disposition": "dropped",
+      "disposition": "respected",
       "evidence": [
         {
           "anchor": ".put(\"parent_flags\", sized(view, b\"PNAM\", &[2]).first().copied())",
           "path": "crates/converter/src/esm/environment.rs"
         },
         {
-          "anchor": ".and_then(normalize_default_water_height);",
+          "anchor": "const WRLD_PNAM_USE_LAND_DATA: u16 = 0x1;",
           "path": "crates/converter/src/esm/cell_cache.rs"
-        },
-        {
-          "anchor": "pub fn worldspace_climate(&self, mut worldspace: u32) -> Option<u32> {",
-          "path": "crates/engine/src/world/environment.rs"
         }
       ],
-      "issue": "#1038",
       "owner": "Mudcrab maintainers",
-      "reason": "parent_flags is exported in worldspace_environment, yet engine and cell_cache only traverse parent_worlds for climate (0x10), ignoring parent land defaults (0x1)."
+      "reason": "Converter cell_cache follows parent_world along PNAM bit 0x1 for DNAM default water height; WRLD DNAM default_land_height has no runtime consumer (#1079)."
     },
     "WRLD.PNAM.use_lod_data": {
-      "disposition": "dropped",
+      "disposition": "respected",
       "evidence": [
         {
           "anchor": ".put(\"parent_flags\", sized(view, b\"PNAM\", &[2]).first().copied())",
           "path": "crates/converter/src/esm/environment.rs"
         },
         {
-          "anchor": "\"SELECT w.id, w.editor_id, w.lod_origin_x, w.lod_origin_y FROM worldspaces w \\",
+          "anchor": "const WRLD_PNAM_USE_LOD_DATA: i64 = 0x2;",
           "path": "crates/converter/src/lod/object_stage.rs"
         },
         {
-          "anchor": "pub fn worldspace_climate(&self, mut worldspace: u32) -> Option<u32> {",
+          "anchor": "pub fn worldspace_lod(&self, worldspace: u32) -> Option<u32> {",
           "path": "crates/engine/src/world/environment.rs"
+        },
+        {
+          "anchor": "pub(super) fn lod_data_worldspace(",
+          "path": "crates/engine/src/streaming/lod.rs"
         }
       ],
-      "issue": "#1038",
       "owner": "Mudcrab maintainers",
-      "reason": "LOD stages query worldspaces directly without resolving parent_worlds inheritance via PNAM bit 0x2."
+      "reason": "object_stage skips child worldspaces with PNAM bit 0x2, and engine LOD streaming resolves parent_world via worldspace_lod."
     },
     "WRLD.PNAM.use_map_data": {
       "disposition": "system-not-implemented",
@@ -40659,24 +40657,19 @@
       "reason": "Sky-cell / distant sky-portal worldspace inheritance is not implemented in engine."
     },
     "WRLD.PNAM.use_water_data": {
-      "disposition": "dropped",
+      "disposition": "respected",
       "evidence": [
         {
           "anchor": ".put(\"parent_flags\", sized(view, b\"PNAM\", &[2]).first().copied())",
           "path": "crates/converter/src/esm/environment.rs"
         },
         {
-          "anchor": ".and_then(normalize_default_water_height);",
+          "anchor": "const WRLD_PNAM_USE_WATER_DATA: u16 = 0x8;",
           "path": "crates/converter/src/esm/cell_cache.rs"
-        },
-        {
-          "anchor": "pub fn worldspace_climate(&self, mut worldspace: u32) -> Option<u32> {",
-          "path": "crates/engine/src/world/environment.rs"
         }
       ],
-      "issue": "#1038",
       "owner": "Mudcrab maintainers",
-      "reason": "parent_flags bit 0x8 is ignored when resolving cell water height/type defaults; cell_cache reads only the cell's own WRLD water height/type."
+      "reason": "Converter cell_cache follows parent_world along PNAM bit 0x8 for NAM2 water type."
     },
     "WRLD.RecordHeader.bit12": {
       "disposition": "dropped",

@@ -391,19 +391,94 @@ fn write_cell_cache_layers(
     Ok(count)
 }
 
+struct WorldWaterDefaults {
+    parent_world: Option<u32>,
+    parent_flags: Option<u16>,
+    default_water_height: Option<f32>,
+    water_type_form_id: Option<u32>,
+}
+
+const WRLD_PNAM_USE_LAND_DATA: u16 = 0x1;
+const WRLD_PNAM_USE_WATER_DATA: u16 = 0x8;
+
+enum ResolvedWorldField<T> {
+    Value(Option<T>),
+    MissingParent(u32),
+    Cycle,
+}
+
+fn resolve_world_water_field<T>(
+    worlds: &HashMap<u32, WorldWaterDefaults>,
+    mut world: u32,
+    flag: u16,
+    get: impl Fn(&WorldWaterDefaults) -> Option<T>,
+) -> ResolvedWorldField<T> {
+    for _ in 0..=worlds.len() {
+        let Some(entry) = worlds.get(&world) else {
+            return ResolvedWorldField::MissingParent(world);
+        };
+        if !matches!(entry.parent_flags, Some(flags) if flags & flag != 0) {
+            return ResolvedWorldField::Value(get(entry));
+        }
+        let Some(parent) = entry.parent_world else {
+            return ResolvedWorldField::MissingParent(0);
+        };
+        world = parent;
+    }
+    ResolvedWorldField::Cycle
+}
+
+fn resolve_world_water_field_warn<T>(
+    worlds: &HashMap<u32, WorldWaterDefaults>,
+    id: u32,
+    flag: u16,
+    label: &str,
+    get: impl Fn(&WorldWaterDefaults) -> Option<T>,
+    warnings: &mut Vec<String>,
+) -> Option<T> {
+    match resolve_world_water_field(worlds, id, flag, get) {
+        ResolvedWorldField::Value(value) => value,
+        ResolvedWorldField::MissingParent(parent) => {
+            warnings.push(format!(
+                "WRLD {id:08X} PNAM {label} references missing parent {parent:08X}; no default inherited"
+            ));
+            None
+        }
+        ResolvedWorldField::Cycle => {
+            warnings.push(format!(
+                "WRLD {id:08X} PNAM {label} has an inheritance cycle; no default inherited"
+            ));
+            None
+        }
+    }
+}
+
 /// Each cell's water height and water type, as the game resolves them.
 ///
 /// A cell's `XCLW` is its water height, and `XCWT` its water type. Most exterior cells don't
 /// state a height: they carry `XCLW` = FLT_MAX (or none), meaning "the worldspace's default".
 /// That default is the second float of the worldspace's `WRLD/DNAM` (Tamriel: -14000, the sea
-/// and the marshes around Morthal), with `WRLD/NAM2` as its water type. Without it every such
+/// and the marshes around Morthal), with `WRLD/NAM2` as its water type. Child worldspaces follow
+/// `WRLD/WNAM` along `WRLD/PNAM` bit `0x1` (`Use Land Data`, matching `TESWorldSpace`
+/// `GetDefaultWaterHeight` in CommonLibSSE-NG) for `DNAM` water height and bit `0x8`
+/// (`Use Water Data`) for `NAM2` (`docs/specs/converters/db-schema.md`). Without it every such
 /// cell had no water: 10,630 of Tamriel's 11,187 exterior cells, including the open sea. A cell
 /// whose terrain stays above the default draws no surface anyway (the engine only spawns water
 /// below it).
-fn water_by_cell(records: &HashMap<u32, RawRecord>) -> HashMap<u32, (Option<f32>, Option<u32>)> {
-    let defaults: HashMap<u32, (Option<f32>, Option<u32>)> = records
+type CellWaterMap = HashMap<u32, (Option<f32>, Option<u32>)>;
+
+fn water_by_cell(records: &HashMap<u32, RawRecord>) -> CellWaterMap {
+    let (water, warnings) = water_by_cell_with_warnings(records);
+    for warning in warnings {
+        eprintln!("warning: {warning}");
+    }
+    water
+}
+
+fn water_by_cell_with_warnings(records: &HashMap<u32, RawRecord>) -> (CellWaterMap, Vec<String>) {
+    let worlds: HashMap<u32, WorldWaterDefaults> = records
         .values()
-        .filter(|record| &record.record_type == b"WRLD")
+        .filter(|record| &record.record_type == b"WRLD" && !record.is_deleted())
         .map(|record| {
             let view = SubrecordView::new(&record.subrecords);
             let height = view
@@ -413,10 +488,47 @@ fn water_by_cell(records: &HashMap<u32, RawRecord>) -> HashMap<u32, (Option<f32>
                     f32::from_le_bytes(bytes[4..8].try_into().expect("four-byte water height"))
                 })
                 .and_then(normalize_default_water_height);
-            (record.form_id, (height, view.get_form_id(b"NAM2")))
+            let parent_flags = view
+                .find(b"PNAM")
+                .filter(|bytes| bytes.len() >= 2)
+                .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
+            (
+                record.form_id,
+                WorldWaterDefaults {
+                    parent_world: view.get_form_id(b"WNAM"),
+                    parent_flags,
+                    default_water_height: height,
+                    water_type_form_id: view.get_form_id(b"NAM2"),
+                },
+            )
         })
         .collect();
-    records
+    let mut world_ids: Vec<u32> = worlds.keys().copied().collect();
+    world_ids.sort_unstable();
+    let mut warnings = Vec::new();
+    let defaults: HashMap<u32, (Option<f32>, Option<u32>)> = world_ids
+        .into_iter()
+        .map(|id| {
+            let height = resolve_world_water_field_warn(
+                &worlds,
+                id,
+                WRLD_PNAM_USE_LAND_DATA,
+                "water height (bit 0x1)",
+                |entry| entry.default_water_height,
+                &mut warnings,
+            );
+            let water_type = resolve_world_water_field_warn(
+                &worlds,
+                id,
+                WRLD_PNAM_USE_WATER_DATA,
+                "water type (bit 0x8)",
+                |entry| entry.water_type_form_id,
+                &mut warnings,
+            );
+            (id, (height, water_type))
+        })
+        .collect();
+    let by_cell = records
         .values()
         .filter(|record| &record.record_type == b"CELL")
         .map(|record| {
@@ -436,7 +548,8 @@ fn water_by_cell(records: &HashMap<u32, RawRecord>) -> HashMap<u32, (Option<f32>
             let water_type = view.get_form_id(b"XCWT").or(default.1);
             (record.form_id, (height, water_type))
         })
-        .collect()
+        .collect();
+    (by_cell, warnings)
 }
 
 /// A worldspace's default water height, or `None` for the markers some worldspaces use to
@@ -1852,6 +1965,126 @@ mod tests {
             "a 'no water' marker default is not a height"
         );
         assert_eq!(water[&0x3333], (None, None));
+    }
+
+    #[test]
+    fn child_worldspaces_inherit_dnam_height_on_pnam_1_and_nam2_water_on_pnam_8() {
+        let parent = record(
+            0x3C,
+            b"WRLD",
+            None,
+            &[
+                (b"DNAM", floats(&[-27000.0, -14000.0])),
+                (b"NAM2", 0x18u32.to_le_bytes().to_vec()),
+            ],
+        );
+        // Inherits both land (0x1) and water (0x8), e.g. WindhelmWorld/WhiterunWorld.
+        let inherit_both = record(
+            0x100,
+            b"WRLD",
+            None,
+            &[
+                (b"WNAM", 0x3Cu32.to_le_bytes().to_vec()),
+                (b"PNAM", 0x007Fu16.to_le_bytes().to_vec()),
+                (b"DNAM", floats(&[0.0, 500.0])),
+                (b"NAM2", 0x99u32.to_le_bytes().to_vec()),
+            ],
+        );
+        // Inherits land/default water height (0x1) while keeping its own water type (0x8 clear).
+        let inherit_land_only = record(
+            0x101,
+            b"WRLD",
+            None,
+            &[
+                (b"WNAM", 0x3Cu32.to_le_bytes().to_vec()),
+                (b"PNAM", 0x0077u16.to_le_bytes().to_vec()),
+                (b"NAM2", 0x77u32.to_le_bytes().to_vec()),
+            ],
+        );
+        // Keeps its own DNAM height (0x1 clear) while inheriting NAM2 water type (0x8 set).
+        let inherit_water_only = record(
+            0x102,
+            b"WRLD",
+            None,
+            &[
+                (b"WNAM", 0x3Cu32.to_le_bytes().to_vec()),
+                (b"PNAM", 0x000Cu16.to_le_bytes().to_vec()),
+                (b"DNAM", floats(&[1024.0, 0.0])),
+            ],
+        );
+        // Multi-hop grandchild via inherit_both.
+        let grandchild = record(
+            0x103,
+            b"WRLD",
+            None,
+            &[
+                (b"WNAM", 0x100u32.to_le_bytes().to_vec()),
+                (b"PNAM", 0x0009u16.to_le_bytes().to_vec()),
+            ],
+        );
+        // Cycle and missing parent safely produce None.
+        let cycle = record(
+            0x104,
+            b"WRLD",
+            None,
+            &[
+                (b"WNAM", 0x104u32.to_le_bytes().to_vec()),
+                (b"PNAM", 0x0009u16.to_le_bytes().to_vec()),
+                (b"DNAM", floats(&[0.0, 123.0])),
+                (b"NAM2", 0x55u32.to_le_bytes().to_vec()),
+            ],
+        );
+        let missing = record(
+            0x105,
+            b"WRLD",
+            None,
+            &[
+                (b"WNAM", 0x999u32.to_le_bytes().to_vec()),
+                (b"PNAM", 0x0009u16.to_le_bytes().to_vec()),
+                (b"DNAM", floats(&[0.0, 123.0])),
+                (b"NAM2", 0x55u32.to_le_bytes().to_vec()),
+            ],
+        );
+        let cells = [
+            record(0x200, b"CELL", Some(0x100), &[]),
+            record(0x201, b"CELL", Some(0x101), &[]),
+            record(0x202, b"CELL", Some(0x102), &[]),
+            record(0x203, b"CELL", Some(0x103), &[]),
+            record(0x204, b"CELL", Some(0x104), &[]),
+            record(0x205, b"CELL", Some(0x105), &[]),
+        ];
+        let records: HashMap<u32, RawRecord> = [
+            parent,
+            inherit_both,
+            inherit_land_only,
+            inherit_water_only,
+            grandchild,
+            cycle,
+            missing,
+        ]
+        .into_iter()
+        .chain(cells)
+        .map(|record| (record.form_id, record))
+        .collect();
+
+        let (water, warnings) = water_by_cell_with_warnings(&records);
+        assert_eq!(water[&0x200], (Some(-14000.0), Some(0x18)));
+        assert_eq!(water[&0x201], (Some(-14000.0), Some(0x77)));
+        assert_eq!(water[&0x202], (Some(0.0), Some(0x18)));
+        assert_eq!(water[&0x203], (Some(-14000.0), Some(0x18)));
+        assert_eq!(water[&0x204], (None, None));
+        assert_eq!(water[&0x205], (None, None));
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("00000104") && w.contains("cycle"))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("00000105") && w.contains("00000999"))
+        );
     }
 
     #[test]

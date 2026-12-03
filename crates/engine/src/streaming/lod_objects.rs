@@ -33,7 +33,7 @@ use super::{
     ActiveSpace, CellStatus, PendingAssetProfile, PendingModel, RenderOrigin,
     StreamingCommitBudget, StreamingMetrics, StreamingWorld,
     large_references::LargeReferences,
-    lod::{LodChunkGridOrigin, chunk_min_grid, lod_worldspace},
+    lod::{LodChunkGridOrigin, chunk_min_grid, lod_data_worldspace, lod_worldspace},
     runtime::StreamingRuntime,
 };
 use crate::{
@@ -44,6 +44,7 @@ use crate::{
             CellKey, LodChunkMetadata, LodObjectAtlas, WorldDatabase, verify_lod_object_atlas,
             verify_lod_object_payloads,
         },
+        environment::EnvironmentCatalog,
     },
 };
 use bevy::{
@@ -62,11 +63,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The worldspace multiplier for object LOD (RF-LOD-005): the WRLD `NAMA` value, 1.0 unless the
-/// worldspace says otherwise. The pack does not carry `NAMA` yet, so every worldspace uses 1.0,
-/// which is the retail value for Tamriel and most others. The four city worldspaces (0.25) need
-/// the `NAMA` column, which waits for the converter-output freeze.
-pub const OBJECT_LOD_NAMA: f32 = 1.0;
+/// Default worldspace multiplier for object LOD (`RF-LOD-005`): the `TESWorldSpace` constructor
+/// default (`1.0`) used when `EnvironmentCatalog` or the worldspace's `WRLD NAMA` column is absent.
+pub const DEFAULT_OBJECT_LOD_NAMA: f32 = 1.0;
 
 /// Marks the root of one object LOD chunk.
 #[derive(Component)]
@@ -203,6 +202,7 @@ fn spawn_check_worker(
 #[derive(Resource, Default)]
 pub struct LodObjects {
     worldspace_id: Option<u32>,
+    active_worldspace_id: Option<u32>,
     generation: u64,
     requested: bool,
     rows_received: bool,
@@ -227,9 +227,10 @@ pub struct LodObjects {
     atlas_handle: Option<Handle<Image>>,
     /// The pack (assets folder) the state above belongs to.
     pack: Option<PathBuf>,
-    /// The camera position and distances used for the current selection.
+    /// The camera position, distances and NAMA multiplier used for the current selection.
     last_camera: Option<DVec2>,
     last_distances: Option<TerrainLodDistances>,
+    last_nama: Option<f32>,
     failure: Option<String>,
 }
 
@@ -271,8 +272,10 @@ impl LodObjects {
         else {
             return LargeReferenceLod::Absent;
         };
+        let matches_world = self.active_worldspace_id == Some(worldspace_id)
+            || self.worldspace_id == Some(worldspace_id);
         let Some(origin) = self.chunks.first().map(|chunk| chunk.origin) else {
-            return if self.worldspace_id == Some(worldspace_id)
+            return if matches_world
                 && self.failure.is_none()
                 && (!self.rows_received || !self.checking.is_empty() || self.atlas_check.is_some())
             {
@@ -284,7 +287,9 @@ impl LodObjects {
         let covers = |key: ChunkKey| {
             let (x, y) = chunk_min_grid(key, origin);
             let side = i64::from(key.tier.side_cells());
-            key.worldspace_id == worldspace_id
+            (key.worldspace_id == worldspace_id
+                || (self.active_worldspace_id == Some(worldspace_id)
+                    && self.worldspace_id == Some(key.worldspace_id)))
                 && (x..x + side).contains(&i64::from(grid_x))
                 && (y..y + side).contains(&i64::from(grid_y))
         };
@@ -459,6 +464,7 @@ impl LodObjects {
     fn reset(&mut self, commands: &mut Commands, worldspace_id: Option<u32>) {
         self.suspend(commands);
         self.worldspace_id = worldspace_id;
+        self.active_worldspace_id = None;
         self.generation = self.generation.wrapping_add(1);
         self.requested = false;
         self.rows_received = false;
@@ -492,6 +498,7 @@ impl LodObjects {
         self.failed_scenes.clear();
         self.last_camera = None;
         self.last_distances = None;
+        self.last_nama = None;
     }
 
     /// Submits the one-time row request. `requested` is set only after the worker accepted it, so
@@ -507,18 +514,28 @@ impl LodObjects {
         }
     }
 
-    /// Recompute when the camera position or distance settings change.
-    fn selection_changed(&mut self, camera: DVec2, distances: &TerrainLodDistances) -> bool {
-        if self.last_camera == Some(camera) && self.last_distances.as_ref() == Some(distances) {
+    /// Recompute when the camera position, distance settings or `WRLD NAMA` multiplier change.
+    fn selection_changed(
+        &mut self,
+        camera: DVec2,
+        distances: &TerrainLodDistances,
+        nama: f32,
+    ) -> bool {
+        if self.last_camera == Some(camera)
+            && self.last_distances.as_ref() == Some(distances)
+            && self.last_nama == Some(nama)
+        {
             return false;
         }
         self.last_camera = Some(camera);
         self.last_distances = Some(*distances);
+        self.last_nama = Some(nama);
         true
     }
 
     /// Prioritizes wanted/near chunks and verifies every chunk through a bounded worker pool, plus
     /// one check for the shared atlas file.
+    #[allow(clippy::too_many_arguments)]
     fn start_checks(
         &mut self,
         mut chunks: Vec<LodChunkMetadata>,
@@ -526,6 +543,7 @@ impl LodObjects {
         assets: &Path,
         camera: Option<DVec2>,
         distances: &TerrainLodDistances,
+        nama: f32,
         max_workers: usize,
     ) {
         self.cancel_checks();
@@ -541,7 +559,7 @@ impl LodObjects {
         if chunks.is_empty() {
             return;
         }
-        prioritize_object_chunks(&mut chunks, camera, distances, OBJECT_LOD_NAMA);
+        prioritize_object_chunks(&mut chunks, camera, distances, nama);
         let worker_count = max_workers.clamp(1, chunks.len());
         let pending = Arc::new(Mutex::new(PendingObjectChecks {
             queue: VecDeque::from(chunks),
@@ -676,6 +694,7 @@ pub(super) fn update_lod_objects(
     mut commands: Commands,
     config: Res<EngineConfig>,
     space: Option<Res<ActiveSpace>>,
+    environment: Option<Res<EnvironmentCatalog>>,
     database: Res<WorldDatabase>,
     origin: Res<RenderOrigin>,
     camera: Query<&Transform, With<StreamingCamera>>,
@@ -695,17 +714,32 @@ pub(super) fn update_lod_objects(
     // `--no-object-lod`: nothing is requested, hashed, loaded or drawn for object LOD.
     if config.no_object_lod {
         objects.suspend(&mut commands);
+        objects.active_worldspace_id = None;
         return;
     }
-    let worldspace = lod_worldspace(config.stream_radius, space.as_deref(), config.worldspace_id);
-    let Some(worldspace_id) = worldspace else {
+    let Some(active_world) =
+        lod_worldspace(config.stream_radius, space.as_deref(), config.worldspace_id)
+    else {
         // An interior, or LOD off: keep the verified rows, drop what is drawn.
         objects.suspend(&mut commands);
+        objects.active_worldspace_id = None;
         return;
     };
+    let Some(worldspace_id) = lod_data_worldspace(active_world, environment.as_deref()) else {
+        objects.suspend(&mut commands);
+        objects.active_worldspace_id = None;
+        return;
+    };
+    let nama = environment
+        .as_deref()
+        .and_then(|env| env.worldspace_lod_multiplier(active_world))
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        // retail-default: RF-LOD-005 (TESWorldSpace constructor sets NAMA distantLodMultiplier to 1.0 when absent)
+        .unwrap_or(DEFAULT_OBJECT_LOD_NAMA);
     if objects.worldspace_id != Some(worldspace_id) {
         objects.reset(&mut commands, Some(worldspace_id));
     }
+    objects.active_worldspace_id = Some(active_world);
     // A failure keeps object LOD off for the whole pack, whatever the worldspace.
     if objects.failure.is_some() {
         return;
@@ -755,6 +789,7 @@ pub(super) fn update_lod_objects(
                 &config.assets_dir,
                 Some(camera),
                 &config.terrain_lod,
+                nama,
                 max_check_workers,
             ),
             (Err(failure), _) => {
@@ -776,15 +811,10 @@ pub(super) fn update_lod_objects(
         objects.atlas_handle = Some(asset_server.load(atlas.payload_path.clone()));
     }
     let now = Instant::now();
-    if objects.selection_changed(camera, &config.terrain_lod) {
-        let wanted = wanted_object_chunks(
-            &objects.chunks,
-            camera,
-            &config.terrain_lod,
-            OBJECT_LOD_NAMA,
-        )
-        .into_iter()
-        .collect();
+    if objects.selection_changed(camera, &config.terrain_lod, nama) {
+        let wanted = wanted_object_chunks(&objects.chunks, camera, &config.terrain_lod, nama)
+            .into_iter()
+            .collect();
         objects.select(&mut commands, wanted, now);
     }
     if budget.remaining == 0
@@ -942,6 +972,7 @@ pub(super) fn tag_object_cells(
 /// only updates object-LOD pieces in cells whose state changed.
 #[derive(Default)]
 pub(super) struct ObjectCellReadinessState {
+    active_world: Option<u32>,
     cell_roots: HashMap<CellKey, Entity>,
     root_to_cell: HashMap<Entity, CellKey>,
     pending_by_cell: HashMap<CellKey, HashSet<Entity>>,
@@ -953,6 +984,17 @@ pub(super) struct ObjectCellReadinessState {
     piece_cell: HashMap<Entity, CellKey>,
     #[cfg(test)]
     pub(super) subtree_scans: usize,
+}
+
+fn piece_lookup_key(key: CellKey, active_world: Option<u32>) -> CellKey {
+    match (key, active_world) {
+        (CellKey::Exterior { grid_x, grid_y, .. }, Some(worldspace_id)) => CellKey::Exterior {
+            worldspace_id,
+            grid_x,
+            grid_y,
+        },
+        _ => key,
+    }
 }
 
 impl ObjectCellReadinessState {
@@ -1005,6 +1047,8 @@ impl ObjectCellReadinessState {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn hide_loaded_object_cells(
     streaming: Res<StreamingWorld>,
+    space: Option<Res<ActiveSpace>>,
+    config: Option<Res<EngineConfig>>,
     children: Query<&Children>,
     parents: Query<&ChildOf>,
     pending: Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
@@ -1036,8 +1080,14 @@ pub(super) fn hide_loaded_object_cells(
     pieces: Query<(&LodObjectCell, Has<LargeReferencePiece>, &mut Visibility)>,
     mut state: Local<ObjectCellReadinessState>,
 ) {
+    let active_world = config.as_deref().map(|config| {
+        space.as_deref().map_or(config.worldspace_id, |s| {
+            s.exterior_worldspace(config.worldspace_id)
+        })
+    });
     reconcile_loaded_object_cells(
         &streaming,
+        active_world,
         &children,
         &parents,
         &pending,
@@ -1057,6 +1107,7 @@ pub(super) fn hide_loaded_object_cells(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn reconcile_loaded_object_cells(
     streaming: &StreamingWorld,
+    active_world: Option<u32>,
     children: &Query<&Children>,
     parents: &Query<&ChildOf>,
     pending: &Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
@@ -1216,6 +1267,22 @@ fn reconcile_loaded_object_cells(
     }
 
     // 5. Maintain the cell -> piece index and update newly added/changed pieces.
+    if state.active_world != active_world {
+        state.active_world = active_world;
+        let previous = std::mem::take(&mut state.pieces_by_cell);
+        for (old_key, list) in previous {
+            let new_key = piece_lookup_key(old_key, active_world);
+            for &entity in &list {
+                state.piece_cell.insert(entity, new_key);
+            }
+            state
+                .pieces_by_cell
+                .entry(new_key)
+                .or_default()
+                .extend(list);
+            state.dirty_cells.insert(new_key);
+        }
+    }
     for entity in removed_pieces.read() {
         if let Some(key) = state.piece_cell.remove(&entity)
             && let Some(list) = state.pieces_by_cell.get_mut(&key)
@@ -1232,7 +1299,7 @@ fn reconcile_loaded_object_cells(
         }
     }
     for (entity, cell) in changed_pieces {
-        let key = cell.0;
+        let key = piece_lookup_key(cell.0, active_world);
         if let Some(old_key) = state.piece_cell.insert(entity, key)
             && old_key != key
             && let Some(list) = state.pieces_by_cell.get_mut(&old_key)
@@ -1312,7 +1379,7 @@ mod tests {
             .into_iter()
             .map(|(x, y)| chunk(x, y))
             .collect();
-        let wanted = wanted_object_chunks(&chunks, camera, &distances, OBJECT_LOD_NAMA);
+        let wanted = wanted_object_chunks(&chunks, camera, &distances, DEFAULT_OBJECT_LOD_NAMA);
         let at = |x: i32, y: i32| {
             wanted
                 .iter()
@@ -1379,21 +1446,24 @@ mod tests {
         let distances = TerrainLodDistances::high_preset();
         let camera = DVec2::new(5.5, -11.5) * f64::from(CELL_SIZE);
         assert!(
-            objects.selection_changed(camera, &distances),
+            objects.selection_changed(camera, &distances, 1.0),
             "first selection"
         );
         assert!(
-            !objects.selection_changed(camera, &distances),
+            !objects.selection_changed(camera, &distances, 1.0),
             "same position and distances keep the selection"
         );
+        // A NAMA change re-selects although the camera and distances stay the same.
+        assert!(objects.selection_changed(camera, &distances, 0.25));
+        assert!(!objects.selection_changed(camera, &distances, 0.25));
         // A distance change re-selects although the camera stands still.
         let nearer = TerrainLodDistances {
             block_level1_distance: 30_000.0,
             ..distances
         };
-        assert!(objects.selection_changed(camera, &nearer));
-        assert!(!objects.selection_changed(camera, &nearer));
-        assert!(objects.selection_changed(camera + DVec2::X, &nearer));
+        assert!(objects.selection_changed(camera, &nearer, 0.25));
+        assert!(!objects.selection_changed(camera, &nearer, 0.25));
+        assert!(objects.selection_changed(camera + DVec2::X, &nearer, 0.25));
     }
 
     #[test]
@@ -1487,11 +1557,13 @@ mod tests {
             );
         }
         let rows = [tier8, tier4, chunk(4, 4)];
-        let wanted = wanted_object_chunks(&rows, camera, &distances, OBJECT_LOD_NAMA);
+        let wanted = wanted_object_chunks(&rows, camera, &distances, DEFAULT_OBJECT_LOD_NAMA);
         assert_eq!(wanted, rows.iter().map(|row| row.key).collect::<Vec<_>>());
         // A tier-8 chunk beside the camera is not wanted: the rule picks tier 4 there.
         let near8 = chunk_of(LodTier::Tier8, 13, 10);
-        assert!(wanted_object_chunks(&[near8], camera, &distances, OBJECT_LOD_NAMA).is_empty());
+        assert!(
+            wanted_object_chunks(&[near8], camera, &distances, DEFAULT_OBJECT_LOD_NAMA).is_empty()
+        );
     }
 
     #[test]
@@ -1639,6 +1711,7 @@ mod tests {
         ) {
             reconcile_loaded_object_cells(
                 &streaming,
+                None,
                 &children,
                 &parents,
                 &pending,
@@ -2397,12 +2470,17 @@ mod tests {
                     chunk_min_grid(wanted.key, wanted.origin).1 as f64
                 ),
                 IVec2::new(wanted.origin.grid_x, wanted.origin.grid_y),
-                OBJECT_LOD_NAMA,
+                DEFAULT_OBJECT_LOD_NAMA,
             ),
             Some(LodTier::Tier16)
         );
         let mut ordered = vec![far_unwanted.clone(), near_unwanted.clone(), wanted.clone()];
-        prioritize_object_chunks(&mut ordered, Some(camera), &distances, OBJECT_LOD_NAMA);
+        prioritize_object_chunks(
+            &mut ordered,
+            Some(camera),
+            &distances,
+            DEFAULT_OBJECT_LOD_NAMA,
+        );
         assert_eq!(ordered[0].key, wanted.key);
         assert_eq!(ordered[1].key, near_unwanted.key);
         assert_eq!(ordered[2].key, far_unwanted.key);
@@ -2429,5 +2507,86 @@ mod tests {
             rig.objects().chunks().len() == 16
         });
         assert!(rig.objects().failure().is_none());
+    }
+
+    #[test]
+    fn hide_loaded_object_cells_hides_parent_lod_when_child_world_cell_loads() {
+        let mut app = App::new();
+        app.insert_resource(EngineConfig {
+            worldspace_id: 107119,
+            ..default()
+        })
+        .init_resource::<StreamingWorld>()
+        .add_systems(Update, hide_loaded_object_cells);
+        let piece = app
+            .world_mut()
+            .spawn((
+                LodObjectCell(CellKey::Exterior {
+                    worldspace_id: 60,
+                    grid_x: 5,
+                    grid_y: -12,
+                }),
+                Visibility::Inherited,
+            ))
+            .id();
+        let root = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(
+                CellKey::Exterior {
+                    worldspace_id: 107119,
+                    grid_x: 5,
+                    grid_y: -12,
+                },
+                CellStatus::Resident { root },
+            );
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+    }
+
+    #[test]
+    fn child_worldspace_inherits_parent_lod_via_pnam_and_applies_own_nama() {
+        let mut rig = rig(false);
+        // Child worldspace 107119 inherits LOD (0x02) from parent 60 while keeping NAMA = 0.25.
+        rig.app
+            .world_mut()
+            .resource_mut::<EngineConfig>()
+            .worldspace_id = 107119;
+        rig.app
+            .insert_resource(EnvironmentCatalog::with_worldspace_lod_for_tests([
+                (60, None, Some(0), Some(1.0)),
+                (107119, Some(60), Some(0x7f), Some(0.25)),
+            ]));
+        // Chunk (7, 5) starts at cell (16, -16), 48,187 units from RIVERWOOD (5.5, -11.5).
+        // Under NAMA = 1.0 (split at 35,000), tier 8 draws; under NAMA = 0.25 (split at 17,500..35,000),
+        // tier 16 draws instead, so tier 8 is not wanted.
+        let mut tier8 = chunk_of(LodTier::Tier8, 14, 10);
+        rig.write_payload(&mut tier8, b"tier8");
+        let mut tier16 = chunk_of(LodTier::Tier16, 7, 5);
+        rig.write_payload(&mut tier16, b"tier16");
+        rig.app.update();
+        let DatabaseRequest::LoadLodObjectChunks {
+            generation,
+            worldspace_id,
+            ..
+        } = rig.requests.try_recv().unwrap()
+        else {
+            panic!("expected LoadLodObjectChunks request");
+        };
+        assert_eq!(worldspace_id, 60);
+        rig.responses
+            .send(LodObjectResponse {
+                generation,
+                worldspace_id,
+                result: Ok(vec![tier8.clone(), tier16.clone()]),
+                atlas: Ok(None),
+            })
+            .unwrap();
+        rig.run_until("verified inherited chunks", |rig| {
+            rig.objects().chunks().len() == 2 && !rig.objects().wanted.is_empty()
+        });
+        assert!(rig.objects().wanted.contains(&tier16.key));
+        assert!(!rig.objects().wanted.contains(&tier8.key));
     }
 }
