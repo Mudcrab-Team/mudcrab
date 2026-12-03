@@ -181,9 +181,9 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS statics (
              id INTEGER PRIMARY KEY, editor_id TEXT, model_path TEXT, flags INTEGER NOT NULL,
              full_name TEXT,
-             bounds_min_x REAL NOT NULL DEFAULT -64, bounds_min_y REAL NOT NULL DEFAULT -64,
-             bounds_min_z REAL NOT NULL DEFAULT -64, bounds_max_x REAL NOT NULL DEFAULT 64,
-             bounds_max_y REAL NOT NULL DEFAULT 64, bounds_max_z REAL NOT NULL DEFAULT 64,
+             bounds_min_x REAL, bounds_min_y REAL,
+             bounds_min_z REAL, bounds_max_x REAL,
+             bounds_max_y REAL, bounds_max_z REAL,
              bounds_valid INTEGER NOT NULL DEFAULT 0
          );
          CREATE INDEX IF NOT EXISTS idx_statics_editor_id ON statics(editor_id);
@@ -902,6 +902,7 @@ fn export_records(
                 form_id,
                 record,
                 &projected.subrecords,
+                &mut omissions,
             )?;
             cells.insert(form_id, metadata);
         }
@@ -1477,6 +1478,9 @@ fn export_records(
         // legacy and in-house readers share one projection.
         super::doors::project_door_links(&tx)?;
     } else {
+        if !omissions.is_empty() {
+            omissions.print_summary();
+        }
         super::doors::refresh_placement_links(&tx, &edited_references)?;
     }
     tx.commit()
@@ -2234,16 +2238,104 @@ pub(super) fn project_cell(
     form_id: u32,
     record: &RawRecord,
     projected_subrecords: &[(Vec<u8>, Vec<u8>)],
+    omissions: &mut ProjectionOmissions,
 ) -> Result<CellMetadata> {
     let (grid_x, grid_y, interior_name) = extract_cell_info(projected_subrecords);
     let view = SubrecordView::new(projected_subrecords);
     let full_name = view.get_string(b"FULL");
-    crate::esm::environment::insert_cell(tx, links, form_id, &view)?;
+    crate::esm::environment::insert_cell(tx, links, form_id, &view, omissions)?;
     tx.prepare_cached(
         "INSERT OR REPLACE INTO cells(id, worldspace_id, grid_x, grid_y, interior_name, flags, data, full_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?.execute(
         params![form_id, record.worldspace_form_id, grid_x, grid_y, interior_name, record.flags, serialize_subrecords(&record.subrecords), full_name],
     )?;
     Ok((grid_x, grid_y, record.worldspace_form_id))
+}
+
+/// Magnitude ceiling for `REAL` columns across non-virtual base tables (guards against float sentinels).
+const REAL_MAGNITUDE_LIMIT: f64 = 1.0e9;
+
+/// Named `(table, column)` exceptions exempt from `REAL_MAGNITUDE_LIMIT` (checked only for finiteness).
+const REAL_MAGNITUDE_EXCEPTIONS: &[(&str, &str)] = &[];
+
+fn quote_sqlite_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Checks every non-virtual base table's `REAL` columns for finite values and sentinel markers.
+pub fn validate_real_column_ranges(conn: &Connection) -> Result<()> {
+    let mut table_stmt = conn.prepare(
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY name",
+    )?;
+    let tables: Vec<String> = table_stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .filter_map(|row| match row {
+            Ok((name, sql))
+                if !sql
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("CREATE VIRTUAL TABLE") =>
+            {
+                Some(Ok(name))
+            }
+            Ok(_) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    for table in tables {
+        let quoted_table = quote_sqlite_identifier(&table);
+        let pragma_sql = format!("PRAGMA table_info({quoted_table})");
+        let mut col_stmt = conn.prepare(&pragma_sql)?;
+        let real_columns: Vec<String> = col_stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            })?
+            .filter_map(|row| match row {
+                Ok((col_name, col_type)) if col_type.to_ascii_uppercase().contains("REAL") => {
+                    Some(Ok(col_name))
+                }
+                Ok(_) => None,
+                Err(err) => Some(Err(err)),
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        for col in real_columns {
+            let quoted_col = quote_sqlite_identifier(&col);
+            let is_exception = REAL_MAGNITUDE_EXCEPTIONS
+                .iter()
+                .any(|&(ex_table, ex_col)| ex_table == table && ex_col == col);
+            let (bad, detail) = if is_exception {
+                let check_sql = format!(
+                    "SELECT EXISTS(SELECT 1 FROM {quoted_table} WHERE {quoted_col} IS NOT NULL AND (typeof({quoted_col}) NOT IN ('real', 'integer') OR ({quoted_col} - {quoted_col}) <> 0))"
+                );
+                let flagged: bool = conn.query_row(&check_sql, [], |row| row.get(0))?;
+                (flagged, "non-finite REAL value".to_owned())
+            } else {
+                let check_sql = format!(
+                    "SELECT EXISTS(SELECT 1 FROM {quoted_table} WHERE {quoted_col} IS NOT NULL AND (typeof({quoted_col}) NOT IN ('real', 'integer') OR abs({quoted_col}) >= ?1))"
+                );
+                let flagged: bool =
+                    conn.query_row(&check_sql, [REAL_MAGNITUDE_LIMIT], |row| row.get(0))?;
+                (
+                    flagged,
+                    format!("out-of-range REAL value (>= {REAL_MAGNITUDE_LIMIT})"),
+                )
+            };
+            if bad {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Real,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{table}.{col} contains {detail}"),
+                    )),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_database(conn: &Connection) -> Result<()> {
@@ -2257,6 +2349,7 @@ pub fn validate_database(conn: &Connection) -> Result<()> {
     if version != shared::WORLD_DATABASE_SCHEMA_VERSION {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    validate_real_column_ranges(conn)?;
     Ok(())
 }
 
@@ -6759,5 +6852,43 @@ mod tests {
         assert_eq!(rooms_of(&conn, 0x2003), vec![]);
         assert_eq!(rooms_of(&conn, 0x2004), vec![]);
         assert_eq!(rooms_of(&conn, 0x2005), vec![]);
+    }
+
+    #[test]
+    fn validate_real_column_ranges_rejects_sentinel_magnitude() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO cells(id, worldspace_id, grid_x, grid_y, flags, data) VALUES (10, NULL, NULL, NULL, 0, X'')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cell_environment(cell_id, water_height) VALUES (10, 12.5)",
+            [],
+        )
+        .unwrap();
+        validate_real_column_ranges(&conn).unwrap();
+
+        conn.execute(
+            "UPDATE cell_environment SET water_height = ?1 WHERE cell_id = 10",
+            [f64::from(f32::MAX)],
+        )
+        .unwrap();
+        let err = validate_real_column_ranges(&conn).unwrap_err();
+        assert!(err.to_string().contains("cell_environment.water_height"));
+
+        conn.execute(
+            "UPDATE cell_environment SET water_height = NULL WHERE cell_id = 10",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO lights(id, radius, color_r, color_g, color_b, flags, falloff) VALUES (20, 2000000000.0, 255, 255, 255, 0, 1.0)",
+            [],
+        )
+        .unwrap();
+        let err = validate_real_column_ranges(&conn).unwrap_err();
+        assert!(err.to_string().contains("lights.radius"));
     }
 }

@@ -701,12 +701,15 @@ fn spawn_merged_cell(
     mut meshes: ResMut<Assets<Mesh>>,
     mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
     mut water_materials: ResMut<Assets<WaterMaterial>>,
+    mut metrics: Option<ResMut<StreamingMetrics>>,
     mut profiler: ResMut<ProfilingState>,
 ) {
     if *spawned {
         return;
     }
     *spawned = true;
+    let mut fallback_metrics = StreamingMetrics::default();
+    let metrics = metrics.as_deref_mut().unwrap_or(&mut fallback_metrics);
     let record = land(
         CELL,
         rolling,
@@ -748,6 +751,7 @@ fn spawn_merged_cell(
             images: Arc::from([]),
         }),
         &mut 0,
+        metrics,
         &mut profiler,
         true,
     )
@@ -1171,6 +1175,7 @@ fn merged_mesh_and_collider_omit_hidden_quadrants_for_0x04_and_0x0f() {
                   mut meshes: ResMut<Assets<Mesh>>,
                   mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
                   mut water_materials: ResMut<Assets<WaterMaterial>>,
+                  mut metrics: ResMut<StreamingMetrics>,
                   mut profiler: ResMut<ProfilingState>| {
                 let Some((snapshot, cell, classes)) = pending.take() else {
                     return;
@@ -1204,6 +1209,7 @@ fn merged_mesh_and_collider_omit_hidden_quadrants_for_0x04_and_0x0f() {
                         images: Arc::from([]),
                     }),
                     &mut 0,
+                    &mut metrics,
                     &mut profiler,
                     true,
                 )

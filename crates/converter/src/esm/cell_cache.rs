@@ -561,7 +561,7 @@ fn normalize_default_water_height(height: f32) -> Option<f32> {
     (height.is_finite() && height.abs() < 1.0e5).then_some(height)
 }
 
-fn normalize_water_height(height: f32) -> Option<f32> {
+pub(crate) fn normalize_water_height(height: f32) -> Option<f32> {
     // Skyrim uses FLT_MAX as the exterior-cell "no water" sentinel. Persisting
     // it as a real height creates non-finite render transforms downstream.
     (height.is_finite() && height.abs() < 1.0e7).then_some(height)

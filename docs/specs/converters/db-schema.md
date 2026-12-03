@@ -449,7 +449,7 @@ CREATE TABLE IF NOT EXISTS cell_environment (  -- one row per CELL
     owner_id INTEGER,            -- XOWN -> FACT, NPC_ or ACHR
     owner_rank INTEGER,          -- XRNK, the faction rank that owns it
     water_id INTEGER,            -- XCWT -> WATR
-    water_height REAL            -- XCLW; NULL when absent or not finite
+    water_height REAL            -- XCLW; NULL when absent, not finite, or abs >= 1e7 (such as FLT_MAX unset)
 );
 CREATE TABLE IF NOT EXISTS cell_regions (      -- XCLR, one row per region
     cell_id INTEGER NOT NULL,
@@ -723,9 +723,9 @@ CREATE TABLE IF NOT EXISTS statics (
     model_path TEXT,                           -- MODL (ARMO: MOD2, then MOD4); NULL when absent
     flags INTEGER NOT NULL,                    -- record header flags
     full_name TEXT,                            -- FULL, resolved localized text when available
-    bounds_min_x REAL NOT NULL DEFAULT -64, bounds_min_y REAL NOT NULL DEFAULT -64,
-    bounds_min_z REAL NOT NULL DEFAULT -64, bounds_max_x REAL NOT NULL DEFAULT 64,
-    bounds_max_y REAL NOT NULL DEFAULT 64, bounds_max_z REAL NOT NULL DEFAULT 64,
+    bounds_min_x REAL, bounds_min_y REAL,
+    bounds_min_z REAL, bounds_max_x REAL,
+    bounds_max_y REAL, bounds_max_z REAL,
     bounds_valid INTEGER NOT NULL DEFAULT 0    -- 1 once integration measured the converted GLB
 );
 ```

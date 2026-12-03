@@ -71122,7 +71122,7 @@
         },
         {
           "path": "crates/engine/src/world/database.rs",
-          "anchor": "\"SELECT id,shallow_color,deep_color,reflection_color,fresnel,reflectivity,{opacity_column},{record_column} FROM waters \\"
+          "anchor": "\"SELECT id,shallow_color,deep_color,reflection_color,fresnel,reflectivity,{opacity_column},{record_column} FROM waters\""
         },
         {
           "path": "docs/research/water.md",

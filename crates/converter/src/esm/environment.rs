@@ -474,6 +474,7 @@ pub(crate) fn insert_cell(
     links: &Links<'_>,
     cell_id: u32,
     view: &SubrecordView<'_>,
+    omissions: &mut ProjectionOmissions,
 ) -> Result<()> {
     let link = |tag: &[u8; 4], targets: &[&[u8; 4]]| links.get(view, tag, targets);
     // DATA is one byte in old plugins and a u16 in Skyrim SE.
@@ -482,6 +483,21 @@ pub(crate) fn insert_cell(
         [low, high, ..] => Some(u32::from(u16::from_le_bytes([*low, *high]))),
         [] => None,
     });
+    let water_height = sized(view, b"XCLW", &[4])
+        .first_chunk::<4>()
+        .copied()
+        .map(f32::from_le_bytes)
+        .and_then(|raw| {
+            let valid = crate::esm::cell_cache::normalize_water_height(raw);
+            if valid.is_none() {
+                omissions.record(
+                    OmissionCategory::CellWaterHeightMarker,
+                    cell_id,
+                    format!("XCLW marker value {raw}"),
+                );
+            }
+            valid
+        });
     Row::default()
         .put("cell_id", cell_id)
         .put("data_flags", data_flags)
@@ -494,7 +510,7 @@ pub(crate) fn insert_cell(
         .put("owner_id", link(b"XOWN", &[b"FACT", b"ACHR", b"NPC_"]))
         .put("owner_rank", i32_at(sized(view, b"XRNK", &[4]), 0))
         .put("water_id", link(b"XCWT", &[b"WATR"]))
-        .real("water_height", f32_at(sized(view, b"XCLW", &[4]), 0))
+        .real("water_height", water_height)
         .insert(tx, "cell_environment")?;
     tx.prepare_cached("DELETE FROM cell_regions WHERE cell_id=?1")?
         .execute([cell_id])?;
@@ -796,4 +812,51 @@ fn insert_weather_list<'a>(
             .insert(tx, table)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::esm::projection_omissions::Severity;
+    use rusqlite::Connection;
+
+    #[test]
+    fn insert_cell_omits_xclw_water_height_markers_and_records_omission() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&tables_sql()).unwrap();
+
+        let master = HashMap::new();
+        let links = Links { master: &master };
+        let mut omissions = ProjectionOmissions::default();
+
+        let tx = conn.transaction().unwrap();
+        let cases: &[(u32, f32, Option<f64>)] = &[
+            (10, 12.5, Some(12.5)),
+            (11, f32::MAX, None),
+            (12, 4_294_953_216.0_f32, None),
+            (13, f32::NAN, None),
+            (14, -2_147_483_648.0_f32, None),
+        ];
+        for &(cell_id, raw_height, _) in cases {
+            let subrecords = vec![(b"XCLW".to_vec(), raw_height.to_le_bytes().to_vec())];
+            let view = SubrecordView::new(&subrecords);
+            insert_cell(&tx, &links, cell_id, &view, &mut omissions).unwrap();
+        }
+        tx.commit().unwrap();
+
+        for &(cell_id, _, expected) in cases {
+            let actual: Option<f64> = conn
+                .query_row(
+                    "SELECT water_height FROM cell_environment WHERE cell_id=?1",
+                    [cell_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(actual, expected, "cell {cell_id:#x}");
+        }
+
+        let entry = &omissions.categories[OmissionCategory::CellWaterHeightMarker.name()];
+        assert_eq!(entry.count, 4);
+        assert_eq!(entry.severity, Severity::Omitted);
+    }
 }
