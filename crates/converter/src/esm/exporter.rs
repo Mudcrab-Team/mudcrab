@@ -1478,6 +1478,9 @@ fn export_records(
         // legacy and in-house readers share one projection.
         super::doors::project_door_links(&tx)?;
     } else {
+        if !omissions.is_empty() {
+            omissions.print_summary();
+        }
         super::doors::refresh_placement_links(&tx, &edited_references)?;
     }
     tx.commit()

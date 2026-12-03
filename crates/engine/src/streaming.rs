@@ -2106,7 +2106,7 @@ fn spawn_cell(
                         let reason = if catalog.is_partial_water(form_id) {
                             "partial waters row missing required colour, factor, or opacity data"
                         } else {
-                            "water type FormID missing from waters table"
+                            "water type FormID missing or unreadable in waters table"
                         };
                         warn!(
                             cell = format_args!("{:08X}", payload.cell_id),
