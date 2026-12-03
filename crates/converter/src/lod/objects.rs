@@ -2151,19 +2151,19 @@ mod tests {
     #[test]
     fn tier_four_compacts_segment_vertices_and_preserves_geometry() {
         let tier4 = ChunkKey::new(60, LodTier::Tier4, ChunkAnchor::new(24, 20));
-        let make_vertex = |idx: usize| ObjectLodVertex {
-            position: [idx as f32 * 10.0, idx as f32 * 5.0, idx as f32],
-            atlas_basis: Some([
-                [0.5 + idx as f32 * 0.01, 0.0, 0.0],
-                [0.0, 0.25 + idx as f32 * 0.01, 0.0],
-            ]),
-            normal: Some([0.0, 0.0, 1.0]),
-            uv: Some([idx as f32 * 0.1, 1.0 - idx as f32 * 0.1]),
-            color: Some([(idx as u8).saturating_mul(20), 128, 64, 255]),
+        let make_vertex = |idx: u8| {
+            let f = f32::from(idx);
+            ObjectLodVertex {
+                position: [f * 10.0, f * 5.0, f],
+                atlas_basis: Some([[0.5 + f * 0.01, 0.0, 0.0], [0.0, 0.25 + f * 0.01, 0.0]]),
+                normal: Some([0.0, 0.0, 1.0]),
+                uv: Some([f * 0.1, 1.0 - f * 0.1]),
+                color: Some([idx.saturating_mul(20), 128, 64, 255]),
+            }
         };
         let mut s = shape(1, [0.0; 3]);
         s.large_reference = true;
-        s.vertices = (0..8).map(make_vertex).collect();
+        s.vertices = (0..8u8).map(make_vertex).collect();
         s.triangles = vec![[0, 1, 2], [2, 3, 4], [4, 5, 2], [6, 7, 5]];
         s.segments = vec![
             ObjectLodSegment {
@@ -2199,13 +2199,15 @@ mod tests {
         let views = document["bufferViews"].as_array().unwrap();
         let accessors = document["accessors"].as_array().unwrap();
         let bin = binary(&chunk.glb);
+        let json_usize = |value: &serde_json::Value| -> usize {
+            usize::try_from(value.as_u64().unwrap()).unwrap()
+        };
 
         let read_vec = |accessor_idx: usize, comps: usize| -> Vec<Vec<f32>> {
             let acc = &accessors[accessor_idx];
-            let view = &views[acc["bufferView"].as_u64().unwrap() as usize];
-            let start = view["byteOffset"].as_u64().unwrap() as usize
-                + acc["byteOffset"].as_u64().unwrap() as usize;
-            let count = acc["count"].as_u64().unwrap() as usize;
+            let view = &views[json_usize(&acc["bufferView"])];
+            let start = json_usize(&view["byteOffset"]) + json_usize(&acc["byteOffset"]);
+            let count = json_usize(&acc["count"]);
             let all = floats(&bin[start..start + count * comps * 4]);
             all.chunks_exact(comps).map(|c| c.to_vec()).collect()
         };
@@ -2221,36 +2223,30 @@ mod tests {
             let prim = &document["meshes"][piece_idx]["primitives"][0];
             let attrs = &prim["attributes"];
             assert_eq!(
-                accessors[attrs["POSITION"].as_u64().unwrap() as usize]["count"],
+                accessors[json_usize(&attrs["POSITION"])]["count"],
                 exp_vcount
             );
             assert_eq!(
-                accessors[attrs["TEXCOORD_0"].as_u64().unwrap() as usize]["count"],
+                accessors[json_usize(&attrs["TEXCOORD_0"])]["count"],
                 exp_vcount
             );
-            assert_eq!(
-                accessors[attrs["NORMAL"].as_u64().unwrap() as usize]["count"],
-                exp_vcount
-            );
+            assert_eq!(accessors[json_usize(&attrs["NORMAL"])]["count"], exp_vcount);
 
-            let pos = read_vec(attrs["POSITION"].as_u64().unwrap() as usize, 3);
-            let uv = read_vec(attrs["TEXCOORD_0"].as_u64().unwrap() as usize, 2);
-            let red = read_vec(
-                attrs[shared::lod::OBJECT_ATLAS_RED].as_u64().unwrap() as usize,
-                3,
-            );
-            let col = read_vec(attrs["COLOR_0"].as_u64().unwrap() as usize, 4);
+            let pos = read_vec(json_usize(&attrs["POSITION"]), 3);
+            let uv = read_vec(json_usize(&attrs["TEXCOORD_0"]), 2);
+            let red = read_vec(json_usize(&attrs[shared::lod::OBJECT_ATLAS_RED]), 3);
+            let col = read_vec(json_usize(&attrs["COLOR_0"]), 4);
 
-            let idx_acc = &accessors[prim["indices"].as_u64().unwrap() as usize];
-            let idx_view = &views[idx_acc["bufferView"].as_u64().unwrap() as usize];
-            let idx_start = idx_view["byteOffset"].as_u64().unwrap() as usize
-                + idx_acc["byteOffset"].as_u64().unwrap() as usize;
-            let idx_count = idx_acc["count"].as_u64().unwrap() as usize;
+            let idx_acc = &accessors[json_usize(&prim["indices"])];
+            let idx_view = &views[json_usize(&idx_acc["bufferView"])];
+            let idx_start =
+                json_usize(&idx_view["byteOffset"]) + json_usize(&idx_acc["byteOffset"]);
+            let idx_count = json_usize(&idx_acc["count"]);
             let indices: Vec<usize> = bin[idx_start..idx_start + idx_count * 4]
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .map(|c| u32::from_le_bytes(*c) as usize)
+                .map(|c| usize::try_from(u32::from_le_bytes(*c)).unwrap())
                 .collect();
 
             let block_origin = [0.0f32, -16.0 * 4096.0, 0.0];
