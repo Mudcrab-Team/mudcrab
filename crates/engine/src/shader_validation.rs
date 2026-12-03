@@ -382,6 +382,33 @@ fn variants(relative: &str) -> Vec<(String, Definitions)> {
                 ],
             ),
         )],
+        "crates/engine/src/shaders/lod_tree_prepass.wgsl" => vec![
+            variant(
+                "depth prepass with alpha cutout and stipple fade",
+                with_flags(
+                    base.clone(),
+                    &[
+                        "MAY_DISCARD",
+                        "PREPASS_FRAGMENT",
+                        "NORMAL_PREPASS",
+                        "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+                        "VERTEX_COLORS",
+                        "VERTEX_UVS_A",
+                    ],
+                ),
+            ),
+            variant(
+                "shadow prepass without depth output",
+                with_flags(base, &["MAY_DISCARD", "VERTEX_COLORS", "VERTEX_UVS_A"]),
+            ),
+        ],
+        "crates/engine/src/shaders/lod_tree.wgsl" => vec![
+            variant("tree billboard uncoloured", base.clone()),
+            variant(
+                "tree billboard with uv and stipple fade",
+                with_flags(base, &["VERTEX_COLORS", "VERTEX_UVS_A"]),
+            ),
+        ],
         "crates/engine/src/shaders/effect_palette_functions.wgsl" => vec![
             variant("palette lookup", base.clone()),
             variant(

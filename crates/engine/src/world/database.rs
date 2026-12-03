@@ -185,6 +185,12 @@ pub enum DatabaseRequest {
         worldspace_id: u32,
         queued_at: Instant,
     },
+    /// All tree LOD chunks of a worldspace (the additive `lod_tree_chunks` table).
+    LoadLodTreeChunks {
+        generation: u64,
+        worldspace_id: u32,
+        queued_at: Instant,
+    },
     Shutdown,
 }
 
@@ -261,13 +267,25 @@ pub struct LodObjectResponse {
     pub atlas: std::result::Result<Option<LodObjectAtlas>, LodQueryFailure>,
 }
 
-/// The shared object LOD atlas of a worldspace: a KTX2 file every object chunk of the worldspace
-/// references (the additive `lod_object_atlases` table).
+/// The shared object or tree LOD atlas of a worldspace: a KTX2 file referenced by every chunk of
+/// the worldspace (`lod_object_atlases` or `lod_tree_atlases`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LodObjectAtlas {
     pub worldspace_id: u32,
     pub payload_path: String,
     pub content_hash: String,
+}
+
+/// Shared tree LOD atlas metadata (`lod_tree_atlases`).
+pub type LodTreeAtlas = LodObjectAtlas;
+
+/// Generation-tagged result of loading a worldspace's tree LOD chunks on its own channel.
+#[derive(Debug)]
+pub struct LodTreeResponse {
+    pub generation: u64,
+    pub worldspace_id: u32,
+    pub result: std::result::Result<Vec<LodChunkMetadata>, LodQueryFailure>,
+    pub atlas: std::result::Result<Option<LodTreeAtlas>, LodQueryFailure>,
 }
 
 /// Whether an asynchronous query failed temporarily or rejected invalid metadata.
@@ -323,6 +341,7 @@ pub struct WorldDatabase {
     responses: Receiver<DatabaseResponse>,
     lod_responses: Receiver<LodChunkResponse>,
     lod_object_responses: Receiver<LodObjectResponse>,
+    lod_tree_responses: Receiver<LodTreeResponse>,
     worker: Option<thread::JoinHandle<()>>,
     worker_stopped: Arc<AtomicBool>,
     lod_worker: Option<thread::JoinHandle<()>>,
@@ -931,6 +950,7 @@ impl WorldDatabase {
         let (response_tx, responses) = unbounded();
         let (_lod_tx, lod_responses) = unbounded();
         let (_lod_object_tx, lod_object_responses) = unbounded();
+        let (_lod_tree_tx, lod_tree_responses) = unbounded();
         (
             Self {
                 lod_requests: requests.clone(),
@@ -938,6 +958,7 @@ impl WorldDatabase {
                 responses,
                 lod_responses,
                 lod_object_responses,
+                lod_tree_responses,
                 worker: None,
                 worker_stopped: Arc::new(AtomicBool::new(true)),
                 lod_worker: None,
@@ -958,6 +979,7 @@ impl WorldDatabase {
         let (_response_tx, responses) = unbounded();
         let (_lod_tx, lod_responses) = unbounded();
         let (lod_object_tx, lod_object_responses) = unbounded();
+        let (_lod_tree_tx, lod_tree_responses) = unbounded();
         (
             Self {
                 lod_requests: requests.clone(),
@@ -965,6 +987,7 @@ impl WorldDatabase {
                 responses,
                 lod_responses,
                 lod_object_responses,
+                lod_tree_responses,
                 worker: None,
                 worker_stopped: Arc::new(AtomicBool::new(true)),
                 lod_worker: None,
@@ -972,6 +995,35 @@ impl WorldDatabase {
             },
             request_rx,
             lod_object_tx,
+        )
+    }
+
+    /// [`Self::channel_fixture`] that keeps the tree LOD response sender, so a test can answer a
+    /// tree chunk request itself.
+    #[cfg(test)]
+    pub(crate) fn channel_fixture_with_lod_trees(
+        capacity: usize,
+    ) -> (Self, Receiver<DatabaseRequest>, Sender<LodTreeResponse>) {
+        let (requests, request_rx) = bounded(capacity);
+        let (_response_tx, responses) = unbounded();
+        let (_lod_tx, lod_responses) = unbounded();
+        let (_lod_object_tx, lod_object_responses) = unbounded();
+        let (lod_tree_tx, lod_tree_responses) = unbounded();
+        (
+            Self {
+                lod_requests: requests.clone(),
+                requests,
+                responses,
+                lod_responses,
+                lod_object_responses,
+                lod_tree_responses,
+                worker: None,
+                worker_stopped: Arc::new(AtomicBool::new(true)),
+                lod_worker: None,
+                lod_worker_stopped: Arc::new(AtomicBool::new(true)),
+            },
+            request_rx,
+            lod_tree_tx,
         )
     }
 
@@ -1000,10 +1052,12 @@ impl WorldDatabase {
         let (response_tx, response_rx) = unbounded();
         let (lod_response_tx, lod_response_rx) = unbounded();
         let (lod_object_tx, lod_object_rx) = unbounded();
+        let (lod_tree_tx, lod_tree_rx) = unbounded();
         let worker_stopped = Arc::new(AtomicBool::new(false));
         let stopped = worker_stopped.clone();
         let worker_lod_response_tx = lod_response_tx.clone();
         let worker_lod_object_tx = lod_object_tx.clone();
+        let worker_lod_tree_tx = lod_tree_tx.clone();
         let worker = thread::Builder::new()
             .name("mudcrab-world-db".into())
             .spawn(move || {
@@ -1014,6 +1068,7 @@ impl WorldDatabase {
                     response_tx,
                     worker_lod_response_tx,
                     worker_lod_object_tx,
+                    worker_lod_tree_tx,
                 );
                 stopped.store(true, Ordering::Release);
             })
@@ -1023,7 +1078,13 @@ impl WorldDatabase {
         let lod_worker = match thread::Builder::new()
             .name("mudcrab-world-lod-db".into())
             .spawn(move || {
-                lod_worker(lod_path, lod_request_rx, lod_response_tx, lod_object_tx);
+                lod_worker(
+                    lod_path,
+                    lod_request_rx,
+                    lod_response_tx,
+                    lod_object_tx,
+                    lod_tree_tx,
+                );
                 lod_stopped.store(true, Ordering::Release);
             })
             .wrap_err("failed to start world LOD database worker")
@@ -1041,6 +1102,7 @@ impl WorldDatabase {
             responses: response_rx,
             lod_responses: lod_response_rx,
             lod_object_responses: lod_object_rx,
+            lod_tree_responses: lod_tree_rx,
             worker: Some(worker),
             worker_stopped,
             lod_worker: Some(lod_worker),
@@ -1093,6 +1155,30 @@ impl WorldDatabase {
     /// Read the next object LOD response.
     pub fn try_lod_object_response(&self) -> Option<LodObjectResponse> {
         self.lod_object_responses.try_recv().ok()
+    }
+
+    /// Queue a load of every tree LOD chunk of `worldspace_id` on the dedicated LOD worker.
+    pub fn request_lod_tree_chunks(&self, generation: u64, worldspace_id: u32) -> Result<()> {
+        enqueue_request(
+            &self.lod_requests,
+            DatabaseRequest::LoadLodTreeChunks {
+                generation,
+                worldspace_id,
+                queued_at: Instant::now(),
+            },
+        )
+    }
+
+    /// Read the next tree LOD response.
+    pub fn try_lod_tree_response(&self) -> Option<LodTreeResponse> {
+        match self.lod_tree_responses.try_recv() {
+            Ok(response) => Some(response),
+            Err(crossbeam_channel::TryRecvError::Empty) => None,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                bevy::log::warn!("tree LOD database worker stopped");
+                None
+            }
+        }
     }
 }
 
@@ -1164,6 +1250,7 @@ fn lod_worker(
     requests: Receiver<DatabaseRequest>,
     lod_responses: Sender<LodChunkResponse>,
     lod_object_responses: Sender<LodObjectResponse>,
+    lod_tree_responses: Sender<LodTreeResponse>,
 ) {
     let setup = Connection::open_with_flags(
         &path,
@@ -1196,6 +1283,20 @@ fn lod_worker(
                 if !handle_lod_object_chunks_request(
                     setup.as_ref().map_err(String::as_str),
                     &lod_object_responses,
+                    generation,
+                    worldspace_id,
+                ) {
+                    break;
+                }
+            }
+            DatabaseRequest::LoadLodTreeChunks {
+                generation,
+                worldspace_id,
+                queued_at: _,
+            } => {
+                if !handle_lod_tree_chunks_request(
+                    setup.as_ref().map_err(String::as_str),
+                    &lod_tree_responses,
                     generation,
                     worldspace_id,
                 ) {
@@ -1249,16 +1350,19 @@ fn handle_lod_chunks_request(
         .is_ok()
 }
 
-fn handle_lod_object_chunks_request(
+fn load_world_lod_chunks_and_atlas(
     connection: std::result::Result<&Connection, &str>,
-    lod_object_responses: &Sender<LodObjectResponse>,
-    generation: u64,
     worldspace_id: u32,
-) -> bool {
-    let (result, atlas) = match connection {
+    load_chunks: fn(&Connection, u32) -> Result<Vec<LodChunkMetadata>>,
+    load_atlas: fn(&Connection, u32) -> Result<Option<LodObjectAtlas>>,
+) -> (
+    std::result::Result<Vec<LodChunkMetadata>, LodQueryFailure>,
+    std::result::Result<Option<LodObjectAtlas>, LodQueryFailure>,
+) {
+    match connection {
         Ok(connection) => (
-            load_lod_object_chunks(connection, worldspace_id).map_err(LodQueryFailure::from_error),
-            load_lod_object_atlas(connection, worldspace_id).map_err(LodQueryFailure::from_error),
+            load_chunks(connection, worldspace_id).map_err(LodQueryFailure::from_error),
+            load_atlas(connection, worldspace_id).map_err(LodQueryFailure::from_error),
         ),
         Err(error) => (
             Err(LodQueryFailure {
@@ -1270,9 +1374,45 @@ fn handle_lod_object_chunks_request(
                 reason: error.to_string(),
             }),
         ),
-    };
+    }
+}
+
+fn handle_lod_object_chunks_request(
+    connection: std::result::Result<&Connection, &str>,
+    lod_object_responses: &Sender<LodObjectResponse>,
+    generation: u64,
+    worldspace_id: u32,
+) -> bool {
+    let (result, atlas) = load_world_lod_chunks_and_atlas(
+        connection,
+        worldspace_id,
+        load_lod_object_chunks,
+        load_lod_object_atlas,
+    );
     lod_object_responses
         .send(LodObjectResponse {
+            generation,
+            worldspace_id,
+            result,
+            atlas,
+        })
+        .is_ok()
+}
+
+fn handle_lod_tree_chunks_request(
+    connection: std::result::Result<&Connection, &str>,
+    lod_tree_responses: &Sender<LodTreeResponse>,
+    generation: u64,
+    worldspace_id: u32,
+) -> bool {
+    let (result, atlas) = load_world_lod_chunks_and_atlas(
+        connection,
+        worldspace_id,
+        load_lod_tree_chunks,
+        load_lod_tree_atlas,
+    );
+    lod_tree_responses
+        .send(LodTreeResponse {
             generation,
             worldspace_id,
             result,
@@ -1288,6 +1428,7 @@ fn worker(
     responses: Sender<DatabaseResponse>,
     lod_responses: Sender<LodChunkResponse>,
     lod_object_responses: Sender<LodObjectResponse>,
+    lod_tree_responses: Sender<LodTreeResponse>,
 ) {
     // Which optional tables and columns this database has does not change while it is open, so
     // the reference query is built once for the connection. If the database cannot be opened or
@@ -1387,6 +1528,23 @@ fn worker(
                         .map(|(connection, _)| connection)
                         .map_err(String::as_str),
                     &lod_object_responses,
+                    generation,
+                    worldspace_id,
+                ) {
+                    break;
+                }
+            }
+            DatabaseRequest::LoadLodTreeChunks {
+                generation,
+                worldspace_id,
+                queued_at: _,
+            } => {
+                if !handle_lod_tree_chunks_request(
+                    setup
+                        .as_ref()
+                        .map(|(connection, _)| connection)
+                        .map_err(String::as_str),
+                    &lod_tree_responses,
                     generation,
                     worldspace_id,
                 ) {
@@ -1501,6 +1659,124 @@ fn lod_build_identity(connection: &Connection) -> Result<String> {
     Ok(build_identity)
 }
 
+fn load_named_lod_chunks(
+    connection: &Connection,
+    worldspace_id: u32,
+    table: &str,
+    canonical_payload_path: fn(ChunkKey) -> String,
+) -> Result<Vec<LodChunkMetadata>> {
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [table],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(Vec::new());
+    }
+    let exists_sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE worldspace_id=?1)");
+    let has_chunks: bool = connection.query_row(&exists_sql, [worldspace_id], |row| row.get(0))?;
+    if !has_chunks {
+        return Ok(Vec::new());
+    }
+    let origin = lod_worldspace_origin(connection, worldspace_id)?;
+    let build_identity = lod_build_identity(connection)?;
+    let select_sql = format!(
+        "SELECT worldspace_id,tier,anchor_x,anchor_y,payload_path,content_hash,\
+         bounds_min_x,bounds_min_y,bounds_min_z,bounds_max_x,bounds_max_y,bounds_max_z,\
+         source_cells FROM {table} WHERE worldspace_id=?1 ORDER BY tier,anchor_x,anchor_y"
+    );
+    let mut statement = connection.prepare_cached(&select_sql)?;
+    let rows = statement.query_map([worldspace_id], RawLodChunk::from_row)?;
+    rows.map(|row| {
+        validate_lod_chunk(
+            row?,
+            worldspace_id,
+            origin,
+            &build_identity,
+            canonical_payload_path,
+        )
+    })
+    .collect()
+}
+
+fn load_named_lod_atlas(
+    connection: &Connection,
+    worldspace_id: u32,
+    table: &str,
+    kind: &str,
+    canonical_atlas_path: fn(u32) -> String,
+) -> Result<Option<LodObjectAtlas>> {
+    let has_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [table],
+        |row| row.get(0),
+    )?;
+    if !has_table {
+        return Ok(None);
+    }
+    let select_sql =
+        format!("SELECT payload_path, content_hash FROM {table} WHERE worldspace_id=?1");
+    let row: Option<(String, String)> = connection
+        .query_row(&select_sql, [worldspace_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .map(Some)
+        .or_else(|error| match error {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    let Some((payload_path, content_hash)) = row else {
+        return Ok(None);
+    };
+    let canonical = canonical_atlas_path(worldspace_id);
+    color_eyre::eyre::ensure!(
+        is_safe_relative_asset_path(&payload_path) && payload_path == canonical,
+        "{kind} LOD atlas of worldspace {worldspace_id} has unsafe or non-canonical path {payload_path:?}; expected {canonical:?}"
+    );
+    color_eyre::eyre::ensure!(
+        is_canonical_sha256(&content_hash),
+        "{kind} LOD atlas of worldspace {worldspace_id} has an invalid content hash"
+    );
+    Ok(Some(LodObjectAtlas {
+        worldspace_id,
+        payload_path,
+        content_hash,
+    }))
+}
+
+fn verify_named_lod_atlas(assets: &Path, atlas: &LodObjectAtlas, kind: &str) -> Result<()> {
+    crate::streaming::lod::verify_payload_hash(
+        assets.join(&atlas.payload_path),
+        atlas.content_hash.clone(),
+    )
+    .map_err(|failure| {
+        color_eyre::eyre::eyre!(
+            "the shared {kind} LOD atlas {} failed its integrity check: {}",
+            atlas.payload_path,
+            failure.reason()
+        )
+    })
+}
+
+fn verify_named_lod_payloads(assets: &Path, chunks: &[LodChunkMetadata], kind: &str) -> Result<()> {
+    for chunk in chunks {
+        // The terrain loader's own check: it reads the file, hashes it and reports a missing
+        // file or a different SHA-256 as an error.
+        crate::streaming::lod::verify_payload_hash(
+            assets.join(&chunk.payload_path),
+            chunk.content_hash.clone(),
+        )
+        .map_err(|failure| {
+            color_eyre::eyre::eyre!(
+                "{kind} LOD chunk {:?} failed its integrity check: {}",
+                chunk.key,
+                failure.reason()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 /// Object LOD chunks of a worldspace, from the additive `lod_object_chunks` table.
 ///
 /// Returns no chunks for a pack without that table, so a pack converted before object LOD loads
@@ -1512,41 +1788,25 @@ pub fn load_lod_object_chunks(
     connection: &Connection,
     worldspace_id: u32,
 ) -> Result<Vec<LodChunkMetadata>> {
-    let has_table: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lod_object_chunks')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_table {
-        return Ok(Vec::new());
-    }
-    let has_chunks: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM lod_object_chunks WHERE worldspace_id=?1)",
-        [worldspace_id],
-        |row| row.get(0),
-    )?;
-    if !has_chunks {
-        return Ok(Vec::new());
-    }
-    let origin = lod_worldspace_origin(connection, worldspace_id)?;
-    let build_identity = lod_build_identity(connection)?;
-    let mut statement = connection.prepare_cached(
-        "SELECT worldspace_id,tier,anchor_x,anchor_y,payload_path,content_hash,\
-         bounds_min_x,bounds_min_y,bounds_min_z,bounds_max_x,bounds_max_y,bounds_max_z,\
-         source_cells FROM lod_object_chunks WHERE worldspace_id=?1 \
-         ORDER BY tier,anchor_x,anchor_y",
-    )?;
-    let rows = statement.query_map([worldspace_id], RawLodChunk::from_row)?;
-    rows.map(|row| {
-        validate_lod_chunk(
-            row?,
-            worldspace_id,
-            origin,
-            &build_identity,
-            object_chunk_payload_path,
-        )
-    })
-    .collect()
+    load_named_lod_chunks(
+        connection,
+        worldspace_id,
+        "lod_object_chunks",
+        object_chunk_payload_path,
+    )
+}
+
+/// Tree LOD chunks of a worldspace, from the additive `lod_tree_chunks` table.
+pub fn load_lod_tree_chunks(
+    connection: &Connection,
+    worldspace_id: u32,
+) -> Result<Vec<LodChunkMetadata>> {
+    load_named_lod_chunks(
+        connection,
+        worldspace_id,
+        "lod_tree_chunks",
+        shared::lod::tree_chunk_payload_path,
+    )
 }
 
 /// The shared object LOD atlas of a worldspace, from the additive `lod_object_atlases` table.
@@ -1557,80 +1817,50 @@ pub fn load_lod_object_atlas(
     connection: &Connection,
     worldspace_id: u32,
 ) -> Result<Option<LodObjectAtlas>> {
-    let has_table: bool = connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lod_object_atlases')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_table {
-        return Ok(None);
-    }
-    let row: Option<(String, String)> = connection
-        .query_row(
-            "SELECT payload_path, content_hash FROM lod_object_atlases WHERE worldspace_id=?1",
-            [worldspace_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .map(Some)
-        .or_else(|error| match error {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })?;
-    let Some((payload_path, content_hash)) = row else {
-        return Ok(None);
-    };
-    let canonical = shared::lod::object_atlas_path(worldspace_id);
-    color_eyre::eyre::ensure!(
-        is_safe_relative_asset_path(&payload_path) && payload_path == canonical,
-        "object LOD atlas of worldspace {worldspace_id} has unsafe or non-canonical path {payload_path:?}; expected {canonical:?}"
-    );
-    color_eyre::eyre::ensure!(
-        is_canonical_sha256(&content_hash),
-        "object LOD atlas of worldspace {worldspace_id} has an invalid content hash"
-    );
-    Ok(Some(LodObjectAtlas {
+    load_named_lod_atlas(
+        connection,
         worldspace_id,
-        payload_path,
-        content_hash,
-    }))
+        "lod_object_atlases",
+        "object",
+        shared::lod::object_atlas_path,
+    )
+}
+
+/// The shared tree LOD atlas of a worldspace, from the additive `lod_tree_atlases` table.
+pub fn load_lod_tree_atlas(
+    connection: &Connection,
+    worldspace_id: u32,
+) -> Result<Option<LodTreeAtlas>> {
+    load_named_lod_atlas(
+        connection,
+        worldspace_id,
+        "lod_tree_atlases",
+        "tree",
+        shared::lod::tree_atlas_path,
+    )
 }
 
 /// Checks that the shared atlas file exists under `assets` and matches its recorded SHA-256. A
 /// missing or damaged atlas is an error that names the file.
 pub fn verify_lod_object_atlas(assets: &Path, atlas: &LodObjectAtlas) -> Result<()> {
-    crate::streaming::lod::verify_payload_hash(
-        assets.join(&atlas.payload_path),
-        atlas.content_hash.clone(),
-    )
-    .map_err(|failure| {
-        color_eyre::eyre::eyre!(
-            "the shared object LOD atlas {} failed its integrity check: {}",
-            atlas.payload_path,
-            failure.reason()
-        )
-    })
+    verify_named_lod_atlas(assets, atlas, "object")
+}
+
+/// Checks that the shared tree atlas file exists under `assets` and matches its recorded SHA-256.
+pub fn verify_lod_tree_atlas(assets: &Path, atlas: &LodTreeAtlas) -> Result<()> {
+    verify_named_lod_atlas(assets, atlas, "tree")
 }
 
 /// Checks that every object LOD chunk's file exists under `assets` and matches its recorded
 /// SHA-256. A listed chunk whose file is missing or damaged is an error that names the chunk: the
 /// pack fails closed instead of drawing without it.
 pub fn verify_lod_object_payloads(assets: &Path, chunks: &[LodChunkMetadata]) -> Result<()> {
-    for chunk in chunks {
-        // The terrain loader's own check: it reads the file, hashes it and reports a missing
-        // file or a different SHA-256 as an error.
-        crate::streaming::lod::verify_payload_hash(
-            assets.join(&chunk.payload_path),
-            chunk.content_hash.clone(),
-        )
-        .map_err(|failure| {
-            color_eyre::eyre::eyre!(
-                "object LOD chunk {:?} failed its integrity check: {}",
-                chunk.key,
-                failure.reason()
-            )
-        })?;
-    }
-    Ok(())
+    verify_named_lod_payloads(assets, chunks, "object")
+}
+
+/// Checks that every tree LOD chunk's file exists under `assets` and matches its recorded SHA-256.
+pub fn verify_lod_tree_payloads(assets: &Path, chunks: &[LodChunkMetadata]) -> Result<()> {
+    verify_named_lod_payloads(assets, chunks, "tree")
 }
 
 fn has_lod_table(connection: &Connection) -> Result<bool> {
@@ -3162,6 +3392,7 @@ pub(crate) mod tests {
                 path,
                 WorldDatabaseFeatures::default(),
                 inbox,
+                unbounded().0,
                 unbounded().0,
                 unbounded().0,
                 unbounded().0,
@@ -4864,6 +5095,7 @@ pub(crate) mod tests {
             response_tx,
             lod_response_tx,
             unbounded().0,
+            unbounded().0,
         );
 
         let responses: Vec<DatabaseResponse> = response_rx.try_iter().collect();
@@ -4902,6 +5134,7 @@ pub(crate) mod tests {
             request_rx,
             cell_response_tx,
             lod_response_tx,
+            unbounded().0,
             unbounded().0,
         );
 
@@ -4943,6 +5176,7 @@ pub(crate) mod tests {
             cell_response_tx,
             lod_response_tx,
             object_tx,
+            unbounded().0,
         );
 
         let with_chunks = object_rx.try_recv().unwrap();
@@ -4954,6 +5188,110 @@ pub(crate) mod tests {
         // Terrain intake never sees an object response.
         assert!(lod_response_rx.try_recv().is_err());
         assert!(cell_response_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_worker_answers_tree_chunk_requests_on_their_own_channel_and_verifies_payloads() {
+        use sha2::{Digest, Sha256};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.db");
+        let connection = Connection::open(&path).unwrap();
+        lod_fixture(&connection);
+        let key = ChunkKey::new(60, LodTier::Tier4, ChunkAnchor::new(0, 0));
+        let payload_path = shared::lod::tree_chunk_payload_path(key);
+        let payload_bytes = b"MCTREE1";
+        let payload_hash = format!("{:x}", Sha256::digest(payload_bytes));
+        let full_payload = directory.path().join(&payload_path);
+        std::fs::create_dir_all(full_payload.parent().unwrap()).unwrap();
+        std::fs::write(&full_payload, payload_bytes).unwrap();
+        let atlas_path = shared::lod::tree_atlas_path(60);
+        let atlas_bytes = b"ktx2";
+        let atlas_hash = format!("{:x}", Sha256::digest(atlas_bytes));
+        std::fs::write(directory.path().join(&atlas_path), atlas_bytes).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE lod_tree_chunks (
+                    worldspace_id INTEGER NOT NULL,
+                    tier INTEGER NOT NULL,
+                    anchor_x INTEGER NOT NULL,
+                    anchor_y INTEGER NOT NULL,
+                    payload_path TEXT NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    bounds_min_x REAL NOT NULL,
+                    bounds_min_y REAL NOT NULL,
+                    bounds_min_z REAL NOT NULL,
+                    bounds_max_x REAL NOT NULL,
+                    bounds_max_y REAL NOT NULL,
+                    bounds_max_z REAL NOT NULL,
+                    source_cells TEXT NOT NULL,
+                    PRIMARY KEY (worldspace_id, tier, anchor_x, anchor_y)
+                );
+                CREATE TABLE lod_tree_atlases (
+                    worldspace_id INTEGER PRIMARY KEY,
+                    payload_path TEXT NOT NULL,
+                    content_hash TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO lod_tree_chunks VALUES (60, 4, 0, 0, ?1, ?2, 0, 0, 0, 10, 10, 10, '-12,20')",
+                rusqlite::params![payload_path, payload_hash],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO lod_tree_atlases VALUES (60, ?1, ?2)",
+                rusqlite::params![atlas_path, atlas_hash],
+            )
+            .unwrap();
+        drop(connection);
+
+        let (request_tx, request_rx) = bounded(3);
+        let (cell_response_tx, cell_response_rx) = unbounded();
+        let (lod_response_tx, lod_response_rx) = unbounded();
+        let (object_tx, object_rx) = unbounded();
+        let (tree_tx, tree_rx) = unbounded();
+        for worldspace_id in [60, 61] {
+            request_tx
+                .send(DatabaseRequest::LoadLodTreeChunks {
+                    generation: 5,
+                    worldspace_id,
+                    queued_at: Instant::now(),
+                })
+                .unwrap();
+        }
+        request_tx.send(DatabaseRequest::Shutdown).unwrap();
+
+        worker(
+            path,
+            WorldDatabaseFeatures::default(),
+            request_rx,
+            cell_response_tx,
+            lod_response_tx,
+            object_tx,
+            tree_tx,
+        );
+
+        let with_chunks = tree_rx.try_recv().unwrap();
+        assert_eq!((with_chunks.generation, with_chunks.worldspace_id), (5, 60));
+        let chunks = with_chunks.result.unwrap();
+        assert_eq!(chunks.len(), 1);
+        let atlas = with_chunks.atlas.unwrap().unwrap();
+        verify_lod_tree_atlas(directory.path(), &atlas).unwrap();
+        verify_lod_tree_payloads(directory.path(), &chunks).unwrap();
+
+        let empty = tree_rx.try_recv().unwrap();
+        assert_eq!(empty.worldspace_id, 61);
+        assert!(empty.result.unwrap().is_empty());
+        assert!(empty.atlas.unwrap().is_none());
+        assert!(object_rx.try_recv().is_err());
+        assert!(lod_response_rx.try_recv().is_err());
+        assert!(cell_response_rx.try_recv().is_err());
+
+        std::fs::write(&full_payload, b"tampered").unwrap();
+        assert!(verify_lod_tree_payloads(directory.path(), &chunks).is_err());
     }
 
     #[test]
@@ -5841,6 +6179,7 @@ pub(crate) mod tests {
         let (response_tx, response_rx) = unbounded();
         let (lod_tx, lod_responses) = unbounded();
         let (lod_obj_tx, lod_object_responses) = unbounded();
+        let (lod_tree_tx, lod_tree_responses) = unbounded();
         let cell_worker_stopped = Arc::new(AtomicBool::new(false));
         let cell_stopped_flag = cell_worker_stopped.clone();
         let worker = thread::Builder::new()
@@ -5852,6 +6191,7 @@ pub(crate) mod tests {
                     response_tx,
                     lod_tx,
                     lod_obj_tx,
+                    lod_tree_tx,
                 );
                 cell_stopped_flag.store(true, Ordering::Release);
             })
@@ -5862,6 +6202,7 @@ pub(crate) mod tests {
             responses: response_rx,
             lod_responses,
             lod_object_responses,
+            lod_tree_responses,
             worker: Some(worker),
             worker_stopped: cell_worker_stopped,
             lod_worker: None,

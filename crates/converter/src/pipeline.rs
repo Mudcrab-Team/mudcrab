@@ -118,6 +118,12 @@ pub struct PipelineReport {
     /// Wall time of the object LOD stage, included in `lod_elapsed_ms`.
     #[serde(default)]
     pub object_lod_elapsed_ms: u128,
+    /// Retail tree LOD chunks published this run (separate from terrain and object chunks).
+    #[serde(default)]
+    pub tree_lod_chunks: u64,
+    /// Wall time of the tree LOD stage, included in `lod_elapsed_ms`.
+    #[serde(default)]
+    pub tree_lod_elapsed_ms: u128,
     /// Wall time of package publication, including seals/verification when replacing
     /// an output. Excludes subsequent ingestion-cache persistence and pruning.
     #[serde(default)]
@@ -4138,7 +4144,8 @@ pub(crate) fn validate_artifacts(
     // A listed object LOD chunk that is missing or damaged fails the package, as a damaged
     // terrain chunk does. A pack without object LOD reads nothing here beyond the database table
     // list.
-    crate::lod::objects::validate_object_lod_package(staging)
+    crate::lod::objects::validate_object_lod_package(staging)?;
+    crate::lod::trees::validate_tree_lod_package(staging)
 }
 
 /// Checks one generated artifact. `lua` is the compiler for Luau scripts, created on first use so
@@ -4231,6 +4238,16 @@ pub(crate) fn validate_artifact(
         {
             crate::lod::objects::validate_object_glb(&fs::read(&path)?)
                 .wrap_err_with(|| format!("invalid object LOD chunk {}", path.display()))?;
+        }
+        Some("bin")
+            if relative.starts_with("lod")
+                && relative
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("trees_")) =>
+        {
+            shared::lod::decode_tree_block(&fs::read(&path)?)
+                .wrap_err_with(|| format!("invalid tree LOD chunk {}", path.display()))?;
         }
         Some("glb") => {
             // Only the 12-byte GLB header is checked, so only the header is read.
@@ -5993,6 +6010,23 @@ async fn compile_lod_chunks_inline(
     } else {
         crate::lod::object_stage::ObjectLodStage::default()
     };
+    let tree_lod = if compiled_worlds > 0 {
+        let started = Instant::now();
+        let stage = crate::lod::tree_stage::build_tree_lod(config, staging, &connection)?;
+        report.tree_lod_chunks = stage.chunks.len() as u64;
+        report.tree_lod_elapsed_ms = started.elapsed().as_millis();
+        report.notices.extend(stage.notices.iter().cloned());
+        report.lod_warnings.extend(stage.warnings.iter().cloned());
+        report
+            .artifacts
+            .extend(stage.chunks.iter().map(|(path, _)| PathBuf::from(path)));
+        report
+            .artifacts
+            .extend(stage.atlases.iter().map(|(path, _)| PathBuf::from(path)));
+        stage
+    } else {
+        crate::lod::tree_stage::TreeLodStage::default()
+    };
     if compiled_worlds > 0 {
         report.artifacts.push(PathBuf::from("lod-manifest.json"));
         terrain_reconciliation.objects_recorded_worlds =
@@ -6036,6 +6070,10 @@ async fn compile_lod_chunks_inline(
             object_chunk_inputs: object_lod.chunks.iter().cloned().collect(),
             object_atlases: object_lod.atlases.iter().cloned().collect(),
             object_normal_atlases: object_lod.normal_atlases.iter().cloned().collect(),
+            tree_chunks: tree_lod.chunks.len() as u64,
+            trees_compiler_version: tree_lod.compiler_version,
+            tree_chunk_inputs: tree_lod.chunks.iter().cloned().collect(),
+            tree_atlases: tree_lod.atlases.iter().cloned().collect(),
             reconciliation,
         };
         let bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -7943,6 +7981,10 @@ mod tests {
                 object_chunk_inputs: BTreeMap::new(),
                 object_atlases: BTreeMap::new(),
                 object_normal_atlases: BTreeMap::new(),
+                tree_chunks: 0,
+                trees_compiler_version: 0,
+                tree_chunk_inputs: BTreeMap::new(),
+                tree_atlases: BTreeMap::new(),
                 reconciliation: None,
             };
             Proof {
@@ -8784,12 +8826,42 @@ mod tests {
         let terrain_textures = data.join("textures/terrain").join(&world);
         fs::write(terrain_textures.join(format!("{stem}.dds")), &map).unwrap();
         fs::write(terrain_textures.join(format!("{stem}_n.dds")), &map).unwrap();
+        let tree_meshes = data.join(format!("meshes/terrain/{world}/trees"));
+        let tree_textures = data.join(format!("textures/terrain/{world}/trees"));
+        fs::create_dir_all(&tree_meshes).unwrap();
+        fs::create_dir_all(&tree_textures).unwrap();
+        let mut lst = Vec::new();
+        lst.extend_from_slice(&1i32.to_le_bytes());
+        lst.extend_from_slice(&9i32.to_le_bytes());
+        for value in [400.0f32, 1200.0, 0.1, 0.2, 0.3, 0.4] {
+            lst.extend_from_slice(&value.to_le_bytes());
+        }
+        lst.extend_from_slice(&0u32.to_le_bytes());
+        fs::write(tree_meshes.join(format!("{world}.lst")), lst).unwrap();
+        let mut btt = Vec::new();
+        btt.extend_from_slice(&1i32.to_le_bytes());
+        btt.extend_from_slice(&9i32.to_le_bytes());
+        btt.extend_from_slice(&1i32.to_le_bytes());
+        for value in [
+            x as f32 * 4096.0 + 100.0,
+            y as f32 * 4096.0 + 200.0,
+            10.0,
+            0.5,
+            1.0,
+        ] {
+            btt.extend_from_slice(&value.to_le_bytes());
+        }
+        btt.extend_from_slice(&0x0001_37C9u32.to_le_bytes());
+        btt.extend_from_slice(&[0u8; 8]);
+        fs::write(tree_meshes.join(format!("{world}.4.{x}.{y}.btt")), btt).unwrap();
+        fs::write(tree_textures.join(format!("{world}treelod.dds")), &map).unwrap();
         config.terrain_lod_source = crate::config::TerrainLodSource::Retail;
 
         let check = |root: &Path, report: &PipelineReport| {
             assert!(report.complete, "{:?}", report.warnings);
             assert!(!root.join(CHECKPOINT_DIR).exists());
             assert_eq!(report.object_lod_chunks, 1, "{:?}", report.lod_warnings);
+            assert_eq!(report.tree_lod_chunks, 1, "{:?}", report.lod_warnings);
             let manifest: LodManifest =
                 serde_json::from_slice(&fs::read(root.join("lod-manifest.json")).unwrap()).unwrap();
             assert_eq!(manifest.object_chunks, 1);
@@ -8821,6 +8893,18 @@ mod tests {
                 manifest.objects_compiler_version,
                 crate::lod::objects::OBJECT_COMPILER_VERSION
             );
+            assert_eq!(manifest.tree_chunks, 1);
+            assert_eq!(manifest.tree_chunk_inputs.len(), 1);
+            assert_eq!(manifest.tree_atlases.len(), 1);
+            let (tree_atlas_path, tree_atlas_hash) = manifest.tree_atlases.iter().next().unwrap();
+            assert_eq!(
+                &hash_file(&root.join(tree_atlas_path)).unwrap(),
+                tree_atlas_hash
+            );
+            assert_eq!(
+                manifest.trees_compiler_version,
+                crate::lod::trees::TREE_COMPILER_VERSION
+            );
             let database = Connection::open(root.join("skyrim_world.db")).unwrap();
             let (path, hash): (String, String) = database
                 .query_row(
@@ -8830,8 +8914,17 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(hash_file(&root.join(&path)).unwrap(), hash);
+            let (tree_path, tree_hash): (String, String) = database
+                .query_row(
+                    "SELECT payload_path, content_hash FROM lod_tree_chunks",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(hash_file(&root.join(&tree_path)).unwrap(), tree_hash);
             // The package check the pipeline ran passes now and fails on a damaged chunk.
             crate::lod::objects::validate_object_lod_package(root).unwrap();
+            crate::lod::trees::validate_tree_lod_package(root).unwrap();
             let mut bytes = fs::read(root.join(&path)).unwrap();
             let last = bytes.len() - 1;
             bytes[last] ^= 0xff;
@@ -8852,6 +8945,13 @@ mod tests {
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::write(target, bytes).unwrap();
             assert!(crate::lod::objects::validate_object_lod_package(&damaged).is_err());
+            let mut tree_bytes = fs::read(root.join(&tree_path)).unwrap();
+            let tree_last = tree_bytes.len() - 1;
+            tree_bytes[tree_last] ^= 0xff;
+            let tree_target = damaged.join(&tree_path);
+            fs::create_dir_all(tree_target.parent().unwrap()).unwrap();
+            fs::write(tree_target, tree_bytes).unwrap();
+            assert!(crate::lod::trees::validate_tree_lod_package(&damaged).is_err());
         };
 
         // A normal conversion of the same Data builds the chunks.

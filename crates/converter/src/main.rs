@@ -129,6 +129,9 @@ const DERIVE_MATERIAL_VALUES_USAGE: &str = "usage: converter derive-material-val
 /// Usage line of `derive-object-lod`, printed by its help and its errors.
 const DERIVE_OBJECT_LOD_USAGE: &str = "usage: converter derive-object-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data> [--worldspace <EditorID>] [--force] [--converter-head <sha>]";
 
+/// Usage line of `derive-tree-lod`, printed by its help and its errors.
+const DERIVE_TREE_LOD_USAGE: &str = "usage: converter derive-tree-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data> [--worldspace <EditorID>] [--force] [--converter-head <sha>]";
+
 #[derive(Debug, Serialize)]
 struct FailureReport {
     complete: bool,
@@ -245,6 +248,10 @@ async fn main() -> Result<()> {
     if args.first().and_then(|argument| argument.to_str()) == Some("derive-object-lod") {
         let command_line = std::env::args().collect::<Vec<String>>();
         return derive_object_lod(&args[1..], command_line);
+    }
+    if args.first().and_then(|argument| argument.to_str()) == Some("derive-tree-lod") {
+        let command_line = std::env::args().collect::<Vec<String>>();
+        return derive_tree_lod(&args[1..], command_line);
     }
     if args.first().and_then(|argument| argument.to_str()) == Some("derive-material-values") {
         return derive_material_values(&args[1..]);
@@ -1201,26 +1208,74 @@ fn derive_object_lod(args: &[OsString], command_line: Vec<String>) -> Result<()>
     }
     println!("Receipt: {}", report.receipt.display());
     println!("Shared atlas KTX2: {} bytes", report.atlas_ktx2_bytes);
-    if report.skipped.is_empty() {
+    report_skipped_lod_blocks(&report.skipped, &report.skipped_by_class);
+    Ok(())
+}
+
+fn derive_tree_lod(args: &[OsString], command_line: Vec<String>) -> Result<()> {
+    if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h")) {
+        println!("{DERIVE_TREE_LOD_USAGE}");
+        return Ok(());
+    }
+    let options = parse_derive_retail_lod_options(
+        "derive-tree-lod",
+        DERIVE_TREE_LOD_USAGE,
+        args,
+        command_line,
+    )?;
+    let report = converter::derive_tree_lod::run(&options)?;
+    println!(
+        "Derived tree LOD: {} chunks, {} billboards from {} retail blocks ({} bytes added, {} ms)",
+        report.chunks,
+        report.billboards,
+        report.blocks_found,
+        report.bytes_added,
+        report.elapsed_ms
+    );
+    println!("Receipt: {}", report.receipt.display());
+    println!("Shared atlas KTX2: {} bytes", report.atlas_ktx2_bytes);
+    report_skipped_lod_blocks(&report.skipped, &report.skipped_by_class);
+    Ok(())
+}
+
+fn report_skipped_lod_blocks(
+    skipped: &[converter::derive_object_lod::SkippedBlock],
+    skipped_by_class: &std::collections::BTreeMap<&'static str, usize>,
+) {
+    if skipped.is_empty() {
         println!("Skipped blocks: 0");
     } else {
         eprintln!(
             "Warning: {} blocks were skipped; by reason: {:?}",
-            report.skipped.len(),
-            report.skipped_by_class
+            skipped.len(),
+            skipped_by_class
         );
-        for block in &report.skipped {
+        for block in skipped {
             eprintln!(
                 "  skipped level-{} block ({}, {}): {}: {}",
                 block.level, block.cell.0, block.cell.1, block.class, block.detail
             );
         }
     }
-    Ok(())
 }
 
 /// Parse the target and the inputs of `derive-object-lod`.
 fn parse_derive_object_lod_options(
+    args: &[OsString],
+    command_line: Vec<String>,
+) -> Result<converter::derive_object_lod::DeriveObjectLodOptions> {
+    parse_derive_retail_lod_options(
+        "derive-object-lod",
+        DERIVE_OBJECT_LOD_USAGE,
+        args,
+        command_line,
+    )
+}
+
+/// Parse the target and inputs of `derive-object-lod` or `derive-tree-lod`.
+fn parse_derive_retail_lod_options(
+    subcommand: &str,
+    usage: &str,
     args: &[OsString],
     command_line: Vec<String>,
 ) -> Result<converter::derive_object_lod::DeriveObjectLodOptions> {
@@ -1255,27 +1310,27 @@ fn parse_derive_object_lod_options(
             }
             Some("--force") => force = true,
             Some(flag) if flag.starts_with('-') => {
-                bail!("unknown derive-object-lod option {flag:?}")
+                bail!("unknown {subcommand} option {flag:?}")
             }
             _ => {
                 if !positional.is_empty() {
-                    bail!("{DERIVE_OBJECT_LOD_USAGE}");
+                    bail!("{usage}");
                 }
                 positional.push(PathBuf::from(argument));
             }
         }
     }
     let Some(target) = positional.into_iter().next() else {
-        bail!("{DERIVE_OBJECT_LOD_USAGE}");
+        bail!("{usage}");
     };
     let Some(registry) = registry else {
-        bail!("derive-object-lod requires --registry");
+        bail!("{subcommand} requires --registry");
     };
     let Some(clone_of) = clone_of else {
-        bail!("derive-object-lod requires --clone-of");
+        bail!("{subcommand} requires --clone-of");
     };
     let Some(data) = data else {
-        bail!("derive-object-lod requires --data");
+        bail!("{subcommand} requires --data");
     };
     Ok(converter::derive_object_lod::DeriveObjectLodOptions {
         target,
@@ -1710,6 +1765,8 @@ fn usage() -> &'static str {
        converter derive-outfits <target> --registry <packs.json> --clone-of <pack> [--replace] [--converter-head <sha>]
        converter derive-terrain-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data> [--force] [--converter-head <sha>]
        converter derive-object-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data>
+                 [--worldspace <EditorID>] [--force] [--converter-head <sha>]
+       converter derive-tree-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data>
                  [--worldspace <EditorID>] [--force] [--converter-head <sha>]
        converter derive-material-values <pack> --registry <packs.json> --data <Skyrim Data> --output <new file>
        converter reconcile <Skyrim Data> <pack> [--json <path>]
