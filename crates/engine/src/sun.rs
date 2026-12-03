@@ -1131,12 +1131,11 @@ mod tests {
         assert_eq!(sun_rotation(&EngineConfig::default(), None), Quat::IDENTITY);
     }
 
-    /// Ultra's 10,000 default is measured from the camera, so overhead acceptance and streaming
-    /// benchmark cameras pin `None` (grid fit): the acceptance camera, 20,000 units above the
-    /// ground, and the benchmark camera, 6,000 units up, still keep their ground inside the last
-    /// cascade. A plain run stays at `ULTRA_SUN_SHADOW_DISTANCE`.
+    /// Ultra's 10,000 default is measured from the camera, so the acceptance camera, 20,000 units
+    /// above the ground, pins `None` (grid fit) to keep its ground inside the last cascade. A plain
+    /// run and the streaming route benchmark stay at `ULTRA_SUN_SHADOW_DISTANCE`.
     #[test]
-    fn overhead_capture_scenarios_keep_their_sun_shadows() {
+    fn overhead_acceptance_camera_keeps_its_sun_shadows() {
         let play = EngineConfig::run_from_args(["--headless".to_owned()]);
         let acceptance = EngineConfig::run_from_args([
             "--acceptance-screenshot".to_owned(),
@@ -1151,23 +1150,28 @@ mod tests {
             ]
             .map(str::to_owned),
         );
+        let last = |config: &EngineConfig| *sun_shadow_cascades(config).bounds.last().unwrap();
+        let height = acceptance.camera_offset().y;
+        assert!(
+            last(&acceptance) > height + crate::world::components::CELL_SIZE,
+            "the ground under a camera {height} up is inside the last cascade ({})",
+            last(&acceptance)
+        );
+        // The figure that the doc of `ACCEPTANCE_SCREENSHOT_SUN_SHADOW_DISTANCE` states.
+        assert!(
+            (last(&acceptance) - 35_200.0).abs() < 50.0,
+            "the default acceptance fit moved to {}",
+            last(&acceptance)
+        );
         assert_eq!(
             play.sun_shadow_distance_limit,
             Some(crate::config::ULTRA_SUN_SHADOW_DISTANCE)
         );
-        let play_last = *sun_shadow_cascades(&play).bounds.last().unwrap();
-        for (name, config) in [("acceptance", &acceptance), ("benchmark", &benchmark)] {
-            let height = config.camera_offset().y;
-            let last = *sun_shadow_cascades(config).bounds.last().unwrap();
-            assert!(
-                last > height + crate::world::components::CELL_SIZE,
-                "{name}: the ground under a camera {height} up is inside the last cascade ({last})"
-            );
-            assert!(
-                last > play_last,
-                "{name} reaches further than play's Ultra distance ({last} vs {play_last})"
-            );
-        }
+        assert_eq!(
+            last(&benchmark),
+            last(&play),
+            "the route benchmark draws play's shadow range"
+        );
     }
 
     /// The range is the camera's own distance to the far corner of the drawn grid, not the corner's
