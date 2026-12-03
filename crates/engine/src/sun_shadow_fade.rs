@@ -1,14 +1,16 @@
 //! The retail distance fade of the sun shadow.
 //!
 //! Retail does not cut the sun shadow at the end of its range. The shadow mask shader multiplies
-//! the shadow in by a fade (`RF-LIGHT-GPU-020`, [retail registry](../../docs/research/retail/registry.md)):
-//! the mask is `m = 1 + fade * (vis - 1)` with `fade = 1 - (d / S)^16`, where `d` is the distance
-//! from the camera to the pixel and `S` is the live sun shadow distance (`fShadowDistance`, 8000
-//! compiled retail default and 10,000 on Ultra, `RF-LIGHT-GPU-017`;
-//! <https://github.com/Mudcrab-Team/skyrim_decomp/pull/806>). For `S` = 8000 a shadow keeps nearly
-//! full strength to about three quarters of `S` (0.990 at 6000), falls steeply after that (0.815
-//! at 7200, 0.560 at 7600) and is gone at `S`. The shader squares `saturate(d^2 / S^2)` three
-//! times, so the exponent on `d / S` is 16, not 8.
+//! the shadow in by a fade (`RF-LIGHT-GPU-020`): the mask is `m = 1 + fade * (vis - 1)` with
+//! `fade = 1 - (d / S)^16`, where `d` is the distance from the camera to the pixel and `S` is the
+//! live sun shadow distance (`fShadowDistance`, 8000 compiled retail default and 10,000 on Ultra,
+//! `RF-LIGHT-GPU-017`). The public source is the skyrim_decomp sun shadow finding, section 2
+//! (static analysis, independently reviewed, transfer status UNREVIEWED):
+//! <https://github.com/Mudcrab-Team/skyrim_decomp/blob/main/findings/sun-shadows-retail-facts.md>.
+//! The public [retail registry](../../../docs/research/retail/registry.md) does not hold these two
+//! rows yet. For `S` = 8000 a shadow keeps nearly full strength to about three quarters of `S`
+//! (0.990 at 6000), falls steeply after that (0.815 at 7200, 0.560 at 7600) and is gone at `S`.
+//! The shader squares `saturate(d^2 / S^2)` three times, so the exponent on `d / S` is 16, not 8.
 //!
 //! Bevy has no such fade: its sun shadow ends abruptly at the last cascade's far bound. Mudcrab
 //! carries the fade as a marked hunk in the vendored `bevy_pbr`
@@ -17,11 +19,12 @@
 //!
 //! `S` in that hunk is the last cascade's far bound, that is the effective cascade range:
 //! `sun_shadow_cascades` sets it to the smaller of the drawn-grid fit (about 23,200 units at the
-//! default radius) and `[Display] fShadowDistance` (`ULTRA_SUN_SHADOW_DISTANCE` = 10,000 by default
-//! since #961), and the "Sun shadow-distance multiplier" setting (`settings.rs`,
-//! `shadow_distance_scale`) then rescales the last cascade. At a scale of 1.0 a default Ultra run
-//! fades over about 7,500 to 10,000 units, while a run with `sun_shadow_distance_limit: None`
-//! fades over about 17,400 to 23,200 units. At another scale the range moves with it: with
+//! radius in `EngineConfig::default()`; a wider stream radius gives a larger fit) and
+//! `[Display] fShadowDistance` (`ULTRA_SUN_SHADOW_DISTANCE` = 10,000 by default since #961), and
+//! the "Sun shadow-distance multiplier" setting (`settings.rs`, `shadow_distance_scale`) then
+//! rescales the last cascade. At a scale of 1.0 a default Ultra run fades over about 7,500 to
+//! 10,000 units. A run with `sun_shadow_distance_limit: None` at that default radius fades over
+//! about 17,400 to 23,200 units. At another scale the range moves with it: with
 //! `fShadowDistance=8000` and a multiplier of 1.25 the cascade ends at 10,000, so a receiver at
 //! 8,000 still has about 97% of its shadow.
 

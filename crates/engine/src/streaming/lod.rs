@@ -274,14 +274,26 @@ impl LodChunkFailure {
     }
 }
 
-/// LOD land neither receives nor casts the sun shadow (`RF-SHADER-013`, `RF-SHADER-014`): its
-/// lighting shader keys carry neither the sun-mask bits nor the mask sampler, and no code or data
-/// gives LOD a cast bit. Point and spot lights still light LOD land; the same markers also take
-/// LOD out of point and spot light shadows, which matches retail. Near terrain, including the
-/// LOD-edge blend, still receives shadows and is not touched here.
+/// LOD land neither receives nor casts the sun shadow (`RF-SHADER-013`, `RF-SHADER-014`): the
+/// tested retail LOD lighting shaders declare no shadow mask, and the base-game LOD properties
+/// clear the cast bit (public skyrim_decomp finding, section 4:
+/// <https://github.com/Mudcrab-Team/skyrim_decomp/blob/main/findings/sun-shadows-retail-facts.md>).
+/// Near terrain, including the LOD-edge blend, still receives shadows and is not touched here.
+///
+/// Point and spot lights still light LOD land, but the same markers also take LOD out of their
+/// shadows. The source for this part is
+/// <https://github.com/Mudcrab-Team/skyrim_decomp/blob/main/findings/spec-shadows-retail-facts.md>
+/// (transfer status UNREVIEWED). On the receiving side, retail applies shadow point lights through
+/// the same mask that the tested LOD shaders do not declare (section 9). For casting, a clear cast
+/// bit is not the reason: retail local lights draw such a geometry normally when it is in their
+/// caster list (section 5.3). The expected reason is the list itself. A local light takes its own
+/// restricted list or else the world object root, and LOD hangs under a separate LOD root (sections
+/// 5.1 and 5.2). This casting part is not confirmed: the local list rule has one verification run,
+/// it is inferred that every LOD block mesh hangs under the LOD root, and the contents of the
+/// restricted lists are unverified.
 ///
 /// LOD land never casts, even with `[Display] bDrawLandShadows=1`: that setting is retail's cast
-/// bit for near land only (`RF-SHADER-011`), and no code or data gives LOD a cast bit.
+/// bit for near land only (`RF-SHADER-011`), and no traced code or data gives LOD land a cast bit.
 ///
 /// A LOD chunk's quadrant node carries [`TerrainCoverage`] and its single primitive child
 /// carries the mesh, which draws until the chunk is batched. The loader attaches the markers to
