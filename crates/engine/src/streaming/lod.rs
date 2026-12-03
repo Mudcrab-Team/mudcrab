@@ -46,6 +46,9 @@ const LOD_CHUNK_RETRY_MAX_DELAY: Duration = Duration::from_secs(4);
 const MAX_IN_FLIGHT_TERRAIN_BATCH_TASKS: usize = 32;
 const TERRAIN_BATCH_FRAME_BUDGET_MICROS: u64 = 4_000;
 const TERRAIN_BATCH_FINALIZE_MAX_PATCHES_PER_FRAME: usize = 4_096;
+/// Debounces outer-ring tier refreshes during continuous camera motion to 256 world units (1/16 cell)
+/// when exact active boundary slack is smaller.
+const MIN_VISIBILITY_CAMERA_STEP_UNITS: f64 = 256.0;
 
 #[path = "terrain_batching.rs"]
 pub(crate) mod terrain_batching;
@@ -1606,7 +1609,12 @@ pub(super) fn update_terrain_lod_visibility(
         let state = streaming.p0();
         let camera_moved = match state.visibility_camera_pos {
             None => true,
-            Some(prev) => prev.distance(camera_pos) >= state.visibility_safe_margin,
+            Some(prev) => {
+                prev.distance(camera_pos)
+                    >= state
+                        .visibility_safe_margin
+                        .max(MIN_VISIBILITY_CAMERA_STEP_UNITS)
+            }
         };
         (
             state.visibility_dirty,
@@ -1631,8 +1639,15 @@ pub(super) fn update_terrain_lod_visibility(
     if refresh {
         // Retained batches keep drawing their members' tiers until finalize; for quadrants the
         // index no longer holds, their member masks are the only availability left.
+        let estimated_batch_patches = match usize::try_from(metrics.lod_chunks_ready) {
+            Ok(chunks) => chunks.saturating_mul(256),
+            Err(_) => 0,
+        };
         let mut batch_available: HashMap<(IVec2, u8), u8, bevy::platform::hash::FixedHasher> =
-            HashMap::with_hasher(bevy::platform::hash::FixedHasher);
+            HashMap::with_capacity_and_hasher(
+                estimated_batch_patches,
+                bevy::platform::hash::FixedHasher,
+            );
         let mut batch_ready_patches = 0usize;
         for coverage in batches.coverage() {
             if let Some(tier) = coverage.tier {
@@ -1718,7 +1733,10 @@ pub(super) fn update_terrain_lod_visibility(
         // fresh selection from retained member tiers alone for batch-only quadrants whose
         // sources were already finalized away.
         let mut selected: HashMap<(IVec2, u8), Option<LodTier>, bevy::platform::hash::FixedHasher> =
-            HashMap::with_hasher(bevy::platform::hash::FixedHasher);
+            HashMap::with_capacity_and_hasher(
+                index.quadrants.len() + batch_available.len(),
+                bevy::platform::hash::FixedHasher,
+            );
         selected.extend(
             index
                 .quadrants
@@ -1746,10 +1764,10 @@ pub(super) fn update_terrain_lod_visibility(
             if full_refresh || prev_camera_pos.is_none() {
                 state.visibility_camera_pos = Some(camera_pos);
                 state.visibility_safe_margin = safe_margin;
-            } else if min_margin.is_finite() {
-                let drift = prev_camera_pos
-                    .map(|prev| prev.distance(camera_pos))
-                    .unwrap_or(0.0);
+            } else if min_margin.is_finite()
+                && let Some(prev) = prev_camera_pos
+            {
+                let drift = prev.distance(camera_pos);
                 state.visibility_safe_margin = state
                     .visibility_safe_margin
                     .min((safe_margin - drift).max(0.0));
@@ -4738,14 +4756,14 @@ mod tests {
             app.world()
                 .resource::<LodStreaming>()
                 .visibility_safe_margin
-                > 100.0
+                > 1000.0
         );
 
-        // Move 10 units inside the cell: must skip full selection refresh.
+        // Move 500 units inside the cell: exceeds the 256-unit floor, yet skips via safe_margin.
         app.world_mut()
             .entity_mut(camera)
             .insert(Transform::from_xyz(
-                CELL_SIZE * 0.5 + 10.0,
+                CELL_SIZE * 0.5 + 500.0,
                 0.0,
                 -CELL_SIZE * 0.5,
             ));

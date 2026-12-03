@@ -274,7 +274,8 @@ mod tests {
     fn lod_land_drop_lowers_only_strictly_inside_overlap_rect() {
         // Rect covering [-10240, 10240]^2 minus 15 => centre (0, 0), half extent 10225.
         let rect = "const overlap_rect = vec4<f32>(0.0, 0.0, 10225.0, 10225.0);";
-        // Retail drops (230 + transformedZ / 1e9) before multiplying by chunk width (4, 8, 16, 32).
+        // Static retail finding (unverified in-game): drops `(230 + transformedZ / 1e9)` before
+        // multiplying by chunk width (4, 8, 16, 32).
         for width in [4.0f32, 8.0, 16.0, 32.0] {
             let drop_amount = crate::config::LOD_LAND_DROP_AMOUNT;
             let expected = width * (drop_amount + 1e-6);

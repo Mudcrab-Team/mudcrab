@@ -96,7 +96,7 @@ Near-to-LOD overlap uses retail's vertex-shader lowering rule: LOD land vertices
 drawn scene and drop inside the loaded near-terrain rectangle minus 15 units, while distant LOD
 beyond 70,000 units receives retail's clip-depth bias. Tier selection evaluates continuous
 planar camera coordinates (`update_terrain_lod_visibility`), refreshing only when camera motion
-crosses a cell boundary or the nearest active split or outer reach margin.
+exceeds the nearest active boundary slack or a 256-unit minimum step floor (`MIN_VISIBILITY_CAMERA_STEP_UNITS`).
 
 The query and keep radius of a tier is its parent's split distance plus the
 parent's cells: 17 / 33 / 92 cells at the defaults
