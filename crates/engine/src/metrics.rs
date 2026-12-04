@@ -540,6 +540,9 @@ struct MeasurementInputs<'w, 's> {
 /// referenced by a `LodObjectCell` entity (or its child primitive entity) uploads its full
 /// vertex attribute range independently to GPU buffers.
 fn record_tier4_object_lod_gauges(profiler: &mut ProfilingState, measurements: &MeasurementInputs) {
+    if measurements.lod_object_cells.is_empty() {
+        return;
+    }
     let mut unique_meshes = std::collections::HashSet::new();
     for (mesh, children) in &measurements.lod_object_cells {
         if let Some(handle) = mesh {
@@ -556,30 +559,70 @@ fn record_tier4_object_lod_gauges(profiler: &mut ProfilingState, measurements: &
     let mut vertex_count = 0u64;
     let mut vertex_bytes = 0u64;
     let mut index_bytes = 0u64;
+    let mut missing_meshes = 0u32;
+    let mut attribute_errors = 0u32;
+    let mut index_errors = 0u32;
     for id in &unique_meshes {
         let Some(mesh) = measurements.meshes.get(*id) else {
+            missing_meshes = missing_meshes.saturating_add(1);
             continue;
         };
-        vertex_count = vertex_count.saturating_add(mesh.count_vertices() as u64);
-        if let Ok(attributes) = mesh.try_attributes() {
-            vertex_bytes = vertex_bytes.saturating_add(
-                attributes
-                    .map(|(attribute, values)| values.len() as u64 * attribute.format.size())
-                    .sum::<u64>(),
-            );
+        match mesh.try_attributes() {
+            Ok(attributes) => {
+                let mut mesh_vertices: Option<usize> = None;
+                let mut mesh_bytes = 0u64;
+                for (attribute, values) in attributes {
+                    let len = values.len();
+                    mesh_vertices = Some(match mesh_vertices {
+                        Some(prev) => prev.min(len),
+                        None => len,
+                    });
+                    mesh_bytes = mesh_bytes.saturating_add(len as u64 * attribute.format.size());
+                }
+                vertex_count = vertex_count.saturating_add(mesh_vertices.unwrap_or(0) as u64);
+                vertex_bytes = vertex_bytes.saturating_add(mesh_bytes);
+            }
+            Err(_) => {
+                attribute_errors = attribute_errors.saturating_add(1);
+            }
         }
-        if let Ok(indices) = mesh.try_indices() {
-            let elem_bytes = match indices {
-                bevy::mesh::Indices::U16(_) => 2u64,
-                bevy::mesh::Indices::U32(_) => 4u64,
-            };
-            index_bytes = index_bytes.saturating_add(indices.len() as u64 * elem_bytes);
+        match mesh.try_indices() {
+            Ok(indices) => {
+                let elem_bytes = match indices {
+                    bevy::mesh::Indices::U16(_) => 2u64,
+                    bevy::mesh::Indices::U32(_) => 4u64,
+                };
+                index_bytes = index_bytes.saturating_add(indices.len() as u64 * elem_bytes);
+            }
+            Err(_) => {
+                index_errors = index_errors.saturating_add(1);
+            }
         }
+    }
+    if missing_meshes > 0 || attribute_errors > 0 || index_errors > 0 {
+        warn!(
+            missing_meshes,
+            attribute_errors,
+            index_errors,
+            "tier4 object LOD gauge collection encountered missing or unreadable meshes"
+        );
     }
     profiler.set_gauge("lod/tier4_cell_segment_meshes", unique_meshes.len() as f64);
     profiler.set_gauge("lod/tier4_cell_segment_vertices", vertex_count as f64);
     profiler.set_gauge("lod/tier4_cell_segment_vertex_bytes", vertex_bytes as f64);
     profiler.set_gauge("lod/tier4_cell_segment_index_bytes", index_bytes as f64);
+    profiler.set_gauge(
+        "lod/tier4_cell_segment_missing_meshes",
+        f64::from(missing_meshes),
+    );
+    profiler.set_gauge(
+        "lod/tier4_cell_segment_attribute_errors",
+        f64::from(attribute_errors),
+    );
+    profiler.set_gauge(
+        "lod/tier4_cell_segment_index_errors",
+        f64::from(index_errors),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2316,5 +2359,105 @@ mod tests {
         let _listener = UnixListener::bind(&path).unwrap();
         assert!(write_acceptance_screenshot(Image::default(), &path).is_err());
         assert!(path.metadata().unwrap().file_type().is_socket());
+    }
+
+    fn tier4_gauge_test_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<AcceptanceCapture>()
+            .init_resource::<ProfilingState>()
+            .add_systems(
+                Update,
+                |mut profiler: ResMut<ProfilingState>, measurements: MeasurementInputs| {
+                    record_tier4_object_lod_gauges(&mut profiler, &measurements);
+                },
+            );
+        app
+    }
+
+    #[test]
+    fn tier4_object_lod_gauges_emit_nothing_when_no_cells_match() {
+        let mut app = tier4_gauge_test_app();
+        app.update();
+        let profiler = app.world().resource::<ProfilingState>();
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_meshes"), None);
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_vertices"), None);
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_vertex_bytes"), None);
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_index_bytes"), None);
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_missing_meshes"),
+            None
+        );
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_attribute_errors"),
+            None
+        );
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_index_errors"), None);
+    }
+
+    #[test]
+    fn tier4_object_lod_gauges_count_missing_and_unreadable_meshes() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::PrimitiveTopology;
+
+        let mut app = tier4_gauge_test_app();
+        let (valid_handle, missing_handle, render_only_handle) = {
+            let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+            let valid = meshes.add(Mesh::from(Cuboid::default()));
+            let removed = meshes.add(Mesh::from(Cuboid::default()));
+            let removed_id = removed.id();
+            meshes.remove(removed_id);
+            let mut render_only = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::RENDER_WORLD,
+            );
+            render_only.take_gpu_data().unwrap();
+            let render_only = meshes.add(render_only);
+            (valid, removed, render_only)
+        };
+
+        app.world_mut().spawn((
+            crate::streaming::lod_objects::LodObjectCell::test_cell(),
+            Mesh3d(valid_handle),
+        ));
+        app.world_mut()
+            .spawn(crate::streaming::lod_objects::LodObjectCell::test_cell())
+            .with_child(Mesh3d(missing_handle));
+        app.world_mut().spawn((
+            crate::streaming::lod_objects::LodObjectCell::test_cell(),
+            Mesh3d(render_only_handle),
+        ));
+
+        app.update();
+
+        let profiler = app.world().resource::<ProfilingState>();
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_meshes"), Some(3.0));
+        assert!(profiler.gauge("lod/tier4_cell_segment_vertices").unwrap() > 0.0);
+        assert!(
+            profiler
+                .gauge("lod/tier4_cell_segment_vertex_bytes")
+                .unwrap()
+                > 0.0
+        );
+        assert!(
+            profiler
+                .gauge("lod/tier4_cell_segment_index_bytes")
+                .unwrap()
+                > 0.0
+        );
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_missing_meshes"),
+            Some(1.0)
+        );
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_attribute_errors"),
+            Some(1.0)
+        );
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_index_errors"),
+            Some(1.0)
+        );
     }
 }

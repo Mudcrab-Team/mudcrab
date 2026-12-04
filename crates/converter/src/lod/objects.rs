@@ -2153,10 +2153,14 @@ mod tests {
         let tier4 = ChunkKey::new(60, LodTier::Tier4, ChunkAnchor::new(24, 20));
         let make_vertex = |idx: u8| {
             let f = f32::from(idx);
+            let nx = f * 0.05;
+            let ny = 0.1 + f * 0.05;
+            let nz = 1.0f32;
+            let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
             ObjectLodVertex {
                 position: [f * 10.0, f * 5.0, f],
                 atlas_basis: Some([[0.5 + f * 0.01, 0.0, 0.0], [0.0, 0.25 + f * 0.01, 0.0]]),
-                normal: Some([0.0, 0.0, 1.0]),
+                normal: Some([nx / nlen, ny / nlen, nz / nlen]),
                 uv: Some([f * 0.1, 1.0 - f * 0.1]),
                 color: Some([idx.saturating_mul(20), 128, 64, 255]),
             }
@@ -2232,9 +2236,16 @@ mod tests {
             );
             assert_eq!(accessors[json_usize(&attrs["NORMAL"])]["count"], exp_vcount);
 
+            assert_eq!(
+                accessors[json_usize(&attrs[shared::lod::OBJECT_ATLAS_GREEN])]["count"],
+                exp_vcount
+            );
+
             let pos = read_vec(json_usize(&attrs["POSITION"]), 3);
             let uv = read_vec(json_usize(&attrs["TEXCOORD_0"]), 2);
+            let norm = read_vec(json_usize(&attrs["NORMAL"]), 3);
             let red = read_vec(json_usize(&attrs[shared::lod::OBJECT_ATLAS_RED]), 3);
+            let green = read_vec(json_usize(&attrs[shared::lod::OBJECT_ATLAS_GREEN]), 3);
             let col = read_vec(json_usize(&attrs["COLOR_0"]), 4);
 
             let idx_acc = &accessors[json_usize(&prim["indices"])];
@@ -2261,7 +2272,9 @@ mod tests {
                     ];
                     assert_eq!(pos[got_idx], exp_pos);
                     assert_eq!(uv[got_idx], orig_v.uv.unwrap());
+                    assert_eq!(norm[got_idx], orig_v.normal.unwrap());
                     assert_eq!(red[got_idx], orig_v.atlas_basis.unwrap()[0]);
+                    assert_eq!(green[got_idx], orig_v.atlas_basis.unwrap()[1]);
                     assert_eq!(
                         col[got_idx],
                         orig_v.color.unwrap().map(|b| f32::from(b) / 255.0).to_vec()
@@ -2269,6 +2282,29 @@ mod tests {
                 }
             }
         }
+
+        // Vertex 2 is shared between segment 0 (`[0, 1, 2]`, local index 2) and segment 1
+        // (`{2, 3, 4, 5}`, local index 0); verify both segments emit identical compacted copies.
+        let read_piece_pos = |piece_idx: usize, local_idx: usize| -> Vec<f32> {
+            let acc_idx = json_usize(
+                &document["meshes"][piece_idx]["primitives"][0]["attributes"]["POSITION"],
+            );
+            read_vec(acc_idx, 3).swap_remove(local_idx)
+        };
+        assert_eq!(read_piece_pos(0, 2), read_piece_pos(1, 0));
+        // Vertex 5 is shared between segment 1 (local index 3) and segment 2 (`{5, 6, 7}`, local index 0).
+        assert_eq!(read_piece_pos(1, 3), read_piece_pos(2, 0));
+
+        // Out-of-range vertex index in a tier-4 segment must hit the compaction `ensure!`.
+        let mut oob = s;
+        oob.triangles[1][2] = 8;
+        let Err(err) = compile_object_chunk(tier4, ORIGIN, &block(vec![oob]), &atlas()) else {
+            panic!("out-of-range vertex index must fail compaction");
+        };
+        assert!(
+            err.to_string().contains("references vertex 8 out of 8"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
