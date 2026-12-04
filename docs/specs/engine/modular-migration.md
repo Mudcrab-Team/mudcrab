@@ -1,6 +1,8 @@
 # Modular engine migration plan
 
-- **Status:** Proposed
+- **Status:** Accepted in part (see ADR-0016). Phase 1 runs now. Phases 2 and 5 step 1 run
+  together after retail LOD is on by default (#716). Phase 3 lands before the Rust Papyrus VM
+  lane starts (Taylor, 2026-12-04).
 - **Decision record:** [ADR-0016](../../adr/0016-modular-engine-systems.md)
 - **Related:** #890, #1140, #851
 
@@ -11,8 +13,8 @@ start now, as small separate PRs. A large move happens between merge waves. Each
 when its owner next touches it, with that owner's agreement.
 
 Phases 0, 1 and 2 do not depend on the crate tables of ADR-0016 section 2 or on its
-cross-cutting contracts (section 9), and can start first. Phase 3 and later phases wait until
-those tables, which use the reviewed retail subsystem map, are accepted.
+cross-cutting contracts (section 9), and can start first. Phase 3 is accepted (Taylor, 2026-12-04). Phase 4 and later wait until the tables for
+their crates, which use the reviewed retail subsystem map, are accepted.
 
 Gains are **estimates** unless a row says "measured". The survey's build timing section was
 pending when this plan was written, so every build-time gain below is an unverified estimate.

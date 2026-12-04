@@ -1,8 +1,13 @@
 # ADR-0016: Modular engine systems and internal APIs
 
-- **Status:** Proposed. This ADR stays Proposed until measured build timings are recorded (phase 1
-  of the migration plan).
-- **Date:** 2026-12-01. Script runtime decision and contract designs added 2026-12-02.
+- **Status:** Accepted in part (Taylor, 2026-12-04). Accepted: the system and API concept of
+  section 1, the five crate layers and direction rules of section 2, the state classes of section
+  9, and the phase 3 crates `script-api` and `scripting`. Still proposed: every other crate in the
+  crate list (including all entries marked *p*), the owner choices that wait for review, and the
+  Papyrus bindings, events, condition facts, and forms and records contracts. Each proposed part
+  is reviewed when its system is extracted. The save contract was approved on 2026-12-01.
+- **Date:** 2026-12-01. Script runtime decision and contract designs added 2026-12-02. Accepted
+  in part 2026-12-04.
 - **Related:** #890 (feature providers and the grass pilot), #1140 (split `engine` for build
   time), #851 (split `config.rs`), [ADR-0015](0015-retail-rule-quirk-defect.md).
 - **Migration plan:** [modular-migration.md](../specs/engine/modular-migration.md).
@@ -1154,7 +1159,8 @@ view pool and the conditions are not modelled.
   repository-wide rewrite.
 - Every component and resource has a state class: persistent, derived or transient. Each L2
   system that owns persistent state implements `SaveContributor`.
-- The crate list stays proposed until this ADR is accepted. Phases 0 to 2 do not wait for it.
+- The crate list stays proposed, except the phase 3 crates. Each other crate is reviewed when its
+  system is extracted. Phases 0 to 2 do not wait for it.
 - New script runtime work targets the pure-Rust Papyrus VM.
 - Each system owns its config, settings and providers. `EngineConfig` shrinks phase by phase.
 - Build-time gains appear late. The first phases buy fewer conflicts and enforced boundaries.
