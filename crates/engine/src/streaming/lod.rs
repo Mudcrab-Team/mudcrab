@@ -1529,6 +1529,9 @@ fn apply_quadrant_selection(
 pub(super) struct LodVisibilityRemovals<'w, 's> {
     coverage: RemovedComponents<'w, 's, TerrainCoverage>,
     readiness: RemovedComponents<'w, 's, TerrainSurfaceReady>,
+    /// With `near_patches`, tells which of those removals were near terrain.
+    removed_near_patches: RemovedComponents<'w, 's, super::TerrainPatch>,
+    near_patches: Query<'w, 's, (), With<super::TerrainPatch>>,
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -1574,13 +1577,15 @@ pub(super) fn update_terrain_lod_visibility(
 ) {
     let started = Instant::now();
     let replaced_sources = std::mem::take(&mut streaming.p1().replaced_source_quadrants);
-    // Drain both readers completely before expiring the transfer set. Removals the transfer set
-    // vouches for leave the index quietly; any other coverage/readiness removal is a real
-    // semantic invalidation, and absent events cannot leak tracking.
+    // Drain the readers completely before expiring the transfer set. Removals the transfer set
+    // vouches for leave the index quietly; any other coverage/readiness removal outside near
+    // terrain is a real semantic invalidation, and absent events cannot leak tracking. Near
+    // terrain readiness moves only the lowering rectangle (LOD-CV4).
+    let removed_near: HashSet<Entity> = removals.removed_near_patches.read().collect();
     let mut real_removals = false;
     for entity in removals.coverage.read().chain(removals.readiness.read()) {
         let expected = replaced_sources.contains(&entity);
-        if !expected {
+        if !expected && !removals.near_patches.contains(entity) && !removed_near.contains(&entity) {
             real_removals = true;
         }
         // A patch that stays alive without readiness no longer draws. A replaced source is
@@ -2174,7 +2179,8 @@ fn select_terrain_lod_tier(
 /// every cell along an expanded edge (including diagonal corners) to be ready or lack land.
 ///
 /// Returns `None` when no cell in the grid has ready near land or when `centre` itself is waiting
-/// for terrain. Missing land (`Resident` or `Failed` without terrain) leaves the edge in place.
+/// for terrain. A cell that is proven to have no near land ([`StreamingWorld::has_no_unloaded_land`]
+/// and no terrain patch) does not stop an edge. A cell whose load failed otherwise does (#1208).
 fn compute_overlap_cell_bounds(
     centre: IVec2,
     radius: i32,
@@ -2463,7 +2469,7 @@ impl TerrainOverlapInputs<'_, '_> {
                                 grid_x: cell.x,
                                 grid_y: cell.y,
                             };
-                            streaming.resident_root(key).is_some() || streaming.is_failed(key)
+                            streaming.has_no_unloaded_land(key)
                         })
                     })
             };
@@ -4226,6 +4232,159 @@ mod tests {
         );
     }
 
+    /// #1208: the lowering rectangle must not cross a cell whose terrain failed to load. Its LOD
+    /// land is the only ground there.
+    #[test]
+    fn terrain_overlap_never_treats_a_failed_or_unknown_cell_as_land_free() {
+        let config = EngineConfig {
+            stream_radius: 1,
+            ..default()
+        };
+        let worldspace_id = config.worldspace_id;
+        let mut app = App::new();
+        app.insert_resource(config)
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(LodStreaming::default())
+            .init_resource::<StreamingWorld>()
+            .add_systems(Update, update_terrain_lod_overlap);
+        app.world_mut().spawn((
+            StreamingCamera,
+            Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
+        ));
+        for quadrant in 0..4 {
+            app.world_mut().spawn((
+                super::super::TerrainPatch,
+                TerrainCoverage {
+                    grid: IVec2::ZERO,
+                    quadrant,
+                    tier: None,
+                },
+                TerrainSurfaceReady,
+            ));
+        }
+        let east = CellKey::Exterior {
+            worldspace_id,
+            grid_x: 1,
+            grid_y: 0,
+        };
+        let centre_only = overlap_rect_for_bounds(Some((IVec2::ZERO, IVec2::ZERO)), IVec2::ZERO);
+        let with_east = overlap_rect_for_bounds(Some((IVec2::ZERO, IVec2::X)), IVec2::ZERO);
+        let rect = |app: &mut App| {
+            app.update();
+            app.world().resource::<LodStreaming>().overlap_rect
+        };
+
+        // Never requested: unknown.
+        assert_eq!(rect(&mut app), centre_only);
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .set_failed_for_test(east);
+        assert_eq!(rect(&mut app), centre_only);
+        // The database holds no `CELL` there: proven to have no land.
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .set_without_cell_record_for_test(east);
+        assert_eq!(rect(&mut app), with_east);
+        // A resident cell without terrain patches has no near land.
+        let root = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .set_resident_for_test(east, root);
+        assert_eq!(rect(&mut app), with_east);
+    }
+
+    /// Each LOD tier's wrapped land material carries its own block width, which scales the drop.
+    #[test]
+    fn wrapped_lod_land_material_carries_the_width_of_its_tier() {
+        use bevy::asset::AssetPlugin;
+
+        for (tier, width) in [
+            (LodTier::Tier4, 4.0),
+            (LodTier::Tier8, 8.0),
+            (LodTier::Tier16, 16.0),
+        ] {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+                .init_asset::<WorldAsset>()
+                .init_asset::<Mesh>()
+                .init_asset::<Image>()
+                .init_asset::<StandardMaterial>()
+                .init_asset::<NoisyTerrainLodMaterial>()
+                .insert_resource(VisualProfile::default())
+                .insert_resource(LodStreaming::default())
+                .insert_resource(StreamingMetrics::default())
+                .insert_resource(ProfilingState::default())
+                .add_systems(Update, track_lod_readiness);
+            let asset = app
+                .world()
+                .resource::<AssetServer>()
+                .add(WorldAsset::new(World::new()));
+            let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(
+                Mesh::new(PrimitiveTopology::TriangleList, default())
+                    .with_inserted_attribute(
+                        Mesh::ATTRIBUTE_POSITION,
+                        vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+                    )
+                    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3])
+                    .with_inserted_attribute(
+                        Mesh::ATTRIBUTE_UV_0,
+                        vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                    )
+                    .with_inserted_indices(Indices::U32(vec![0, 1, 2])),
+            );
+            let material = app
+                .world_mut()
+                .resource_mut::<Assets<StandardMaterial>>()
+                .add(StandardMaterial::default());
+            let metadata = LodChunkMetadata {
+                key: ChunkKey::new(0x3c, tier, shared::lod::ChunkAnchor::new(0, 0)),
+                origin: LodOrigin::new(0, 0),
+                source_cells: vec![[0, 0]],
+                ..retry_test_metadata()
+            };
+            let mut pending = pending_fixture(metadata.clone());
+            pending.asset = Some(asset);
+            pending.scene_spawned = true;
+            pending.hash_verified = true;
+            let world = app.world_mut();
+            let root = world
+                .spawn((
+                    LodChunkRoot {
+                        key: metadata.key,
+                        generation: 0,
+                        origin: metadata.origin,
+                        retry_count: 0,
+                    },
+                    pending,
+                ))
+                .id();
+            let cell = world.spawn((Name::new("cell_0_0"), ChildOf(root))).id();
+            let quadrant = world
+                .spawn((Name::new("terrain_quadrant_sw"), ChildOf(cell)))
+                .id();
+            let primitive = world
+                .spawn((Mesh3d(mesh), MeshMaterial3d(material), ChildOf(quadrant)))
+                .id();
+            // The asset server reports the added scene as loaded after its events run.
+            app.update();
+            app.update();
+
+            let wrapped = app
+                .world()
+                .get::<MeshMaterial3d<NoisyTerrainLodMaterial>>(primitive)
+                .unwrap_or_else(|| panic!("{tier:?} primitive was not wrapped"));
+            let settings = app
+                .world()
+                .resource::<Assets<NoisyTerrainLodMaterial>>()
+                .get(&wrapped.0)
+                .unwrap()
+                .extension
+                .settings;
+            assert_eq!(settings.flags.y, LOD_LAND_DROP_AMOUNT, "{tier:?}");
+            assert_eq!(settings.flags.z, width, "{tier:?}");
+        }
+    }
+
     #[test]
     fn terrain_overlap_excludes_unready_diagonal_corner_cells() {
         let bounds = compute_overlap_cell_bounds(
@@ -4988,6 +5147,72 @@ mod tests {
             app.world().resource::<LodStreaming>().overlap_rect,
             TerrainLodSettings::EMPTY_RECT,
             "previously admitted patches turning back into view must stay lowered while SwapWaiting"
+        );
+    }
+
+    /// LOD-CV4: near terrain that loses readiness does not recompute the LOD selection. A LOD
+    /// patch that does lose it, does.
+    #[test]
+    fn only_an_indexed_lod_departure_recomputes_the_selection() {
+        let mut app = App::new();
+        app.insert_resource(EngineConfig {
+            terrain_lod: side_reach(),
+            ..EngineConfig::default()
+        })
+        .insert_resource(RenderOrigin(IVec2::ZERO))
+        .insert_resource(LodStreaming::default())
+        .insert_resource(StreamingCommitBudget::default())
+        .insert_resource(StreamingMetrics::default())
+        .insert_resource(ProfilingState::default())
+        .add_systems(Update, update_terrain_lod_visibility);
+        app.world_mut().spawn((
+            StreamingCamera,
+            Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
+        ));
+        let near = app
+            .world_mut()
+            .spawn((
+                super::super::TerrainPatch,
+                TerrainCoverage {
+                    grid: IVec2::ZERO,
+                    quadrant: 0,
+                    tier: None,
+                },
+                TerrainSurfaceReady,
+            ))
+            .id();
+        let far = app
+            .world_mut()
+            .spawn((
+                TerrainCoverage {
+                    grid: IVec2::new(2, 0),
+                    quadrant: 0,
+                    tier: Some(LodTier::Tier4),
+                },
+                TerrainSurfaceReady,
+                Visibility::Hidden,
+            ))
+            .id();
+        let revision = |app: &mut App| {
+            app.update();
+            app.world().resource::<LodStreaming>().visibility_revision
+        };
+        assert_eq!(revision(&mut app), 1);
+
+        app.world_mut()
+            .entity_mut(near)
+            .remove::<TerrainSurfaceReady>();
+        assert_eq!(revision(&mut app), 1);
+        app.world_mut().entity_mut(near).despawn();
+        assert_eq!(revision(&mut app), 1);
+
+        app.world_mut()
+            .entity_mut(far)
+            .remove::<TerrainSurfaceReady>();
+        assert_eq!(revision(&mut app), 2);
+        assert_eq!(
+            app.world().get::<Visibility>(far),
+            Some(&Visibility::Hidden)
         );
     }
 

@@ -110,6 +110,11 @@ applies a render-origin rebase, so both reach the render world in their own fram
 `CheckVisibility` adds cells. An added cell can reach the render world one frame later, which only
 delays the lowering.
 
+The rectangle grows over a cell only if its near terrain is ready, or if the cell is proven to have
+no near land: it is resident without terrain, or the database has no `CELL` record for its grid
+square. A cell whose load failed in any other way, and a cell that is not loaded yet, keep their LOD
+land up. The engine logs each failed load (#1208).
+
 The query and keep radius of a tier is its parent's split distance plus the
 parent's cells: 17 / 33 / 92 cells at the defaults
 (`TerrainLodDistances::reach_cells`).
@@ -367,8 +372,10 @@ Build the offline input/publication contract, versioned chunk metadata and
 R-tree, validated GLB payload path, and epoch-safe streaming. Compile a coarse
 terrain ring from the cell cache beyond the full-detail unload ring. Preserve
 negative-grid anchoring, conservative bounds, and a declared seam/skirt policy.
-Handoff must hide only the covered source cell when its full terrain or nearer
-tier is drawable, then recover on failed or cancelled loads.
+A handoff to a nearer LOD tier must hide only the covered source cell, and only
+when that tier is drawable. Full terrain does not hide LOD land: the vertex shader
+lowers it inside the overlap rectangle. Both must recover on failed or cancelled
+loads.
 
 Gate: the two-cell fixture proves independent visibility through load, failure,
 unload, teleport, and tier transitions, with no persistent hole or duplicate.
@@ -398,7 +405,7 @@ Capture invariants:
   floor), with unchanged radius and LOD coverage/readiness, leaves selected LOD
   patches and cached visibility metrics unchanged without rebuilding coverage
   maps. Movement past the slack, LOD readiness changes, `XCLC` land-hide changes
-  and patch/component removal recompute selection with the existing fallback
+  and patch/component removal outside near terrain recompute selection with the existing fallback
   and handoff rules. Near-terrain readiness moves only the lowering rectangle.
   Origin rebasing alone does not change absolute coverage.
 

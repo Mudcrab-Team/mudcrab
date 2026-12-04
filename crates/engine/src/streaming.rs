@@ -312,7 +312,23 @@ impl StreamingWorld {
 
     /// Whether the load of `key` failed.
     pub(crate) fn is_failed(&self, key: CellKey) -> bool {
-        matches!(self.cells.get(&key), Some(CellStatus::Failed))
+        matches!(self.cells.get(&key), Some(CellStatus::Failed { .. }))
+    }
+
+    /// Whether `key` is proven to hold no land that failed to load: it is resident, or its load
+    /// failed only because the database has no `CELL` for it. A resident cell may still have
+    /// terrain, which its terrain patches show. Every other failure, a load in flight and a cell
+    /// that was never requested leave the land unknown (#1208).
+    pub(crate) fn has_no_unloaded_land(&self, key: CellKey) -> bool {
+        matches!(
+            self.cells.get(&key),
+            Some(
+                CellStatus::Resident { .. }
+                    | CellStatus::Failed {
+                        proven_no_land: true
+                    }
+            )
+        )
     }
 
     #[cfg(test)]
@@ -322,7 +338,22 @@ impl StreamingWorld {
 
     #[cfg(test)]
     pub(crate) fn set_failed_for_test(&mut self, key: CellKey) {
-        self.cells.insert(key, CellStatus::Failed);
+        self.cells.insert(
+            key,
+            CellStatus::Failed {
+                proven_no_land: false,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_without_cell_record_for_test(&mut self, key: CellKey) {
+        self.cells.insert(
+            key,
+            CellStatus::Failed {
+                proven_no_land: true,
+            },
+        );
     }
 
     #[cfg(test)]
@@ -356,7 +387,7 @@ impl StreamingWorld {
                     Some(CellStatus::Resident { .. } | CellStatus::Retiring { .. }) => {
                         resident += 1
                     }
-                    Some(CellStatus::Failed) => failed += 1,
+                    Some(CellStatus::Failed { .. }) => failed += 1,
                     _ => {}
                 }
             }
@@ -375,7 +406,7 @@ impl StreamingWorld {
         if let Some(cell) = space.interior {
             return match self.cells.get(&CellKey::Interior(cell)) {
                 Some(CellStatus::Resident { .. } | CellStatus::Retiring { .. }) => (1, 1, 0),
-                Some(CellStatus::Failed) => (1, 0, 1),
+                Some(CellStatus::Failed { .. }) => (1, 0, 1),
                 _ => (1, 0, 0),
             };
         }
@@ -1029,7 +1060,10 @@ enum CellStatus {
     Retiring {
         root: Entity,
     },
-    Failed,
+    Failed {
+        /// The load failed only because the database has no `CELL` for this grid square.
+        proven_no_land: bool,
+    },
 }
 
 #[derive(Resource, Debug, Clone, Copy)]
@@ -1233,7 +1267,7 @@ fn plan_cells(
             CellStatus::Retiring { .. } => true,
             // Nothing was spawned, so there is no subtree to pace: drop the entry now and let the
             // in-flight response turn into a stale one.
-            CellStatus::Loading { .. } | CellStatus::Failed => {
+            CellStatus::Loading { .. } | CellStatus::Failed { .. } => {
                 continuity.edges.remove(key);
                 profiler.event(format!("{key:?}"), "unload_dropped", None);
                 false
@@ -1632,7 +1666,12 @@ fn collect_cells(
                             dependency_chain: vec![reason],
                         });
                         profiler.increment("terrain/validation_failures", 1);
-                        streaming.cells.insert(response.key, CellStatus::Failed);
+                        streaming.cells.insert(
+                            response.key,
+                            CellStatus::Failed {
+                                proven_no_land: false,
+                            },
+                        );
                         continue;
                     }
                 }
@@ -1707,13 +1746,31 @@ fn collect_cells(
                             cell_id,
                             dependency_chain: vec![reason],
                         });
-                        streaming.cells.insert(response.key, CellStatus::Failed);
+                        streaming.cells.insert(
+                            response.key,
+                            CellStatus::Failed {
+                                proven_no_land: false,
+                            },
+                        );
                     }
                 }
             }
             Err(error) => {
-                debug!(?response.key, %error, "cell could not be streamed");
-                streaming.cells.insert(response.key, CellStatus::Failed);
+                if response.no_cell_record {
+                    debug!(?response.key, %error, "cell could not be streamed");
+                } else {
+                    warn!(
+                        ?response.key,
+                        %error,
+                        "cell could not be streamed; its land is unknown, so LOD land is not lowered under it"
+                    );
+                }
+                streaming.cells.insert(
+                    response.key,
+                    CellStatus::Failed {
+                        proven_no_land: response.no_cell_record,
+                    },
+                );
                 metrics.failed_cells += 1;
                 profiler.increment("streaming/failed_cells", 1);
             }

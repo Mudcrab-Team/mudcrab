@@ -139,8 +139,10 @@ pub const ULTRA_LARGE_REF_LOD_GRID_SIZE: i32 = 11;
 /// vertex shader before the model-to-world transform (static retail findings:
 /// `terrain-lod-shading-retail-facts.md` G07, `terrain-block-edges-retail-facts.md` G01/G03).
 /// Retail `.btr` land shapes carry local `scale = width` (4, 8, or 16 cells), whereas Mudcrab's
-/// converter pre-scales chunk meshes to world units with runtime `Transform` scale `1.0`, so the
-/// engine passes `LOD_LAND_DROP_AMOUNT * tier.side_cells() as f32` (`920.0`, `1840.0`, `3680.0`).
+/// converter pre-scales chunk meshes to world units with runtime `Transform` scale `1.0`. The
+/// engine passes this value and the tier width (`tier.side_cells()`) to the material as separate
+/// fields (`flags.y`, `flags.z`). The vertex shader multiplies them once (`920.0`, `1840.0`,
+/// `3680.0`), so a caller must not apply the width itself.
 pub const LOD_LAND_DROP_AMOUNT: f32 = 230.0;
 
 /// The block levels the terrain rule tests, coarse to fine, with the tier that draws when a block
