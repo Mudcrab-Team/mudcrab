@@ -242,7 +242,7 @@ pub(super) struct PendingLodChunk {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LodChunkFailureClass {
+pub(crate) enum LodChunkFailureClass {
     Transient,
     Terminal,
 }
@@ -259,14 +259,22 @@ impl LodChunkFailure {
         &self.reason
     }
 
-    fn transient(reason: impl Into<String>) -> Self {
+    pub(crate) fn is_transient(&self) -> bool {
+        self.class == LodChunkFailureClass::Transient
+    }
+
+    pub(crate) fn retry_deadline(&self, retry_count: u8, now: Instant) -> Option<Instant> {
+        lod_retry_deadline(self.class, retry_count, now)
+    }
+
+    pub(crate) fn transient(reason: impl Into<String>) -> Self {
         Self {
             class: LodChunkFailureClass::Transient,
             reason: reason.into(),
         }
     }
 
-    fn terminal(reason: impl Into<String>) -> Self {
+    pub(crate) fn terminal(reason: impl Into<String>) -> Self {
         Self {
             class: LodChunkFailureClass::Terminal,
             reason: reason.into(),

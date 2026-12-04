@@ -7,17 +7,16 @@
 
 use super::{
     ActiveSpace, RenderOrigin, StreamingCommitBudget,
-    lod::{LodChunkGridOrigin, chunk_min_grid, lod_data_worldspace, lod_worldspace},
+    lod::{
+        LodChunkFailure, LodChunkGridOrigin, chunk_min_grid, lod_data_worldspace, lod_worldspace,
+    },
     lod_tree_material::{TreeMaterial, TreeMaterialCatalog, load_tree_atlas_handle},
 };
 use crate::{
     config::{EngineConfig, TerrainLodDistances},
     world::{
         components::{CELL_SIZE, FormId, StreamingCamera},
-        database::{
-            LodChunkMetadata, LodTreeAtlas, WorldDatabase, verify_lod_tree_atlas,
-            verify_lod_tree_payloads,
-        },
+        database::{LodChunkMetadata, LodTreeAtlas, WorldDatabase, verify_lod_tree_atlas},
         environment::EnvironmentCatalog,
     },
 };
@@ -34,6 +33,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 
 /// Smooth cross-fade rate per second between full trees and distant billboard stipple (`0.25s`).
@@ -61,6 +61,7 @@ pub(crate) struct DrawableReplacementReady;
 struct PendingTreeChecks {
     queue: VecDeque<LodChunkMetadata>,
     verified: Vec<ChunkKey>,
+    transient_failures: Vec<(LodChunkMetadata, LodChunkFailure)>,
     cancelled: bool,
 }
 
@@ -102,10 +103,13 @@ pub struct LodTrees {
     verified: HashSet<ChunkKey>,
     pending_checks: Option<Arc<Mutex<PendingTreeChecks>>>,
     checking: Vec<Task<std::result::Result<(), String>>>,
+    verify_retries: HashMap<ChunkKey, (u8, Instant)>,
+    verify_retry_queue: Vec<(LodChunkMetadata, Instant)>,
     wanted: HashSet<ChunkKey>,
     last_camera: Option<DVec2>,
     last_distance: Option<f32>,
-    decoding: HashMap<ChunkKey, Task<std::result::Result<BuiltTreeChunk, String>>>,
+    decoding: HashMap<ChunkKey, Task<std::result::Result<BuiltTreeChunk, LodChunkFailure>>>,
+    decode_retries: HashMap<ChunkKey, (u8, Instant)>,
     resident: HashMap<ChunkKey, ResidentTreeChunk>,
     cell_disabled: HashMap<Entity, Vec<u32>>,
     disabled_forms: HashSet<u32>,
@@ -145,7 +149,10 @@ impl LodTrees {
         if !self.atlas_checked || !self.atlas_loaded {
             pending += 1;
         }
-        if self.pending_checks.is_some() || !self.checking.is_empty() {
+        if self.pending_checks.is_some()
+            || !self.checking.is_empty()
+            || !self.verify_retry_queue.is_empty()
+        {
             pending += 1;
         }
         pending += self
@@ -180,6 +187,9 @@ impl LodTrees {
         }
         self.checking.clear();
         self.decoding.clear();
+        self.verify_retry_queue.clear();
+        self.verify_retries.clear();
+        self.decode_retries.clear();
     }
 
     fn suspend(&mut self, commands: &mut Commands) {
@@ -188,6 +198,7 @@ impl LodTrees {
             commands.entity(chunk.entity).try_despawn();
         }
         self.decoding.clear();
+        self.decode_retries.clear();
         self.wanted.clear();
         self.last_camera = None;
         self.last_distance = None;
@@ -210,6 +221,8 @@ impl LodTrees {
         self.chunks.clear();
         self.chunk_by_key.clear();
         self.verified.clear();
+        self.verify_retries.clear();
+        self.verify_retry_queue.clear();
     }
 
     fn reset_pack(&mut self, commands: &mut Commands, pack: PathBuf) {
@@ -278,6 +291,7 @@ impl LodTrees {
         let pending = Arc::new(Mutex::new(PendingTreeChecks {
             queue: VecDeque::from(chunks),
             verified: Vec::new(),
+            transient_failures: Vec::new(),
             cancelled: false,
         }));
         self.checking = (0..workers)
@@ -317,9 +331,53 @@ impl LodTrees {
             }
         }
         if let Some(pending) = self.pending_checks.as_ref() {
+            let now = Instant::now();
+            let (verified_keys, transient_failures) = {
+                let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+                let verified = std::mem::take(&mut guard.verified);
+                let transient = std::mem::take(&mut guard.transient_failures);
+                (verified, transient)
+            };
+            for key in verified_keys {
+                self.verify_retries.remove(&key);
+                self.verified.insert(key);
+            }
+            for (chunk, failure) in transient_failures {
+                let key = chunk.key();
+                let count = self.verify_retries.get(&key).map_or(0, |(c, _)| *c);
+                if let Some(deadline) = failure.retry_deadline(count, now) {
+                    warn!(
+                        chunk = ?key,
+                        error = %failure.reason(),
+                        "transient tree LOD verification error; retrying"
+                    );
+                    self.verify_retries.insert(key, (count + 1, deadline));
+                    self.verify_retry_queue.push((chunk, deadline));
+                } else {
+                    self.fail(
+                        commands,
+                        format!(
+                            "tree LOD is off for this pack: tree LOD chunk {:?} failed its integrity check: {}",
+                            key,
+                            failure.reason()
+                        ),
+                    );
+                    return;
+                }
+            }
+            let mut still_waiting = Vec::new();
+            let mut due_chunks = Vec::new();
+            for (chunk, deadline) in self.verify_retry_queue.drain(..) {
+                if deadline <= now {
+                    due_chunks.push(chunk);
+                } else {
+                    still_waiting.push((chunk, deadline));
+                }
+            }
+            self.verify_retry_queue = still_waiting;
             let remaining = {
                 let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-                self.verified.extend(guard.verified.drain(..));
+                guard.queue.extend(due_chunks);
                 guard.queue.len()
             };
             let to_spawn = DEFAULT_VERIFY_WORKERS
@@ -329,7 +387,7 @@ impl LodTrees {
                 self.checking
                     .push(spawn_check_worker(assets.to_owned(), Arc::clone(pending)));
             }
-            if remaining == 0 && self.checking.is_empty() {
+            if remaining == 0 && self.checking.is_empty() && self.verify_retry_queue.is_empty() {
                 self.pending_checks = None;
             }
         }
@@ -356,12 +414,23 @@ fn spawn_check_worker(
             let Some(chunk) = chunk else {
                 break;
             };
-            if let Err(error) = verify_lod_tree_payloads(&assets, std::slice::from_ref(&chunk)) {
-                let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-                guard.cancelled = true;
-                return Err(format!("{error:#}"));
+            let path = assets.join(chunk.payload_path());
+            match super::lod::read_and_verify_payload(&path, chunk.content_hash()) {
+                Ok(_) => verified_key = Some(chunk.key()),
+                Err(failure) if failure.is_transient() => {
+                    let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.transient_failures.push((chunk, failure));
+                }
+                Err(failure) => {
+                    let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.cancelled = true;
+                    return Err(format!(
+                        "tree LOD chunk {:?} failed its integrity check: {}",
+                        chunk.key(),
+                        failure.reason()
+                    ));
+                }
             }
-            verified_key = Some(chunk.key());
             bevy::tasks::futures_lite::future::yield_now().await;
         }
         Ok(())
@@ -694,6 +763,7 @@ pub(super) fn update_lod_trees(
                             NotShadowReceiver,
                         ))
                         .id();
+                    trees.decode_retries.remove(&key);
                     trees.resident.insert(
                         key,
                         ResidentTreeChunk {
@@ -706,18 +776,30 @@ pub(super) fn update_lod_trees(
                     budget.commits += 1;
                     budget.remaining -= 1;
                 }
-                Err(reason) => {
-                    trees.fail(
-                        &mut commands,
-                        format!("tree LOD chunk {key:?} failed: {reason}"),
-                    );
-                    return;
+                Err(failure) => {
+                    let now = Instant::now();
+                    let count = trees.decode_retries.get(&key).map_or(0, |(c, _)| *c);
+                    if let Some(deadline) = failure.retry_deadline(count, now) {
+                        warn!(
+                            chunk = ?key,
+                            error = %failure.reason(),
+                            "transient tree LOD decode error; retrying"
+                        );
+                        trees.decode_retries.insert(key, (count + 1, deadline));
+                    } else {
+                        trees.fail(
+                            &mut commands,
+                            format!("tree LOD chunk {key:?} failed: {}", failure.reason()),
+                        );
+                        return;
+                    }
                 }
             }
         }
     }
 
-    // Queue async decode for verified wanted chunks not yet resident or decoding.
+    // Queue async decode for verified wanted chunks not yet resident, decoding, or backing off.
+    let now = Instant::now();
     let mut to_decode: Vec<LodChunkMetadata> = trees
         .wanted
         .iter()
@@ -725,6 +807,10 @@ pub(super) fn update_lod_trees(
             trees.verified.contains(key)
                 && !trees.resident.contains_key(key)
                 && !trees.decoding.contains_key(key)
+                && !trees
+                    .decode_retries
+                    .get(key)
+                    .is_some_and(|(_, deadline)| now < *deadline)
         })
         .filter_map(|key| trees.chunk_by_key.get(key).cloned())
         .collect();
@@ -736,10 +822,10 @@ pub(super) fn update_lod_trees(
         let path = config.assets_dir().join(meta.payload_path());
         let expected_hash = meta.content_hash().to_owned();
         let task = IoTaskPool::get().spawn(async move {
-            let bytes = super::lod::read_and_verify_payload(&path, &expected_hash)
-                .map_err(|failure| failure.reason().to_owned())?;
-            let instances = decode_tree_block(&bytes)
-                .map_err(|error| format!("failed to decode {}: {error}", path.display()))?;
+            let bytes = super::lod::read_and_verify_payload(&path, &expected_hash)?;
+            let instances = decode_tree_block(&bytes).map_err(|error| {
+                LodChunkFailure::terminal(format!("failed to decode {}: {error}", path.display()))
+            })?;
             Ok(build_tree_chunk_geometry(&instances, &|_| 1.0))
         });
         trees.decoding.insert(key, task);
@@ -1235,6 +1321,7 @@ mod tests {
         trees.pending_checks = Some(Arc::new(Mutex::new(PendingTreeChecks {
             queue: VecDeque::from([queued_chunk]),
             verified: vec![verified_key],
+            transient_failures: Vec::new(),
             cancelled: false,
         })));
 
@@ -1266,6 +1353,75 @@ mod tests {
         );
 
         std::fs::write(&payload, b"tampered tree payload").unwrap();
-        assert!(super::super::lod::read_and_verify_payload(&payload, &expected_hash).is_err());
+        let mismatch =
+            super::super::lod::read_and_verify_payload(&payload, &expected_hash).unwrap_err();
+        assert!(!mismatch.is_transient());
+    }
+
+    #[test]
+    fn transient_payload_failures_retry_with_bounded_backoff_before_failing() {
+        let _app = App::new().add_plugins(MinimalPlugins);
+        let dir = tempfile::tempdir().unwrap();
+        let chunk = tree_chunk_meta(25, 21);
+        let payload_dir = dir.path().join(chunk.payload_path());
+        std::fs::create_dir_all(&payload_dir).unwrap();
+
+        // Reading a directory yields a non-NotFound I/O error classified as transient.
+        let transient =
+            super::super::lod::read_and_verify_payload(&payload_dir, chunk.content_hash())
+                .unwrap_err();
+        assert!(transient.is_transient());
+        let missing = super::super::lod::read_and_verify_payload(
+            &dir.path().join("missing.bin"),
+            chunk.content_hash(),
+        )
+        .unwrap_err();
+        assert!(!missing.is_transient());
+
+        let mut trees = LodTrees::default();
+        trees.worldspace_id = Some(60);
+        trees.active = true;
+        trees.rows_received = true;
+        trees.atlas_checked = true;
+        trees.atlas_loaded = true;
+        trees.chunks = vec![chunk.clone()];
+        trees.pending_checks = Some(Arc::new(Mutex::new(PendingTreeChecks {
+            queue: VecDeque::new(),
+            verified: Vec::new(),
+            transient_failures: vec![(chunk.clone(), transient)],
+            cancelled: false,
+        })));
+
+        let mut world = World::new();
+        {
+            let mut commands = world.commands();
+            trees.poll_checks(&mut commands, dir.path());
+        }
+        assert!(trees.failure().is_none());
+        assert_eq!(trees.verify_retry_queue.len(), 1);
+        assert!(trees.pending_count(false) > 0);
+
+        // Exhaust bounded retries and confirm the pack fails closed once the limit is reached.
+        let key = chunk.key();
+        let exhausted_count = trees.verify_retries.get(&key).map_or(0, |(c, _)| *c) + 10;
+        trees
+            .verify_retries
+            .insert(key, (exhausted_count, Instant::now()));
+        trees
+            .pending_checks
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .transient_failures
+            .push((
+                chunk,
+                LodChunkFailure::transient("persistent temp I/O error"),
+            ));
+        {
+            let mut commands = world.commands();
+            trees.poll_checks(&mut commands, dir.path());
+        }
+        assert!(trees.failure().is_some());
     }
 }
