@@ -441,6 +441,10 @@ pub struct SettleCounts {
     pub pending_room_graphs: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub failed_room_graphs: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub pending_tree_lod: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub failed_tree_lod: usize,
 }
 
 /// Omit idle room-graph counters from capture receipts.
@@ -547,6 +551,19 @@ impl SettleCounts {
         }
     }
 
+    /// Wait for enabled DistantTree LOD chunks/atlas/fades and hold back if tree LOD failed closed.
+    pub fn with_tree_lod(
+        self,
+        tree_lod: Option<&crate::streaming::lod_trees::LodTrees>,
+        no_tree_lod: bool,
+    ) -> Self {
+        Self {
+            pending_tree_lod: tree_lod.map_or(0, |trees| trees.pending_count(no_tree_lod)),
+            failed_tree_lod: tree_lod.map_or(0, |trees| trees.failure_count(no_tree_lod)),
+            ..self
+        }
+    }
+
     /// Nothing is pending and nothing failed: every load the current view asked for has landed and
     /// is drawn. A failure is not "still pending", it is a view that will never be right, so the
     /// shot is held back and given up on by the timeout rather than photographed as settled.
@@ -573,6 +590,8 @@ impl SettleCounts {
             && self.grass_failures == 0
             && self.pending_room_graphs == 0
             && self.failed_room_graphs == 0
+            && self.pending_tree_lod == 0
+            && self.failed_tree_lod == 0
             && self.renderer_ready
     }
 
@@ -595,7 +614,7 @@ impl SettleCounts {
             self.grass_failures,
             self.renderer_ready
         ) + &format!(
-            " lod_queries={} lod_chunks={} lod_failures={} terrain_transfers={} batch_cpu={} initial_uploads={} selection_uploads={} specializations={:?} render_transfers={:?} room_graphs={} room_graph_failures={}",
+            " lod_queries={} lod_chunks={} lod_failures={} terrain_transfers={} batch_cpu={} initial_uploads={} selection_uploads={} specializations={:?} render_transfers={:?} room_graphs={} room_graph_failures={} tree_lod={} tree_lod_failures={}",
             self.pending_lod_queries,
             self.pending_lod_chunks,
             self.failed_lod_work,
@@ -606,7 +625,9 @@ impl SettleCounts {
             self.pending_specializations,
             self.pending_render_transfers,
             self.pending_room_graphs,
-            self.failed_room_graphs
+            self.failed_room_graphs,
+            self.pending_tree_lod,
+            self.failed_tree_lod
         )
     }
 }
@@ -1045,6 +1066,7 @@ type GrassShotReadiness<'w, 's> = (
     Option<Res<'w, crate::grass_render::GrassRenderMetrics>>,
     Query<'w, 's, &'static crate::grass::GrassBatch>,
     Option<Res<'w, crate::grass_render::GrassCaptureControls>>,
+    Option<Res<'w, crate::streaming::lod_trees::LodTrees>>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -1067,7 +1089,7 @@ fn run_shots(
     transfers: Res<crate::capture_frame::TransferReadiness>,
     room_culling: Option<Res<crate::room_culling::RoomCullingState>>,
 ) {
-    let (config, grass, grass_renderer, grass_batches, controls) = grass_readiness;
+    let (config, grass, grass_renderer, grass_batches, controls, tree_lod) = grass_readiness;
     // Borrowed once: the shot is taken from the file without cloning it, and the arms below still
     // write the run's other fields, which the borrow checker allows field by field.
     let run = &mut *run;
@@ -1186,8 +1208,9 @@ fn run_shots(
             counts.pending_specializations = *retries.0.lock().unwrap();
             counts.pending_render_transfers = *transfers.0.lock().unwrap();
             counts.read_grass(config.grass, grass.as_deref(), grass_renderer.as_deref());
-            let counts =
-                counts.with_room_graphs(room_culling.as_deref(), config.shots_no_room_culling);
+            let counts = counts
+                .with_room_graphs(room_culling.as_deref(), config.shots_no_room_culling)
+                .with_tree_lod(tree_lod.as_deref(), config.no_tree_lod);
             // The window is counted in before it is read, so a view that has been quiet for
             // `SETTLE_QUIET_FRAMES` frames running is photographed on that very frame: the log's
             // `frames=` is then the constant, not one more (the count read here is the previous

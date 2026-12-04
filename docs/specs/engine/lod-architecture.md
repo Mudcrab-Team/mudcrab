@@ -178,6 +178,27 @@ object path (`streaming/lod_objects.rs`) works as follows.
   drops the roots but does not read or hash the rows again.
 - **Not yet.** Fade and scene-name validation of object chunk GLBs remain unimplemented.
 
+### Tree LOD at run time
+
+The converter publishes retail tree LOD (`.lst`, `.btt`, and atlas) as additive world-database
+tables `lod_tree_chunks` and `lod_tree_atlases` (`crates/converter/src/lod/trees.rs`, `#901`). A
+pack without those tables has no tree LOD. The runtime path (`streaming/lod_trees.rs`,
+`streaming/lod_tree_material.rs`) works as follows:
+
+- **Selection.** Only 4-cell (`LodTier::Tier4`) blocks load. A block loads while the planar squared
+  distance from the continuous camera XY position to its box is strictly below
+  `fTreeLoadDistance` squared (`75,000` default; `[TerrainManager]` in `Skyrim.ini`).
+- **Geometry and atlas.** Each tree instance expands into two crossed upright quads (`8` vertices,
+  `12` indices) rotated around the vertical axis without billboarding toward the camera, sampling
+  its UV sub-rectangle from the worldspace's shared `trees_atlas.opensky-srgb.ktx2` atlas.
+- **Lighting and fade.** Under `skyrim`, `shaders/lod_tree.wgsl` and `lod_tree_prepass.wgsl` apply
+  raw directional sun diffuse plus ambient (no `SunlightScale` or specular), alpha discard at `128 / 255`,
+  and a 4×4 Bayer stipple fade driven by `F = 1 - full_fade` per
+  tree (`DisabledCellRefs` forces `F = 0.0` immediately when initially disabled; see `#1213`).
+- **Fail closed.** Chunk files and the shared atlas pass SHA-256 checks before admission; missing or
+  corrupted payloads log once and disable tree LOD cleanly for the pack. Transient I/O and query
+  errors retry up to three times with capped backoff before disabling cleanly.
+
 Terrain chunks cut from retail `.btr` blocks (see the
 [LOD compiler](../converters/lod-compiler.md#retail-terrain-import-the-default-source)) use the
 same quadrant nodes and handoff. A quadrant mesh may have any vertex count and no vertex

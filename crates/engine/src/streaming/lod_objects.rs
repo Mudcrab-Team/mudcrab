@@ -959,6 +959,17 @@ pub fn object_cell_of_name(name: &str) -> Option<IVec2> {
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LodObjectCell(pub(super) CellKey);
 
+#[cfg(test)]
+impl LodObjectCell {
+    pub fn test_cell() -> Self {
+        Self(CellKey::Exterior {
+            worldspace_id: 60,
+            grid_x: 0,
+            grid_y: 0,
+        })
+    }
+}
+
 #[derive(Component)]
 pub(super) struct LargeReferencePiece {
     key: ChunkKey,

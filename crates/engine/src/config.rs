@@ -238,17 +238,7 @@ impl TerrainLodDistances {
         let scale = f64::from(nama.max(0.0));
         let split_squared = |distance: f32| f64::from(distance).powi(2) * scale;
         let maximum_squared = f64::from(self.block_maximum_distance).powi(2);
-        let grid_origin = origin.as_dvec2();
-        let cell_size = f64::from(CELL_SIZE);
-        let distance_squared = |level| {
-            let level = f64::from(level);
-            let min = (grid_origin + ((cell - grid_origin) / level).floor() * level) * cell_size;
-            let max = min + DVec2::splat(level * cell_size);
-            (min - camera)
-                .max(camera - max)
-                .max(DVec2::ZERO)
-                .length_squared()
-        };
+        let distance_squared = |level| Self::block_distance_squared(camera, cell, origin, level);
         for (level, tier, split) in [
             (16, LodTier::Tier16, self.block_level1_distance),
             (8, LodTier::Tier8, self.block_level0_distance),
@@ -262,6 +252,34 @@ impl TerrainLodDistances {
             }
         }
         (distance_squared(4) < maximum_squared).then_some(LodTier::Tier4)
+    }
+
+    /// Squared planar distance in Creation units between `camera` and the `level`-cell block
+    /// containing `cell` anchored at `origin`.
+    pub fn block_distance_squared(camera: DVec2, cell: DVec2, origin: IVec2, level: i32) -> f64 {
+        let grid_origin = origin.as_dvec2();
+        let cell_size = f64::from(CELL_SIZE);
+        let level = f64::from(level);
+        let min = (grid_origin + ((cell - grid_origin) / level).floor() * level) * cell_size;
+        let max = min + DVec2::splat(level * cell_size);
+        (min - camera)
+            .max(camera - max)
+            .max(DVec2::ZERO)
+            .length_squared()
+    }
+
+    pub fn tree_load_distance(&self) -> f32 {
+        self.tree_load_distance
+    }
+
+    /// Whether the 4-cell DistantTree block covering `cell` is inside `fTreeLoadDistance`
+    /// (strict `dist_sq < tree_load_distance^2`).
+    pub fn tree_chunk_wanted(&self, camera: DVec2, cell: DVec2, origin: IVec2) -> bool {
+        if !self.tree_load_distance.is_finite() || self.tree_load_distance <= 0.0 {
+            return false;
+        }
+        let max_sq = f64::from(self.tree_load_distance).powi(2);
+        Self::block_distance_squared(camera, cell, origin, LodTier::Tier4.side_cells()) < max_sq
     }
 
     /// The Chebyshev cell radius around the camera's cell within which `tier` chunks can be
@@ -456,6 +474,9 @@ pub struct EngineConfig {
     /// Draw no object LOD, although the pack has it (`--no-object-lod`): nothing is read, hashed
     /// or drawn for it, so a run with and a run without it use the same pack.
     pub no_object_lod: bool,
+    /// Draw no tree LOD, although the pack has it (`--no-tree-lod`): nothing is read, hashed,
+    /// loaded, or drawn for it, so a run with and a run without it use the same pack.
+    pub no_tree_lod: bool,
     pub benchmark_only: bool,
     pub benchmark_frames: Option<u32>,
     pub benchmark_duration_secs: Option<f64>,
@@ -764,6 +785,7 @@ impl Default for EngineConfig {
             always_active: false,
             no_render_diagnostics: false,
             no_object_lod: false,
+            no_tree_lod: false,
             benchmark_only: false,
             benchmark_frames: None,
             benchmark_duration_secs: None,
@@ -851,6 +873,7 @@ Assets and start position:
   --stdin-console                     accept developer console commands on stdin
   --no-render-diagnostics             disable GPU timing and pipeline-statistics queries
   --no-object-lod                     draw no object LOD although the pack has it (terrain LOD is unchanged)
+  --no-tree-lod                       draw no tree LOD although the pack has it (terrain LOD is unchanged)
   --allow-incomplete-assets             run despite a failed manifest or integration-report gate
   --headless                            run without opening a window
   --hidden-window                       render screenshots without showing a window
@@ -1113,6 +1136,30 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl EngineConfig {
+    pub(crate) fn assets_dir(&self) -> &std::path::Path {
+        &self.assets_dir
+    }
+
+    pub(crate) fn tree_lod_disabled(&self) -> bool {
+        self.no_tree_lod
+    }
+
+    pub(crate) fn stream_radius(&self) -> i32 {
+        self.stream_radius
+    }
+
+    pub(crate) fn terrain_lod(&self) -> &TerrainLodDistances {
+        &self.terrain_lod
+    }
+
+    pub(crate) fn visual_profile(&self) -> VisualProfile {
+        self.visual_profile
+    }
+
+    pub(crate) fn worldspace_id(&self) -> u32 {
+        self.worldspace_id
+    }
+
     /// Cells from the camera's cell to the edge of the large-reference grid:
     /// `uLargeRefLODGridSize` is the side, so the radius is half of it, rounded down.
     pub fn large_ref_grid_radius(&self) -> i32 {
@@ -1987,6 +2034,7 @@ impl EngineConfig {
                 "--stdin-console" => config.stdin_console = true,
                 "--no-render-diagnostics" => config.no_render_diagnostics = true,
                 "--no-object-lod" => config.no_object_lod = true,
+                "--no-tree-lod" => config.no_tree_lod = true,
                 "--shots-no-room-culling" => config.shots_no_room_culling = true,
                 "--shots-settle-timeout" => {
                     const EXPECTED: &str = "a positive number of seconds up to 600";
@@ -3349,6 +3397,10 @@ mod tests {
         assert!(!run_config(&["--headless"]).no_object_lod);
         assert!(run_config(&["--no-object-lod", "--headless"]).no_object_lod);
         assert!(HELP_TEXT.contains("--no-object-lod"));
+        assert!(!EngineConfig::default().no_tree_lod);
+        assert!(!run_config(&["--headless"]).no_tree_lod);
+        assert!(run_config(&["--no-tree-lod", "--headless"]).no_tree_lod);
+        assert!(HELP_TEXT.contains("--no-tree-lod"));
     }
 
     #[test]

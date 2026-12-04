@@ -217,6 +217,10 @@ impl GameClock {
     pub fn advance(&mut self, seconds: f64) {
         self.hour = (self.hour + seconds * self.timescale / 3600.0).rem_euclid(24.0);
     }
+
+    pub(crate) fn hour(&self) -> f64 {
+        self.hour
+    }
 }
 
 /// Marks the world's sun so fixture and other directional lights are never rotated accidentally.

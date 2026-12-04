@@ -326,7 +326,7 @@ pub fn run(options: &DeriveObjectLodOptions) -> Result<DeriveObjectLodReport> {
 }
 
 /// The worldspace id and its LOD origin, from the pack's own database.
-fn world_facts(connection: &Connection, editor_id: &str) -> Result<WorldFacts> {
+pub(crate) fn world_facts(connection: &Connection, editor_id: &str) -> Result<WorldFacts> {
     let row: Option<(u32, Option<i32>, Option<i32>)> = connection
         .query_row(
             "SELECT id, lod_origin_x, lod_origin_y FROM worldspaces WHERE editor_id = ?1 COLLATE NOCASE",
@@ -655,6 +655,10 @@ mod tests {
                 object_chunk_inputs: BTreeMap::new(),
                 object_atlases: BTreeMap::new(),
                 object_normal_atlases: BTreeMap::new(),
+                tree_chunks: 0,
+                trees_compiler_version: 0,
+                tree_chunk_inputs: BTreeMap::new(),
+                tree_atlases: BTreeMap::new(),
                 reconciliation: None,
             })
             .unwrap(),
