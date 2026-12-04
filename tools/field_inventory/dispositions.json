@@ -38481,7 +38481,7 @@
         },
         {
           "path": "crates/converter/src/lod/objects.rs",
-          "anchor": "let ranges = if key.tier == LodTier::Tier4 {"
+          "anchor": "let ranges = segment_ranges(shape)?;"
         },
         {
           "path": "crates/converter/src/lod/retail_terrain_import.rs",
@@ -38733,7 +38733,7 @@
         },
         {
           "path": "crates/converter/src/lod/objects.rs",
-          "anchor": "let ranges = if key.tier == LodTier::Tier4 {"
+          "anchor": "let ranges = segment_ranges(shape)?;"
         },
         {
           "path": "crates/converter/src/lod/retail_terrain_import.rs",
