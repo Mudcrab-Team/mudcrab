@@ -1,7 +1,8 @@
-//! Material and retail lighting for DistantTree LOD billboard chunks (`#901`).
+//! Material and retail lighting for DistantTree LOD billboard chunks (`#901`). The retail rows
+//! named here are RF-S9-B3 in `docs/research/lod-brightness-spec9.md`.
 
 use super::lod_object_material::{
-    atlas_sampler, missing_lighting_reason, resolved_sun_direction, world_editor_id,
+    missing_lighting_reason, resolved_sun_direction, world_editor_id,
 };
 use crate::{
     config::EngineConfig,
@@ -12,7 +13,7 @@ use crate::{
     world::environment::{EnvironmentCatalog, TimeOfDay, interior::AmbientCube},
 };
 use bevy::{
-    image::ImageLoaderSettings,
+    image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
     material::OpaqueRendererMethod,
     pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
     prelude::*,
@@ -24,7 +25,8 @@ use std::{
     path::PathBuf,
 };
 
-// STAND-IN(#1213): 128/255 alpha cutout threshold replaces the unverified retail DistantTree cutoff.
+/// Alpha below this is discarded; an equal value passes (RF-S9-B3-20 and B3-22).
+// STAND-IN(#1215): the property alpha is taken as 1; the live value for trees is not established.
 pub(crate) const TREE_ALPHA_CUTOFF: f32 = 128.0 / 255.0;
 const FRAGMENT_SHADER: &str = "embedded://engine/shaders/lod_tree.wgsl";
 const PREPASS_SHADER: &str = "embedded://engine/shaders/lod_tree_prepass.wgsl";
@@ -72,6 +74,8 @@ pub(crate) struct TreeMaterialCatalog {
     pub(crate) materials: HashMap<u32, Handle<TreeMaterial>>,
     /// Worlds whose `skyrim` lighting inputs are missing and already logged.
     unlit: HashSet<u32>,
+    /// Worlds whose weather lacks a colour row that the current hour needs, already logged.
+    incomplete: HashSet<u32>,
 }
 
 impl TreeMaterialCatalog {
@@ -79,6 +83,7 @@ impl TreeMaterialCatalog {
         self.pack = pack;
         self.materials.clear();
         self.unlit.clear();
+        self.incomplete.clear();
     }
 
     pub(crate) fn get_or_insert(
@@ -92,7 +97,7 @@ impl TreeMaterialCatalog {
             .entry(worldspace_id)
             .or_insert_with(|| {
                 materials.add(ExtendedMaterial {
-                    base: tree_atlas_base(atlas),
+                    base: tree_atlas_base(atlas, profile),
                     extension: TreeLightingExt {
                         lighting: TreeLighting::for_profile(profile),
                     },
@@ -102,19 +107,34 @@ impl TreeMaterialCatalog {
     }
 }
 
-/// Loads the converted shared tree atlas (`trees_atlas.opensky-srgb.ktx2`) with clamp + 16x
-/// anisotropy. Under `skyrim`, `RawTexelImageLoader` handles the `.opensky-srgb` UNORM retag.
+/// The tree atlas sampler. Clamp addressing is retail's (RF-S9-B3-25).
+// STAND-IN(#1215): linear filtering with 16x anisotropy; the retail filter is not established.
+fn tree_atlas_sampler() -> ImageSampler {
+    ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        address_mode_w: ImageAddressMode::ClampToEdge,
+        anisotropy_clamp: 16,
+        ..ImageSamplerDescriptor::linear()
+    })
+}
+
+/// Loads the converted shared tree atlas (`trees_atlas.opensky-srgb.ktx2`). Under `skyrim`,
+/// `RawTexelImageLoader` handles the `.opensky-srgb` UNORM retag.
 pub(crate) fn load_tree_atlas_handle(assets: &AssetServer, payload_path: String) -> Handle<Image> {
     assets
         .load_builder()
         .with_settings(|settings: &mut ImageLoaderSettings| {
-            settings.sampler = atlas_sampler();
+            settings.sampler = tree_atlas_sampler();
         })
         .load(payload_path)
 }
 
-pub(crate) fn tree_atlas_base(atlas: Handle<Image>) -> StandardMaterial {
+pub(crate) fn tree_atlas_base(atlas: Handle<Image>, profile: VisualProfile) -> StandardMaterial {
     StandardMaterial {
+        // Under `skyrim` the tree draw has no shader fog (RF-S9-B3-28); the opaque fog composite
+        // reads its depth and fogs it (RF-S9-B3-31, inferred).
+        fog_enabled: profile != VisualProfile::Skyrim,
         base_color: Color::WHITE,
         base_color_texture: Some(atlas),
         alpha_mode: AlphaMode::Mask(TREE_ALPHA_CUTOFF),
@@ -145,6 +165,7 @@ fn update_tree_lighting(
     let TreeMaterialCatalog {
         materials: handles,
         unlit,
+        incomplete,
         ..
     } = &mut *trees;
     let (Some(clock), Some(catalog)) = (clock, catalog) else {
@@ -161,8 +182,9 @@ fn update_tree_lighting(
         return;
     };
     for (&world, handle) in handles.iter() {
+        let mut missing = Vec::new();
         let lighting = if skyrim {
-            retail_tree_lighting(&catalog, &config, clock.hour(), world)
+            retail_tree_lighting(&catalog, &config, clock.hour(), world, &mut missing)
         } else {
             mudcrab_tree_lighting(&catalog, clock.hour(), world)
         };
@@ -178,6 +200,13 @@ fn update_tree_lighting(
             continue;
         };
         unlit.remove(&world);
+        if !missing.is_empty() && incomplete.insert(world) {
+            warn!(
+                world = %world_editor_id(config.assets_dir(), world),
+                "tree LOD omits missing weather colour rows: {}",
+                missing.join(", ")
+            );
+        }
         if materials
             .get(handle)
             .is_some_and(|material| material.extension.lighting != lighting)
@@ -197,13 +226,17 @@ fn warn_unlit(config: &EngineConfig, unlit: &mut HashSet<u32>, world: u32, reaso
     }
 }
 
-/// Retail DistantTree lighting: raw weather sunlight diffuse and mean ambient, without
-/// SunlightScale, pass light fade, or shader fog k.
+/// Retail DistantTree light: the raw `WTHR.NAM0` sunlight and ambient colours, bytes over 255,
+/// mixed by day part (RF-S9-B3-26 to B3-28, and B2-13 for the mix). It takes no `SunlightScale`,
+/// light fade or directional ambient. A day part without a row adds nothing to that term and is
+/// named in `missing`.
+// STAND-IN(#946): the single exterior weather, with no weather transition or lightning flash.
 fn retail_tree_lighting(
     catalog: &EnvironmentCatalog,
     config: &EngineConfig,
     hour: f64,
     world: u32,
+    missing: &mut Vec<String>,
 ) -> Option<TreeLighting> {
     let weather = catalog.weather(DEFAULT_WEATHER_FORM_ID)?;
     let timing = catalog
@@ -214,15 +247,17 @@ fn retail_tree_lighting(
         if weight == 0.0 {
             continue;
         }
-        // STAND-IN(#901): use DALC cube.mean for tree ambient light until runtime capture verifies
-        // whether retail DistantTree NiLight.ambient differs from DALC mean.
-        if let Some(dalc) = weather.directional_ambient.get(&time) {
-            let cube = AmbientCube::from_dalc(dalc);
-            lighting.ambient += (Vec3::from_array(cube.mean) * weight).extend(0.0);
-        }
-        if let Some(sunlight) = weather.color("sunlight", time) {
-            lighting.sun_diffuse +=
-                (Vec3::from_array(sunlight.map(f32::from)) * (weight / 255.0)).extend(0.0);
+        for (row, term) in [
+            ("sunlight", &mut lighting.sun_diffuse),
+            ("ambient", &mut lighting.ambient),
+        ] {
+            match weather.color(row, time) {
+                Some(colour) => {
+                    *term +=
+                        (Vec3::from_array(colour.map(f32::from)) * (weight / 255.0)).extend(0.0);
+                }
+                None => missing.push(format!("{row} ({time:?})")),
+            }
         }
     }
     lighting.sun_direction = resolved_sun_direction(catalog, config, hour, world);
@@ -282,6 +317,9 @@ mod tests {
         weather
             .colors
             .insert(("sunlight".to_owned(), TimeOfDay::Day), [255, 51, 0]);
+        weather
+            .colors
+            .insert(("ambient".to_owned(), TimeOfDay::Day), [10, 20, 30]);
         weather.image_spaces[1] = Some(DAY_SPACE);
         weather
     }
@@ -293,7 +331,9 @@ mod tests {
 
     #[test]
     fn tree_base_material_matches_retail_double_sided_alpha_mask_contract() {
-        let base = tree_atlas_base(Handle::default());
+        let base = tree_atlas_base(Handle::default(), VisualProfile::Skyrim);
+        assert!(!base.fog_enabled);
+        assert!(tree_atlas_base(Handle::default(), VisualProfile::Mudcrab).fog_enabled);
         assert_eq!(base.alpha_mode, AlphaMode::Mask(TREE_ALPHA_CUTOFF));
         assert_eq!(base.cull_mode, None);
         assert!(base.double_sided);
@@ -301,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn retail_tree_lighting_omits_sunlight_scale_while_mudcrab_uses_ambient_illuminance() {
+    fn retail_tree_lighting_takes_raw_weather_colours_and_mudcrab_keeps_the_dalc_mean() {
         let catalog = test_catalog(vec![(
             DAY_SPACE,
             ImageSpace {
@@ -311,11 +351,17 @@ mod tests {
         )]);
 
         let config = EngineConfig::default();
-        let retail = retail_tree_lighting(&catalog, &config, 12.0, WORLD).unwrap();
+        let mut missing = Vec::new();
+        let retail = retail_tree_lighting(&catalog, &config, 12.0, WORLD, &mut missing).unwrap();
+        assert!(missing.is_empty(), "{missing:?}");
         assert_eq!(retail.profile.x, 1.0);
         // SunlightScale 4.0 must NOT multiply retail DistantTree sun diffuse.
         assert_near(retail.sun_diffuse, [1.0, 51.0 / 255.0, 0.0, 0.0]);
-        assert_near(retail.ambient, [128.0 / 255.0, 1.0, 0.0, 0.0]);
+        // The `NAM0` ambient row, not the `DALC` rows.
+        assert_near(
+            retail.ambient,
+            [10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 0.0],
+        );
 
         let mudcrab = mudcrab_tree_lighting(&catalog, 12.0, WORLD).unwrap();
         assert_eq!(mudcrab.profile.x, 0.0);
@@ -372,6 +418,111 @@ mod tests {
         let materials = app.world().resource::<Assets<TreeMaterial>>();
         let lighting = materials.get(&handle).unwrap().extension.lighting;
         assert_near(lighting.sun_diffuse, [1.0, 51.0 / 255.0, 0.0, 0.0]);
-        assert_near(lighting.ambient, [128.0 / 255.0, 1.0, 0.0, 0.0]);
+        assert_near(
+            lighting.ambient,
+            [10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 0.0],
+        );
+    }
+
+    #[test]
+    fn retail_tree_lighting_omits_and_names_a_missing_weather_row() {
+        let mut weather = day_weather();
+        weather
+            .colors
+            .remove(&("ambient".to_owned(), TimeOfDay::Day));
+        let catalog = EnvironmentCatalog::with_sun_for_tests(WORLD, 1, TIMING, [Some(400.0); 5])
+            .with_weather_for_tests(DEFAULT_WEATHER_FORM_ID, weather, Vec::new());
+        let mut missing = Vec::new();
+        let lighting = retail_tree_lighting(
+            &catalog,
+            &EngineConfig::default(),
+            12.0,
+            WORLD,
+            &mut missing,
+        )
+        .unwrap();
+        assert_eq!(missing, ["ambient (Day)"]);
+        assert_eq!(lighting.ambient, Vec4::ZERO);
+        assert_near(lighting.sun_diffuse, [1.0, 51.0 / 255.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn tree_atlas_sampler_clamps() {
+        let ImageSampler::Descriptor(sampler) = tree_atlas_sampler() else {
+            panic!("the tree atlas needs its own sampler");
+        };
+        for mode in [sampler.address_mode_u, sampler.address_mode_v] {
+            assert!(matches!(mode, ImageAddressMode::ClampToEdge), "{mode:?}");
+        }
+    }
+
+    /// The stipple table of RF-S9-B3-13 and B3-14, indexed by `4 * (x & 3) + (y & 3)`.
+    const STIPPLE_T: [f32; 16] = [
+        1.0 / 255.0,
+        8.0 / 15.0,
+        2.0 / 15.0,
+        10.0 / 15.0,
+        12.0 / 15.0,
+        4.0 / 15.0,
+        14.0 / 15.0,
+        6.0 / 15.0,
+        3.0 / 15.0,
+        11.0 / 15.0,
+        1.0 / 15.0,
+        9.0 / 15.0,
+        254.0 / 255.0,
+        7.0 / 15.0,
+        13.0 / 15.0,
+        5.0 / 15.0,
+    ];
+
+    /// CPU mirror of `tree_stipple_discard` in `lod_tree_functions.wgsl`.
+    fn stipple_keeps(x: u32, y: u32, fade: f32) -> bool {
+        fade + STIPPLE_T[(4 * (x & 3) + (y & 3)) as usize] - 1.0 >= 0.0
+    }
+
+    #[test]
+    fn stipple_keeps_the_retail_pixel_counts() {
+        // The pixel-count table of the research note, per 4 x 4 block.
+        for (fade, kept) in [
+            (0.0, 0),
+            (0.004, 1),
+            (0.25, 4),
+            (0.5, 8),
+            (0.75, 12),
+            (1.0, 16),
+        ] {
+            let count = (0..4)
+                .flat_map(|x| (0..4).map(move |y| (x, y)))
+                .filter(|&(x, y)| stipple_keeps(x, y, fade))
+                .count();
+            assert_eq!(count, kept, "F = {fade}");
+        }
+        // The one pixel at F = 0.004, and the pattern repeats every 4 pixels.
+        assert!(stipple_keeps(3, 0, 0.004));
+        assert!(stipple_keeps(7, 4, 0.004));
+        assert!(!stipple_keeps(0, 3, 0.004));
+    }
+
+    #[test]
+    fn stipple_shader_holds_the_same_table_index_and_rule() {
+        let shader = include_str!("../shaders/lod_tree_functions.wgsl");
+        let table = shader
+            .split_once("array<f32, 16>(")
+            .and_then(|(_, rest)| rest.split_once(");"))
+            .expect("the shader declares the table")
+            .0;
+        let values: Vec<f32> = table
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                let (top, bottom) = entry.split_once('/').expect("a ratio");
+                top.trim().parse::<f32>().unwrap() / bottom.trim().parse::<f32>().unwrap()
+            })
+            .collect();
+        assert_eq!(values, STIPPLE_T);
+        assert!(shader.contains("t[cell.x * 4u + cell.y]"));
+        assert!(shader.contains("fade + tree_stipple_threshold(vec2<u32>(pixel_xy)) - 1.0 < 0.0"));
     }
 }
