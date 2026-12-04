@@ -313,6 +313,62 @@ mod tests {
         assert_eq!(empty, 0.0);
     }
 
+    fn engine_shaders(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(directory).expect("engine source directory") {
+            let path = entry.expect("engine source entry").path();
+            if path.is_dir() {
+                engine_shaders(&path, found);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "wgsl")
+            {
+                found.push(path);
+            }
+        }
+    }
+
+    /// Retail applies the distant clip bias and the near-terrain lowering to LOD land only. Object
+    /// LOD and tree LOD get neither, so where land and object LOD overlap, the bias on the land
+    /// puts the object in front. A new shader that needs either one, such as LOD water (#1196),
+    /// must change this list.
+    #[test]
+    fn only_the_lod_land_shaders_bias_and_lower_vertices() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut shaders = Vec::new();
+        engine_shaders(&source, &mut shaders);
+        for function in ["lod_clip_z_bias", "lod_land_drop"] {
+            let mut users: Vec<String> = shaders
+                .iter()
+                .filter(|path| {
+                    std::fs::read_to_string(path)
+                        .expect("engine shader")
+                        .contains(function)
+                })
+                .map(|path| {
+                    let name = path.file_name().expect("shader file name");
+                    name.to_string_lossy().into_owned()
+                })
+                .collect();
+            users.sort();
+            assert_eq!(
+                users,
+                [
+                    // The definition.
+                    "terrain_blend.wgsl",
+                    // The LOD land main pass and prepass.
+                    "terrain_lod_noise.wgsl",
+                    "terrain_lod_prepass.wgsl",
+                ],
+                "{function}"
+            );
+        }
+        // Object LOD projects its unmodified world position.
+        let object = include_str!("streaming/lod_object.wgsl");
+        assert!(object.contains("out.position = position_world_to_clip(out.world_position.xyz);"));
+        assert!(!object.contains("out.position.z"));
+        assert!(!object.contains("out.world_position.y -="));
+    }
+
     #[test]
     fn lod_clip_z_bias_applies_beyond_70000_in_reverse_z() {
         let near = evaluate(

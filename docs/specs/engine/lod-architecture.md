@@ -99,6 +99,12 @@ planar camera coordinates (`update_terrain_lod_visibility`), refreshing only whe
 exceeds the nearest active boundary slack or a 256-unit minimum step floor.
 STAND-IN(#1205): Mudcrab chose the 256-unit floor (`MIN_VISIBILITY_CAMERA_STEP_UNITS`) for cost.
 
+Only LOD land gets the lowering and the clip-depth bias. Object LOD and tree LOD get neither, and
+the bias changes clip Z only, not clip W. Retail draws object and tree LOD before LOD land in the same
+pass with no hardware depth bias, so the land bias alone puts land behind object LOD where the two
+overlap (static, two independent reads; unverified in game). LOD water is not drawn yet; its bias is
+tracked in #1196.
+
 Two `PostUpdate` passes own the rectangle. The pass before the asset events removes lost cells and
 applies a render-origin rebase, so both reach the render world in their own frame. The pass after
 `CheckVisibility` adds cells. An added cell can reach the render world one frame later, which only
