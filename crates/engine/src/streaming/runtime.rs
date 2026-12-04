@@ -32,21 +32,35 @@ use bevy::{
     math::DVec3,
     prelude::*,
     render::render_asset::RenderAssetBytesPerFrame,
+    tasks::{IoTaskPool, TaskPoolBuilder},
     world_serialization::WorldAsset,
 };
+use crossbeam_channel as mpsc;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use shared::streaming_costs::{
-    ByteEstimate, ResolvedSceneCost, ResourceKind, STREAMING_COST_FILE_NAME, StreamingCostCatalog,
-    canonical_resource_key,
+    ByteEstimate, EstimateQuality, ResolvedSceneCost, ResourceCost, ResourceKind,
+    STREAMING_COST_FILE_NAME, StreamingCostCatalog, canonical_resource_key,
 };
 use std::{
     any::TypeId,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    path::Path,
 };
 
 const MIB: u64 = 1024 * 1024;
 const UNKNOWN_BYTES: u64 = 64 * MIB;
+/// Mudcrab tuning: 4 KiB per-placement Rapier Fixed RigidBody + Collider handle overhead when the
+/// collision shape itself is shared once per unique model via `StaticCollisionCache` (choice:
+/// conservatively covers per-instance body/collider bookkeeping instead of duplicating full shapes).
+const SHARED_COLLISION_INSTANCE_BYTES: u64 = 4096;
+/// Mudcrab tuning: 64 KiB minimum shared render-proxy collision bound for catalogued scenes lacking
+/// authored collision metadata (choice: prevents undercharging tiny meshes while replacing the
+/// 64 MiB `UNKNOWN_BYTES` per-placement fallback across 7,931 un-authored pack scenes).
+const MIN_RENDER_PROXY_COLLISION_BYTES: u64 = 64 * 1024;
+const COST_INSPECTION_WORKERS: usize = 8;
+const COST_INSPECTION_BATCH_SIZE: usize = 128;
+const COST_INSPECTION_MAX_WARNINGS: usize = 5;
 
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct RuntimeSnapshot {
@@ -65,6 +79,7 @@ pub(crate) struct RuntimeSnapshot {
     pub physical_memory_blocked: bool,
     pub unobserved_scene_dependencies: usize,
     pub unknown_scene_estimates: usize,
+    pub cost_inspection_failures: u64,
     pub catalog_loaded: bool,
     pub process_rss_bytes: Option<u64>,
     pub system_free_estimate_bytes: Option<u64>,
@@ -72,13 +87,32 @@ pub(crate) struct RuntimeSnapshot {
     pub gpu_observation_available: bool,
 }
 
+#[derive(Clone)]
+enum CostInspectionTarget {
+    Texture,
+    EmbeddedGlb(ByteEstimate),
+}
+
+struct CostInspectionBatch {
+    adjusted: Vec<(String, ResourceCost)>,
+    failures: u64,
+    first_errors: Vec<(String, String)>,
+}
+
 struct SceneReservation {
     owner: String,
+    canonical_path: String,
     resources: Vec<String>,
     cost: ResolvedSceneCost,
+    shared_collision: Option<ByteEstimate>,
     id: Option<AssetId<WorldAsset>>,
     dependencies_cached: bool,
     prepared: bool,
+}
+
+struct AdjustedSceneCost {
+    cost: ResolvedSceneCost,
+    shared_collision: Option<ByteEstimate>,
 }
 
 struct CellReservation {
@@ -93,6 +127,7 @@ struct ResourceWatch {
     root_scene: Option<AssetId<WorldAsset>>,
     root_entity: Option<Entity>,
     texture_path: Option<String>,
+    collision_path: Option<String>,
     orphaned_frame: Option<u64>,
     /// A loaded source scene had dependencies that we could not inspect.
     /// Keep its charge even after the root disappears; empty IDs prove nothing.
@@ -108,6 +143,10 @@ pub(crate) struct StreamingRuntime {
     settings: ControllerSettings,
     catalog: StreamingCostCatalog,
     catalog_loaded: bool,
+    adjusted_resources: HashMap<String, ResourceCost>,
+    cost_inspection_rx: Option<mpsc::Receiver<CostInspectionBatch>>,
+    cost_inspection_failures: u64,
+    cost_inspection_warned: usize,
     pack_identity: String,
     ledger: MemoryLedger,
     scenes: BTreeMap<SceneKey, SceneReservation>,
@@ -178,6 +217,11 @@ impl FromWorld for StreamingRuntime {
             settings.high_watermarks = default();
             settings.low_watermarks = default();
         }
+        let cost_inspection_rx = if enabled && catalog_loaded {
+            spawn_background_cost_inspection(&config.assets_dir, &catalog)
+        } else {
+            None
+        };
         Self {
             enabled,
             decision: None,
@@ -186,6 +230,10 @@ impl FromWorld for StreamingRuntime {
             settings,
             catalog,
             catalog_loaded,
+            adjusted_resources: default(),
+            cost_inspection_rx,
+            cost_inspection_failures: 0,
+            cost_inspection_warned: 0,
             pack_identity: format!("{}#{fingerprint}", config.assets_dir.display()),
             ledger: default(),
             scenes: default(),
@@ -252,6 +300,29 @@ fn automatic_memory_limit(config: &EngineConfig, world: &World) -> Option<u64> {
 }
 
 impl StreamingRuntime {
+    #[cfg(test)]
+    pub(super) fn release_placement_for_test(&mut self, entity: Entity) {
+        if let Some(owner) = self.placements.remove(&entity) {
+            self.abandon(&owner);
+            let resource = format!("placement:{}", entity.to_bits());
+            let _ = self.ledger.confirm_absent(&resource);
+            self.watches.remove(&resource);
+            self.prepared_resources.remove(&resource);
+        }
+    }
+
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub(super) fn ledger_peak_bytes(&self) -> u64 {
+        self.ledger.totals().peak_bytes().unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn pressure_blocked(&self) -> bool {
+        self.pressure_blocked
+    }
+
     fn add_watch(
         &mut self,
         resource: String,
@@ -259,10 +330,24 @@ impl StreamingRuntime {
         root_entity: Option<Entity>,
         texture_path: Option<String>,
     ) {
+        self.add_watch_with_collision(resource, root_scene, root_entity, texture_path, None);
+    }
+
+    fn add_watch_with_collision(
+        &mut self,
+        resource: String,
+        root_scene: Option<AssetId<WorldAsset>>,
+        root_entity: Option<Entity>,
+        texture_path: Option<String>,
+        collision_path: Option<String>,
+    ) {
         if let Some(watch) = self.watches.get_mut(&resource) {
             watch.orphaned_frame = None;
             if root_scene.is_some() {
                 watch.root_scene = root_scene;
+            }
+            if collision_path.is_some() {
+                watch.collision_path = collision_path;
             }
             return;
         }
@@ -279,6 +364,7 @@ impl StreamingRuntime {
                 root_scene,
                 root_entity,
                 texture_path,
+                collision_path,
                 orphaned_frame: None,
                 unobserved_scenes: HashSet::new(),
             },
@@ -287,6 +373,193 @@ impl StreamingRuntime {
 
     fn resource_key(&self, path: &str, content: Option<&str>) -> String {
         format!("{}|{path}|{}", self.pack_identity, content.unwrap_or(""))
+    }
+
+    fn collision_resource_key(&self, canonical_path: &str) -> String {
+        self.resource_key(&format!("collision:{canonical_path}"), None)
+    }
+
+    /// Return the in-memory catalog resource entry, preferring any completed background KTX2
+    /// correction without performing synchronous I/O on the main thread.
+    fn resolve_catalog_resource(&self, canonical_key: &str) -> Option<ResourceCost> {
+        self.adjusted_resources
+            .get(canonical_key)
+            .or_else(|| self.catalog.resources.get(canonical_key))
+            .cloned()
+    }
+
+    fn poll_cost_corrections(&mut self) {
+        let Some(rx) = self.cost_inspection_rx.take() else {
+            return;
+        };
+        let mut disconnected = false;
+        let mut drained = Vec::new();
+        loop {
+            match rx.try_recv() {
+                Ok(batch) => drained.push(batch),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if !disconnected {
+            self.cost_inspection_rx = Some(rx);
+        }
+        for batch in drained {
+            self.cost_inspection_failures =
+                self.cost_inspection_failures.saturating_add(batch.failures);
+            for (path, error) in batch.first_errors {
+                if self.cost_inspection_warned < COST_INSPECTION_MAX_WARNINGS {
+                    self.cost_inspection_warned += 1;
+                    warn!(
+                        path = %path,
+                        %error,
+                        total_failures = self.cost_inspection_failures,
+                        "streaming cost header inspection failed; retaining catalog estimate"
+                    );
+                }
+            }
+            for (key, cost) in batch.adjusted {
+                let estimate = cost.estimate().with_fallback(UNKNOWN_BYTES);
+                let ledger_key = self.resource_key(&key, None);
+                self.ledger.adjust_resource_cost(
+                    &ledger_key,
+                    estimate.resident_bytes,
+                    estimate.peak_transient_bytes,
+                );
+                if cost.kind == ResourceKind::SceneGeometry {
+                    let pack_identity = self.pack_identity.clone();
+                    for (scene_key, scene) in &mut self.scenes {
+                        if scene_key.canonical_path == key {
+                            if let Some(entry) = scene.cost.resources.get_mut(&key) {
+                                *entry = cost.clone();
+                            }
+                            if let Some(content) = scene_key.content_identity.as_deref() {
+                                let full_key = format!("{pack_identity}|{key}|{content}");
+                                self.ledger.adjust_resource_cost(
+                                    &full_key,
+                                    estimate.resident_bytes,
+                                    estimate.peak_transient_bytes,
+                                );
+                            }
+                        }
+                    }
+                }
+                self.adjusted_resources.insert(key, cost);
+            }
+        }
+    }
+
+    fn resolve_scene_cost(&self, path: &str) -> color_eyre::Result<(String, AdjustedSceneCost)> {
+        let key = canonical_resource_key(path)?;
+        let Some(scene_cost) = self.catalog.scenes.get(&key).cloned() else {
+            let fallback = self.catalog.resolve_scene(path, UNKNOWN_BYTES)?;
+            return Ok((
+                key,
+                AdjustedSceneCost {
+                    cost: fallback,
+                    shared_collision: None,
+                },
+            ));
+        };
+        let mut resources = BTreeMap::new();
+        let mut used_unknown_fallback = false;
+        for resource_key in &scene_cost.resource_keys {
+            let original = self
+                .resolve_catalog_resource(resource_key)
+                .unwrap_or_else(|| {
+                    ResourceCost::new(
+                        ResourceKind::SceneGeometry,
+                        ByteEstimate::unknown("Scene resource metadata is absent"),
+                    )
+                });
+            used_unknown_fallback |= original.quality == EstimateQuality::Unknown;
+            let resolved = ResourceCost::new(
+                original.kind,
+                original.estimate().with_fallback(UNKNOWN_BYTES),
+            );
+            color_eyre::eyre::ensure!(
+                resolved
+                    .resident_bytes
+                    .checked_add(resolved.peak_transient_bytes)
+                    .is_some(),
+                "resolved resource cost overflows for {resource_key}"
+            );
+            resources.insert(resource_key.clone(), resolved);
+        }
+        used_unknown_fallback |= scene_cost.per_placement_ecs.quality == EstimateQuality::Unknown;
+        let ecs = scene_cost.per_placement_ecs.with_fallback(UNKNOWN_BYTES);
+        let adjust_collision = self.catalog_loaded
+            || scene_cost.per_placement_collision.notes.iter().any(|note| {
+                note.contains("Per-placement collision")
+                    || note.contains("No authored collision metadata")
+            });
+        let (per_placement_collision, shared_collision) = if adjust_collision {
+            match scene_cost.per_placement_collision.quality {
+                EstimateQuality::Conservative => {
+                    if scene_cost.per_placement_collision.resident_bytes == 0
+                        && scene_cost.per_placement_collision.peak_transient_bytes == 0
+                    {
+                        (
+                            ByteEstimate::conservative(0, 0, "Authored empty collision"),
+                            None,
+                        )
+                    } else {
+                        (
+                            ByteEstimate::conservative(
+                                SHARED_COLLISION_INSTANCE_BYTES,
+                                SHARED_COLLISION_INSTANCE_BYTES,
+                                "Per-placement collider instance overhead; shape is shared via StaticCollisionCache",
+                            ),
+                            Some(scene_cost.per_placement_collision),
+                        )
+                    }
+                }
+                EstimateQuality::Unknown => {
+                    // Scenes without authored collision metadata use a render-mesh proxy cached
+                    // once per model in StaticCollisionCache rather than 64 MiB per placement.
+                    let geometry_resident = resources
+                        .get(&key)
+                        .map_or(MIN_RENDER_PROXY_COLLISION_BYTES, |res| res.resident_bytes)
+                        .max(MIN_RENDER_PROXY_COLLISION_BYTES);
+                    (
+                        ByteEstimate::conservative(
+                            SHARED_COLLISION_INSTANCE_BYTES,
+                            SHARED_COLLISION_INSTANCE_BYTES,
+                            "Per-placement render-proxy collider instance overhead",
+                        ),
+                        Some(ByteEstimate::conservative(
+                            geometry_resident,
+                            geometry_resident,
+                            "Render-mesh proxy collision bounded by scene geometry and shared via StaticCollisionCache",
+                        )),
+                    )
+                }
+            }
+        } else {
+            used_unknown_fallback |=
+                scene_cost.per_placement_collision.quality == EstimateQuality::Unknown;
+            (
+                scene_cost
+                    .per_placement_collision
+                    .with_fallback(UNKNOWN_BYTES),
+                None,
+            )
+        };
+        Ok((
+            key,
+            AdjustedSceneCost {
+                cost: ResolvedSceneCost {
+                    resources,
+                    per_placement_collision,
+                    per_placement_ecs: ecs,
+                    used_unknown_fallback,
+                },
+                shared_collision,
+            },
+        ))
     }
 
     pub fn reserve_scene(&mut self, key: &SceneKey) -> bool {
@@ -312,9 +585,13 @@ impl StreamingRuntime {
         if self.pressure_blocked {
             return false;
         }
-        let Ok(cost) = self
-            .catalog
-            .resolve_scene(&key.canonical_path, UNKNOWN_BYTES)
+        let Ok((
+            canonical_path,
+            AdjustedSceneCost {
+                cost,
+                shared_collision,
+            },
+        )) = self.resolve_scene_cost(&key.canonical_path)
         else {
             return false;
         };
@@ -340,13 +617,19 @@ impl StreamingRuntime {
             });
             keys.push(resource);
         }
+        let shared_collision_res = shared_collision.as_ref().map(|col| ResourceReservation {
+            key: self.collision_resource_key(&canonical_path),
+            resident_bytes: col.resident_bytes,
+            transient_bytes: col.peak_transient_bytes,
+        });
+        let mut any_collision_placement = false;
         let mut planned = vec![];
         for &(entity, collision) in placements {
             if self.placements.contains_key(&entity) {
                 continue;
             }
             let resource = format!("placement:{}", entity.to_bits());
-            let collision = if collision {
+            let placement_col = if collision {
                 cost.per_placement_collision.clone()
             } else {
                 ByteEstimate::conservative(0, 0, "Collision disabled")
@@ -354,14 +637,14 @@ impl StreamingRuntime {
             let Some(resident_bytes) = cost
                 .per_placement_ecs
                 .resident_bytes
-                .checked_add(collision.resident_bytes)
+                .checked_add(placement_col.resident_bytes)
             else {
                 return false;
             };
             let Some(transient_bytes) = cost
                 .per_placement_ecs
                 .peak_transient_bytes
-                .checked_add(collision.peak_transient_bytes)
+                .checked_add(placement_col.peak_transient_bytes)
             else {
                 return false;
             };
@@ -371,7 +654,13 @@ impl StreamingRuntime {
                 transient_bytes,
             };
             bundle.push(reservation.clone());
-            planned.push((entity, resource, reservation));
+            if collision && let Some(shared_res) = &shared_collision_res {
+                if !any_collision_placement {
+                    bundle.push(shared_res.clone());
+                }
+                any_collision_placement = true;
+            }
+            planned.push((entity, resource, collision, reservation));
         }
         // Reserve the whole pipeline before loading. Otherwise decode could fill
         // the limit and leave no space to instantiate the work needed to drain it.
@@ -389,23 +678,41 @@ impl StreamingRuntime {
                 (cost.kind == ResourceKind::Texture).then(|| path.clone()),
             );
         }
-        for (entity, placement_owner, reservation) in planned {
+        if any_collision_placement && let Some(shared_res) = &shared_collision_res {
+            self.add_watch_with_collision(
+                shared_res.key.clone(),
+                None,
+                None,
+                None,
+                Some(canonical_path.clone()),
+            );
+        }
+        for (entity, placement_owner, collision, reservation) in planned {
             // The first transaction already fitted these exact resources. Move
             // each claim to its actual placement without changing charged bytes.
+            let mut placement_bundle = vec![reservation];
+            if collision && let Some(shared_res) = &shared_collision_res {
+                placement_bundle.push(shared_res.clone());
+            }
             let accepted = self
                 .ledger
-                .reserve(placement_owner.clone(), vec![reservation], 0);
+                .reserve(placement_owner.clone(), placement_bundle, 0);
             debug_assert!(accepted);
             self.ledger.detach_resource(&owner, &placement_owner);
             self.add_watch(placement_owner.clone(), None, Some(entity), None);
             self.placements.insert(entity, placement_owner);
         }
+        if any_collision_placement && let Some(shared_res) = &shared_collision_res {
+            self.ledger.detach_resource(&owner, &shared_res.key);
+        }
         self.scenes.insert(
             key.clone(),
             SceneReservation {
                 owner,
+                canonical_path,
                 resources: keys,
                 cost,
+                shared_collision,
                 id: None,
                 dependencies_cached: false,
                 prepared: false,
@@ -454,6 +761,60 @@ impl StreamingRuntime {
         self.bind_scene(key, id);
     }
 
+    fn reserve_placement_bundle(
+        &mut self,
+        entity: Entity,
+        ecs: &ByteEstimate,
+        per_placement_collision: &ByteEstimate,
+        shared_collision: Option<(&str, &ByteEstimate)>,
+    ) -> bool {
+        let owner = format!("placement:{}", entity.to_bits());
+        let Some(resident_bytes) = ecs
+            .resident_bytes
+            .checked_add(per_placement_collision.resident_bytes)
+        else {
+            return false;
+        };
+        let Some(transient_bytes) = ecs
+            .peak_transient_bytes
+            .checked_add(per_placement_collision.peak_transient_bytes)
+        else {
+            return false;
+        };
+        let mut bundle = vec![ResourceReservation {
+            key: owner.clone(),
+            resident_bytes,
+            transient_bytes,
+        }];
+        let shared_key = shared_collision.map(|(canonical_path, col)| {
+            let key = self.collision_resource_key(canonical_path);
+            bundle.push(ResourceReservation {
+                key: key.clone(),
+                resident_bytes: col.resident_bytes,
+                transient_bytes: col.peak_transient_bytes,
+            });
+            key
+        });
+        if !self
+            .ledger
+            .reserve(owner.clone(), bundle, self.memory_limit.unwrap_or(0))
+        {
+            return false;
+        }
+        self.add_watch(owner.clone(), None, Some(entity), None);
+        if let (Some(shared_key), Some((canonical_path, _))) = (shared_key, shared_collision) {
+            self.add_watch_with_collision(
+                shared_key,
+                None,
+                None,
+                None,
+                Some(canonical_path.to_owned()),
+            );
+        }
+        self.placements.insert(entity, owner);
+        true
+    }
+
     pub(super) fn reserve_placement(
         &mut self,
         entity: Entity,
@@ -475,7 +836,7 @@ impl StreamingRuntime {
             || self.catalog.generated.model_placement.clone(),
             |scene| scene.cost.per_placement_ecs.clone(),
         );
-        let collision = if collision {
+        let per_placement_collision = if collision {
             scene.map_or_else(
                 || {
                     ByteEstimate::unknown("Missing placement collision estimate")
@@ -486,31 +847,22 @@ impl StreamingRuntime {
         } else {
             ByteEstimate::conservative(0, 0, "Collision disabled")
         };
-        let owner = format!("placement:{}", entity.to_bits());
-        let resource = owner.clone();
-        let Some(resident_bytes) = ecs.resident_bytes.checked_add(collision.resident_bytes) else {
-            return false;
+        let shared = if collision {
+            scene.and_then(|scene| {
+                scene
+                    .shared_collision
+                    .as_ref()
+                    .map(|col| (scene.canonical_path.clone(), col.clone()))
+            })
+        } else {
+            None
         };
-        let Some(transient_bytes) = ecs
-            .peak_transient_bytes
-            .checked_add(collision.peak_transient_bytes)
-        else {
-            return false;
-        };
-        if !self.ledger.reserve(
-            owner.clone(),
-            vec![ResourceReservation {
-                key: resource.clone(),
-                resident_bytes,
-                transient_bytes,
-            }],
-            self.memory_limit.unwrap_or(0),
-        ) {
-            return false;
-        }
-        self.add_watch(resource, None, Some(entity), None);
-        self.placements.insert(entity, owner);
-        true
+        self.reserve_placement_bundle(
+            entity,
+            &ecs,
+            &per_placement_collision,
+            shared.as_ref().map(|(path, col)| (path.as_str(), col)),
+        )
     }
 
     pub fn reserve_scene_placement(
@@ -528,36 +880,26 @@ impl StreamingRuntime {
         let Some(scene) = self.scenes.get(key) else {
             return false;
         };
-        let ecs = &scene.cost.per_placement_ecs;
-        let collision = if collision {
+        let ecs = scene.cost.per_placement_ecs.clone();
+        let per_placement_collision = if collision {
             scene.cost.per_placement_collision.clone()
         } else {
             ByteEstimate::conservative(0, 0, "Collision disabled")
         };
-        let Some(resident_bytes) = ecs.resident_bytes.checked_add(collision.resident_bytes) else {
-            return false;
+        let shared = if collision {
+            scene
+                .shared_collision
+                .as_ref()
+                .map(|col| (scene.canonical_path.clone(), col.clone()))
+        } else {
+            None
         };
-        let Some(transient_bytes) = ecs
-            .peak_transient_bytes
-            .checked_add(collision.peak_transient_bytes)
-        else {
-            return false;
-        };
-        let owner = format!("placement:{}", entity.to_bits());
-        if !self.ledger.reserve(
-            owner.clone(),
-            vec![ResourceReservation {
-                key: owner.clone(),
-                resident_bytes,
-                transient_bytes,
-            }],
-            self.memory_limit.unwrap_or(0),
-        ) {
-            return false;
-        }
-        self.add_watch(owner.clone(), None, Some(entity), None);
-        self.placements.insert(entity, owner);
-        true
+        self.reserve_placement_bundle(
+            entity,
+            &ecs,
+            &per_placement_collision,
+            shared.as_ref().map(|(path, col)| (path.as_str(), col)),
+        )
     }
 
     pub fn reserve_cell(&mut self, key: CellKey, physics: bool) -> bool {
@@ -636,9 +978,7 @@ impl StreamingRuntime {
         // reserve() extends this owner's existing bundle atomically.
         for path in &paths {
             let cost = self
-                .catalog
-                .resources
-                .get(path)
+                .resolve_catalog_resource(path)
                 .map(|cost| cost.estimate())
                 .unwrap_or_else(|| ByteEstimate::unknown("Generated texture metadata absent"))
                 .with_fallback(UNKNOWN_BYTES);
@@ -696,6 +1036,75 @@ impl StreamingRuntime {
         self.decision
             .is_none_or(|decision| decision.allow_cell_requests)
     }
+
+    pub(crate) fn compare_resident_estimates(
+        &mut self,
+        server: &AssetServer,
+        meshes: &Assets<Mesh>,
+        images: &Assets<Image>,
+    ) -> ResidentEstimateComparison {
+        self.poll_cost_corrections();
+        let cpu = crate::profiling::cpu_asset_bytes(meshes, images);
+        let total_cpu_asset_bytes = cpu.mesh_bytes.saturating_add(cpu.image_bytes);
+        let ledger_resident_bytes = self.ledger.totals().resident_bytes;
+        let mut matched_textures = 0usize;
+        let mut matched_actual_image_bytes = 0u64;
+        let mut matched_estimated_resident_bytes = 0u64;
+        let mut matched_raw_catalog_bytes = 0u64;
+        let mut matched_keys = HashSet::new();
+        for (id, image) in images.iter() {
+            let Some(asset_path) = server.get_path(id.untyped()) else {
+                continue;
+            };
+            let raw_path = asset_path.path().to_string_lossy();
+            let key = match canonical_resource_key(&raw_path) {
+                Ok(key) => key,
+                Err(_) => continue,
+            };
+            let Some(raw_cost) = self.catalog.resources.get(&key).cloned() else {
+                continue;
+            };
+            if raw_cost.kind != ResourceKind::Texture || !matched_keys.insert(key.clone()) {
+                continue;
+            }
+            let adjusted = self
+                .resolve_catalog_resource(&key)
+                .unwrap_or(raw_cost.clone());
+            let actual = image.data.as_ref().map_or(0, Vec::len) as u64;
+            matched_textures = matched_textures.saturating_add(1);
+            matched_actual_image_bytes = matched_actual_image_bytes.saturating_add(actual);
+            matched_estimated_resident_bytes =
+                matched_estimated_resident_bytes.saturating_add(adjusted.resident_bytes);
+            matched_raw_catalog_bytes =
+                matched_raw_catalog_bytes.saturating_add(raw_cost.resident_bytes);
+        }
+        ResidentEstimateComparison {
+            matched_textures,
+            matched_actual_image_bytes,
+            matched_estimated_resident_bytes,
+            matched_raw_catalog_bytes,
+            loaded_meshes: cpu.meshes,
+            loaded_mesh_bytes: cpu.mesh_bytes,
+            loaded_images: cpu.images,
+            loaded_image_bytes: cpu.image_bytes,
+            total_cpu_asset_bytes,
+            ledger_resident_bytes,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub(crate) struct ResidentEstimateComparison {
+    pub matched_textures: usize,
+    pub matched_actual_image_bytes: u64,
+    pub matched_estimated_resident_bytes: u64,
+    pub matched_raw_catalog_bytes: u64,
+    pub loaded_meshes: usize,
+    pub loaded_mesh_bytes: u64,
+    pub loaded_images: usize,
+    pub loaded_image_bytes: u64,
+    pub total_cpu_asset_bytes: u64,
+    pub ledger_resident_bytes: u64,
 }
 
 fn diagnostic_bytes(
@@ -722,6 +1131,7 @@ pub(super) fn update_streaming_control(world: &mut World) {
         return;
     }
     runtime.frame = runtime.frame.saturating_add(1);
+    runtime.poll_cost_corrections();
     let config = world.resource::<EngineConfig>().clone();
     let view = requests::priority_view(world);
     let (moving, turning, discontinuity) = match (view, runtime.previous_camera) {
@@ -911,6 +1321,7 @@ pub(super) fn update_streaming_control(world: &mut World) {
             .values()
             .filter(|scene| scene.cost.used_unknown_fallback)
             .count(),
+        cost_inspection_failures: runtime.cost_inspection_failures,
         catalog_loaded: runtime.catalog_loaded,
         process_rss_bytes: process,
         system_free_estimate_bytes: free,
@@ -932,11 +1343,112 @@ pub(super) fn update_streaming_control(world: &mut World) {
         totals.transient_bytes as f64,
     );
     profiler.set_gauge("streaming/memory_denied_total", totals.denied_total as f64);
+    profiler.set_gauge(
+        "streaming/cost_inspection_failures",
+        runtime.cost_inspection_failures as f64,
+    );
     world.insert_resource(runtime);
+}
+
+fn spawn_background_cost_inspection(
+    assets_dir: &Path,
+    catalog: &StreamingCostCatalog,
+) -> Option<mpsc::Receiver<CostInspectionBatch>> {
+    let mut items = Vec::new();
+    for (key, cost) in &catalog.resources {
+        if cost.quality == EstimateQuality::Unknown {
+            continue;
+        }
+        if cost.kind == ResourceKind::Texture
+            && cost
+                .notes
+                .iter()
+                .any(|note| note.contains("expanded to at least RGBA8"))
+        {
+            items.push((key.clone(), CostInspectionTarget::Texture));
+        } else if cost.kind == ResourceKind::SceneGeometry
+            && cost.notes.iter().any(|note| note.contains("Embedded KTX2"))
+        {
+            items.push((
+                key.clone(),
+                CostInspectionTarget::EmbeddedGlb(cost.estimate()),
+            ));
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let (tx, rx) = mpsc::unbounded();
+    let pool = IoTaskPool::get_or_init(|| TaskPoolBuilder::new().num_threads(4).build());
+    let chunk_size = items.len().div_ceil(COST_INSPECTION_WORKERS).max(1);
+    for chunk in items.chunks(chunk_size) {
+        let root = assets_dir.to_path_buf();
+        let worker_items = chunk.to_vec();
+        let sender = tx.clone();
+        pool.spawn(async move {
+            let mut batch = CostInspectionBatch {
+                adjusted: Vec::new(),
+                failures: 0,
+                first_errors: Vec::new(),
+            };
+            for (key, target) in worker_items {
+                let path = root.join(&key);
+                let result = match target {
+                    CostInspectionTarget::Texture => {
+                        super::cost_inspection::inspect_ktx2_cost(&path)
+                            .map(|opt| opt.map(|est| ResourceCost::new(ResourceKind::Texture, est)))
+                    }
+                    CostInspectionTarget::EmbeddedGlb(existing) => {
+                        super::cost_inspection::adjust_embedded_ktx2_scene_cost(&path, &existing)
+                            .map(|opt| {
+                                opt.map(|est| ResourceCost::new(ResourceKind::SceneGeometry, est))
+                            })
+                    }
+                };
+                match result {
+                    Ok(Some(cost)) => batch.adjusted.push((key, cost)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        batch.failures = batch.failures.saturating_add(1);
+                        if batch.first_errors.len() < COST_INSPECTION_MAX_WARNINGS {
+                            batch.first_errors.push((key, error.to_string()));
+                        }
+                    }
+                }
+                if batch.adjusted.len() >= COST_INSPECTION_BATCH_SIZE {
+                    let next = CostInspectionBatch {
+                        adjusted: Vec::new(),
+                        failures: 0,
+                        first_errors: Vec::new(),
+                    };
+                    let outgoing = std::mem::replace(&mut batch, next);
+                    if sender.send(outgoing).is_err() {
+                        return;
+                    }
+                }
+            }
+            if !batch.adjusted.is_empty() || batch.failures != 0 {
+                drop(sender.send(batch));
+            }
+        })
+        .detach();
+    }
+    Some(rx)
 }
 
 fn cpu_absent(world: &World, watch: &ResourceWatch) -> bool {
     if !watch.unobserved_scenes.is_empty() {
+        return false;
+    }
+    if watch.collision_path.as_ref().is_some_and(|path| {
+        world
+            .get_resource::<super::StaticCollisionCache>()
+            .is_some_and(|cache| {
+                cache.0.keys().any(|(_, mesh_path)| {
+                    matches!(canonical_resource_key(mesh_path), Ok(ref key) if key == path)
+                })
+            })
+    }) {
         return false;
     }
     let server = world.resource::<AssetServer>();
@@ -1236,15 +1748,8 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
             }
         }
     }
-    if !orphan_owners.is_empty() {
-        let mut meshes = world.query::<&crate::world::components::MeshHandle>();
-        let live_paths: HashSet<_> = meshes.iter(world).map(|mesh| mesh.0.clone()).collect();
-        world
-            .resource_mut::<super::StaticCollisionCache>()
-            .0
-            .retain(|(_, path), _| live_paths.contains(path));
-    }
     runtime.scenes.retain(|key, _| jobs.contains_key(key));
+    let had_orphan_owners = !orphan_owners.is_empty();
     for owner in orphan_owners {
         runtime.abandon(&owner);
     }
@@ -1310,9 +1815,20 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
         .filter(|entity| world.get_entity(**entity).is_err())
         .copied()
         .collect();
+    let had_absent_placements = !absent_placements.is_empty();
     for entity in absent_placements {
         let owner = runtime.placements.remove(&entity).unwrap();
         runtime.abandon(&owner);
+    }
+    if (had_orphan_owners || had_absent_placements)
+        && world.contains_resource::<super::StaticCollisionCache>()
+    {
+        let mut meshes = world.query::<&crate::world::components::MeshHandle>();
+        let live_paths: HashSet<_> = meshes.iter(world).map(|mesh| mesh.0.clone()).collect();
+        world
+            .resource_mut::<super::StaticCollisionCache>()
+            .0
+            .retain(|(_, path), _| live_paths.contains(path));
     }
     for (entity, owner) in &runtime.placements {
         if !runtime.prepared_resources.contains(owner)

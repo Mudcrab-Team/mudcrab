@@ -6369,6 +6369,7 @@ name = "shared"
 version = "0.1.0"
 dependencies = [
  "color-eyre",
+ "ktx2",
  "rkyv",
  "rusqlite",
  "serde",

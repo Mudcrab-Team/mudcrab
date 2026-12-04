@@ -250,6 +250,69 @@ impl MemoryLedger {
         true
     }
 
+    /// Update one tracked resource's byte estimates in place without altering ownership or limits.
+    pub fn adjust_resource_cost(
+        &mut self,
+        key: &str,
+        resident_bytes: u64,
+        transient_estimate: u64,
+    ) -> bool {
+        let Some(record) = self.resources.get_mut(key) else {
+            return false;
+        };
+        let old_resident = record.resident_bytes;
+        let old_charged_transient = record.charged_transient();
+        let new_charged_transient = if record.transient_charged {
+            transient_estimate
+        } else {
+            0
+        };
+        let Some(next_resident) = self
+            .totals
+            .resident_bytes
+            .checked_sub(old_resident)
+            .and_then(|total| total.checked_add(resident_bytes))
+        else {
+            return false;
+        };
+        let Some(next_transient) = self
+            .totals
+            .transient_bytes
+            .checked_sub(old_charged_transient)
+            .and_then(|total| total.checked_add(new_charged_transient))
+        else {
+            return false;
+        };
+        if next_resident.checked_add(next_transient).is_none() {
+            return false;
+        }
+        if record.owners.is_empty() {
+            let Some(next_orphan_res) = self
+                .totals
+                .orphan_resident_bytes
+                .checked_sub(old_resident)
+                .and_then(|total| total.checked_add(resident_bytes))
+            else {
+                return false;
+            };
+            let Some(next_orphan_tr) = self
+                .totals
+                .orphan_transient_bytes
+                .checked_sub(old_charged_transient)
+                .and_then(|total| total.checked_add(new_charged_transient))
+            else {
+                return false;
+            };
+            self.totals.orphan_resident_bytes = next_orphan_res;
+            self.totals.orphan_transient_bytes = next_orphan_tr;
+        }
+        record.resident_bytes = resident_bytes;
+        record.transient_estimate = transient_estimate;
+        self.totals.resident_bytes = next_resident;
+        self.totals.transient_bytes = next_transient;
+        true
+    }
+
     /// Release additional transient headroom only when every live owner of a
     /// shared resource has completed preparation. Resident charge is retained.
     pub fn mark_prepared(&mut self, owner: &str) -> bool {

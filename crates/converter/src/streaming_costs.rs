@@ -9,7 +9,7 @@ use color_eyre::{
 use serde_json::Value;
 use shared::streaming_costs::{
     ByteEstimate, EstimateQuality, ResourceCost, ResourceKind, SceneCost, StreamingCostCatalog,
-    canonical_resource_key,
+    canonical_resource_key, inspect_ktx2_region,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -628,7 +628,7 @@ fn collision_estimate(document: &Value) -> Result<ByteEstimate> {
 fn inspect_texture(path: &Path) -> Result<ByteEstimate> {
     let mut file = File::open(path)?;
     let file_bytes = file.metadata()?.len();
-    inspect_texture_header(&mut file, file_bytes)
+    Ok(inspect_ktx2_region(&mut file, file_bytes)?.estimate)
 }
 
 fn inspect_texture_region(path: &Path, offset: u64, length: u64) -> Result<ByteEstimate> {
@@ -638,199 +638,7 @@ fn inspect_texture_region(path: &Path, offset: u64, length: u64) -> Result<ByteE
         "embedded KTX2 region exceeds GLB file"
     );
     file.seek(SeekFrom::Start(offset))?;
-    inspect_texture_header(&mut file, length)
-}
-
-fn inspect_texture_header(file: &mut File, file_bytes: u64) -> Result<ByteEstimate> {
-    let region_offset = file.stream_position()?;
-    ensure!(
-        file_bytes >= ktx2::Header::LENGTH as u64,
-        "truncated KTX2 header region"
-    );
-    let mut bytes = [0; ktx2::Header::LENGTH];
-    file.read_exact(&mut bytes)
-        .wrap_err("truncated KTX2 header")?;
-    let header = ktx2::Header::from_bytes(&bytes)
-        .map_err(|error| color_eyre::eyre::eyre!("invalid KTX2 header: {error:?}"))?;
-    ensure!(
-        matches!(header.face_count, 1 | 6) && header.type_size > 0,
-        "invalid KTX2 face count or type size"
-    );
-    ensure!(
-        header.pixel_depth == 0 || header.pixel_height > 0,
-        "invalid KTX2 dimensions"
-    );
-    ensure!(
-        header.face_count != 6
-            || (header.pixel_height == header.pixel_width && header.pixel_depth == 0),
-        "invalid KTX2 cubemap dimensions"
-    );
-    let max_dimension = header
-        .pixel_width
-        .max(header.pixel_height)
-        .max(header.pixel_depth);
-    let complete_levels = u32::BITS - max_dimension.leading_zeros();
-    ensure!(
-        header.level_count <= complete_levels,
-        "KTX2 has more mip levels than its dimensions permit"
-    );
-    let stored_levels = header.level_count.max(1);
-    let index_end = checked_add(
-        ktx2::Header::LENGTH as u64,
-        checked_mul(u64::from(stored_levels), ktx2::LevelIndex::LENGTH as u64)?,
-    )?;
-    ensure!(index_end <= file_bytes, "truncated KTX2 mip index");
-    let mut max_decompressed_level = 0_u64;
-    let mut ranges = Vec::with_capacity(stored_levels as usize);
-    for _ in 0..stored_levels {
-        let mut level_bytes = [0; ktx2::LevelIndex::LENGTH];
-        file.read_exact(&mut level_bytes)?;
-        let level = ktx2::LevelIndex::from_bytes(&level_bytes);
-        let end = checked_add(level.byte_offset, level.byte_length)?;
-        ensure!(
-            level.byte_length > 0 && level.byte_offset >= index_end && end <= file_bytes,
-            "KTX2 mip data range is invalid"
-        );
-        ranges.push((level.byte_offset, end));
-        max_decompressed_level = max_decompressed_level.max(level.uncompressed_byte_length);
-    }
-    ranges.sort_unstable();
-    ensure!(
-        ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0),
-        "KTX2 mip data ranges overlap"
-    );
-    for (offset, length) in [
-        (
-            u64::from(header.index.dfd_byte_offset),
-            u64::from(header.index.dfd_byte_length),
-        ),
-        (
-            u64::from(header.index.kvd_byte_offset),
-            u64::from(header.index.kvd_byte_length),
-        ),
-        (header.index.sgd_byte_offset, header.index.sgd_byte_length),
-    ] {
-        ensure!(
-            length == 0 || (offset >= index_end && checked_add(offset, length)? <= file_bytes),
-            "KTX2 metadata range is invalid"
-        );
-    }
-    let raw_format = header.format.map_or(0, |format| format.value());
-    let (texel_bytes, known_format) = match raw_format {
-        0 => universal_texture_texel_bytes(file, &header, region_offset)?,
-        143 | 144 => (8, true), // BC6H may expand to RGBA16F on format fallback.
-        1..=70 | 122..=127 | 131..=184 => (4, true),
-        71..=97 | 128..=130 => (8, true),
-        98..=109 => (16, true),
-        110..=121 => (32, true),
-        _ => (32, false),
-    };
-    let cost_levels = if header.level_count == 0 {
-        complete_levels
-    } else {
-        header.level_count
-    };
-    let mut expanded_texels = 0_u64;
-    for level in 0..cost_levels {
-        let width = u64::from((header.pixel_width >> level).max(1));
-        let height = u64::from((header.pixel_height.max(1) >> level).max(1));
-        let depth = u64::from((header.pixel_depth.max(1) >> level).max(1));
-        let bytes = checked_mul(
-            checked_mul(checked_mul(width, height)?, depth)?,
-            checked_mul(
-                checked_mul(
-                    u64::from(header.layer_count.max(1)),
-                    u64::from(header.face_count),
-                )?,
-                texel_bytes,
-            )?,
-        )?;
-        expanded_texels = checked_add(expanded_texels, bytes)?;
-    }
-    let resident = checked_add(checked_mul(expanded_texels, 2)?, 4096)?;
-    let transient = checked_add(
-        file_bytes,
-        checked_add(checked_mul(expanded_texels, 2)?, max_decompressed_level)?,
-    )?;
-    let mut estimate = ByteEstimate::conservative(
-        resident,
-        transient,
-        "Dimensions, arrays/faces/depth and all mip levels expanded to at least RGBA8 (higher precision when needed), CPU/GPU copies and decode/upload buffers; compressed file bytes are transient only",
-    );
-    if !known_format {
-        estimate.quality = EstimateQuality::Unknown;
-        estimate.notes.push(if raw_format == 0 {
-            "Universal KTX2 color model or precision is unsupported; dimensional estimate uses 32 bytes per texel and requires fallback".to_owned()
-        } else {
-            format!("Unsupported Vulkan texture format {raw_format}; dimensional estimate uses 32 bytes per texel and requires fallback")
-        });
-    }
-    if header
-        .supercompression_scheme
-        .is_some_and(|scheme| !matches!(scheme.value(), 1..=3))
-    {
-        estimate.quality = EstimateQuality::Unknown;
-        estimate
-            .notes
-            .push("Unsupported KTX2 supercompression scheme".to_owned());
-    }
-    if header.level_count == 0 {
-        estimate.notes.push(
-            "Header requests generated mipmaps; reservation includes the complete mip chain"
-                .to_owned(),
-        );
-    }
-    Ok(estimate)
-}
-
-fn universal_texture_texel_bytes(
-    file: &mut File,
-    header: &ktx2::Header,
-    region_offset: u64,
-) -> Result<(u64, bool)> {
-    let length = u64::from(header.index.dfd_byte_length);
-    if !(28..=4096).contains(&length) {
-        return Ok((32, false));
-    }
-    file.seek(SeekFrom::Start(checked_add(
-        region_offset,
-        u64::from(header.index.dfd_byte_offset),
-    )?))?;
-    let mut descriptor = vec![0; length as usize];
-    file.read_exact(&mut descriptor)?;
-    ensure!(
-        u64::from(u32::from_le_bytes(descriptor[..4].try_into().unwrap())) == length,
-        "KTX2 data-format descriptor length is inconsistent"
-    );
-    if descriptor[4..8] != [0; 4] || u16::from_le_bytes(descriptor[8..10].try_into().unwrap()) != 2
-    {
-        return Ok((32, false));
-    }
-    let block_length = usize::from(u16::from_le_bytes(descriptor[10..12].try_into().unwrap()));
-    ensure!(
-        block_length >= 24 && block_length + 4 <= descriptor.len(),
-        "KTX2 basic data-format descriptor is truncated"
-    );
-    let basic_bytes = &descriptor[12..4 + block_length];
-    ensure!(
-        basic_bytes[4..8]
-            .iter()
-            .all(|dimension| *dimension < u8::MAX),
-        "KTX2 data-format descriptor block dimensions overflow"
-    );
-    let basic = ktx2::dfd::Basic::parse(basic_bytes)
-        .map_err(|error| color_eyre::eyre::eyre!("invalid KTX2 basic descriptor: {error:?}"))?;
-    let ldr = matches!(
-        basic.color_model,
-        Some(ktx2::ColorModel::UASTC | ktx2::ColorModel::ETC1S)
-    ) && !basic.sample_information.is_empty()
-        && basic.sample_information.iter().all(|sample| {
-            !sample.channel_type_qualifiers.intersects(
-                ktx2::dfd::ChannelTypeQualifiers::FLOAT
-                    | ktx2::dfd::ChannelTypeQualifiers::EXPONENT,
-            )
-        });
-    Ok(if ldr { (4, true) } else { (32, false) })
+    Ok(inspect_ktx2_region(&mut file, length)?.estimate)
 }
 
 #[cfg(test)]
@@ -952,13 +760,13 @@ mod tests {
             0
         );
         let texture = &catalog.resources["textures/shared.ktx2"];
-        assert_eq!(texture.resident_bytes, 1024 * 1024 * 4 * 2 + 4096);
+        assert_eq!(texture.resident_bytes, 1024 * 1024 * 2 + 4096);
         assert!(
             texture.resident_bytes
                 > fs::metadata(fixture.path().join("textures/shared.ktx2"))
                     .unwrap()
                     .len()
-                    * 1000
+                    * 100
         );
     }
 
@@ -969,13 +777,13 @@ mod tests {
         write_ktx2(&cube, 8, 8, 6, 2, 0, 2);
         assert_eq!(
             inspect_texture(&cube).unwrap().resident_bytes,
-            (64 + 16) * 6 * 2 * 4 * 2 + 4096
+            (64 + 16) * 6 * 2 * 2 + 4096
         );
         let volume = fixture.path().join("textures/volume.ktx2");
         write_ktx2(&volume, 8, 8, 1, 0, 8, 2);
         assert_eq!(
             inspect_texture(&volume).unwrap().resident_bytes,
-            (8 * 8 * 8 + 4 * 4 * 4) * 4 * 2 + 4096
+            (8 * 8 * 8 + 4 * 4 * 4) * 2 + 4096
         );
     }
 
@@ -1004,7 +812,7 @@ mod tests {
             let estimate = inspect_texture(&path).unwrap();
             assert_eq!(
                 estimate.resident_bytes,
-                1024 * 1024 * if hdr { 32 } else { 4 } * 2 + 4096
+                1024 * 1024 * if hdr { 32 } else { 1 } * 2 + 4096
             );
             assert_eq!(
                 estimate.quality,
@@ -1040,7 +848,7 @@ mod tests {
         assert_eq!(catalog.resources.len(), 1);
         let geometry = &catalog.resources["meshes/embedded.glb"];
         assert_eq!(geometry.quality, EstimateQuality::Conservative);
-        assert!(geometry.resident_bytes >= 1024 * 1024 * 4 * 2);
+        assert!(geometry.resident_bytes >= 1024 * 1024 * 2);
         let first = catalog.resolve_scene("meshes/embedded.glb", 4096).unwrap();
         let second = catalog.resolve_scene("meshes/embedded.glb", 4096).unwrap();
         let unique: BTreeMap<_, _> = first

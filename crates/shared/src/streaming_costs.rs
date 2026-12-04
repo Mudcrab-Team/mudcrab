@@ -6,14 +6,17 @@
 
 use color_eyre::{
     Result,
-    eyre::{WrapErr, ensure},
+    eyre::{WrapErr, ensure, eyre},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
+    fs::File,
+    io::{Read, Seek, SeekFrom},
     path::Path,
 };
+
+const MAX_KTX2_DFD_BYTES: u64 = 4096;
 
 pub const STREAMING_COST_SCHEMA_VERSION: u32 = 1;
 pub const STREAMING_COST_ESTIMATOR_VERSION: u32 = 1;
@@ -393,6 +396,394 @@ pub fn canonical_resource_key(input: &str) -> Result<String> {
         "resource key escapes asset root: {input}"
     );
     Ok(components.join("/").to_ascii_lowercase())
+}
+
+/// Block-compressed KTX2 inspection output alongside the previous uncompressed RGBA-tier bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ktx2Inspection {
+    pub estimate: ByteEstimate,
+    pub expanded_rgba_resident_bytes: u64,
+    pub expanded_rgba_peak_transient_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct TexelLayout {
+    block_width: u32,
+    block_height: u32,
+    block_bytes: u64,
+    expanded_rgba_texel_bytes: u64,
+    known_format: bool,
+}
+
+/// Inspect a KTX2 header and mip/DFD tables starting at `file`'s current offset over `region_bytes`.
+///
+/// Validates header geometry, mip range bounds/overlaps, metadata ranges, supercompression scheme,
+/// and DFD metadata. Returns block-compressed CPU+GPU costs when known or explicit `Unknown`
+/// costs at 32 B/texel for unsupported formats.
+pub fn inspect_ktx2_region(file: &mut File, region_bytes: u64) -> Result<Ktx2Inspection> {
+    let region_offset = file.stream_position()?;
+    ensure!(
+        region_bytes >= ktx2::Header::LENGTH as u64,
+        "truncated KTX2 header region"
+    );
+    let mut bytes = [0; ktx2::Header::LENGTH];
+    file.read_exact(&mut bytes)
+        .wrap_err("truncated KTX2 header")?;
+    let header = ktx2::Header::from_bytes(&bytes)
+        .map_err(|error| eyre!("invalid KTX2 header: {error:?}"))?;
+    ensure!(
+        matches!(header.face_count, 1 | 6) && header.type_size > 0 && header.pixel_width > 0,
+        "invalid KTX2 face count, pixel width, or type size"
+    );
+    ensure!(
+        header.pixel_depth == 0 || header.pixel_height > 0,
+        "invalid KTX2 dimensions"
+    );
+    ensure!(
+        header.face_count != 6
+            || (header.pixel_height == header.pixel_width && header.pixel_depth == 0),
+        "invalid KTX2 cubemap dimensions"
+    );
+    let max_dimension = header
+        .pixel_width
+        .max(header.pixel_height)
+        .max(header.pixel_depth);
+    let complete_levels = (u32::BITS - max_dimension.leading_zeros()).max(1);
+    ensure!(
+        header.level_count <= complete_levels,
+        "KTX2 has more mip levels than its dimensions permit"
+    );
+    let stored_levels = header.level_count.max(1);
+    let index_len = u64::from(stored_levels)
+        .checked_mul(ktx2::LevelIndex::LENGTH as u64)
+        .ok_or_else(|| eyre!("KTX2 mip index length overflows u64"))?;
+    let index_end = (ktx2::Header::LENGTH as u64)
+        .checked_add(index_len)
+        .ok_or_else(|| eyre!("KTX2 mip index end overflows u64"))?;
+    ensure!(index_end <= region_bytes, "truncated KTX2 mip index");
+
+    let mut max_decompressed_level = 0_u64;
+    let mut ranges = Vec::with_capacity(usize::try_from(stored_levels)?);
+    for _ in 0..stored_levels {
+        let mut level_bytes = [0; ktx2::LevelIndex::LENGTH];
+        file.read_exact(&mut level_bytes)?;
+        let level = ktx2::LevelIndex::from_bytes(&level_bytes);
+        let end = level
+            .byte_offset
+            .checked_add(level.byte_length)
+            .ok_or_else(|| eyre!("KTX2 mip level range overflows u64"))?;
+        ensure!(
+            level.byte_length > 0 && level.byte_offset >= index_end && end <= region_bytes,
+            "KTX2 mip data range is invalid"
+        );
+        ranges.push((level.byte_offset, end));
+        max_decompressed_level = max_decompressed_level.max(level.uncompressed_byte_length);
+    }
+    ranges.sort_unstable();
+    ensure!(
+        ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0),
+        "KTX2 mip data ranges overlap"
+    );
+    for (offset, length) in [
+        (
+            u64::from(header.index.dfd_byte_offset),
+            u64::from(header.index.dfd_byte_length),
+        ),
+        (
+            u64::from(header.index.kvd_byte_offset),
+            u64::from(header.index.kvd_byte_length),
+        ),
+        (header.index.sgd_byte_offset, header.index.sgd_byte_length),
+    ] {
+        let end = offset
+            .checked_add(length)
+            .ok_or_else(|| eyre!("KTX2 metadata range overflows u64"))?;
+        ensure!(
+            length == 0 || (offset >= index_end && end <= region_bytes),
+            "KTX2 metadata range is invalid"
+        );
+    }
+
+    let raw_format = header.format.map_or(0, |format| format.value());
+    let layout = if raw_format == 0 {
+        universal_texture_layout(file, &header, region_offset)?
+    } else {
+        vulkan_texture_layout(raw_format)
+    };
+
+    let cost_levels = if header.level_count == 0 {
+        complete_levels
+    } else {
+        header.level_count
+    };
+    let arrays_and_faces = u64::from(header.layer_count.max(1))
+        .checked_mul(u64::from(header.face_count))
+        .ok_or_else(|| eyre!("KTX2 layer/face count overflows u64"))?;
+
+    let mut compressed_bytes = 0_u64;
+    let mut expanded_texels = 0_u64;
+    for level in 0..cost_levels {
+        let width = (header.pixel_width >> level).max(1);
+        let height = (header.pixel_height.max(1) >> level).max(1);
+        let depth = u64::from((header.pixel_depth.max(1) >> level).max(1));
+        let blocks_x = u64::from(width.div_ceil(layout.block_width));
+        let blocks_y = u64::from(height.div_ceil(layout.block_height));
+        let level_bytes = blocks_x
+            .checked_mul(blocks_y)
+            .and_then(|blocks| blocks.checked_mul(depth))
+            .and_then(|voxels| voxels.checked_mul(arrays_and_faces))
+            .and_then(|slices| slices.checked_mul(layout.block_bytes))
+            .ok_or_else(|| eyre!("KTX2 block-compressed byte count overflows u64"))?;
+        compressed_bytes = compressed_bytes
+            .checked_add(level_bytes)
+            .ok_or_else(|| eyre!("KTX2 total block-compressed byte count overflows u64"))?;
+
+        let expanded_level = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|px| px.checked_mul(depth))
+            .and_then(|vx| vx.checked_mul(arrays_and_faces))
+            .and_then(|sl| sl.checked_mul(layout.expanded_rgba_texel_bytes))
+            .ok_or_else(|| eyre!("KTX2 expanded texel byte count overflows u64"))?;
+        expanded_texels = expanded_texels
+            .checked_add(expanded_level)
+            .ok_or_else(|| eyre!("KTX2 total expanded texel byte count overflows u64"))?;
+    }
+
+    let resident = compressed_bytes
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(4096))
+        .ok_or_else(|| eyre!("KTX2 resident byte count overflows u64"))?;
+    let transient = region_bytes
+        .checked_add(compressed_bytes)
+        .and_then(|bytes| bytes.checked_add(max_decompressed_level))
+        .ok_or_else(|| eyre!("KTX2 transient byte count overflows u64"))?;
+
+    let mut estimate = ByteEstimate::conservative(
+        resident,
+        transient,
+        "Dimensions, arrays/faces/depth, block-compressed formats and all mip levels (CPU copy + GPU texture) plus decode/upload headroom; compressed file bytes are transient only",
+    );
+    if !layout.known_format {
+        estimate.quality = EstimateQuality::Unknown;
+        estimate.notes.push(if raw_format == 0 {
+            "Universal KTX2 color model or precision is unsupported; dimensional estimate uses 32 bytes per texel and requires fallback".to_owned()
+        } else {
+            format!("Unsupported Vulkan texture format {raw_format}; dimensional estimate uses 32 bytes per texel and requires fallback")
+        });
+    }
+    if header
+        .supercompression_scheme
+        .is_some_and(|scheme| !matches!(scheme.value(), 1..=3))
+    {
+        estimate.quality = EstimateQuality::Unknown;
+        estimate
+            .notes
+            .push("Unsupported KTX2 supercompression scheme".to_owned());
+    }
+    if header.level_count == 0 {
+        estimate.notes.push(
+            "Header requests generated mipmaps; reservation includes the complete mip chain"
+                .to_owned(),
+        );
+    }
+
+    let expanded_rgba_resident_bytes = expanded_texels
+        .checked_mul(2)
+        .and_then(|bytes| bytes.checked_add(4096))
+        .ok_or_else(|| eyre!("KTX2 expanded resident byte count overflows u64"))?;
+    let expanded_rgba_peak_transient_bytes = region_bytes
+        .checked_add(
+            expanded_texels
+                .checked_mul(2)
+                .ok_or_else(|| eyre!("KTX2 expanded double byte count overflows u64"))?,
+        )
+        .and_then(|bytes| bytes.checked_add(max_decompressed_level))
+        .ok_or_else(|| eyre!("KTX2 expanded transient byte count overflows u64"))?;
+
+    Ok(Ktx2Inspection {
+        estimate,
+        expanded_rgba_resident_bytes,
+        expanded_rgba_peak_transient_bytes,
+    })
+}
+
+fn vulkan_texture_layout(raw_format: u32) -> TexelLayout {
+    match raw_format {
+        // BC1 (0.5 B/texel = 8 B / 4x4 block), BC4 (0.5 B/texel), ETC2 RGB/A1, EAC R11.
+        131..=134 | 139..=140 | 147..=150 | 153..=154 => TexelLayout {
+            block_width: 4,
+            block_height: 4,
+            block_bytes: 8,
+            expanded_rgba_texel_bytes: 4,
+            known_format: true,
+        },
+        // BC2, BC3, BC5, BC7, ETC2 RGBA8, EAC RG11 (1.0 B/texel = 16 B / 4x4 block).
+        135..=138 | 141..=142 | 145..=146 | 151..=152 | 155..=156 => TexelLayout {
+            block_width: 4,
+            block_height: 4,
+            block_bytes: 16,
+            expanded_rgba_texel_bytes: 4,
+            known_format: true,
+        },
+        // BC6H (16 B / 4x4 block on BC-capable GPUs; previous expanded bound used 8 B/texel).
+        143..=144 => TexelLayout {
+            block_width: 4,
+            block_height: 4,
+            block_bytes: 16,
+            expanded_rgba_texel_bytes: 8,
+            known_format: true,
+        },
+        // ASTC LDR/HDR 16 B per block.
+        157 | 158 => astc_layout(4, 4),
+        159 | 160 => astc_layout(5, 4),
+        161 | 162 => astc_layout(5, 5),
+        163 | 164 => astc_layout(6, 5),
+        165 | 166 => astc_layout(6, 6),
+        167 | 168 => astc_layout(8, 5),
+        169 | 170 => astc_layout(8, 6),
+        171 | 172 => astc_layout(8, 8),
+        173 | 174 => astc_layout(10, 5),
+        175 | 176 => astc_layout(10, 6),
+        177 | 178 => astc_layout(10, 8),
+        179 | 180 => astc_layout(10, 10),
+        181 | 182 => astc_layout(12, 10),
+        183 | 184 => astc_layout(12, 12),
+        // Uncompressed formats: preserve conservative 4/8/16/32 B/texel tiers.
+        1..=70 | 122..=127 => TexelLayout {
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 4,
+            expanded_rgba_texel_bytes: 4,
+            known_format: true,
+        },
+        71..=97 | 128..=130 => TexelLayout {
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 8,
+            expanded_rgba_texel_bytes: 8,
+            known_format: true,
+        },
+        98..=109 => TexelLayout {
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 16,
+            expanded_rgba_texel_bytes: 16,
+            known_format: true,
+        },
+        110..=121 => TexelLayout {
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 32,
+            expanded_rgba_texel_bytes: 32,
+            known_format: true,
+        },
+        // retail-enum: vkFormat unrecognized/future format IDs explicitly fall back to EstimateQuality::Unknown at 32 B/texel.
+        _ => TexelLayout {
+            block_width: 1,
+            block_height: 1,
+            block_bytes: 32,
+            expanded_rgba_texel_bytes: 32,
+            known_format: false,
+        },
+    }
+}
+
+fn astc_layout(block_width: u32, block_height: u32) -> TexelLayout {
+    TexelLayout {
+        block_width,
+        block_height,
+        block_bytes: 16,
+        expanded_rgba_texel_bytes: 4,
+        known_format: true,
+    }
+}
+
+fn universal_texture_layout(
+    file: &mut File,
+    header: &ktx2::Header,
+    region_offset: u64,
+) -> Result<TexelLayout> {
+    let unknown = TexelLayout {
+        block_width: 1,
+        block_height: 1,
+        block_bytes: 32,
+        expanded_rgba_texel_bytes: 32,
+        known_format: false,
+    };
+    let length = u64::from(header.index.dfd_byte_length);
+    if !(28..=MAX_KTX2_DFD_BYTES).contains(&length) {
+        return Ok(unknown);
+    }
+    let dfd_offset = region_offset
+        .checked_add(u64::from(header.index.dfd_byte_offset))
+        .ok_or_else(|| eyre!("KTX2 data-format descriptor offset overflows u64"))?;
+    file.seek(SeekFrom::Start(dfd_offset))?;
+    let mut descriptor = vec![0; usize::try_from(length)?];
+    file.read_exact(&mut descriptor)?;
+    let declared_len: [u8; 4] = descriptor[..4]
+        .try_into()
+        .map_err(|_| eyre!("KTX2 data-format descriptor header is truncated"))?;
+    ensure!(
+        u64::from(u32::from_le_bytes(declared_len)) == length,
+        "KTX2 data-format descriptor length is inconsistent"
+    );
+    let desc_type: [u8; 2] = descriptor[8..10]
+        .try_into()
+        .map_err(|_| eyre!("KTX2 data-format descriptor type is truncated"))?;
+    if descriptor[4..8] != [0; 4] || u16::from_le_bytes(desc_type) != 2 {
+        return Ok(unknown);
+    }
+    let block_len_bytes: [u8; 2] = descriptor[10..12]
+        .try_into()
+        .map_err(|_| eyre!("KTX2 data-format descriptor block length is truncated"))?;
+    let block_length = usize::from(u16::from_le_bytes(block_len_bytes));
+    ensure!(
+        block_length >= 24 && block_length + 4 <= descriptor.len(),
+        "KTX2 basic data-format descriptor is truncated"
+    );
+    let basic_bytes = &descriptor[12..4 + block_length];
+    ensure!(
+        !basic_bytes[4..8].contains(&u8::MAX),
+        "KTX2 data-format descriptor block dimensions overflow"
+    );
+    let basic = ktx2::dfd::Basic::parse(basic_bytes)
+        .map_err(|error| eyre!("invalid KTX2 basic descriptor: {error:?}"))?;
+    let ldr = !basic.sample_information.is_empty()
+        && basic.sample_information.iter().all(|sample| {
+            !sample.channel_type_qualifiers.intersects(
+                ktx2::dfd::ChannelTypeQualifiers::FLOAT
+                    | ktx2::dfd::ChannelTypeQualifiers::EXPONENT,
+            )
+        });
+    if !ldr {
+        return Ok(unknown);
+    }
+    Ok(match basic.color_model {
+        Some(ktx2::ColorModel::ETC1S) => TexelLayout {
+            block_width: 4,
+            block_height: 4,
+            block_bytes: 8,
+            expanded_rgba_texel_bytes: 4,
+            known_format: true,
+        },
+        Some(ktx2::ColorModel::UASTC) => {
+            // Single-channel UASTC (`channel_type == 4`, `Rrr`) transcodes to BC4 (8 B / 4x4 block);
+            // all other UASTC layouts transcode to BC5/BC7/ASTC4x4 (16 B / 4x4 block).
+            let block_bytes = if basic.sample_information[0].channel_type == 4 {
+                8
+            } else {
+                16
+            };
+            TexelLayout {
+                block_width: 4,
+                block_height: 4,
+                block_bytes,
+                expanded_rgba_texel_bytes: 4,
+                known_format: true,
+            }
+        }
+        _ => unknown,
+    })
 }
 
 #[cfg(test)]

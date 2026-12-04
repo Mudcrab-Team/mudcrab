@@ -454,6 +454,8 @@ struct BenchmarkReport {
     streaming: Option<StreamingMetrics>,
     /// Last control observation, including reservation and physical-pressure gates.
     adaptive: Option<crate::streaming::runtime::RuntimeSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resident_estimate_comparison: Option<crate::streaming::runtime::ResidentEstimateComparison>,
     renderer: RendererMetrics,
     /// CPU time of the parts of a frame the frame-time and GPU numbers do not split out, in
     /// milliseconds: the main world, the wait for the render thread, extract, and the render
@@ -522,6 +524,7 @@ struct MeasurementInputs<'w, 's> {
     capture: Res<'w, AcceptanceCapture>,
     fingerprint: Option<Res<'w, RunFingerprint>>,
     render_measurement_probe: Option<Res<'w, RenderMeasurementProbe>>,
+    server: Option<Res<'w, AssetServer>>,
     meshes: Res<'w, Assets<Mesh>>,
     images: Res<'w, Assets<Image>>,
     lod_object_cells: Query<
@@ -635,7 +638,7 @@ fn collect_and_finish(
     diagnostics: Res<DiagnosticsStore>,
     system: Option<Res<SystemInfo>>,
     streaming: Option<Res<StreamingMetrics>>,
-    runtime: Option<Res<crate::streaming::runtime::StreamingRuntime>>,
+    mut runtime: Option<ResMut<crate::streaming::runtime::StreamingRuntime>>,
     renderer: Res<RendererMetrics>,
     render_timings: Res<RenderTimings>,
     pacing: Option<Res<PacingTracker>>,
@@ -835,6 +838,31 @@ fn collect_and_finish(
         cpu: cpu_asset_bytes(&measurements.meshes, &measurements.images),
         gpu: profiler.gpu_memory(renderer_fingerprint),
     };
+    let resident_estimate_comparison = runtime
+        .as_deref_mut()
+        .filter(|runtime| runtime.is_enabled())
+        .zip(measurements.server.as_deref())
+        .map(|(runtime, server)| {
+            let comparison = runtime.compare_resident_estimates(
+                server,
+                &measurements.meshes,
+                &measurements.images,
+            );
+            info!(
+                matched_textures = comparison.matched_textures,
+                matched_actual_image_bytes = comparison.matched_actual_image_bytes,
+                matched_estimated_resident_bytes = comparison.matched_estimated_resident_bytes,
+                matched_raw_catalog_bytes = comparison.matched_raw_catalog_bytes,
+                loaded_meshes = comparison.loaded_meshes,
+                loaded_mesh_bytes = comparison.loaded_mesh_bytes,
+                loaded_images = comparison.loaded_images,
+                loaded_image_bytes = comparison.loaded_image_bytes,
+                total_cpu_asset_bytes = comparison.total_cpu_asset_bytes,
+                ledger_resident_bytes = comparison.ledger_resident_bytes,
+                "resident memory estimate comparison"
+            );
+            comparison
+        });
     // Both sections report what the run measured, so a count that was never sampled stays `null`
     // with a reason rather than becoming a zero (see `profiling::SceneReport`).
     let entity_count = diagnostic_value(&diagnostics, &EntityCountDiagnosticsPlugin::ENTITY_COUNT)
@@ -906,6 +934,7 @@ fn collect_and_finish(
         adaptive: runtime
             .as_ref()
             .and_then(|runtime| runtime.snapshot.clone()),
+        resident_estimate_comparison,
         renderer: renderer.clone(),
         render_world,
         render_pipelines,

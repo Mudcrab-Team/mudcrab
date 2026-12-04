@@ -90,6 +90,23 @@ impl StalledLoads {
     }
 }
 
+/// Exponential backoff state after a memory reservation denial.
+#[derive(Clone, Copy, Default)]
+struct RetryBackoff {
+    sequence: u64,
+    failures: u32,
+    next_frame: u64,
+}
+
+/// Mudcrab tuning: cap exponential backoff at 2^6 = 64 frames (~1 s at 60 FPS); choice eliminates
+/// 4k–23k/frame denial retries when unaffordable while waking immediately on memory release,
+/// pressure relief, or subscriber departure.
+const MAX_BACKOFF_SHIFT: u32 = 6;
+/// Mudcrab tuning: stop scanning further candidates in a pass after 32 consecutive reservation
+/// denials; choice keeps denied prefix probes under 0.1 ms instead of the 43.48 ms p50
+/// `admit_scenes` stall observed at radius 16 on origin/main.
+const MAX_DENIALS_PER_PASS: usize = 32;
+
 #[derive(Resource)]
 pub(super) struct SceneSchedulingState {
     pack_identity: String,
@@ -97,8 +114,12 @@ pub(super) struct SceneSchedulingState {
     stalled: StalledLoads,
     pub dispatch_choices: u64,
     pub activation_choices: u64,
-    reservation_retries: BTreeMap<SceneKey, u64>,
+    reservation_retries: BTreeMap<SceneKey, RetryBackoff>,
+    placement_retries: BTreeMap<Entity, RetryBackoff>,
     reservation_attempts: u64,
+    dispatch_frame: u64,
+    last_ledger_peak: u64,
+    last_pressure_blocked: bool,
 }
 
 impl FromWorld for SceneSchedulingState {
@@ -125,7 +146,11 @@ impl FromWorld for SceneSchedulingState {
             dispatch_choices: 0,
             activation_choices: 0,
             reservation_retries: default(),
+            placement_retries: default(),
             reservation_attempts: 0,
+            dispatch_frame: 0,
+            last_ledger_peak: 0,
+            last_pressure_blocked: false,
         }
     }
 }
@@ -430,6 +455,32 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             .min(hard_cap.saturating_sub(world.resource::<SceneAdmission>().active_jobs()))
     }
     .min(queued.len());
+    let (runtime_enabled, ledger_peak, pressure_blocked) = world
+        .get_resource::<StreamingRuntime>()
+        .map_or((false, 0, false), |runtime| {
+            (
+                runtime.is_enabled(),
+                runtime.ledger_peak_bytes(),
+                runtime.pressure_blocked(),
+            )
+        });
+    let dispatch_frame = {
+        let mut scheduling = world.resource_mut::<SceneSchedulingState>();
+        scheduling.dispatch_frame = scheduling.dispatch_frame.saturating_add(1);
+        let subscriber_departed = !scheduling.reconciled_subscribers.is_subset(&live);
+        let memory_freed = ledger_peak < scheduling.last_ledger_peak;
+        let pressure_cleared = scheduling.last_pressure_blocked && !pressure_blocked;
+        scheduling.last_ledger_peak = ledger_peak;
+        scheduling.last_pressure_blocked = pressure_blocked;
+        if subscriber_departed || memory_freed || pressure_cleared {
+            for retry in scheduling.reservation_retries.values_mut() {
+                retry.failures = 0;
+                retry.next_frame = 0;
+            }
+            scheduling.placement_retries.clear();
+        }
+        scheduling.dispatch_frame
+    };
     let mut normal: Vec<_> = (0..queued.len()).collect();
     let mut aged = normal.clone();
     let mut retries = std::mem::take(
@@ -446,9 +497,12 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
     normal.sort_unstable_by(|&left, &right| {
         retries
             .get(&queued[left].0)
-            .copied()
-            .unwrap_or(0)
-            .cmp(&retries.get(&queued[right].0).copied().unwrap_or(0))
+            .map_or(0, |retry| retry.sequence)
+            .cmp(
+                &retries
+                    .get(&queued[right].0)
+                    .map_or(0, |retry| retry.sequence),
+            )
             .then_with(|| {
                 if prioritize {
                     queued[left].1.compare(&queued[right].1)
@@ -461,9 +515,12 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
     aged.sort_unstable_by(|&left, &right| {
         retries
             .get(&queued[left].0)
-            .copied()
-            .unwrap_or(0)
-            .cmp(&retries.get(&queued[right].0).copied().unwrap_or(0))
+            .map_or(0, |retry| retry.sequence)
+            .cmp(
+                &retries
+                    .get(&queued[right].0)
+                    .map_or(0, |retry| retry.sequence),
+            )
             .then_with(|| queued[left].1.compare_age(&queued[right].1))
             .then_with(|| left.cmp(&right))
     });
@@ -472,6 +529,7 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
     let mut used = vec![false; queued.len()];
     let mut attempts = 0;
     let mut dispatched = 0;
+    let mut scene_denials = 0usize;
     let mut retry_sequence = world
         .resource::<SceneSchedulingState>()
         .reservation_attempts;
@@ -496,8 +554,14 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
         let index = order[*cursor];
         *cursor += 1;
         used[index] = true;
-        attempts += 1;
         let key = &queued[index].0;
+        if retries
+            .get(key)
+            .is_some_and(|retry| retry.next_frame > dispatch_frame)
+        {
+            continue;
+        }
+        attempts += 1;
         let reserved = world
             .get_resource_mut::<StreamingRuntime>()
             .is_none_or(|mut runtime| {
@@ -505,7 +569,27 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             });
         if !reserved {
             retry_sequence = retry_sequence.saturating_add(1);
-            retries.insert(key.clone(), retry_sequence);
+            let failures = retries
+                .get(key)
+                .map_or(0, |retry| retry.failures)
+                .saturating_add(1);
+            let next_frame = dispatch_frame.saturating_add(1u64 << failures.min(MAX_BACKOFF_SHIFT));
+            retries.insert(
+                key.clone(),
+                RetryBackoff {
+                    sequence: retry_sequence,
+                    failures,
+                    next_frame,
+                },
+            );
+            scene_denials = scene_denials.saturating_add(1);
+            if world
+                .get_resource::<StreamingRuntime>()
+                .is_some_and(StreamingRuntime::pressure_blocked)
+                || (runtime_enabled && scene_denials >= MAX_DENIALS_PER_PASS)
+            {
+                break;
+            }
         } else {
             let handle =
                 server.load(GltfAssetLabel::Scene(0).from_asset(key.canonical_path.clone()));
@@ -535,22 +619,70 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             break;
         }
     }
+    // Fan out the same strong handle nearest-first within frame budgets (#1158 may replace this sort).
+    let mut placement_retries = std::mem::take(
+        &mut world
+            .resource_mut::<SceneSchedulingState>()
+            .placement_retries,
+    );
+    placement_retries.retain(|entity, _| live.contains(entity));
+    let mut fanout: Vec<(usize, DemandPriority, u64)> = Vec::new();
     {
-        let mut scheduling = world.resource_mut::<SceneSchedulingState>();
-        scheduling.dispatch_choices = choices;
-        scheduling.reservation_retries = retries;
-        scheduling.reservation_attempts = retry_sequence;
-    }
-    // Fan out the same strong handle, including failure, without a new AssetServer::load.
-    for demand in demands {
-        if world
-            .get::<SceneRequest>(demand.subscriber)
-            .unwrap()
-            .handle
-            .is_some()
-        {
-            continue;
+        let admission = world.resource::<SceneAdmission>();
+        for (idx, demand) in demands.iter().enumerate() {
+            if placement_retries
+                .get(&demand.subscriber)
+                .is_some_and(|retry| retry.next_frame > dispatch_frame)
+            {
+                continue;
+            }
+            let Some(request) = world.get::<SceneRequest>(demand.subscriber) else {
+                continue;
+            };
+            if request.handle.is_some() || admission.handle(&demand.key).is_none() {
+                continue;
+            }
+            let priority = DemandPriority::new(
+                view,
+                request.center,
+                request.radius,
+                request.collision_candidate,
+                request.sequence,
+            )
+            .with_coarse_terrain(request.coarse_terrain);
+            let retry_seq = placement_retries
+                .get(&demand.subscriber)
+                .map_or(0, |retry| retry.sequence);
+            fanout.push((idx, priority, retry_seq));
         }
+    }
+    if prioritize {
+        fanout.sort_unstable_by(|left, right| {
+            left.2
+                .cmp(&right.2)
+                .then_with(|| left.1.compare(&right.1))
+                .then_with(|| demands[left.0].priority.cmp(&demands[right.0].priority))
+        });
+    } else if !placement_retries.is_empty() {
+        fanout.sort_unstable_by(|left, right| {
+            left.2
+                .cmp(&right.2)
+                .then_with(|| demands[left.0].priority.cmp(&demands[right.0].priority))
+        });
+    }
+    let fanout_started = Instant::now();
+    let mut fanout_attempts = 0usize;
+    let mut fanout_denials = 0usize;
+    for (idx, _, _) in fanout {
+        if fanout_attempts != 0
+            && control.is_some()
+            && admission_micros
+                .is_some_and(|micros| fanout_started.elapsed().as_micros() >= u128::from(micros))
+        {
+            break;
+        }
+        fanout_attempts = fanout_attempts.saturating_add(1);
+        let demand = &demands[idx];
         let Some(handle) = world.resource::<SceneAdmission>().handle(&demand.key) else {
             continue;
         };
@@ -559,14 +691,37 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
                 .get::<SceneRequest>(demand.subscriber)
                 .unwrap()
                 .collision_candidate;
-        if !world
+        let reserved = world
             .get_resource_mut::<StreamingRuntime>()
             .is_none_or(|mut runtime| {
                 runtime.reserve_scene_placement(&demand.key, demand.subscriber, collision)
-            })
-        {
+            });
+        if !reserved {
+            retry_sequence = retry_sequence.saturating_add(1);
+            let failures = placement_retries
+                .get(&demand.subscriber)
+                .map_or(0, |retry| retry.failures)
+                .saturating_add(1);
+            let next_frame = dispatch_frame.saturating_add(1u64 << failures.min(MAX_BACKOFF_SHIFT));
+            placement_retries.insert(
+                demand.subscriber,
+                RetryBackoff {
+                    sequence: retry_sequence,
+                    failures,
+                    next_frame,
+                },
+            );
+            fanout_denials = fanout_denials.saturating_add(1);
+            if world
+                .get_resource::<StreamingRuntime>()
+                .is_some_and(StreamingRuntime::pressure_blocked)
+                || (runtime_enabled && fanout_denials >= MAX_DENIALS_PER_PASS)
+            {
+                break;
+            }
             continue;
         }
+        placement_retries.remove(&demand.subscriber);
         let mut request = world.get_mut::<SceneRequest>(demand.subscriber).unwrap();
         request.handle = Some(handle.clone());
         let sequence = request.sequence;
@@ -579,6 +734,13 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
         world
             .resource_mut::<ProfilingState>()
             .record_completed_latency_elapsed("streaming/scene_admission_wait", queued_at);
+    }
+    {
+        let mut scheduling = world.resource_mut::<SceneSchedulingState>();
+        scheduling.dispatch_choices = choices;
+        scheduling.reservation_retries = retries;
+        scheduling.placement_retries = placement_retries;
+        scheduling.reservation_attempts = retry_sequence;
     }
     let stats = world.resource::<SceneAdmission>().stats();
     world
@@ -1537,5 +1699,158 @@ mod tests {
         };
         assert_eq!(bound(IVec2::ZERO), bound(IVec2::new(-2, -5)));
         assert_eq!(bound(IVec2::ZERO).0, DVec3::new(-8100.0, 50.0, 20500.0));
+    }
+
+    #[test]
+    fn handle_fanout_prioritizes_nearest_demand_under_tight_memory_budget() {
+        let (mut app, dir, _gate, _requests) = fixture(true, true);
+        app.world_mut().spawn((
+            crate::world::components::StreamingCamera,
+            Transform::from_translation(Vec3::ZERO),
+        ));
+        write_cost_catalog(&mut app, &dir, &[("a.glb", 400 * 1024, 400 * 1024)]);
+        app.world_mut()
+            .resource_mut::<EngineConfig>()
+            .prioritize_streaming = true;
+        attach_control(&mut app, false, false, 1);
+        let pack_identity = app
+            .world()
+            .resource::<SceneSchedulingState>()
+            .pack_identity
+            .clone();
+        let key = SceneKey {
+            canonical_path: "a.glb".into(),
+            build_identity: Some(pack_identity),
+            content_identity: None,
+        };
+        let server = app.world().resource::<AssetServer>().clone();
+        let handle: Handle<WorldAsset> = server.load(GltfAssetLabel::Scene(0).from_asset("a.glb"));
+        assert!(
+            app.world_mut()
+                .resource_mut::<StreamingRuntime>()
+                .reserve_scene(&key)
+        );
+        app.world_mut()
+            .resource_mut::<SceneAdmission>()
+            .dispatch(&key, handle);
+        let far = app
+            .world_mut()
+            .spawn(SceneRequest {
+                path: "a.glb".into(),
+                cell: None,
+                coarse_terrain: false,
+                retry_cleanup: None,
+                content_identity: None,
+                sequence: 1,
+                center: DVec3::new(0.0, 0.0, -5000.0),
+                radius: None,
+                collision_candidate: false,
+                handle: None,
+                started: Instant::now(),
+                allow_retry: false,
+            })
+            .id();
+        let near = app
+            .world_mut()
+            .spawn(SceneRequest {
+                path: "a.glb".into(),
+                cell: None,
+                coarse_terrain: false,
+                retry_cleanup: None,
+                content_identity: None,
+                sequence: 2,
+                center: DVec3::new(0.0, 0.0, -10.0),
+                radius: None,
+                collision_candidate: false,
+                handle: None,
+                started: Instant::now(),
+                allow_retry: false,
+            })
+            .id();
+        app.update();
+        assert!(
+            app.world()
+                .get::<SceneRequest>(near)
+                .unwrap()
+                .handle
+                .is_some()
+        );
+        assert!(
+            app.world()
+                .get::<SceneRequest>(far)
+                .unwrap()
+                .handle
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn denied_fanout_backs_off_without_spinning_and_wakes_when_subscriber_leaves() {
+        let (mut app, dir, _gate, _requests) = fixture(true, true);
+        write_cost_catalog(&mut app, &dir, &[("a.glb", 400 * 1024, 400 * 1024)]);
+        attach_control(&mut app, false, false, 1);
+        let pack_identity = app
+            .world()
+            .resource::<SceneSchedulingState>()
+            .pack_identity
+            .clone();
+        let key = SceneKey {
+            canonical_path: "a.glb".into(),
+            build_identity: Some(pack_identity),
+            content_identity: None,
+        };
+        let server = app.world().resource::<AssetServer>().clone();
+        let handle: Handle<WorldAsset> = server.load(GltfAssetLabel::Scene(0).from_asset("a.glb"));
+        assert!(
+            app.world_mut()
+                .resource_mut::<StreamingRuntime>()
+                .reserve_scene(&key)
+        );
+        app.world_mut()
+            .resource_mut::<SceneAdmission>()
+            .dispatch(&key, handle);
+        let kept = spawn_request(&mut app, "a.glb", 1);
+        let blocked = spawn_request(&mut app, "a.glb", 2);
+        app.update();
+        assert!(
+            app.world()
+                .get::<SceneRequest>(kept)
+                .unwrap()
+                .handle
+                .is_some()
+        );
+        assert!(
+            app.world()
+                .get::<SceneRequest>(blocked)
+                .unwrap()
+                .handle
+                .is_none()
+        );
+        let attempts_after_frame_1 = app
+            .world()
+            .resource::<SceneSchedulingState>()
+            .reservation_attempts;
+        // Next frame stays backed off so blocked does not generate another reservation attempt.
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<SceneSchedulingState>()
+                .reservation_attempts,
+            attempts_after_frame_1
+        );
+        // Releasing the kept subscriber's reservation frees 400 KiB and wakes the backed-off
+        // placement immediately.
+        app.world_mut().despawn(kept);
+        app.world_mut()
+            .resource_mut::<StreamingRuntime>()
+            .release_placement_for_test(kept);
+        app.update();
+        assert!(
+            app.world()
+                .get::<SceneRequest>(blocked)
+                .unwrap()
+                .handle
+                .is_some()
+        );
     }
 }
