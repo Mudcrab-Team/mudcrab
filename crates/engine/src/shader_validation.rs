@@ -439,13 +439,23 @@ fn variants(relative: &str) -> Vec<(String, Definitions)> {
                         "VERTEX_COLORS",
                         "VERTEX_UVS_B",
                         "STANDARD_MATERIAL_BASE_COLOR_UV_B",
+                        "VERTEX_TANGENTS",
+                        "STANDARD_MATERIAL_NORMAL_MAP",
                     ],
                 ),
             ),
             variant(
                 "tree billboard with uv and stipple fade",
                 with_flags(
-                    without_flags(base, &["VERTEX_UVS_B", "STANDARD_MATERIAL_BASE_COLOR_UV_B"]),
+                    without_flags(
+                        base,
+                        &[
+                            "VERTEX_UVS_B",
+                            "STANDARD_MATERIAL_BASE_COLOR_UV_B",
+                            "VERTEX_TANGENTS",
+                            "STANDARD_MATERIAL_NORMAL_MAP",
+                        ],
+                    ),
                     &["VERTEX_COLORS", "VERTEX_UVS_A"],
                 ),
             ),

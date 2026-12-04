@@ -6012,7 +6012,7 @@ async fn compile_lod_chunks_inline(
     };
     let tree_lod = if compiled_worlds > 0 {
         let started = Instant::now();
-        let stage = crate::lod::tree_stage::build_tree_lod(config, staging, &connection)?;
+        let stage = crate::lod::tree_stage::build_tree_lod(config, staging, &connection, plugins)?;
         report.tree_lod_chunks = stage.chunks.len() as u64;
         report.tree_lod_elapsed_ms = started.elapsed().as_millis();
         report.notices.extend(stage.notices.iter().cloned());

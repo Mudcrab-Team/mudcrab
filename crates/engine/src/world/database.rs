@@ -254,6 +254,10 @@ impl LodChunkMetadata {
     pub(crate) fn payload_path(&self) -> &str {
         &self.payload_path
     }
+
+    pub(crate) fn content_hash(&self) -> &str {
+        &self.content_hash
+    }
 }
 
 /// Generation-tagged result of an asynchronous LOD range query.
@@ -1683,6 +1687,7 @@ fn load_named_lod_chunks(
     connection: &Connection,
     worldspace_id: u32,
     table: &str,
+    required_tier: Option<LodTier>,
     canonical_payload_path: fn(ChunkKey) -> String,
 ) -> Result<Vec<LodChunkMetadata>> {
     let has_table: bool = connection.query_row(
@@ -1708,8 +1713,16 @@ fn load_named_lod_chunks(
     let mut statement = connection.prepare_cached(&select_sql)?;
     let rows = statement.query_map([worldspace_id], RawLodChunk::from_row)?;
     rows.map(|row| {
+        let raw = row?;
+        if let Some(expected_tier) = required_tier {
+            let tier = lod_tier_from_database(raw.tier)?;
+            color_eyre::eyre::ensure!(
+                tier == expected_tier,
+                "LOD chunk in {table} has unexpected tier {tier:?}; expected {expected_tier:?}"
+            );
+        }
         validate_lod_chunk(
-            row?,
+            raw,
             worldspace_id,
             origin,
             &build_identity,
@@ -1812,6 +1825,7 @@ pub fn load_lod_object_chunks(
         connection,
         worldspace_id,
         "lod_object_chunks",
+        None,
         object_chunk_payload_path,
     )
 }
@@ -1825,6 +1839,7 @@ pub fn load_lod_tree_chunks(
         connection,
         worldspace_id,
         "lod_tree_chunks",
+        Some(LodTier::Tier4),
         shared::lod::tree_chunk_payload_path,
     )
 }
@@ -5312,6 +5327,46 @@ pub(crate) mod tests {
 
         std::fs::write(&full_payload, b"tampered").unwrap();
         assert!(verify_lod_tree_payloads(directory.path(), &chunks).is_err());
+    }
+
+    #[test]
+    fn load_lod_tree_chunks_rejects_non_tier4_rows_with_canonical_tier_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.db");
+        let connection = Connection::open(&path).unwrap();
+        lod_fixture(&connection);
+        connection
+            .execute_batch(
+                "CREATE TABLE lod_tree_chunks (
+                     worldspace_id INTEGER NOT NULL,
+                     tier INTEGER NOT NULL,
+                     anchor_x INTEGER NOT NULL,
+                     anchor_y INTEGER NOT NULL,
+                     payload_path TEXT NOT NULL,
+                     content_hash TEXT NOT NULL,
+                     bounds_min_x REAL NOT NULL,
+                     bounds_min_y REAL NOT NULL,
+                     bounds_min_z REAL NOT NULL,
+                     bounds_max_x REAL NOT NULL,
+                     bounds_max_y REAL NOT NULL,
+                     bounds_max_z REAL NOT NULL,
+                     source_cells TEXT NOT NULL,
+                     PRIMARY KEY (worldspace_id, tier, anchor_x, anchor_y)
+                 );",
+            )
+            .unwrap();
+        let tier8_path = shared::lod::tree_chunk_payload_path(ChunkKey::new(
+            60,
+            LodTier::Tier8,
+            ChunkAnchor::new(0, 0),
+        ));
+        connection
+            .execute(
+                "INSERT INTO lod_tree_chunks VALUES (60, 8, 0, 0, ?1, '0000000000000000000000000000000000000000000000000000000000000000', 0, 0, 0, 10, 10, 10, '-12,20')",
+                rusqlite::params![tier8_path],
+            )
+            .unwrap();
+        assert!(load_lod_tree_chunks(&connection, 60).is_err());
     }
 
     #[test]

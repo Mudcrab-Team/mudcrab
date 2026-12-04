@@ -180,8 +180,6 @@ pub(crate) fn providers(
     data: &Path,
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<(BTreeMap<String, Vec<Provider>>, FileIndex)> {
-    let mut found: BTreeMap<String, Vec<Provider>> = BTreeMap::new();
-    let mut index = FileIndex::default();
     let mut archives: Vec<PathBuf> = fs::read_dir(data)
         .wrap_err_with(|| format!("cannot read the game data folder {}", data.display()))?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -193,6 +191,17 @@ pub(crate) fn providers(
         })
         .collect();
     archives.sort();
+    providers_in_archives(data, &archives, wanted)
+}
+
+/// Like [`providers`], restricted to the given active BSA list plus loose files under `data`.
+pub(crate) fn providers_in_archives(
+    data: &Path,
+    archives: &[PathBuf],
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<(BTreeMap<String, Vec<Provider>>, FileIndex)> {
+    let mut found: BTreeMap<String, Vec<Provider>> = BTreeMap::new();
+    let mut index = FileIndex::default();
     for archive in archives {
         let name = archive
             .file_name()
@@ -200,7 +209,7 @@ pub(crate) fn providers(
             .ok_or_else(|| {
                 color_eyre::eyre::eyre!("archive path {} has no file name", archive.display())
             })?;
-        let paths = ArchiveExtractor::list_paths_with_filter(&archive, is_terrain_entry_name)
+        let paths = ArchiveExtractor::list_paths_with_filter(archive, is_terrain_entry_name)
             .wrap_err_with(|| format!("cannot list archive {name}"))?;
         index.note_archive();
         for path in paths {

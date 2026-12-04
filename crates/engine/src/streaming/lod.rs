@@ -2207,8 +2207,11 @@ fn classify_asset_load_failure(error: &AssetLoadError) -> LodChunkFailure {
     }
 }
 
-pub(crate) fn verify_payload_hash(path: PathBuf, expected: String) -> Result<(), LodChunkFailure> {
-    let bytes = std::fs::read(&path).map_err(|error| {
+pub(crate) fn read_and_verify_payload(
+    path: &std::path::Path,
+    expected: &str,
+) -> Result<Vec<u8>, LodChunkFailure> {
+    let bytes = std::fs::read(path).map_err(|error| {
         let reason = format!("failed to read LOD payload {}: {error}", path.display());
         if error.kind() == std::io::ErrorKind::NotFound {
             LodChunkFailure::terminal(reason)
@@ -2216,16 +2219,20 @@ pub(crate) fn verify_payload_hash(path: PathBuf, expected: String) -> Result<(),
             LodChunkFailure::transient(reason)
         }
     })?;
-    let digest = Sha256::digest(bytes);
+    let digest = Sha256::digest(&bytes);
     let actual: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     if actual == expected {
-        Ok(())
+        Ok(bytes)
     } else {
         Err(LodChunkFailure::terminal(format!(
             "LOD payload {} has SHA-256 {actual}, expected {expected}",
             path.display()
         )))
     }
+}
+
+pub(crate) fn verify_payload_hash(path: PathBuf, expected: String) -> Result<(), LodChunkFailure> {
+    read_and_verify_payload(&path, &expected).map(|_| ())
 }
 
 fn update_counts(

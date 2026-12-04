@@ -6,7 +6,7 @@
 //! tree references finish loading or are disabled (`InitiallyDisabled`).
 
 use super::{
-    ActiveSpace, RenderOrigin, StreamingCommitBudget, StreamingWorld,
+    ActiveSpace, RenderOrigin, StreamingCommitBudget,
     lod::{LodChunkGridOrigin, chunk_min_grid, lod_data_worldspace, lod_worldspace},
     lod_tree_material::{TreeMaterial, TreeMaterialCatalog, load_tree_atlas_handle},
 };
@@ -60,6 +60,7 @@ pub(crate) struct DrawableReplacementReady;
 #[derive(Default)]
 struct PendingTreeChecks {
     queue: VecDeque<LodChunkMetadata>,
+    verified: Vec<ChunkKey>,
     cancelled: bool,
 }
 
@@ -85,6 +86,7 @@ struct ResidentTreeChunk {
 pub struct LodTrees {
     pack: Option<PathBuf>,
     worldspace_id: Option<u32>,
+    active: bool,
     generation: u64,
     requested: bool,
     rows_received: bool,
@@ -99,7 +101,7 @@ pub struct LodTrees {
     chunk_by_key: HashMap<ChunkKey, LodChunkMetadata>,
     verified: HashSet<ChunkKey>,
     pending_checks: Option<Arc<Mutex<PendingTreeChecks>>>,
-    checking: Vec<Task<std::result::Result<Vec<ChunkKey>, String>>>,
+    checking: Vec<Task<std::result::Result<(), String>>>,
     wanted: HashSet<ChunkKey>,
     last_camera: Option<DVec2>,
     last_distance: Option<f32>,
@@ -130,7 +132,7 @@ impl LodTrees {
 
     /// Pending tree LOD work count used by capture settling (`0` when ready or disabled).
     pub fn pending_count(&self, disabled: bool) -> usize {
-        if disabled || self.worldspace_id.is_none() || self.failure.is_some() {
+        if disabled || !self.active || self.worldspace_id.is_none() || self.failure.is_some() {
             return 0;
         }
         if !self.rows_received {
@@ -181,6 +183,7 @@ impl LodTrees {
     }
 
     fn suspend(&mut self, commands: &mut Commands) {
+        self.active = false;
         for (_, chunk) in self.resident.drain() {
             commands.entity(chunk.entity).try_despawn();
         }
@@ -194,6 +197,7 @@ impl LodTrees {
         self.suspend(commands);
         self.cancel_checks();
         self.worldspace_id = worldspace_id;
+        self.active = worldspace_id.is_some();
         self.generation = self.generation.wrapping_add(1);
         self.requested = false;
         self.rows_received = false;
@@ -273,6 +277,7 @@ impl LodTrees {
         let workers = DEFAULT_VERIFY_WORKERS.clamp(1, chunks.len());
         let pending = Arc::new(Mutex::new(PendingTreeChecks {
             queue: VecDeque::from(chunks),
+            verified: Vec::new(),
             cancelled: false,
         }));
         self.checking = (0..workers)
@@ -304,7 +309,7 @@ impl LodTrees {
                 continue;
             }
             match block_on(task) {
-                Ok(keys) => self.verified.extend(keys),
+                Ok(()) => {}
                 Err(reason) => {
                     self.fail(commands, format!("tree LOD is off for this pack: {reason}"));
                     return;
@@ -312,11 +317,11 @@ impl LodTrees {
             }
         }
         if let Some(pending) = self.pending_checks.as_ref() {
-            let remaining = pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .queue
-                .len();
+            let remaining = {
+                let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+                self.verified.extend(guard.verified.drain(..));
+                guard.queue.len()
+            };
             let to_spawn = DEFAULT_VERIFY_WORKERS
                 .saturating_sub(self.checking.len())
                 .min(remaining);
@@ -334,25 +339,32 @@ impl LodTrees {
 fn spawn_check_worker(
     assets: PathBuf,
     pending: Arc<Mutex<PendingTreeChecks>>,
-) -> Task<std::result::Result<Vec<ChunkKey>, String>> {
+) -> Task<std::result::Result<(), String>> {
     IoTaskPool::get().spawn(async move {
-        let mut verified = Vec::new();
+        let mut verified_key = None;
         loop {
             let chunk = {
                 let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(key) = verified_key.take() {
+                    guard.verified.push(key);
+                }
                 if guard.cancelled {
-                    return Ok(Vec::new());
+                    return Ok(());
                 }
                 guard.queue.pop_front()
             };
             let Some(chunk) = chunk else {
                 break;
             };
-            verify_lod_tree_payloads(&assets, std::slice::from_ref(&chunk))
-                .map_err(|error| format!("{error:#}"))?;
-            verified.push(chunk.key());
+            if let Err(error) = verify_lod_tree_payloads(&assets, std::slice::from_ref(&chunk)) {
+                let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
+                guard.cancelled = true;
+                return Err(format!("{error:#}"));
+            }
+            verified_key = Some(chunk.key());
+            bevy::tasks::futures_lite::future::yield_now().await;
         }
-        Ok(verified)
+        Ok(())
     })
 }
 
@@ -475,7 +487,6 @@ pub(super) fn update_lod_trees(
     camera: Query<&Transform, With<StreamingCamera>>,
     asset_server: Res<AssetServer>,
     runtime: Option<Res<super::runtime::StreamingRuntime>>,
-    streaming: Option<Res<StreamingWorld>>,
     mut budget: ResMut<StreamingCommitBudget>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut tree_materials: ResMut<Assets<TreeMaterial>>,
@@ -504,6 +515,7 @@ pub(super) fn update_lod_trees(
     if trees.worldspace_id != Some(worldspace_id) {
         trees.reset(&mut commands, Some(worldspace_id));
     }
+    trees.active = true;
     if trees.failure.is_some() {
         return;
     }
@@ -630,9 +642,6 @@ pub(super) fn update_lod_trees(
         .filter_map(|(key, task)| task.is_finished().then_some(*key))
         .collect();
     ready_keys.sort();
-    let foreground_loading = streaming
-        .as_deref()
-        .is_some_and(StreamingWorld::has_loading_cells);
     if trees.atlas_loaded
         && let Some(atlas_handle) = trees.atlas_handle.clone()
     {
@@ -647,9 +656,7 @@ pub(super) fn update_lod_trees(
             handle
         });
         for key in ready_keys {
-            if budget.remaining == 0
-                || (foreground_loading && budget.elapsed_limit_reached(runtime.as_deref(), &config))
-            {
+            if budget.remaining == 0 || budget.elapsed_limit_reached(runtime.as_deref(), &config) {
                 break;
             }
             let Some(task) = trees.decoding.remove(&key) else {
@@ -727,9 +734,10 @@ pub(super) fn update_lod_trees(
     for meta in to_decode {
         let key = meta.key();
         let path = config.assets_dir().join(meta.payload_path());
+        let expected_hash = meta.content_hash().to_owned();
         let task = IoTaskPool::get().spawn(async move {
-            let bytes = std::fs::read(&path)
-                .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+            let bytes = super::lod::read_and_verify_payload(&path, &expected_hash)
+                .map_err(|failure| failure.reason().to_owned())?;
             let instances = decode_tree_block(&bytes)
                 .map_err(|error| format!("failed to decode {}: {error}", path.display()))?;
             Ok(build_tree_chunk_geometry(&instances, &|_| 1.0))
@@ -1158,5 +1166,106 @@ mod tests {
         assert!(trees.failure().is_some());
         assert_eq!(trees.failure_count(false), 1);
         assert_eq!(trees.failure_count(true), 0);
+    }
+
+    #[test]
+    fn interior_suspension_clears_pending_count_and_exterior_return_resumes() {
+        use crate::world::database::LodTreeResponse;
+        use bevy::asset::AssetPlugin;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (database, _requests, tree_tx) = WorldDatabase::channel_fixture_with_lod_trees(2);
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<Image>()
+            .init_asset::<TreeMaterial>()
+            .init_resource::<TreeMaterialCatalog>()
+            .init_resource::<LodTrees>()
+            .init_resource::<StreamingCommitBudget>()
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(database)
+            .insert_resource(EngineConfig {
+                assets_dir: dir.path().to_owned(),
+                worldspace_id: 60,
+                ..default()
+            })
+            .add_systems(Update, update_lod_trees);
+        app.world_mut()
+            .spawn((StreamingCamera, Transform::default()));
+        app.update();
+        assert_eq!(app.world().resource::<LodTrees>().pending_count(false), 1);
+
+        // Entering an interior must suspend active tree checks so captures can settle.
+        app.insert_resource(ActiveSpace {
+            worldspace_id: None,
+            interior: Some(1),
+        });
+        app.update();
+        assert_eq!(app.world().resource::<LodTrees>().pending_count(false), 0);
+
+        // Leaving the interior reactivates the worldspace and resumes checking responses.
+        app.insert_resource(ActiveSpace {
+            worldspace_id: None,
+            interior: None,
+        });
+        app.update();
+        assert_eq!(app.world().resource::<LodTrees>().pending_count(false), 1);
+
+        let generation = app.world().resource::<LodTrees>().generation;
+        tree_tx
+            .send(LodTreeResponse {
+                generation,
+                worldspace_id: 60,
+                result: Ok(Vec::new()),
+                atlas: Ok(None),
+            })
+            .unwrap();
+        app.update();
+        assert_eq!(app.world().resource::<LodTrees>().pending_count(false), 0);
+    }
+
+    #[test]
+    fn poll_checks_publishes_verified_keys_before_all_workers_drain() {
+        let _app = App::new().add_plugins(MinimalPlugins);
+        let dir = tempfile::tempdir().unwrap();
+        let verified_key = tree_chunk_meta(25, 21).key();
+        let queued_chunk = tree_chunk_meta(25, 25);
+        let mut trees = LodTrees::default();
+        trees.pending_checks = Some(Arc::new(Mutex::new(PendingTreeChecks {
+            queue: VecDeque::from([queued_chunk]),
+            verified: vec![verified_key],
+            cancelled: false,
+        })));
+
+        let mut world = World::new();
+        let mut commands = world.commands();
+        trees.poll_checks(&mut commands, dir.path());
+
+        assert!(trees.verified.contains(&verified_key));
+        assert!(trees.pending_checks.is_some());
+        trees.cancel_checks();
+    }
+
+    #[test]
+    fn decode_path_rejects_bytes_whose_hash_changed_after_verification() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let payload = dir.path().join("chunk.bin");
+        let original = b"original tree payload";
+        std::fs::write(&payload, original).unwrap();
+        let expected_hash: String = Sha256::digest(original)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+
+        assert_eq!(
+            super::super::lod::read_and_verify_payload(&payload, &expected_hash).unwrap(),
+            original
+        );
+
+        std::fs::write(&payload, b"tampered tree payload").unwrap();
+        assert!(super::super::lod::read_and_verify_payload(&payload, &expected_hash).is_err());
     }
 }

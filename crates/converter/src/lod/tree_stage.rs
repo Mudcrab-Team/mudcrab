@@ -8,7 +8,7 @@
 use super::{
     object_stage::{
         Provider, SkippedBlock, WorldFacts, describe, extract_archive_providers, providers,
-        read_provider_bytes, read_valid_dds_from_providers,
+        providers_in_archives, read_provider_bytes, read_valid_dds_from_providers,
     },
     objects::chunk_key_for_block,
     trees::{
@@ -32,7 +32,7 @@ use color_eyre::{
 use log::warn;
 use rusqlite::Connection;
 use shared::lod::{LodOrigin, tree_chunk_payload_path};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Path of a world's retail tree type list inside the game data folder.
 pub(crate) fn tree_list_path(world_file: &str) -> String {
@@ -297,11 +297,13 @@ pub(crate) struct TreeLodStage {
     pub warnings: Vec<String>,
 }
 
-/// Compiles retail tree LOD for every worldspace with terrain LOD into `staging` and `connection`.
+/// Compiles retail tree LOD for every worldspace with terrain LOD into `staging` and `connection`,
+/// reading only archives activated by `selected_plugins` (plus unowned/loose overrides).
 pub(crate) fn build_tree_lod(
     config: &PipelineConfig,
     staging: &Path,
     connection: &Connection,
+    selected_plugins: &[PathBuf],
 ) -> Result<TreeLodStage> {
     let mut stage = TreeLodStage::default();
     if config.mo2.is_some() {
@@ -324,7 +326,10 @@ pub(crate) fn build_tree_lod(
     if worlds.is_empty() {
         return Ok(stage);
     }
-    let (catalog_found, catalog_index) = providers(&config.data_dir, &is_tree_stage_path)?;
+    let active_archives =
+        crate::pipeline::active_data_bsa_paths(&config.data_dir, selected_plugins)?;
+    let (catalog_found, catalog_index) =
+        providers_in_archives(&config.data_dir, &active_archives, &is_tree_stage_path)?;
     let scratch = tempfile::tempdir().wrap_err("failed to create a scratch folder for tree LOD")?;
     let mut without = 0usize;
     let mut verify = |name: &str, path: &Path| -> Result<serde_json::Value> {

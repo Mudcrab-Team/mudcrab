@@ -244,6 +244,32 @@ fn validate_no_tree_table(manifest: Option<&serde_json::Value>, missing: &str) -
     Ok(())
 }
 
+fn is_lowercase_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn ensure_no_orphan_spatial_rows(connection: &Connection) -> Result<()> {
+    let has_spatial: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='lod_tree_chunks_spatial')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_spatial {
+        let spatial_rows: u64 =
+            connection.query_row("SELECT count(*) FROM lod_tree_chunks_spatial", [], |row| {
+                row.get(0)
+            })?;
+        ensure!(
+            spatial_rows == 0,
+            "the tree chunk spatial index has {spatial_rows} entries for 0 chunks"
+        );
+    }
+    Ok(())
+}
+
 /// Validates unpublished tree LOD rows and payloads before a derive replaces active files.
 pub(crate) fn validate_tree_generation(
     connection: &Connection,
@@ -260,12 +286,14 @@ pub(crate) fn validate_tree_generation(
         |row| row.get(0),
     )?;
     if !has_table {
+        ensure_no_orphan_spatial_rows(connection)?;
         validate_tree_atlases(payload, connection, manifest, &BTreeSet::new())?;
         return validate_no_tree_table(manifest, "lod_tree_chunks table");
     }
     let rows: u64 =
         connection.query_row("SELECT count(*) FROM lod_tree_chunks", [], |row| row.get(0))?;
     if rows == 0 && listed.is_none_or(|count| count == 0) && inputs.is_empty() {
+        ensure_no_orphan_spatial_rows(connection)?;
         validate_tree_atlases(payload, connection, manifest, &BTreeSet::new())?;
         return validate_no_tree_table(manifest, "tree chunks");
     }
@@ -321,7 +349,7 @@ pub(crate) fn validate_tree_generation(
     }
     let mut statement = connection.prepare(
         "SELECT worldspace_id, tier, anchor_x, anchor_y, payload_path, content_hash, \
-         bounds_min_x, bounds_min_y, bounds_max_x, bounds_max_y \
+         bounds_min_x, bounds_min_y, bounds_min_z, bounds_max_x, bounds_max_y, bounds_max_z \
          FROM lod_tree_chunks ORDER BY worldspace_id, tier, anchor_x, anchor_y",
     )?;
     let listed_rows = statement
@@ -337,6 +365,8 @@ pub(crate) fn validate_tree_generation(
                 row.get::<_, f64>(7)?,
                 row.get::<_, f64>(8)?,
                 row.get::<_, f64>(9)?,
+                row.get::<_, f64>(10)?,
+                row.get::<_, f64>(11)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -350,8 +380,10 @@ pub(crate) fn validate_tree_generation(
         hash,
         bounds_min_x,
         bounds_min_y,
+        bounds_min_z,
         bounds_max_x,
         bounds_max_y,
+        bounds_max_z,
     ) in listed_rows
     {
         let tier = LodTier::from_side_cells(tier_side)
@@ -361,6 +393,16 @@ pub(crate) fn validate_tree_generation(
             "tree chunk row {path} has unexpected tier {:?}",
             tier
         );
+        for (axis, min, max) in [
+            ("X", bounds_min_x, bounds_max_x),
+            ("Y", bounds_min_y, bounds_max_y),
+            ("Z", bounds_min_z, bounds_max_z),
+        ] {
+            ensure!(
+                min.is_finite() && max.is_finite() && min <= max,
+                "tree chunk {path} has non-finite or unordered {axis} bounds: {min}..={max}"
+            );
+        }
         let spatial_entries = spatial_by_key
             .get(&(worldspace, tier_side, anchor_x, anchor_y))
             .ok_or_else(|| {
@@ -374,14 +416,17 @@ pub(crate) fn validate_tree_generation(
             spatial_entries.len()
         );
         let (sp_min_x, sp_max_x, sp_min_y, sp_max_y) = spatial_entries[0];
-        // SQLite rtree stores f32 bounds rounded outward; allow outward rounding around f32::from/as.
-        let rtree_eps_x = (bounds_min_x.abs().max(bounds_max_x.abs()) * 1.0e-6).max(1.0e-4);
-        let rtree_eps_y = (bounds_min_y.abs().max(bounds_max_y.abs()) * 1.0e-6).max(1.0e-4);
+        for (axis, min, max) in [("X", sp_min_x, sp_max_x), ("Y", sp_min_y, sp_max_y)] {
+            ensure!(
+                min.is_finite() && max.is_finite() && min <= max,
+                "tree chunk {path} has non-finite or unordered spatial {axis} bounds: {min}..={max}"
+            );
+        }
         ensure!(
-            sp_min_x <= bounds_min_x + rtree_eps_x
-                && sp_max_x >= bounds_max_x - rtree_eps_x
-                && sp_min_y <= bounds_min_y + rtree_eps_y
-                && sp_max_y >= bounds_max_y - rtree_eps_y,
+            sp_min_x <= bounds_min_x
+                && sp_max_x >= bounds_max_x
+                && sp_min_y <= bounds_min_y
+                && sp_max_y >= bounds_max_y,
             "tree chunk {path} spatial bounds ({sp_min_x}..={sp_max_x}, {sp_min_y}..={sp_max_y}) do not enclose chunk bounds ({bounds_min_x}..={bounds_max_x}, {bounds_min_y}..={bounds_max_y})"
         );
         let key = ChunkKey::new(worldspace, tier, ChunkAnchor::new(anchor_x, anchor_y));
@@ -390,8 +435,11 @@ pub(crate) fn validate_tree_generation(
             "tree chunk row {path} is not the canonical path of its key"
         );
         ensure!(
-            inputs.contains_key(&path),
-            "tree chunk {path} has no input proof in lod-manifest.json"
+            inputs
+                .get(&path)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(is_lowercase_sha256),
+            "tree chunk {path} has missing or invalid input proof in lod-manifest.json"
         );
         let bytes = std::fs::read(payload(&path))
             .wrap_err_with(|| format!("listed tree chunk {path} is missing or unreadable"))?;
@@ -652,13 +700,73 @@ mod tests {
             .unwrap();
         assert!(validate_tree_lod_package(root).is_err());
 
-        // Restore key, then shrink spatial bounds so they no longer enclose chunk bounds.
+        // Restore key, then shrink spatial bounds by a small delta so slight contraction is rejected.
         connection
             .execute(
-                "UPDATE lod_tree_chunks_spatial SET anchor_x = anchor_x - 1, maxX = minX",
+                "UPDATE lod_tree_chunks_spatial SET anchor_x = anchor_x - 1, maxX = ?1",
+                [f64::from(chunk.bounds_max[0]) - 0.05],
+            )
+            .unwrap();
+        assert!(validate_tree_lod_package(root).is_err());
+
+        // Restore spatial maxX, then invert chunk Z bounds.
+        connection
+            .execute(
+                "UPDATE lod_tree_chunks_spatial SET maxX = ?1",
+                [f64::from(chunk.bounds_max[0]) + 1.0],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "UPDATE lod_tree_chunks SET bounds_min_z = 20.0, bounds_max_z = 10.0",
                 [],
             )
             .unwrap();
+        assert!(validate_tree_lod_package(root).is_err());
+
+        // Restore Z bounds, then null out the manifest input proof.
+        connection
+            .execute(
+                "UPDATE lod_tree_chunks SET bounds_min_z = ?1, bounds_max_z = ?2",
+                [chunk.bounds_min[2], chunk.bounds_max[2]],
+            )
+            .unwrap();
+        let null_manifest = serde_json::json!({
+            "tree_chunks": 1,
+            "trees_compiler_version": TREE_COMPILER_VERSION,
+            "tree_chunk_inputs": { &path: serde_json::Value::Null },
+            "tree_atlases": { &atlas_path: atlas_hash },
+        });
+        std::fs::write(
+            root.join("lod-manifest.json"),
+            serde_json::to_vec_pretty(&null_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(validate_tree_lod_package(root).is_err());
+    }
+
+    #[test]
+    fn rejects_orphan_spatial_row_when_tree_chunks_empty() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let connection = Connection::open(root.join("skyrim_world.db")).unwrap();
+        create_lod_tables(&connection, TREE_TABLES).unwrap();
+        connection
+            .execute(
+                "INSERT INTO lod_tree_chunks_spatial (id, minX, maxX, minY, maxY, worldspace_id, tier, anchor_x, anchor_y) VALUES (1, 0.0, 100.0, 0.0, 100.0, 60, 4, 0, 0)",
+                [],
+            )
+            .unwrap();
+        let manifest = serde_json::json!({
+            "tree_chunks": 0,
+            "tree_chunk_inputs": {},
+            "tree_atlases": {},
+        });
+        std::fs::write(
+            root.join("lod-manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
         assert!(validate_tree_lod_package(root).is_err());
     }
 }
