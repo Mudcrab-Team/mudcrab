@@ -89,6 +89,15 @@ class Seeded(unittest.TestCase):
         self.dep("sky", "nowhere")
         self.expect("I1", "nowhere")
 
+    def test_invariants_that_did_not_run_do_not_pass(self):
+        self.dep("sky", "nowhere")
+        model, _ = checker.run(self.m, self.inv)
+        lines = []
+        checker.report(model, {}, lines.append)
+        passed = {line.split()[1] for line in lines if line.startswith("  PASS ")}
+        self.assertEqual(passed - {"I2", "I3", "I4", "I6"}, set())
+        self.assertTrue(any(line.startswith("  SKIP I9 ") for line in lines))
+
     def test_i1_truncated_inventory(self):
         self.inv["papyrus_natives"].pop()
         self.expect("I1", "papyrus_natives")

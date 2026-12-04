@@ -816,6 +816,9 @@ def run(manifest, inventory):
     check_graph(model)
     # Later checks index crates by name. Stop here if a name is unknown.
     if any("unknown crate" in text for text in model.fail["I1"]):
+        for key, _ in INVARIANTS:
+            if key not in ("I1", "I2", "I3", "I4", "I6"):  # only check_graph ran
+                model.skipped[key] = ("SKIP", "not run: an unknown crate name stops the checker")
         return model, {}
     check_bevy(model)
     check_script_isolation(model)
