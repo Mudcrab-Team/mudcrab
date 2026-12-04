@@ -30,11 +30,10 @@ const IO_THREADS_EXPECTED: &str = "a thread count from 0 to 64";
 /// `fBlockLevel1Distance`, scaled by the worldspace NAMA value, and drop beyond
 /// `fBlockMaximumDistance`.
 ///
-/// What each key does today: `fSplitDistanceMult` drives the terrain split rule
-/// ([`Self::terrain_tier`]). Terrain selection reads no maximum distance (RF-S9-A3-8, unreviewed
-/// transfer); `fBlockMaximumDistance` x `fSplitDistanceMult` only bounds the chunk query radius of
-/// tier 16 ([`Self::reach_cells`]). `fBlockLevel0Distance` and `fBlockLevel1Distance` drive the object
-/// LOD rule ([`Self::object_tier`]). `fTreeLoadDistance` is parsed and kept until tree LOD draws
+/// What each key does today: `fSplitDistanceMult` and `fBlockMaximumDistance` drive terrain (the
+/// split rule, and the view reach as an engineering guard, see
+/// [`Self::terrain_within_view_reach`]). `fBlockLevel0Distance` and `fBlockLevel1Distance` drive
+/// the object LOD rule ([`Self::object_tier`]). `fTreeLoadDistance` is parsed and kept until tree LOD draws
 /// (#736, #901).
 ///
 /// The defaults are the Ultra preset (#949). `--ini` reads these from a `SkyrimPrefs.ini`.
@@ -44,9 +43,10 @@ pub struct TerrainLodDistances {
     pub block_level0_distance: f32,
     /// `fBlockLevel1Distance`: object LOD, level 16 hands over to level 8.
     pub block_level1_distance: f32,
-    /// `fBlockMaximumDistance`: object LOD drops beyond it (RF-LOD-004). Terrain selection has no
-    /// such cut. Mudcrab uses it, times `fSplitDistanceMult`, only to bound the chunk queries of
-    /// tier 16 (engineering guard, see [`Self::reach_cells`]).
+    /// `fBlockMaximumDistance`: object LOD drops beyond it (RF-LOD-004). Retail terrain selection
+    /// has no such cut (RF-S9-A3-8, unreviewed transfer). Mudcrab keeps it, times
+    /// `fSplitDistanceMult`, as the terrain view reach (engineering guard, see
+    /// [`Self::terrain_within_view_reach`]).
     pub block_maximum_distance: f32,
     /// `fSplitDistanceMult`: the terrain split multiplier (RF-LOD-003).
     pub split_distance_mult: f32,
@@ -236,23 +236,39 @@ impl TerrainLodDistances {
         block.distance(camera, origin) < self.terrain_split_distance(block.level)
     }
 
-    /// The tier retail's terrain rule draws for `cell`.
+    /// Whether terrain LOD draws `cell` at all: its box is nearer than `fBlockMaximumDistance` x
+    /// `fSplitDistanceMult` from the centre of the camera's cell. The answer changes only when the
+    /// camera enters another cell.
+    ///
+    /// STAND-IN(#1232): Mudcrab bounds the visible reach with this distance. Retail terrain
+    /// selection reads no maximum distance (RF-S9-A3-8, unreviewed transfer) and its projection
+    /// limits the view, which Mudcrab does not apply yet.
+    pub fn terrain_within_view_reach(&self, camera: DVec2, cell: IVec2) -> bool {
+        let cell_size = f64::from(CELL_SIZE);
+        let centre = ((camera / cell_size).floor() + DVec2::splat(0.5)) * cell_size;
+        let outer = f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult);
+        f64::from(Self::terrain_block_distance(centre, cell, IVec2::ZERO, 1)) < outer
+    }
+
+    /// The tier retail's terrain rule draws for `cell`, or `None` beyond the view reach
+    /// ([`Self::terrain_within_view_reach`]).
     ///
     /// Retail walks the block tree from level 32 down (RF-LOD-003, RF-LOD-011): a block draws its
     /// own mesh unless its box distance is under its split distance, then its four children are
     /// tested. A block of level 16 that is not split draws tier 16. A block of level 8 that is
     /// not split draws tier 8. Otherwise tier 4 draws. The edges are block-aligned steps, not
-    /// circles, so where a tier ends depends on where the camera sits in its block. Terrain
-    /// selection reads no maximum distance (RF-S9-A3-8, unreviewed transfer).
+    /// circles, so where a tier ends depends on where the camera sits in its block.
     ///
     /// Not implemented: the `uGridsToLoad` forced split and the cell visibility bitset
     /// (RF-S9-A3-5 and RF-S9-A3-6, unreviewed transfer).
     ///
     /// Engineering guard: Mudcrab compiles no level-32 tier, so the level-32 step is skipped and
     /// tier 16 draws wherever retail would draw level 16 or 32.
-    pub fn terrain_tier(&self, camera: DVec2, cell: IVec2, origin: IVec2) -> LodTier {
-        Self::terrain_tier_walk(cell, origin, |block| {
-            self.terrain_block_splits(camera, origin, block)
+    pub fn terrain_tier(&self, camera: DVec2, cell: IVec2, origin: IVec2) -> Option<LodTier> {
+        self.terrain_within_view_reach(camera, cell).then(|| {
+            Self::terrain_tier_walk(cell, origin, |block| {
+                self.terrain_block_splits(camera, origin, block)
+            })
         })
     }
 
@@ -383,9 +399,8 @@ impl TerrainLodDistances {
     /// The Chebyshev cell radius around the camera's cell within which `tier` chunks can be
     /// drawn, used to query, keep and drop chunks. Tier 4 draws in blocks of level 8 that are
     /// split, so it reaches the level-8 split distance plus the 8 cells of the block. Tier 8
-    /// reaches the level-16 split distance plus 16 cells. Tier 16 reaches `fBlockMaximumDistance`
-    /// x `fSplitDistanceMult`: an engineering bound on the chunk queries. Retail terrain selection
-    /// has no such cut (RF-S9-A3-8, unverified transfer).
+    /// reaches the level-16 split distance plus 16 cells. Tier 16 reaches the view reach of
+    /// [`Self::terrain_within_view_reach`].
     pub fn reach_cells(&self, tier: LodTier) -> i32 {
         let cells = |units: f64| (units / f64::from(CELL_SIZE)).ceil() as i32;
         match tier {
@@ -6021,18 +6036,16 @@ mod tests {
         let cam = DVec2::splat(f64::from(CELL_SIZE) * 0.5);
         let tier = |x: i32| high.terrain_tier(cam, IVec2::new(x, 0), IVec2::ZERO);
         // Block [0, 8) holds the camera.
-        assert_eq!(tier(7), LodTier::Tier4);
+        assert_eq!(tier(7), Some(LodTier::Tier4));
         // Block [8, 16) is 30,720 units away: under 34,756, split.
-        assert_eq!(tier(12), LodTier::Tier4);
+        assert_eq!(tier(12), Some(LodTier::Tier4));
         // Block [16, 24) is 63,488 away: level 8 is not split. Block [16, 32) is under 69,512.
-        assert_eq!(tier(20), LodTier::Tier8);
+        assert_eq!(tier(20), Some(LodTier::Tier8));
         // Block [32, 48) is 129,024 away: level 16 is not split.
-        assert_eq!(tier(40), LodTier::Tier16);
-        // RF-S9-A3-8: selection has no maximum distance. fBlockMaximumDistance x
-        // fSplitDistanceMult (375,000 units) only bounds the chunk queries.
-        assert_eq!(tier(93), LodTier::Tier16);
-        assert_eq!(tier(10_000), LodTier::Tier16);
-        assert_eq!(high.reach_cells(LodTier::Tier16), 92);
+        assert_eq!(tier(40), Some(LodTier::Tier16));
+        // Outer reach: 250,000 x 1.5 = 375,000 units from the cell's own box.
+        assert_eq!(tier(92), Some(LodTier::Tier16));
+        assert_eq!(tier(93), None);
     }
 
     /// RF-LOD-004 for Tamriel (NAMA 1.0) with the High defaults: objects split at 35,000 and
@@ -6249,12 +6262,12 @@ mod tests {
         // the block [16, 24) is not (15.5 cells = 63,488 > 34,756). So, east of the camera and with the camera at the start of its block, tier 4 stops at cell 15.
         let cam = DVec2::splat(f64::from(CELL_SIZE) * 0.5);
         let tier = |x: i32| high.terrain_tier(cam, IVec2::new(x, 0), IVec2::ZERO);
-        assert_eq!(tier(15), LodTier::Tier4);
-        assert_eq!(tier(16), LodTier::Tier8);
+        assert_eq!(tier(15), Some(LodTier::Tier4));
+        assert_eq!(tier(16), Some(LodTier::Tier8));
         // Tier 8 stops where block [32, 48) (31.5 cells = 129,024) is past 69,512 but the level-16
         // block [16, 32) (15.5 cells = 63,488) is inside it: cell 31 is tier 8, cell 32 is tier 16.
-        assert_eq!(tier(31), LodTier::Tier8);
-        assert_eq!(tier(32), LodTier::Tier16);
+        assert_eq!(tier(31), Some(LodTier::Tier8));
+        assert_eq!(tier(32), Some(LodTier::Tier16));
     }
 
     #[test]
@@ -6268,11 +6281,11 @@ mod tests {
         assert_eq!(cell_of(x - 1.0), cell_of(x + 1.0));
         assert_eq!(
             high.terrain_tier(DVec2::new(x + 1.0, 0.0), IVec2::new(16, 0), IVec2::ZERO),
-            LodTier::Tier4
+            Some(LodTier::Tier4)
         );
         assert_eq!(
             high.terrain_tier(DVec2::new(x - 1.0, 0.0), IVec2::new(16, 0), IVec2::ZERO),
-            LodTier::Tier8
+            Some(LodTier::Tier8)
         );
     }
 

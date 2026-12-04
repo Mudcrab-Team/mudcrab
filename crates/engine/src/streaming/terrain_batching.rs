@@ -1609,24 +1609,17 @@ mod tests {
 
     #[test]
     fn initial_acknowledgments_wait_for_current_camera_and_readiness_masks() {
-        // Both cells are inside one compiler tier-16 chunk and sit in different 2x2 batches. A
-        // ready tier-4 patch covers the second cell while the camera is near, so only the first
-        // batch draws. When the camera moves away and the second cell wants tier 16, a ready old
-        // mask must not flatten the hierarchy before the nonempty replacement has uploaded.
+        // Both cells are inside one compiler tier-16 chunk, but initially only the first is in
+        // the default outer reach (cell 92 is, cell 94 is not, and they sit in different 2x2 batches). A ready old mask must not
+        // flatten the hierarchy before the newly in-range second cell's nonempty replacement has
+        // uploaded.
         {
             let mut app = selection_app();
-            let fixture = fixture(&mut app, &[IVec2::ZERO, IVec2::new(2, 0)], LodTier::Tier16);
-            for quadrant in 0..4 {
-                app.world_mut().spawn((
-                    TerrainCoverage {
-                        grid: IVec2::new(2, 0),
-                        quadrant,
-                        tier: Some(LodTier::Tier4),
-                    },
-                    TerrainSurfaceReady,
-                    Visibility::Hidden,
-                ));
-            }
+            let fixture = fixture(
+                &mut app,
+                &[IVec2::new(92, 0), IVec2::new(94, 0)],
+                LodTier::Tier16,
+            );
             ready_source(&mut app, &fixture);
             queue_source(&mut app, &fixture);
             drain_batching(&mut app, &[fixture.root]);
@@ -1649,7 +1642,7 @@ mod tests {
             {
                 let world = app.world_mut();
                 let mut cameras = world.query_filtered::<&mut Transform, With<StreamingCamera>>();
-                cameras.single_mut(world).unwrap().translation.x = -100.0 * CELL_SIZE;
+                cameras.single_mut(world).unwrap().translation.x = 2.5 * CELL_SIZE;
             }
             app.update();
             let chunk = app.world().get::<LodTerrainBatches>(fixture.root).unwrap();

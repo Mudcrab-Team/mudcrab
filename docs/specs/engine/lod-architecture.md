@@ -69,7 +69,7 @@ command-line options override every file wherever they appear
 |---|---|---|
 | `[General]` | `uGridsToLoad` | full-detail grid: `stream_radius = (uGridsToLoad - 1) / 2`; odd values only |
 | `[TerrainManager]` | `fSplitDistanceMult` | terrain split rule (below) |
-| `[TerrainManager]` | `fBlockMaximumDistance` | object LOD outer cut. For terrain it only bounds the chunk queries of tier 16, times `fSplitDistanceMult` |
+| `[TerrainManager]` | `fBlockMaximumDistance` | object LOD outer cut; terrain view reach, times `fSplitDistanceMult` (stand-in below) |
 | `[Display]` | `bEnableLandFade` | land fade of the lowering rectangle (below); compiled default 1 |
 | `[LOD]` | `fFadeInTime` | seconds of that fade; compiled default 1.2 |
 | `[TerrainManager]` | `fBlockLevel0Distance` | object LOD split from level 8 to level 4 |
@@ -90,16 +90,17 @@ ends depends on where the camera is inside its block. For example, put the camer
 at the centre of the cell that starts an aligned block (origin 0 or -96). East of
 it, tier 4 covers cells 0 to 15 and tier 8 covers cells 16 to 31. West of it,
 tier 4 stops at cell -8 and tier 8 at cell -32. No level-32 tier is compiled, so tier 16 draws wherever retail
-would draw level 16 or 32. Tier selection reads no maximum distance (SPEC-9 row
-RF-S9-A3-8, unreviewed transfer). The tier-16 chunk queries stop at
-`fBlockMaximumDistance` x `fSplitDistanceMult` (375,000 units, 92 cells), which is an
-engineering bound. A coarser ready tier stands in until the wanted tier is ready.
+would draw level 16 or 32. Terrain draws out to `fBlockMaximumDistance` x
+`fSplitDistanceMult` (375,000 units, 92 cells), measured from the centre of the camera's cell. A
+coarser ready tier stands in until the wanted tier is ready.
+STAND-IN(#1232): retail terrain selection reads no maximum distance (SPEC-9 row RF-S9-A3-8, unreviewed transfer) and its projection limits the view.
 
 Near-to-LOD overlap uses retail's vertex-shader lowering rule: LOD land vertices stay in the
 drawn scene and drop inside the loaded near-terrain rectangle minus 15 units, while distant LOD
 beyond 70,000 units receives retail's clip-depth bias. Tier selection evaluates continuous
 planar camera coordinates (`update_terrain_lod_visibility`). Each frame it repeats the split
-tests that decided the current selection, and it refreshes when one of them has another answer.
+tests that decided the current selection. It refreshes when one of them has another answer, or
+when the camera enters another cell.
 So a tier changes in the frame that the camera crosses its split distance (#1205). Retail instead
 refreshes part of its tree on every update (RF-S9-A7-6, unreviewed transfer).
 
@@ -246,7 +247,7 @@ Defaults are the Ultra preset's `[TerrainManager]` values from the game's `Ultra
 (#949): `fBlockLevel0Distance` 60000, `fBlockLevel1Distance` 90000, `fBlockMaximumDistance`
 250000, `fSplitDistanceMult` 1.5 and `fTreeLoadDistance` 75000. The High preset (35000, 70000,
 250000, 1.5) was the default before #949. `--ini` overrides each key. The retail terrain rule
-uses only `fSplitDistanceMult`; the two block distances drive object LOD.
+uses only `fSplitDistanceMult` (and the view reach stand-in); the two block distances drive object LOD.
 `[General] uLargeRefLODGridSize` sets the width of the large-reference grid: 11 by default (an odd
 number from 1 to 31; the compiled default 9 was the earlier fixed width). Other Ultra defaults
 with no consumer yet: `[LOD] fLODFadeOutMultObjects` 30, `fLODFadeOutMultActors` 15,
@@ -438,10 +439,10 @@ Capture invariants:
   assets match exactly. Record both raw identities and the comparison method;
   this comparison does not establish collision correctness or authored
   collision support in the runtime.
-- LOD-CV4: camera movement that changes no recorded split test, with unchanged
+- LOD-CV4: camera movement inside one cell that changes no recorded split test, with unchanged
   radius and LOD coverage/readiness, leaves selected LOD patches and cached
   visibility metrics unchanged without rebuilding coverage maps. A changed split
-  test, LOD readiness changes, `XCLC` land-hide changes and patch/component
+  test, a camera cell change, LOD readiness changes, `XCLC` land-hide changes and patch/component
   removal outside near terrain recompute selection with the existing fallback and
   handoff rules. After every frame, the shown tiers match the selection at that
   frame's camera. Near-terrain readiness moves only the lowering rectangle.

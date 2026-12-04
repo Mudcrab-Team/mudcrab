@@ -59,28 +59,43 @@ const TERRAIN_BATCH_FINALIZE_MAX_PATCHES_PER_FRAME: usize = 4_096;
 #[derive(Default)]
 struct SplitTests {
     origin: IVec2,
+    camera_cell: IVec2,
     answers: HashMap<TerrainBlock, bool>,
 }
 
 impl SplitTests {
-    /// Whether the origin moved or any recorded test now has another answer.
+    /// Whether the origin or the camera's cell moved, or any recorded test now has another answer.
     fn changed(&self, distances: &TerrainLodDistances, camera: DVec2, origin: IVec2) -> bool {
         self.origin != origin
+            || self.camera_cell != camera_cell(camera)
             || self.answers.iter().any(|(&block, &answer)| {
                 distances.terrain_block_splits(camera, origin, block) != answer
             })
     }
 
-    /// The tier for `cell`, with each split test that the walk reaches recorded.
-    fn tier(&mut self, distances: &TerrainLodDistances, camera: DVec2, cell: IVec2) -> LodTier {
+    /// The tier for `cell`, or `None` beyond the view reach, with each split test that the walk
+    /// reaches recorded.
+    fn tier(
+        &mut self,
+        distances: &TerrainLodDistances,
+        camera: DVec2,
+        cell: IVec2,
+    ) -> Option<LodTier> {
         let origin = self.origin;
-        TerrainLodDistances::terrain_tier_walk(cell, origin, |block| {
-            *self
-                .answers
-                .entry(block)
-                .or_insert_with(|| distances.terrain_block_splits(camera, origin, block))
+        distances.terrain_within_view_reach(camera, cell).then(|| {
+            TerrainLodDistances::terrain_tier_walk(cell, origin, |block| {
+                *self
+                    .answers
+                    .entry(block)
+                    .or_insert_with(|| distances.terrain_block_splits(camera, origin, block))
+            })
         })
     }
+}
+
+/// The exterior cell that holds the Creation world position `camera`.
+fn camera_cell(camera: DVec2) -> IVec2 {
+    (camera / f64::from(CELL_SIZE)).floor().as_ivec2()
 }
 
 /// The land fade value of each cell whose near land is drawn. A value starts at 0 (RF-S9-A7-3,
@@ -233,7 +248,7 @@ impl LodStreaming {
         let lod_worldspace = lod_data_worldspace(worldspace, environment)?;
         // stand-in(#939): The seam pairing is inferred. Query the loaded LOD tree at the
         // land cell centre using Mudcrab's tier selector before full-detail visibility hides it.
-        let wanted = distances.terrain_tier(camera, cell, self.grid_origin);
+        let wanted = distances.terrain_tier(camera, cell, self.grid_origin)?;
         let origin = LodOrigin::new(self.grid_origin.x, self.grid_origin.y);
         for tier in LodTier::ALL.into_iter().filter(|tier| *tier >= wanted) {
             let anchor = origin.chunk_for_cell(tier, cell.x, cell.y);
@@ -1568,7 +1583,7 @@ type LodPatchFilter = (With<TerrainCoverage>, Without<super::TerrainPatch>);
 fn apply_quadrant_selection(
     key: (IVec2, u8),
     quadrant: &mut QuadrantPatches,
-    wanted: LodTier,
+    wanted: Option<LodTier>,
     apply: bool,
     batch_available: &HashMap<(IVec2, u8), u8, bevy::platform::hash::FixedHasher>,
     hidden_quadrants: &HashSet<(IVec2, u8)>,
@@ -1767,7 +1782,7 @@ pub(super) fn update_terrain_lod_visibility(
         index.batch_quadrants = batch_available.len();
         let changed = std::mem::take(&mut index.changed);
         let mut visible_patches = index.visible_lod_patches;
-        let mut cell_tiers: HashMap<IVec2, LodTier, bevy::platform::hash::FixedHasher> =
+        let mut cell_tiers: HashMap<IVec2, Option<LodTier>, bevy::platform::hash::FixedHasher> =
             HashMap::with_hasher(bevy::platform::hash::FixedHasher);
         // A full refresh records its split tests afresh. A partial one only runs while every
         // recorded answer still holds, so it adds to them.
@@ -1775,8 +1790,9 @@ pub(super) fn update_terrain_lod_visibility(
         if full_refresh {
             split_tests.answers.clear();
             split_tests.origin = grid_origin;
+            split_tests.camera_cell = camera_cell(camera_pos);
         }
-        let mut wanted_for_cell = |cell: IVec2| -> LodTier {
+        let mut wanted_for_cell = |cell: IVec2| -> Option<LodTier> {
             *cell_tiers
                 .entry(cell)
                 .or_insert_with(|| split_tests.tier(&distances, camera_pos, cell))
@@ -2216,7 +2232,8 @@ fn validate_lod_quadrant_mesh(mesh: &Mesh) -> Result<(), String> {
 ///
 /// Near-to-LOD takeover never hides LOD land here (#948): the LOD vertex shader lowers vertices
 /// strictly inside the loaded-grid rectangle instead.
-fn select_tier_for_wanted(wanted: LodTier, available: u8) -> Option<LodTier> {
+fn select_tier_for_wanted(wanted: Option<LodTier>, available: u8) -> Option<LodTier> {
+    let wanted = wanted?;
     LodTier::ALL
         .into_iter()
         .find(|tier| *tier >= wanted && available & (*tier as u8) != 0)
@@ -3099,7 +3116,7 @@ mod tests {
         available: &HashSet<LodTier>,
         distances: &TerrainLodDistances,
     ) -> Option<LodTier> {
-        let wanted = distances.terrain_tier(camera, cell, IVec2::ZERO);
+        let wanted = distances.terrain_tier(camera, cell, IVec2::ZERO)?;
         LodTier::ALL
             .into_iter()
             .find(|tier| *tier >= wanted && available.contains(tier))
@@ -3241,7 +3258,7 @@ mod tests {
 
     /// The retail terrain rule (RF-LOD-003) with the High-preset defaults: a level-8 block splits
     /// to tier 4 below 34,756 units, a level-16 block to tier 8 below 69,512, and the rest is
-    /// tier 16 with no maximum distance (RF-S9-A3-8). The camera is the centre of cell zero.
+    /// tier 16 out to the outer reach. The camera is the centre of cell zero.
     #[test]
     fn configured_skyrim_distances_set_each_tier_reach() {
         let skyrim = TerrainLodDistances::default();
@@ -3259,7 +3276,7 @@ mod tests {
         // The level-16 block [32, 48) starts 129,024 units away: tier 16 (no tier 32 compiled).
         assert_eq!(select_east(40, available, &skyrim), Some(LodTier::Tier16));
         assert_eq!(select_east(92, available, &skyrim), Some(LodTier::Tier16));
-        assert_eq!(select_east(93, available, &skyrim), Some(LodTier::Tier16));
+        assert_eq!(select_east(93, available, &skyrim), None);
         // A smaller `fSplitDistanceMult` shortens the terrain tiers, not the chunk sizes.
         let short = side_reach();
         assert_eq!(
@@ -3832,15 +3849,7 @@ mod tests {
             select_east(2, coarse_only, &defaults),
             Some(LodTier::Tier16)
         );
-        assert_eq!(
-            select_east(200, coarse_only, &defaults),
-            Some(LodTier::Tier16)
-        );
-        // A tier finer than the rule wants never stands in.
-        assert_eq!(
-            select_east(16, tier_mask([LodTier::Tier8]), &defaults),
-            None
-        );
+        assert_eq!(select_east(17, coarse_only, &defaults), None);
         assert_eq!(select_east(2, 0, &defaults), None);
     }
 
@@ -4031,33 +4040,30 @@ mod tests {
                 Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
             ))
             .id();
-        // Level-16 block [16, 32) is 63,488 units from the first camera and splits under 69,512,
-        // so cells 16 to 31 draw tier 8. Block [32, 48) is 129,024 units away and draws tier 16.
-        // At x = 62,000 block [32, 48) is 69,072 units away and splits too.
-        let patches: HashMap<(i32, LodTier), Entity> = (0..48)
-            .flat_map(|x| [(x, LodTier::Tier8), (x, LodTier::Tier16)])
-            .map(|(x, tier)| {
+        // Tier 16 reaches 92 cells with the default distances (the box of cell 92 is 374,784 units
+        // from the camera cell's centre, under the 375,000 outer reach): cell 92 draws, cell 93
+        // does not until the camera crosses one cell east.
+        let patches: HashMap<i32, Entity> = (-3..=95)
+            .map(|x| {
                 let patch = world
                     .spawn((
                         TerrainCoverage {
                             grid: IVec2::new(x, 0),
                             quadrant: 0,
-                            tier: Some(tier),
+                            tier: Some(LodTier::Tier16),
                         },
                         TerrainSurfaceReady,
                         Visibility::Hidden,
                     ))
                     .id();
-                ((x, tier), patch)
+                (x, patch)
             })
             .collect();
-        let visibility =
-            |app: &App, x: i32, tier| *app.world().get::<Visibility>(patches[&(x, tier)]).unwrap();
+        let visibility = |app: &App, x: i32| *app.world().get::<Visibility>(patches[&x]).unwrap();
 
         app.update();
-        assert_eq!(visibility(&app, 31, LodTier::Tier8), Visibility::Inherited);
-        assert_eq!(visibility(&app, 32, LodTier::Tier8), Visibility::Hidden);
-        assert_eq!(visibility(&app, 32, LodTier::Tier16), Visibility::Inherited);
+        assert_eq!(visibility(&app, 92), Visibility::Inherited);
+        assert_eq!(visibility(&app, 93), Visibility::Hidden);
         let visible_before = app
             .world()
             .resource::<StreamingMetrics>()
@@ -4066,18 +4072,17 @@ mod tests {
         // A quadrant whose tier does not change keeps whatever visibility it has: the crossing
         // does not rescan or rewrite it.
         app.world_mut()
-            .entity_mut(patches[&(5, LodTier::Tier8)])
+            .entity_mut(patches[&5])
             .insert(Visibility::Hidden);
         app.world_mut()
             .get_mut::<Transform>(camera)
             .unwrap()
             .translation
-            .x = 62_000.0;
+            .x += CELL_SIZE;
         app.update();
-        assert_eq!(visibility(&app, 32, LodTier::Tier8), Visibility::Inherited);
-        assert_eq!(visibility(&app, 32, LodTier::Tier16), Visibility::Hidden);
+        assert_eq!(visibility(&app, 93), Visibility::Inherited);
         assert_eq!(
-            visibility(&app, 5, LodTier::Tier8),
+            visibility(&app, 5),
             Visibility::Hidden,
             "an unchanged selection is not rewritten on a crossing"
         );
@@ -4085,8 +4090,8 @@ mod tests {
             app.world()
                 .resource::<StreamingMetrics>()
                 .visible_lod_terrain_patches,
-            visible_before,
-            "each cell still draws one tier"
+            visible_before + 1,
+            "cell 93 enters the reach"
         );
     }
 
@@ -5521,7 +5526,10 @@ mod tests {
             for (cell, patches) in &cells {
                 assert_eq!(
                     shown(&app, patches),
-                    [distances.terrain_tier(position, *cell, IVec2::ZERO)],
+                    distances
+                        .terrain_tier(position, *cell, IVec2::ZERO)
+                        .into_iter()
+                        .collect::<Vec<_>>(),
                     "frame {frame}, cell {cell}, camera x {x}"
                 );
             }
