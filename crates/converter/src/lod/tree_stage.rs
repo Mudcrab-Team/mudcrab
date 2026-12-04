@@ -66,6 +66,22 @@ pub(crate) enum RetailTreeRead {
     NoBlocks(String),
 }
 
+/// Whether `path` is a retail level-4 tree LOD file (`.btt`, `.lst`, or `treelod.dds`).
+fn is_tree_stage_path(path: &str) -> bool {
+    let is_tree_block = parse_lod_file_name(path)
+        .is_some_and(|name| name.kind == RetailLodKind::Tree && name.level == Some(4))
+        && path.starts_with("meshes/");
+    let is_list = path.starts_with("meshes/terrain/") && path.ends_with(".lst");
+    let is_atlas = path.starts_with("textures/terrain/") && path.ends_with("treelod.dds");
+    is_tree_block || is_list || is_atlas
+}
+
+fn is_world_tree_block(path: &str, world_file: &str) -> bool {
+    parse_lod_file_name(path).is_some_and(|name| {
+        name.kind == RetailLodKind::Tree && name.world == world_file && name.level == Some(4)
+    }) && path.starts_with("meshes/")
+}
+
 /// Reads the level-4 `.btt` blocks, `<world>.lst`, and `<world>treelod.dds` of `world_file`.
 pub(crate) fn read_retail_trees(
     data: &Path,
@@ -75,14 +91,26 @@ pub(crate) fn read_retail_trees(
 ) -> Result<RetailTreeRead> {
     let list_name = tree_list_path(world_file);
     let atlas_name = tree_dds_atlas_path(world_file);
-    let is_block = |path: &str| {
-        parse_lod_file_name(path).is_some_and(|name| {
-            name.kind == RetailLodKind::Tree && name.world == world_file && name.level == Some(4)
-        }) && path.starts_with("meshes/")
+    let wanted = |path: &str| {
+        path == list_name || path == atlas_name || is_world_tree_block(path, world_file)
     };
-    let wanted = |path: &str| path == list_name || path == atlas_name || is_block(path);
     let (found, index) = providers(data, &wanted)?;
-    if !found.keys().any(|path| is_block(path)) {
+    read_retail_trees_from_catalog(world_file, &found, &index, scratch, verify_archive)
+}
+
+fn read_retail_trees_from_catalog(
+    world_file: &str,
+    found: &std::collections::BTreeMap<String, Vec<Provider>>,
+    index: &crate::lod::near_match::FileIndex,
+    scratch: &Path,
+    verify_archive: &mut dyn FnMut(&str, &Path) -> Result<serde_json::Value>,
+) -> Result<RetailTreeRead> {
+    let list_name = tree_list_path(world_file);
+    let atlas_name = tree_dds_atlas_path(world_file);
+    if !found
+        .keys()
+        .any(|path| is_world_tree_block(path, world_file))
+    {
         let block = format!("meshes/terrain/{world_file}/trees/{world_file}.4.<x>.<y>.btt");
         return Ok(RetailTreeRead::NoBlocks(
             index.describe_missing(&[&block], Some(world_file)),
@@ -101,7 +129,7 @@ pub(crate) fn read_retail_trees(
         index.describe_missing(&[&atlas_name], Some(world_file))
     );
 
-    let (mut sources, extracted) = extract_archive_providers(&found, scratch, verify_archive)?;
+    let (mut sources, extracted) = extract_archive_providers(found, scratch, verify_archive)?;
     let list_options = found
         .get(&list_name)
         .ok_or_else(|| color_eyre::eyre::eyre!("{list_name} was listed and then lost"))?;
@@ -121,12 +149,15 @@ pub(crate) fn read_retail_trees(
     }));
 
     let atlas_dds =
-        read_valid_dds_from_providers(&found, &extracted, &atlas_name, "tree atlas", &mut sources)?;
+        read_valid_dds_from_providers(found, &extracted, &atlas_name, "tree atlas", &mut sources)?;
 
     let mut blocks = Vec::new();
     let mut skipped = Vec::new();
     let mut loose = 0usize;
-    for (relative, options) in found.iter().filter(|(path, _)| is_block(path)) {
+    for (relative, options) in found
+        .iter()
+        .filter(|(path, _)| is_world_tree_block(path, world_file))
+    {
         let Some(name) = parse_lod_file_name(relative) else {
             continue;
         };
@@ -290,6 +321,10 @@ pub(crate) fn build_tree_lod(
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?
         .collect::<std::result::Result<_, _>>()?;
+    if worlds.is_empty() {
+        return Ok(stage);
+    }
+    let (catalog_found, catalog_index) = providers(&config.data_dir, &is_tree_stage_path)?;
     let scratch = tempfile::tempdir().wrap_err("failed to create a scratch folder for tree LOD")?;
     let mut without = 0usize;
     let mut verify = |name: &str, path: &Path| -> Result<serde_json::Value> {
@@ -309,21 +344,37 @@ pub(crate) fn build_tree_lod(
             ));
             continue;
         }
+        let list_name = tree_list_path(&file_name);
+        let atlas_name = tree_dds_atlas_path(&file_name);
+        let world_found: std::collections::BTreeMap<String, Vec<Provider>> = catalog_found
+            .iter()
+            .filter(|(path, _)| {
+                path.as_str() == list_name
+                    || path.as_str() == atlas_name
+                    || is_world_tree_block(path, &file_name)
+            })
+            .map(|(path, list)| (path.clone(), list.clone()))
+            .collect();
         let world_scratch = scratch.path().join(format!("tree-world-{id:08x}"));
-        let retail =
-            match read_retail_trees(&config.data_dir, &file_name, &world_scratch, &mut verify) {
-                Ok(RetailTreeRead::Found(retail)) => retail,
-                Ok(RetailTreeRead::NoBlocks(_)) => {
-                    without += 1;
-                    continue;
-                }
-                Err(error) => {
-                    let message = format!("tree LOD {editor_id}: world skipped: {error:#}");
-                    warn!("{message}");
-                    stage.warnings.push(message);
-                    continue;
-                }
-            };
+        let retail = match read_retail_trees_from_catalog(
+            &file_name,
+            &world_found,
+            &catalog_index,
+            &world_scratch,
+            &mut verify,
+        ) {
+            Ok(RetailTreeRead::Found(retail)) => retail,
+            Ok(RetailTreeRead::NoBlocks(_)) => {
+                without += 1;
+                continue;
+            }
+            Err(error) => {
+                let message = format!("tree LOD {editor_id}: world skipped: {error:#}");
+                warn!("{message}");
+                stage.warnings.push(message);
+                continue;
+            }
+        };
         let world = WorldFacts {
             id,
             origin: LodOrigin::new(origin_x, origin_y),

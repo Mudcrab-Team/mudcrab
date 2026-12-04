@@ -6,9 +6,8 @@
 //! tree references finish loading or are disabled (`InitiallyDisabled`).
 
 use super::{
-    ActiveSpace, PendingAssetProfile, PendingModel, RenderOrigin, StreamingCommitBudget,
-    StreamingWorld,
-    lod::{LodChunkGridOrigin, chunk_min_grid, lod_worldspace},
+    ActiveSpace, RenderOrigin, StreamingCommitBudget, StreamingWorld,
+    lod::{LodChunkGridOrigin, chunk_min_grid, lod_data_worldspace, lod_worldspace},
     lod_tree_material::{TreeMaterial, TreeMaterialCatalog, load_tree_atlas_handle},
 };
 use crate::{
@@ -19,11 +18,12 @@ use crate::{
             LodChunkMetadata, LodTreeAtlas, WorldDatabase, verify_lod_tree_atlas,
             verify_lod_tree_payloads,
         },
+        environment::EnvironmentCatalog,
     },
 };
 use bevy::{
     asset::{LoadState, RenderAssetUsages},
-    light::NotShadowCaster,
+    light::{NotShadowCaster, NotShadowReceiver},
     math::DVec2,
     mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
     prelude::*,
@@ -51,6 +51,11 @@ pub struct LodTreeRoot {
 /// tree billboards immediately (`F = 0.0`).
 #[derive(Component, Debug, Clone, Default)]
 pub(crate) struct DisabledCellRefs(pub(crate) Vec<u32>);
+
+/// Marks a reference whose converted 3D replacement validated a drawable asset. Failed or empty
+/// model loads do not receive this marker, so their distant tree billboards remain visible.
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub(crate) struct DrawableReplacementReady;
 
 #[derive(Default)]
 struct PendingTreeChecks {
@@ -240,7 +245,7 @@ impl LodTrees {
         self.verified.clear();
         self.chunk_by_key = chunks
             .iter()
-            .map(|chunk| (chunk.key, chunk.clone()))
+            .map(|chunk| (chunk.key(), chunk.clone()))
             .collect();
         self.chunks = chunks.clone();
         self.atlas_checked = atlas.is_none();
@@ -259,10 +264,10 @@ impl LodTrees {
             chunks.sort_by(|a, b| {
                 chunk_distance_sq(a, camera)
                     .total_cmp(&chunk_distance_sq(b, camera))
-                    .then_with(|| a.key.cmp(&b.key))
+                    .then_with(|| a.key().cmp(&b.key()))
             });
         } else {
-            chunks.sort_by_key(|c| c.key);
+            chunks.sort_by_key(LodChunkMetadata::key);
         }
         let _ = tree_load_distance;
         let workers = DEFAULT_VERIFY_WORKERS.clamp(1, chunks.len());
@@ -345,18 +350,20 @@ fn spawn_check_worker(
             };
             verify_lod_tree_payloads(&assets, std::slice::from_ref(&chunk))
                 .map_err(|error| format!("{error:#}"))?;
-            verified.push(chunk.key);
+            verified.push(chunk.key());
         }
         Ok(verified)
     })
 }
 
 fn chunk_distance_sq(chunk: &LodChunkMetadata, camera: DVec2) -> f64 {
-    let (x, y) = chunk_min_grid(chunk.key, chunk.origin);
+    let key = chunk.key();
+    let origin = chunk.origin();
+    let (x, y) = chunk_min_grid(key, origin);
     TerrainLodDistances::block_distance_squared(
         camera,
         DVec2::new(x as f64, y as f64),
-        IVec2::new(chunk.origin.grid_x, chunk.origin.grid_y),
+        IVec2::new(origin.grid_x, origin.grid_y),
         LodTier::Tier4.side_cells(),
     )
 }
@@ -370,16 +377,18 @@ pub fn wanted_tree_chunks(
     chunks
         .iter()
         .filter(|chunk| {
-            chunk.key.tier == LodTier::Tier4 && {
-                let (x, y) = chunk_min_grid(chunk.key, chunk.origin);
+            let key = chunk.key();
+            let origin = chunk.origin();
+            key.tier == LodTier::Tier4 && {
+                let (x, y) = chunk_min_grid(key, origin);
                 distances.tree_chunk_wanted(
                     camera,
                     DVec2::new(x as f64, y as f64),
-                    IVec2::new(chunk.origin.grid_x, chunk.origin.grid_y),
+                    IVec2::new(origin.grid_x, origin.grid_y),
                 )
             }
         })
-        .map(|chunk| chunk.key)
+        .map(LodChunkMetadata::key)
         .collect()
 }
 
@@ -460,6 +469,7 @@ pub(super) fn update_lod_trees(
     mut commands: Commands,
     config: Res<EngineConfig>,
     space: Option<Res<ActiveSpace>>,
+    environment: Option<Res<EnvironmentCatalog>>,
     database: Res<WorldDatabase>,
     origin: Res<RenderOrigin>,
     camera: Query<&Transform, With<StreamingCamera>>,
@@ -475,16 +485,19 @@ pub(super) fn update_lod_trees(
     let Ok(camera) = camera.single() else {
         return;
     };
-    if trees.pack.as_deref() != Some(config.assets_dir.as_path()) {
-        trees.reset_pack(&mut commands, config.assets_dir.clone());
+    if trees.pack.as_deref() != Some(config.assets_dir()) {
+        trees.reset_pack(&mut commands, config.assets_dir().to_path_buf());
     }
-    if config.no_tree_lod {
+    if config.tree_lod_disabled() {
         trees.suspend(&mut commands);
         return;
     }
-    let Some(worldspace_id) =
-        lod_worldspace(config.stream_radius, space.as_deref(), config.worldspace_id)
-    else {
+    let Some(worldspace_id) = lod_worldspace(
+        config.stream_radius(),
+        space.as_deref(),
+        config.worldspace_id(),
+    )
+    .and_then(|active| lod_data_worldspace(active, environment.as_deref())) else {
         trees.suspend(&mut commands);
         return;
     };
@@ -552,13 +565,13 @@ pub(super) fn update_lod_trees(
         trees.start_checks(
             chunks,
             Some(atlas),
-            &config.assets_dir,
+            config.assets_dir(),
             Some(camera_world),
-            config.terrain_lod.tree_load_distance,
+            config.terrain_lod().tree_load_distance(),
         );
     }
 
-    trees.poll_checks(&mut commands, &config.assets_dir);
+    trees.poll_checks(&mut commands, config.assets_dir());
     if trees.failure.is_some() {
         return;
     }
@@ -568,7 +581,7 @@ pub(super) fn update_lod_trees(
         && let Some(atlas) = trees.atlas_meta.as_ref()
     {
         if trees.atlas_handle.is_none() {
-            let handle = load_tree_atlas_handle(&asset_server, atlas.payload_path.clone());
+            let handle = load_tree_atlas_handle(&asset_server, atlas.payload_path().to_owned());
             trees.atlas_handle = Some(handle);
         }
         if let Some(handle) = trees.atlas_handle.as_ref() {
@@ -590,13 +603,12 @@ pub(super) fn update_lod_trees(
         return;
     }
 
-    if trees.last_camera != Some(camera_world)
-        || trees.last_distance != Some(config.terrain_lod.tree_load_distance)
-    {
+    let tree_load_distance = config.terrain_lod().tree_load_distance();
+    if trees.last_camera != Some(camera_world) || trees.last_distance != Some(tree_load_distance) {
         trees.last_camera = Some(camera_world);
-        trees.last_distance = Some(config.terrain_lod.tree_load_distance);
+        trees.last_distance = Some(tree_load_distance);
         let new_wanted: HashSet<ChunkKey> =
-            wanted_tree_chunks(&trees.chunks, camera_world, &config.terrain_lod)
+            wanted_tree_chunks(&trees.chunks, camera_world, config.terrain_lod())
                 .into_iter()
                 .collect();
         trees.decoding.retain(|key, _| new_wanted.contains(key));
@@ -628,14 +640,16 @@ pub(super) fn update_lod_trees(
             let handle = material_catalog.get_or_insert(
                 worldspace_id,
                 atlas_handle,
-                config.visual_profile,
+                config.visual_profile(),
                 &mut tree_materials,
             );
             trees.material = Some(handle.clone());
             handle
         });
         for key in ready_keys {
-            if foreground_loading && budget.elapsed_limit_reached(runtime.as_deref(), &config) {
+            if budget.remaining == 0
+                || (foreground_loading && budget.elapsed_limit_reached(runtime.as_deref(), &config))
+            {
                 break;
             }
             let Some(task) = trees.decoding.remove(&key) else {
@@ -646,17 +660,20 @@ pub(super) fn update_lod_trees(
                     let Some(meta) = trees.chunk_by_key.get(&key).cloned() else {
                         continue;
                     };
+                    let meta_key = meta.key();
+                    let meta_origin = meta.origin();
                     let (mut mesh, form_vertices) = built_to_mesh(built);
-                    apply_initial_fade_to_mesh(&mut mesh, &form_vertices, &trees);
+                    let applied_fade =
+                        apply_initial_fade_to_mesh(&mut mesh, &form_vertices, &trees);
                     let mesh_handle = meshes.add(mesh);
-                    let (grid_x, grid_y) = chunk_min_grid(meta.key, meta.origin);
+                    let (grid_x, grid_y) = chunk_min_grid(meta_key, meta_origin);
                     let entity = commands
                         .spawn((
                             Name::new(format!(
                                 "Tree LOD {:?} chunk {},{}",
-                                meta.key.tier, meta.key.anchor.x, meta.key.anchor.y
+                                meta_key.tier, meta_key.anchor.x, meta_key.anchor.y
                             )),
-                            LodTreeRoot { key: meta.key },
+                            LodTreeRoot { key: meta_key },
                             LodChunkGridOrigin { grid_x, grid_y },
                             Transform::from_xyz(
                                 (grid_x - i64::from(origin.0.x)) as f32 * CELL_SIZE,
@@ -667,6 +684,7 @@ pub(super) fn update_lod_trees(
                             Mesh3d(mesh_handle.clone()),
                             MeshMaterial3d(material_handle.clone()),
                             NotShadowCaster,
+                            NotShadowReceiver,
                         ))
                         .id();
                     trees.resident.insert(
@@ -675,10 +693,11 @@ pub(super) fn update_lod_trees(
                             entity,
                             mesh: mesh_handle,
                             form_vertices,
-                            applied_fade: HashMap::new(),
+                            applied_fade,
                         },
                     );
                     budget.commits += 1;
+                    budget.remaining -= 1;
                 }
                 Err(reason) => {
                     trees.fail(
@@ -706,8 +725,8 @@ pub(super) fn update_lod_trees(
         chunk_distance_sq(a, camera_world).total_cmp(&chunk_distance_sq(b, camera_world))
     });
     for meta in to_decode {
-        let key = meta.key;
-        let path = config.assets_dir.join(&meta.payload_path);
+        let key = meta.key();
+        let path = config.assets_dir().join(meta.payload_path());
         let task = IoTaskPool::get().spawn(async move {
             let bytes = std::fs::read(&path)
                 .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
@@ -731,10 +750,11 @@ fn apply_initial_fade_to_mesh(
     mesh: &mut Mesh,
     form_vertices: &HashMap<u32, Vec<usize>>,
     trees: &LodTrees,
-) {
+) -> HashMap<u32, f32> {
+    let mut applied = HashMap::new();
     let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
     else {
-        return;
+        return applied;
     };
     for (&form_id, starts) in form_vertices {
         let fade = trees
@@ -748,15 +768,13 @@ fn apply_initial_fade_to_mesh(
                     color[3] = fade;
                 }
             }
+            applied.insert(form_id, fade);
         }
     }
+    applied
 }
 
-pub(super) type ChangedTreeFormFilter = Or<(
-    Added<FormId>,
-    Added<PendingModel>,
-    Added<PendingAssetProfile>,
-)>;
+pub(super) type ChangedTreeFormFilter = (With<DrawableReplacementReady>, Added<FormId>);
 
 /// Updates disabled-ref suppression and near full-tree 4x4 Bayer stipple fade in vertex alpha.
 #[allow(clippy::too_many_arguments)]
@@ -766,10 +784,10 @@ pub(super) fn update_tree_lod_fade(
     mut meshes: ResMut<Assets<Mesh>>,
     added_disabled: Query<(Entity, &DisabledCellRefs), Added<DisabledCellRefs>>,
     mut removed_cells: RemovedComponents<DisabledCellRefs>,
-    all_forms: Query<(&FormId, Option<&PendingModel>, Option<&PendingAssetProfile>)>,
-    changed_forms: Query<Entity, ChangedTreeFormFilter>,
-    mut removed_pending_model: RemovedComponents<PendingModel>,
-    mut removed_pending_profile: RemovedComponents<PendingAssetProfile>,
+    ready_forms: Query<&FormId, With<DrawableReplacementReady>>,
+    added_ready: Query<Entity, Added<DrawableReplacementReady>>,
+    added_forms: Query<Entity, ChangedTreeFormFilter>,
+    mut removed_ready: RemovedComponents<DrawableReplacementReady>,
     mut removed_forms: RemovedComponents<FormId>,
 ) {
     for (entity, disabled) in &added_disabled {
@@ -793,21 +811,14 @@ pub(super) fn update_tree_lod_fade(
         }
     }
 
-    let need_refresh = !changed_forms.is_empty()
-        || !removed_pending_model.is_empty()
-        || !removed_pending_profile.is_empty()
+    let need_refresh = !added_ready.is_empty()
+        || !added_forms.is_empty()
+        || !removed_ready.is_empty()
         || !removed_forms.is_empty();
-    for _ in removed_pending_model.read() {}
-    for _ in removed_pending_profile.read() {}
+    for _ in removed_ready.read() {}
     for _ in removed_forms.read() {}
     if need_refresh {
-        let mut ready = HashSet::new();
-        for (form_id, pending_model, pending_profile) in &all_forms {
-            if pending_model.is_none() && pending_profile.is_none() {
-                ready.insert(form_id.0);
-            }
-        }
-        trees.loaded_ready_forms = ready;
+        trees.loaded_ready_forms = ready_forms.iter().map(|form_id| form_id.0).collect();
     }
 
     if trees.resident.is_empty() {
@@ -989,6 +1000,15 @@ mod tests {
                     atlas_rect: [0.0, 0.0, 1.0, 1.0],
                     form_id: 22,
                 },
+                CompiledTreeInstance {
+                    position: [80.0, 20.0, 0.0],
+                    rotation_z: 0.0,
+                    scale: 1.0,
+                    width: 100.0,
+                    height: 200.0,
+                    atlas_rect: [0.0, 0.0, 1.0, 1.0],
+                    form_id: 33,
+                },
             ],
             &|_| 1.0,
         );
@@ -1004,9 +1024,12 @@ mod tests {
                 applied_fade: HashMap::new(),
             },
         );
-        // Ref 11 is initially disabled; ref 22 is ready (has FormId, no PendingModel/Profile).
+        // Ref 11 is initially disabled; ref 22 has a validated drawable replacement;
+        // ref 33 lacks DrawableReplacementReady (e.g. failed load) so its billboard stays visible.
         app.world_mut().spawn(DisabledCellRefs(vec![11]));
-        app.world_mut().spawn(FormId(22));
+        app.world_mut()
+            .spawn((FormId(22), DrawableReplacementReady));
+        app.world_mut().spawn(FormId(33));
         app.update();
 
         let meshes = app.world().resource::<Assets<Mesh>>();
@@ -1019,6 +1042,56 @@ mod tests {
         };
         assert_eq!(colors[0][3], 0.0);
         assert_eq!(colors[8][3], 0.0);
+        assert!((colors[16][3] - 1.0).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn initial_fade_records_applied_fade_when_mesh_starts_hidden() {
+        let mut trees = LodTrees::default();
+        trees.disabled_forms.insert(11);
+        let built = build_tree_chunk_geometry(
+            &[CompiledTreeInstance {
+                position: [10.0, 20.0, 0.0],
+                rotation_z: 0.0,
+                scale: 1.0,
+                width: 100.0,
+                height: 200.0,
+                atlas_rect: [0.0, 0.0, 1.0, 1.0],
+                form_id: 11,
+            }],
+            &|_| 1.0,
+        );
+        let (mut mesh, form_vertices) = built_to_mesh(built);
+        let applied = apply_initial_fade_to_mesh(&mut mesh, &form_vertices, &trees);
+        assert!(applied.get(&11).is_some_and(|v| v.abs() < 1.0e-5));
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Assets<Mesh>>()
+            .insert_resource(LodTrees::default())
+            .add_systems(Update, update_tree_lod_fade);
+        let key = ChunkKey::new(60, LodTier::Tier4, ChunkAnchor::new(0, 0));
+        let mesh_handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+        let entity = app.world_mut().spawn(LodTreeRoot { key }).id();
+        app.world_mut().resource_mut::<LodTrees>().resident.insert(
+            key,
+            ResidentTreeChunk {
+                entity,
+                mesh: mesh_handle.clone(),
+                form_vertices,
+                applied_fade: applied,
+            },
+        );
+        app.update();
+        let meshes = app.world().resource::<Assets<Mesh>>();
+        let Some(VertexAttributeValues::Float32x4(colors)) = meshes
+            .get(&mesh_handle)
+            .unwrap()
+            .attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("missing vertex colors");
+        };
+        assert!((colors[0][3] - 1.0).abs() < 1.0e-5);
     }
 
     #[test]

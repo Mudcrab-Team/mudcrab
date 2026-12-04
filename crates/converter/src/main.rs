@@ -250,7 +250,7 @@ async fn main() -> Result<()> {
         return derive_object_lod(&args[1..], command_line);
     }
     if args.first().and_then(|argument| argument.to_str()) == Some("derive-tree-lod") {
-        let command_line = std::env::args().collect::<Vec<String>>();
+        let command_line = receipt_command(std::env::args_os());
         return derive_tree_lod(&args[1..], command_line);
     }
     if args.first().and_then(|argument| argument.to_str()) == Some("derive-material-values") {

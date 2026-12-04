@@ -218,12 +218,25 @@ impl Plugin for StreamingPlugin {
             )
             .add_systems(
                 Update,
-                (lod_objects::update_lod_objects, lod_trees::update_lod_trees)
+                lod_objects::update_lod_objects
                     .after(lod::plan_lod_chunks)
                     .after(collect_cells)
                     .after(lod::collect_lod_chunks)
                     .before(finish_streaming_commit_budget)
                     .before(update_render_origin),
+            )
+            .add_systems(
+                Update,
+                lod_trees::update_lod_trees
+                    .after(lod::plan_lod_chunks)
+                    .after(collect_cells)
+                    .after(lod::collect_lod_chunks)
+                    .before(finish_streaming_commit_budget)
+                    .before(update_render_origin)
+                    .run_if(
+                        resource_exists::<Assets<lod_tree_material::TreeMaterial>>
+                            .and_then(resource_exists::<lod_tree_material::TreeMaterialCatalog>),
+                    ),
             )
             .add_systems(
                 Update,
@@ -4069,7 +4082,10 @@ fn track_asset_readiness(
             if let Some(mut model) = large_model {
                 model.ready = true;
             }
-            commands.entity(entity).remove::<PendingAssetProfile>();
+            commands
+                .entity(entity)
+                .insert(lod_trees::DrawableReplacementReady)
+                .remove::<PendingAssetProfile>();
             completed_this_scan += 1;
         }
     }

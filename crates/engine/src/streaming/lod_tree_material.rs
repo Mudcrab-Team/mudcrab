@@ -137,9 +137,9 @@ fn update_tree_lighting(
     mut materials: ResMut<Assets<TreeMaterial>>,
     mut trees: ResMut<TreeMaterialCatalog>,
 ) {
-    let skyrim = config.visual_profile == VisualProfile::Skyrim;
-    if trees.pack != config.assets_dir {
-        trees.reset(config.assets_dir.clone());
+    let skyrim = config.visual_profile() == VisualProfile::Skyrim;
+    if trees.pack != config.assets_dir() {
+        trees.reset(config.assets_dir().to_path_buf());
     }
     let TreeMaterialCatalog {
         materials: handles,
@@ -161,9 +161,9 @@ fn update_tree_lighting(
     };
     for (&world, handle) in handles.iter() {
         let lighting = if skyrim {
-            retail_tree_lighting(&catalog, &config, clock.hour, world)
+            retail_tree_lighting(&catalog, &config, clock.hour(), world)
         } else {
-            mudcrab_tree_lighting(&catalog, clock.hour, world)
+            mudcrab_tree_lighting(&catalog, clock.hour(), world)
         };
         let Some(lighting) = lighting else {
             if skyrim {
@@ -190,7 +190,7 @@ fn update_tree_lighting(
 fn warn_unlit(config: &EngineConfig, unlit: &mut HashSet<u32>, world: u32, reason: &str) {
     if unlit.insert(world) {
         warn!(
-            world = %world_editor_id(&config.assets_dir, world),
+            world = %world_editor_id(config.assets_dir(), world),
             "tree LOD is black under the skyrim profile: {reason}"
         );
     }

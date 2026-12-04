@@ -242,6 +242,20 @@ pub struct LodChunkMetadata {
     pub origin: LodOrigin,
 }
 
+impl LodChunkMetadata {
+    pub(crate) fn key(&self) -> ChunkKey {
+        self.key
+    }
+
+    pub(crate) fn origin(&self) -> LodOrigin {
+        self.origin
+    }
+
+    pub(crate) fn payload_path(&self) -> &str {
+        &self.payload_path
+    }
+}
+
 /// Generation-tagged result of an asynchronous LOD range query.
 #[derive(Debug)]
 pub struct LodChunkResponse {
@@ -278,6 +292,12 @@ pub struct LodObjectAtlas {
 
 /// Shared tree LOD atlas metadata (`lod_tree_atlases`).
 pub type LodTreeAtlas = LodObjectAtlas;
+
+impl LodObjectAtlas {
+    pub(crate) fn payload_path(&self) -> &str {
+        &self.payload_path
+    }
+}
 
 /// Generation-tagged result of loading a worldspace's tree LOD chunks on its own channel.
 #[derive(Debug)]

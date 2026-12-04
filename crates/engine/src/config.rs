@@ -268,6 +268,10 @@ impl TerrainLodDistances {
             .length_squared()
     }
 
+    pub fn tree_load_distance(&self) -> f32 {
+        self.tree_load_distance
+    }
+
     /// Whether the 4-cell DistantTree block covering `cell` is inside `fTreeLoadDistance`
     /// (strict `dist_sq < tree_load_distance^2`).
     pub fn tree_chunk_wanted(&self, camera: DVec2, cell: DVec2, origin: IVec2) -> bool {
@@ -1132,6 +1136,30 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl EngineConfig {
+    pub(crate) fn assets_dir(&self) -> &std::path::Path {
+        &self.assets_dir
+    }
+
+    pub(crate) fn tree_lod_disabled(&self) -> bool {
+        self.no_tree_lod
+    }
+
+    pub(crate) fn stream_radius(&self) -> i32 {
+        self.stream_radius
+    }
+
+    pub(crate) fn terrain_lod(&self) -> &TerrainLodDistances {
+        &self.terrain_lod
+    }
+
+    pub(crate) fn visual_profile(&self) -> VisualProfile {
+        self.visual_profile
+    }
+
+    pub(crate) fn worldspace_id(&self) -> u32 {
+        self.worldspace_id
+    }
+
     /// Cells from the camera's cell to the edge of the large-reference grid:
     /// `uLargeRefLODGridSize` is the side, so the radius is half of it, rounded down.
     pub fn large_ref_grid_radius(&self) -> i32 {

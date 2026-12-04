@@ -31,6 +31,7 @@ pub(crate) const TREE_COMPILER_VERSION: u32 = 1;
 const CELL_SIZE: f64 = 4096.0;
 
 /// One compiled retail tree LOD chunk (always [`LodTier::Tier4`]).
+#[derive(Debug)]
 pub struct TreeChunk {
     pub key: ChunkKey,
     pub cells: Vec<(i32, i32)>,
@@ -259,11 +260,13 @@ pub(crate) fn validate_tree_generation(
         |row| row.get(0),
     )?;
     if !has_table {
+        validate_tree_atlases(payload, connection, manifest, &BTreeSet::new())?;
         return validate_no_tree_table(manifest, "lod_tree_chunks table");
     }
     let rows: u64 =
         connection.query_row("SELECT count(*) FROM lod_tree_chunks", [], |row| row.get(0))?;
     if rows == 0 && listed.is_none_or(|count| count == 0) && inputs.is_empty() {
+        validate_tree_atlases(payload, connection, manifest, &BTreeSet::new())?;
         return validate_no_tree_table(manifest, "tree chunks");
     }
     ensure!(
@@ -281,17 +284,44 @@ pub(crate) fn validate_tree_generation(
             .is_some_and(|version| version > 0),
         "lod-manifest.json has no trees_compiler_version for its tree chunks"
     );
-    let spatial: u64 = connection
-        .query_row("SELECT count(*) FROM lod_tree_chunks_spatial", [], |row| {
-            row.get(0)
-        })
+    let mut spatial_stmt = connection
+        .prepare(
+            "SELECT worldspace_id, tier, anchor_x, anchor_y, minX, maxX, minY, maxY \
+             FROM lod_tree_chunks_spatial",
+        )
         .wrap_err("the database has tree chunks but no spatial index for them")?;
+    let spatial_rows = spatial_stmt
+        .query_map([], |row| {
+            Ok((
+                (
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, i32>(1)?,
+                    row.get::<_, i32>(2)?,
+                    row.get::<_, i32>(3)?,
+                ),
+                (
+                    row.get::<_, f64>(4)?,
+                    row.get::<_, f64>(5)?,
+                    row.get::<_, f64>(6)?,
+                    row.get::<_, f64>(7)?,
+                ),
+            ))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let spatial = spatial_rows.len() as u64;
     ensure!(
         spatial == rows,
         "the tree chunk spatial index has {spatial} entries for {rows} chunks"
     );
+    type SpatialKey = (u32, i32, i32, i32);
+    type SpatialBounds = (f64, f64, f64, f64);
+    let mut spatial_by_key: HashMap<SpatialKey, Vec<SpatialBounds>> = HashMap::new();
+    for (key, bounds) in spatial_rows {
+        spatial_by_key.entry(key).or_default().push(bounds);
+    }
     let mut statement = connection.prepare(
-        "SELECT worldspace_id, tier, anchor_x, anchor_y, payload_path, content_hash \
+        "SELECT worldspace_id, tier, anchor_x, anchor_y, payload_path, content_hash, \
+         bounds_min_x, bounds_min_y, bounds_max_x, bounds_max_y \
          FROM lod_tree_chunks ORDER BY worldspace_id, tier, anchor_x, anchor_y",
     )?;
     let listed_rows = statement
@@ -303,17 +333,56 @@ pub(crate) fn validate_tree_generation(
                 row.get::<_, i32>(3)?,
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
+                row.get::<_, f64>(6)?,
+                row.get::<_, f64>(7)?,
+                row.get::<_, f64>(8)?,
+                row.get::<_, f64>(9)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut atlas_worlds = BTreeSet::new();
-    for (worldspace, tier, anchor_x, anchor_y, path, hash) in listed_rows {
-        let tier = LodTier::from_side_cells(tier)
-            .ok_or_else(|| color_eyre::eyre::eyre!("tree chunk row {path} has tier {tier}"))?;
+    for (
+        worldspace,
+        tier_side,
+        anchor_x,
+        anchor_y,
+        path,
+        hash,
+        bounds_min_x,
+        bounds_min_y,
+        bounds_max_x,
+        bounds_max_y,
+    ) in listed_rows
+    {
+        let tier = LodTier::from_side_cells(tier_side)
+            .ok_or_else(|| color_eyre::eyre::eyre!("tree chunk row {path} has tier {tier_side}"))?;
         ensure!(
             tier == LodTier::Tier4,
             "tree chunk row {path} has unexpected tier {:?}",
             tier
+        );
+        let spatial_entries = spatial_by_key
+            .get(&(worldspace, tier_side, anchor_x, anchor_y))
+            .ok_or_else(|| {
+                color_eyre::eyre::eyre!(
+                    "tree chunk {path} has no matching entry in lod_tree_chunks_spatial"
+                )
+            })?;
+        ensure!(
+            spatial_entries.len() == 1,
+            "tree chunk {path} has {} entries in lod_tree_chunks_spatial, expected 1",
+            spatial_entries.len()
+        );
+        let (sp_min_x, sp_max_x, sp_min_y, sp_max_y) = spatial_entries[0];
+        // SQLite rtree stores f32 bounds rounded outward; allow outward rounding around f32::from/as.
+        let rtree_eps_x = (bounds_min_x.abs().max(bounds_max_x.abs()) * 1.0e-6).max(1.0e-4);
+        let rtree_eps_y = (bounds_min_y.abs().max(bounds_max_y.abs()) * 1.0e-6).max(1.0e-4);
+        ensure!(
+            sp_min_x <= bounds_min_x + rtree_eps_x
+                && sp_max_x >= bounds_max_x - rtree_eps_x
+                && sp_min_y <= bounds_min_y + rtree_eps_y
+                && sp_max_y >= bounds_max_y - rtree_eps_y,
+            "tree chunk {path} spatial bounds ({sp_min_x}..={sp_max_x}, {sp_min_y}..={sp_max_y}) do not enclose chunk bounds ({bounds_min_x}..={bounds_max_x}, {bounds_min_y}..={bounds_max_y})"
         );
         let key = ChunkKey::new(worldspace, tier, ChunkAnchor::new(anchor_x, anchor_y));
         ensure!(
@@ -524,6 +593,72 @@ mod tests {
         let mut damaged = std::fs::read(&chunk_file).unwrap();
         damaged[0] = b'Z';
         std::fs::write(&chunk_file, damaged).unwrap();
+        assert!(validate_tree_lod_package(root).is_err());
+    }
+
+    #[test]
+    fn rejects_orphan_tree_atlas_without_chunks() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let connection = Connection::open(root.join("skyrim_world.db")).unwrap();
+        let (atlas_path, atlas_hash) =
+            publish_tree_atlas(&connection, root, 0x3c, &sample_atlas_ktx2()).unwrap();
+        let manifest = serde_json::json!({
+            "tree_chunks": 0,
+            "tree_chunk_inputs": {},
+            "tree_atlases": { &atlas_path: atlas_hash },
+        });
+        std::fs::write(
+            root.join("lod-manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(validate_tree_lod_package(root).is_err());
+    }
+
+    #[test]
+    fn rejects_spatial_key_mismatch_and_non_enclosing_bounds() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let connection = Connection::open(root.join("skyrim_world.db")).unwrap();
+        let origin = LodOrigin::new(0, 0);
+        let key = chunk_key_for_block(0x3c, origin, 4, 0, 0).unwrap();
+        let block = sample_block();
+        let chunk = compile_tree_chunk(key, origin, &block, &sample_list()).unwrap();
+        let (atlas_path, atlas_hash) =
+            publish_tree_atlas(&connection, root, 0x3c, &sample_atlas_ktx2()).unwrap();
+        publish_tree_chunk(&connection, root, &chunk).unwrap();
+        let path = tree_chunk_payload_path(key);
+        let input_hash = tree_chunk_input_hash(key, origin, "aa", "bb", "cc").unwrap();
+        let manifest = serde_json::json!({
+            "tree_chunks": 1,
+            "trees_compiler_version": TREE_COMPILER_VERSION,
+            "tree_chunk_inputs": { &path: input_hash },
+            "tree_atlases": { &atlas_path: atlas_hash },
+        });
+        std::fs::write(
+            root.join("lod-manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        validate_tree_lod_package(root).unwrap();
+
+        // Corrupt spatial key anchor_x without changing the spatial row count.
+        connection
+            .execute(
+                "UPDATE lod_tree_chunks_spatial SET anchor_x = anchor_x + 1",
+                [],
+            )
+            .unwrap();
+        assert!(validate_tree_lod_package(root).is_err());
+
+        // Restore key, then shrink spatial bounds so they no longer enclose chunk bounds.
+        connection
+            .execute(
+                "UPDATE lod_tree_chunks_spatial SET anchor_x = anchor_x - 1, maxX = minX",
+                [],
+            )
+            .unwrap();
         assert!(validate_tree_lod_package(root).is_err());
     }
 }

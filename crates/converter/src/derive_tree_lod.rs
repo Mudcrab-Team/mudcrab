@@ -56,6 +56,7 @@ pub struct DeriveTreeLodReport {
     pub elapsed_ms: u128,
 }
 
+#[derive(Debug)]
 struct StagedTreeCore {
     chunks: Vec<(TreeChunk, String)>,
     skipped: Vec<SkippedBlock>,
@@ -94,10 +95,6 @@ pub fn run(options: &DeriveTreeLodOptions) -> Result<DeriveTreeLodReport> {
         target.join("lod-manifest.json").is_file(),
         "refused: the target has no lod-manifest.json"
     );
-    ensure!(
-        options.force || !target.join(RECEIPT_FILE).exists(),
-        "refused: the target already has {RECEIPT_FILE}; pass --force to derive again"
-    );
     let world = world_facts(&connection, &options.worldspace)?;
     let world_file = options.worldspace.to_ascii_lowercase();
     ensure!(
@@ -105,8 +102,17 @@ pub fn run(options: &DeriveTreeLodOptions) -> Result<DeriveTreeLodReport> {
         "refused: `{}` is not a usable worldspace editor id",
         options.worldspace
     );
+    let existing_receipt = load_existing_receipt(&target.join(RECEIPT_FILE))?;
     if !options.force {
-        refuse_existing_tree_lod(&target, &connection)?;
+        if let Some(receipt) = existing_receipt.as_ref() {
+            ensure!(
+                !receipt_has_world(receipt, world.id),
+                "refused: {RECEIPT_FILE} already records worldspace `{}` ({:08x}); pass --force to derive again",
+                options.worldspace,
+                world.id
+            );
+        }
+        refuse_existing_tree_lod(&target, &connection, world.id)?;
     }
 
     let scratch = tempfile::tempdir().wrap_err("failed to create a scratch folder")?;
@@ -138,6 +144,7 @@ pub fn run(options: &DeriveTreeLodOptions) -> Result<DeriveTreeLodReport> {
         &target,
         &transaction,
         world,
+        &retail.skipped,
         retail.blocks,
         &retail.list,
         &retail.list_sha256,
@@ -159,8 +166,7 @@ pub fn run(options: &DeriveTreeLodOptions) -> Result<DeriveTreeLodReport> {
         .map(|(chunk, _)| chunk.payload.len() as u64)
         .sum();
     let elapsed_ms = started.elapsed().as_millis();
-    let receipt = serde_json::json!({
-        "format": RECEIPT_FORMAT,
+    let world_entry = serde_json::json!({
         "command": options.command,
         "converter_head": options.converter_head,
         "tree_compiler_version": TREE_COMPILER_VERSION,
@@ -204,6 +210,7 @@ pub fn run(options: &DeriveTreeLodOptions) -> Result<DeriveTreeLodReport> {
         },
         "elapsed_ms": elapsed_ms,
     });
+    let receipt = merge_receipt_world(existing_receipt.as_ref(), world.id, world_entry)?;
     let text = serde_json::to_string_pretty(&receipt)? + "\n";
     fs::write(staged.staging_root().join(RECEIPT_FILE), &text)
         .wrap_err("failed to stage the tree LOD receipt")?;
@@ -228,19 +235,91 @@ pub fn run(options: &DeriveTreeLodOptions) -> Result<DeriveTreeLodReport> {
     })
 }
 
-fn refuse_existing_tree_lod(target: &Path, connection: &Connection) -> Result<()> {
+fn load_existing_receipt(path: &Path) -> Result<Option<serde_json::Value>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).wrap_err_with(|| format!("refused: cannot read {RECEIPT_FILE}"))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .wrap_err_with(|| format!("refused: {RECEIPT_FILE} is not valid JSON"))?;
+    Ok(Some(value))
+}
+
+fn receipt_world_key(world_id: u32) -> String {
+    format!("{world_id:08x}")
+}
+
+fn receipt_has_world(receipt: &serde_json::Value, world_id: u32) -> bool {
+    let key = receipt_world_key(world_id);
+    if let Some(worlds) = receipt.get("worlds").and_then(serde_json::Value::as_object)
+        && worlds.contains_key(&key)
+    {
+        return true;
+    }
+    receipt
+        .get("worldspace")
+        .and_then(|world| world.get("id"))
+        .and_then(serde_json::Value::as_u64)
+        == Some(u64::from(world_id))
+}
+
+fn merge_receipt_world(
+    existing: Option<&serde_json::Value>,
+    world_id: u32,
+    world_entry: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let mut worlds = serde_json::Map::new();
+    if let Some(existing) = existing {
+        if let Some(existing_worlds) = existing
+            .get("worlds")
+            .and_then(serde_json::Value::as_object)
+        {
+            for (key, value) in existing_worlds {
+                worlds.insert(key.clone(), value.clone());
+            }
+        } else if let Some(prev_id) = existing
+            .get("worldspace")
+            .and_then(|world| world.get("id"))
+            .and_then(serde_json::Value::as_u64)
+        {
+            let prev_id = u32::try_from(prev_id)
+                .wrap_err("existing tree LOD receipt has an out-of-range worldspace id")?;
+            worlds.insert(receipt_world_key(prev_id), existing.clone());
+        }
+    }
+    worlds.insert(receipt_world_key(world_id), world_entry.clone());
+    let mut receipt = world_entry
+        .as_object()
+        .cloned()
+        .ok_or_else(|| color_eyre::eyre::eyre!("tree LOD world receipt entry must be an object"))?;
+    receipt.insert("format".to_owned(), serde_json::Value::from(RECEIPT_FORMAT));
+    receipt.insert("worlds".to_owned(), serde_json::Value::Object(worlds));
+    Ok(serde_json::Value::Object(receipt))
+}
+
+fn refuse_existing_tree_lod(target: &Path, connection: &Connection, world_id: u32) -> Result<()> {
     let manifest: LodManifest =
         serde_json::from_slice(&fs::read(target.join("lod-manifest.json"))?)
             .wrap_err("refused: lod-manifest.json is not valid")?;
+    let world_prefix = format!("lod/{world_id:08x}/");
+    let listed_chunks = manifest
+        .tree_chunk_inputs
+        .keys()
+        .filter(|path| path.starts_with(&world_prefix))
+        .count();
+    let listed_atlases = manifest
+        .tree_atlases
+        .keys()
+        .filter(|path| path.starts_with(&world_prefix))
+        .count();
     ensure!(
-        manifest.tree_chunks == 0 && manifest.tree_chunk_inputs.is_empty(),
-        "refused: lod-manifest.json already lists {} tree chunks; pass --force to replace them",
-        manifest.tree_chunks
+        listed_chunks == 0 && listed_atlases == 0,
+        "refused: lod-manifest.json already lists {listed_chunks} tree chunks and {listed_atlases} tree atlas(es) for worldspace {world_id:08x}; pass --force to replace them"
     );
-    let rows = tree_row_count(connection)?;
+    let rows = tree_world_row_count(connection, world_id)?;
     ensure!(
         rows == 0,
-        "refused: the database already has {rows} tree chunks; pass --force to replace them"
+        "refused: the database already has {rows} tree chunks for worldspace {world_id:08x}; pass --force to replace them"
     );
     Ok(())
 }
@@ -253,6 +332,7 @@ fn tree_has_table(connection: &Connection) -> Result<bool> {
     )?)
 }
 
+#[cfg(test)]
 fn tree_row_count(connection: &Connection) -> Result<i64> {
     if !tree_has_table(connection)? {
         return Ok(0);
@@ -260,11 +340,23 @@ fn tree_row_count(connection: &Connection) -> Result<i64> {
     Ok(connection.query_row("SELECT count(*) FROM lod_tree_chunks", [], |row| row.get(0))?)
 }
 
+fn tree_world_row_count(connection: &Connection, world_id: u32) -> Result<i64> {
+    if !tree_has_table(connection)? {
+        return Ok(0);
+    }
+    Ok(connection.query_row(
+        "SELECT count(*) FROM lod_tree_chunks WHERE worldspace_id = ?1",
+        [world_id],
+        |row| row.get(0),
+    )?)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_generation(
     target: &Path,
     transaction: &Transaction<'_>,
     world: WorldFacts,
+    retail_skipped: &[SkippedBlock],
     candidates: Vec<TreeBlockCandidate>,
     list: &[crate::lod::retail::lst::TreeTypeEntry],
     list_sha256: &str,
@@ -277,13 +369,14 @@ fn stage_generation(
     let metadata = inspect_ktx2(&atlas, TextureEncoding::ColorSrgb)?;
     let (chunks, skipped) =
         compile_tree_candidates(world, candidates, list, list_sha256, atlas_sha256)?;
+    let total_skipped = retail_skipped.len() + skipped.len();
+    let first_reason = skipped
+        .first()
+        .or_else(|| retail_skipped.first())
+        .map_or("none", |block| block.detail.as_str());
     ensure!(
         !chunks.is_empty(),
-        "refused: no block compiled ({} skipped); nothing was written. First reason: {}",
-        skipped.len(),
-        skipped
-            .first()
-            .map_or("none", |block| block.detail.as_str())
+        "refused: no block compiled ({total_skipped} skipped); nothing was written. First reason: {first_reason}",
     );
 
     let manifest_path = Path::new("lod-manifest.json");
@@ -482,8 +575,10 @@ mod tests {
         .unwrap();
     }
 
-    fn derive(
+    fn derive_world(
         root: &Path,
+        world: WorldFacts,
+        retail_skipped: &[SkippedBlock],
         candidates: Vec<TreeBlockCandidate>,
         force: bool,
     ) -> Result<StagedTreeCore> {
@@ -492,7 +587,8 @@ mod tests {
         let (staged, report) = stage_generation(
             root,
             &transaction,
-            WORLD,
+            world,
+            retail_skipped,
             candidates,
             &list(),
             "list-sha",
@@ -502,6 +598,14 @@ mod tests {
         )?;
         staged.publish(root, transaction, || Ok(()))?;
         Ok(report)
+    }
+
+    fn derive(
+        root: &Path,
+        candidates: Vec<TreeBlockCandidate>,
+        force: bool,
+    ) -> Result<StagedTreeCore> {
+        derive_world(root, WORLD, &[], candidates, force)
     }
 
     #[test]
@@ -558,5 +662,78 @@ mod tests {
         .unwrap();
         assert_eq!(report.chunks.len(), 1);
         assert_eq!(report.skipped.len(), 3);
+    }
+
+    #[test]
+    fn no_chunks_error_includes_retail_read_skips_and_world_checks_are_scoped() {
+        let root = tempfile::tempdir().unwrap();
+        pack(root.path());
+        let read_skip = SkippedBlock {
+            level: 4,
+            cell: (0, 0),
+            class: "block cannot be read",
+            detail: "read failed".to_owned(),
+        };
+        let error = derive_world(
+            root.path(),
+            WORLD,
+            std::slice::from_ref(&read_skip),
+            vec![candidate((8, -12), Err("truncated".to_owned()))],
+            false,
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("2 skipped"), "{message}");
+        assert!(message.contains("truncated"), "{message}");
+
+        let only_read_error =
+            derive_world(root.path(), WORLD, &[read_skip], Vec::new(), false).unwrap_err();
+        let message = format!("{only_read_error:#}");
+        assert!(message.contains("1 skipped"), "{message}");
+        assert!(message.contains("read failed"), "{message}");
+
+        // Deriving Tamriel (60) then Solstheim (0x0400_0000) works without --force, while
+        // re-deriving Tamriel without --force is refused.
+        derive_world(
+            root.path(),
+            WORLD,
+            &[],
+            vec![candidate((4, -12), Ok(block()))],
+            false,
+        )
+        .unwrap();
+        let other_world = WorldFacts {
+            id: 0x0400_0000,
+            origin: LodOrigin::new(-96, -96),
+        };
+        let connection = Connection::open(root.path().join("skyrim_world.db")).unwrap();
+        assert!(refuse_existing_tree_lod(root.path(), &connection, WORLD.id).is_err());
+        refuse_existing_tree_lod(root.path(), &connection, other_world.id).unwrap();
+        derive_world(
+            root.path(),
+            other_world,
+            &[],
+            vec![candidate((4, -12), Ok(block()))],
+            false,
+        )
+        .unwrap();
+        assert!(refuse_existing_tree_lod(root.path(), &connection, other_world.id).is_err());
+
+        let receipt = merge_receipt_world(
+            None,
+            WORLD.id,
+            serde_json::json!({ "worldspace": { "id": WORLD.id } }),
+        )
+        .unwrap();
+        assert!(receipt_has_world(&receipt, WORLD.id));
+        assert!(!receipt_has_world(&receipt, other_world.id));
+        let receipt = merge_receipt_world(
+            Some(&receipt),
+            other_world.id,
+            serde_json::json!({ "worldspace": { "id": other_world.id } }),
+        )
+        .unwrap();
+        assert!(receipt_has_world(&receipt, WORLD.id));
+        assert!(receipt_has_world(&receipt, other_world.id));
     }
 }

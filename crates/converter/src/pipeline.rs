@@ -8945,12 +8945,23 @@ mod tests {
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::write(target, bytes).unwrap();
             assert!(crate::lod::objects::validate_object_lod_package(&damaged).is_err());
+
+            let tree_atlas_path: String = database
+                .query_row("SELECT payload_path FROM lod_tree_atlases", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let tree_atlas_target = damaged.join(&tree_atlas_path);
+            fs::create_dir_all(tree_atlas_target.parent().unwrap()).unwrap();
+            fs::copy(root.join(&tree_atlas_path), &tree_atlas_target).unwrap();
             let mut tree_bytes = fs::read(root.join(&tree_path)).unwrap();
-            let tree_last = tree_bytes.len() - 1;
-            tree_bytes[tree_last] ^= 0xff;
             let tree_target = damaged.join(&tree_path);
             fs::create_dir_all(tree_target.parent().unwrap()).unwrap();
-            fs::write(tree_target, tree_bytes).unwrap();
+            fs::write(&tree_target, &tree_bytes).unwrap();
+            crate::lod::trees::validate_tree_lod_package(&damaged).unwrap();
+            let tree_last = tree_bytes.len() - 1;
+            tree_bytes[tree_last] ^= 0xff;
+            fs::write(&tree_target, tree_bytes).unwrap();
             assert!(crate::lod::trees::validate_tree_lod_package(&damaged).is_err());
         };
 
