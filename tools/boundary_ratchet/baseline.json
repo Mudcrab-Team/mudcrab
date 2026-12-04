@@ -78,7 +78,7 @@
     "app|platform_infra|non_pub_reach|background_window::hold_focus_with_the_user": 1,
     "app|render_passes|foreign_field_reach|RendererMetrics.renderer_fixture_validated": 3,
     "app|render_passes|foreign_field_reach|RendererMetrics.renderer_validation_failures": 4,
-    "app|render_passes|foreign_field_reach|WeatherLighting.sunlight": 2,
+    "app|render_passes|foreign_field_reach|WeatherLighting.sunlight": 1,
     "app|render_passes|foreign_write|GameClock": 1,
     "app|render_passes|foreign_write|RendererMetrics": 1,
     "app|render_passes|non_pub_reach|render::terrain_layer_sampler": 1,
@@ -965,5 +965,5 @@
     "world|streaming|non_pub_reach|creation_to_bevy": 2,
     "world|streaming|non_pub_reach|streaming::lod::verify_payload_hash": 2
   },
-  "revision": 6
+  "revision": 7
 }

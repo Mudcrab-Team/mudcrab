@@ -226,6 +226,10 @@ pack without those tables has no tree LOD. The runtime path (`streaming/lod_tree
   sun. It takes no `SunlightScale`, directional ambient, shader fog or output limiter
   (RF-S9-B3-26 to B3-29); the opaque fog composite fogs it.
   STAND-IN(#946): the single exterior weather, with no transitions.
+  A weather that lacks a sunlight colour, ambient colour or `DALC` block in any day part is not
+  mixed in part. STAND-IN(#1007): the trees then take the near objects' fixed day light, and each
+  missing value is logged once per world. A world without a sun direction takes no sun and is
+  logged once.
 - **Fail closed.** Chunk files and the shared atlas pass SHA-256 checks before admission; missing or
   corrupted payloads log once and disable tree LOD cleanly for the pack. Transient I/O and query
   errors retry up to three times with capped backoff before disabling cleanly.

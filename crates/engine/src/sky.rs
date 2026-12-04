@@ -192,6 +192,18 @@ impl WeatherLighting {
         Color::LinearRgba(self.ambient_toward(Vec3::ZERO))
     }
 
+    /// The sun colour and flat ambient colour a `skyrim` scene holds before a weather or a cell
+    /// writes them: the raw bytes of the sun and the mean of the `DALC` faces, with no sRGB
+    /// decode. `app::setup_world` spawns them from [`Self::default`]. The near objects keep them
+    /// for a weather that lacks a value (#1007), and the `DistantTree` LOD takes them then too.
+    pub fn retail_flat_colours(&self) -> (Color, Color) {
+        let mean = self.directional_ambient().mean;
+        (
+            crate::retail_lighting::raw_colour(self.sunlight),
+            Color::linear_rgb(mean.x, mean.y, mean.z),
+        )
+    }
+
     /// The whole cube as the render resource the `skyrim` profile's ambient term reads (#1010,
     /// #653 open point 4): the mean and the three half differences in Creation axes, from the
     /// raw colour bytes divided by 255, with no sRGB decode. Retail's Lighting shader adds the

@@ -7,9 +7,13 @@ use super::lod_object_material::{
 use crate::{
     config::EngineConfig,
     lights::AMBIENT_ILLUMINANCE,
+    retail_lighting::raw_colour,
+    sky::WeatherLighting,
     sun::GameClock,
     visual_profile::VisualProfile,
-    weather_sky::{DEFAULT_WEATHER_FORM_ID, slot_weights},
+    weather_sky::{
+        DEFAULT_WEATHER_FORM_ID, LightingGap, distant_tree_light, gap_label, slot_weights,
+    },
     world::environment::{EnvironmentCatalog, TimeOfDay, interior::AmbientCube},
 };
 use bevy::{
@@ -74,8 +78,10 @@ pub(crate) struct TreeMaterialCatalog {
     pub(crate) materials: HashMap<u32, Handle<TreeMaterial>>,
     /// Worlds whose `skyrim` lighting inputs are missing and already logged.
     unlit: HashSet<u32>,
-    /// Worlds whose weather lacks a colour row that the current hour needs, already logged.
-    incomplete: HashSet<u32>,
+    /// Weather values already logged as missing: the world, the row and the day part.
+    incomplete: HashSet<(u32, LightingGap)>,
+    /// Worlds without a sun direction, already logged.
+    sunless: HashSet<u32>,
 }
 
 impl TreeMaterialCatalog {
@@ -84,6 +90,7 @@ impl TreeMaterialCatalog {
         self.materials.clear();
         self.unlit.clear();
         self.incomplete.clear();
+        self.sunless.clear();
     }
 
     pub(crate) fn get_or_insert(
@@ -166,6 +173,7 @@ fn update_tree_lighting(
         materials: handles,
         unlit,
         incomplete,
+        sunless,
         ..
     } = &mut *trees;
     let (Some(clock), Some(catalog)) = (clock, catalog) else {
@@ -182,9 +190,9 @@ fn update_tree_lighting(
         return;
     };
     for (&world, handle) in handles.iter() {
-        let mut missing = Vec::new();
+        let mut gaps = Vec::new();
         let lighting = if skyrim {
-            retail_tree_lighting(&catalog, &config, clock.hour(), world, &mut missing)
+            retail_tree_lighting(&catalog, &config, clock.hour(), world, &mut gaps)
         } else {
             mudcrab_tree_lighting(&catalog, clock.hour(), world)
         };
@@ -200,12 +208,22 @@ fn update_tree_lighting(
             continue;
         };
         unlit.remove(&world);
-        if !missing.is_empty() && incomplete.insert(world) {
+        for gap in unreported_gaps(incomplete, world, &gaps) {
             warn!(
                 world = %world_editor_id(config.assets_dir(), world),
-                "tree LOD omits missing weather colour rows: {}",
-                missing.join(", ")
+                "tree LOD keeps the fixed day light at every hour: the weather record has no {} (#1007)",
+                gap_label(gap)
             );
+        }
+        if skyrim && lighting.sun_direction == Vec4::ZERO {
+            if sunless.insert(world) {
+                warn!(
+                    world = %world_editor_id(config.assets_dir(), world),
+                    "tree LOD takes no sun: the world has no sun direction"
+                );
+            }
+        } else {
+            sunless.remove(&world);
         }
         if materials
             .get(handle)
@@ -226,40 +244,50 @@ fn warn_unlit(config: &EngineConfig, unlit: &mut HashSet<u32>, world: u32, reaso
     }
 }
 
+/// The weather values of `world` that are not yet logged. Each one is returned once.
+fn unreported_gaps(
+    reported: &mut HashSet<(u32, LightingGap)>,
+    world: u32,
+    gaps: &[LightingGap],
+) -> Vec<LightingGap> {
+    gaps.iter()
+        .copied()
+        .filter(|gap| reported.insert((world, *gap)))
+        .collect()
+}
+
 /// Retail DistantTree light: the raw `WTHR.NAM0` sunlight and ambient colours, bytes over 255,
 /// mixed by day part (RF-S9-B3-26 to B3-28, and B2-13 for the mix). It takes no `SunlightScale`,
-/// light fade or directional ambient. A day part without a row adds nothing to that term and is
-/// named in `missing`.
+/// light fade or directional ambient. A weather that lacks a value gives no partial mix: the trees
+/// then take what the near objects keep, the fixed day light, and `gaps` names each value.
 // STAND-IN(#946): the single exterior weather, with no weather transition or lightning flash.
 fn retail_tree_lighting(
     catalog: &EnvironmentCatalog,
     config: &EngineConfig,
     hour: f64,
     world: u32,
-    missing: &mut Vec<String>,
+    gaps: &mut Vec<LightingGap>,
 ) -> Option<TreeLighting> {
     let weather = catalog.weather(DEFAULT_WEATHER_FORM_ID)?;
     let timing = catalog
         .worldspace_climate(world)
         .and_then(|id| catalog.sun_timing(id))?;
+    let (sun, ambient) = match distant_tree_light(weather, timing, hour) {
+        Ok(light) => (raw_colour(light.sunlight), raw_colour(light.ambient)),
+        Err(missing) => {
+            gaps.extend(missing);
+            // STAND-IN(#1007): the near objects' fixed day light replaces the record at every
+            // hour. Its ambient is the mean `DALC` face, not a `NAM0` Ambient colour.
+            WeatherLighting::default().retail_flat_colours()
+        }
+    };
+    let raw = |colour: Color| {
+        let colour = colour.to_linear();
+        Vec4::new(colour.red, colour.green, colour.blue, 0.0)
+    };
     let mut lighting = TreeLighting::for_profile(VisualProfile::Skyrim);
-    for (time, weight) in TimeOfDay::ALL.into_iter().zip(slot_weights(hour, timing)) {
-        if weight == 0.0 {
-            continue;
-        }
-        for (row, term) in [
-            ("sunlight", &mut lighting.sun_diffuse),
-            ("ambient", &mut lighting.ambient),
-        ] {
-            match weather.color(row, time) {
-                Some(colour) => {
-                    *term +=
-                        (Vec3::from_array(colour.map(f32::from)) * (weight / 255.0)).extend(0.0);
-                }
-                None => missing.push(format!("{row} ({time:?})")),
-            }
-        }
-    }
+    lighting.sun_diffuse = raw(sun);
+    lighting.ambient = raw(ambient);
     lighting.sun_direction = resolved_sun_direction(catalog, config, hour, world);
     Some(lighting)
 }
@@ -303,23 +331,20 @@ mod tests {
         }
     }
 
+    /// A weather with every value the tree light reads, the same in all four day parts.
     fn day_weather() -> Weather {
         let mut weather = Weather::default();
-        weather
-            .directional_ambient
-            .insert(TimeOfDay::Day, DirectionalAmbient::default());
-        weather
-            .directional_ambient
-            .get_mut(&TimeOfDay::Day)
-            .unwrap()
-            .colors
-            .fill([128, 255, 0]);
-        weather
-            .colors
-            .insert(("sunlight".to_owned(), TimeOfDay::Day), [255, 51, 0]);
-        weather
-            .colors
-            .insert(("ambient".to_owned(), TimeOfDay::Day), [10, 20, 30]);
+        for time in TimeOfDay::ALL {
+            let mut dalc = DirectionalAmbient::default();
+            dalc.colors.fill([128, 255, 0]);
+            weather.directional_ambient.insert(time, dalc);
+            weather
+                .colors
+                .insert(("sunlight".to_owned(), time), [255, 51, 0]);
+            weather
+                .colors
+                .insert(("ambient".to_owned(), time), [10, 20, 30]);
+        }
         weather.image_spaces[1] = Some(DAY_SPACE);
         weather
     }
@@ -351,9 +376,9 @@ mod tests {
         )]);
 
         let config = EngineConfig::default();
-        let mut missing = Vec::new();
-        let retail = retail_tree_lighting(&catalog, &config, 12.0, WORLD, &mut missing).unwrap();
-        assert!(missing.is_empty(), "{missing:?}");
+        let mut gaps = Vec::new();
+        let retail = retail_tree_lighting(&catalog, &config, 12.0, WORLD, &mut gaps).unwrap();
+        assert!(gaps.is_empty(), "{gaps:?}");
         assert_eq!(retail.profile.x, 1.0);
         // SunlightScale 4.0 must NOT multiply retail DistantTree sun diffuse.
         assert_near(retail.sun_diffuse, [1.0, 51.0 / 255.0, 0.0, 0.0]);
@@ -377,43 +402,51 @@ mod tests {
         );
     }
 
-    #[test]
-    fn update_tree_lighting_populates_resident_material_uniform() {
+    fn tree_lighting_app(config: EngineConfig) -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .init_resource::<Assets<TreeMaterial>>()
             .init_resource::<TreeMaterialCatalog>()
-            .insert_resource(EngineConfig {
-                visual_profile: VisualProfile::Skyrim,
-                ..default()
-            })
+            .insert_resource(config)
             .insert_resource(GameClock {
                 hour: 12.0,
                 timescale: 0.0,
-            });
-        let catalog = test_catalog(Vec::new());
-        app.insert_resource(catalog)
+            })
+            .insert_resource(test_catalog(Vec::new()))
             .add_systems(Update, update_tree_lighting)
             .edit_schedule(Update, |schedule| {
                 schedule.set_executor(SingleThreadedExecutor::new());
             });
+        app
+    }
 
-        let handle = {
-            let world = app.world_mut();
-            let mut materials = world.resource_mut::<Assets<TreeMaterial>>();
-            let mut tree_catalog = TreeMaterialCatalog {
-                pack: PathBuf::from("modern_assets"),
-                ..default()
-            };
-            let handle = tree_catalog.get_or_insert(
-                WORLD,
-                Handle::default(),
-                VisualProfile::Skyrim,
-                &mut materials,
-            );
-            *world.resource_mut::<TreeMaterialCatalog>() = tree_catalog;
-            handle
-        };
+    /// Registers the material of [`WORLD`] under the pack path of the default config.
+    fn insert_tree_material(app: &mut App) -> Handle<TreeMaterial> {
+        let pack = app
+            .world()
+            .resource::<EngineConfig>()
+            .assets_dir()
+            .to_path_buf();
+        let world = app.world_mut();
+        let mut materials = world.resource_mut::<Assets<TreeMaterial>>();
+        let mut tree_catalog = TreeMaterialCatalog { pack, ..default() };
+        let handle = tree_catalog.get_or_insert(
+            WORLD,
+            Handle::default(),
+            VisualProfile::Skyrim,
+            &mut materials,
+        );
+        *world.resource_mut::<TreeMaterialCatalog>() = tree_catalog;
+        handle
+    }
+
+    #[test]
+    fn update_tree_lighting_populates_resident_material_uniform() {
+        let mut app = tree_lighting_app(EngineConfig {
+            visual_profile: VisualProfile::Skyrim,
+            ..default()
+        });
+        let handle = insert_tree_material(&mut app);
         app.update();
         let materials = app.world().resource::<Assets<TreeMaterial>>();
         let lighting = materials.get(&handle).unwrap().extension.lighting;
@@ -424,26 +457,83 @@ mod tests {
         );
     }
 
+    /// One missing value, in a day part with no weight at noon, drops the whole record: the trees
+    /// show what the near objects keep, and no mix of the remaining rows.
     #[test]
-    fn retail_tree_lighting_omits_and_names_a_missing_weather_row() {
-        let mut weather = day_weather();
-        weather
-            .colors
-            .remove(&("ambient".to_owned(), TimeOfDay::Day));
-        let catalog = EnvironmentCatalog::with_sun_for_tests(WORLD, 1, TIMING, [Some(400.0); 5])
-            .with_weather_for_tests(DEFAULT_WEATHER_FORM_ID, weather, Vec::new());
-        let mut missing = Vec::new();
-        let lighting = retail_tree_lighting(
-            &catalog,
-            &EngineConfig::default(),
-            12.0,
-            WORLD,
-            &mut missing,
-        )
-        .unwrap();
-        assert_eq!(missing, ["ambient (Day)"]);
-        assert_eq!(lighting.ambient, Vec4::ZERO);
-        assert_near(lighting.sun_diffuse, [1.0, 51.0 / 255.0, 0.0, 0.0]);
+    fn a_missing_weather_value_gives_the_near_objects_fixed_day_light() {
+        let (sun, ambient) = WeatherLighting::default().retail_flat_colours();
+        let (sun, ambient) = (sun.to_linear(), ambient.to_linear());
+        for (row, time) in [
+            ("ambient", TimeOfDay::Night),
+            ("ambient", TimeOfDay::Day),
+            ("sunlight", TimeOfDay::Sunset),
+            ("DALC", TimeOfDay::Sunrise),
+        ] {
+            let mut weather = day_weather();
+            if row == "DALC" {
+                weather.directional_ambient.remove(&time);
+            } else {
+                weather.colors.remove(&(row.to_owned(), time));
+            }
+            let catalog =
+                EnvironmentCatalog::with_sun_for_tests(WORLD, 1, TIMING, [Some(400.0); 5])
+                    .with_weather_for_tests(DEFAULT_WEATHER_FORM_ID, weather, Vec::new());
+            let mut gaps = Vec::new();
+            let lighting =
+                retail_tree_lighting(&catalog, &EngineConfig::default(), 12.0, WORLD, &mut gaps)
+                    .unwrap();
+            assert_eq!(gaps, [(row, time)]);
+            assert_near(lighting.sun_diffuse, [sun.red, sun.green, sun.blue, 0.0]);
+            assert_near(
+                lighting.ambient,
+                [ambient.red, ambient.green, ambient.blue, 0.0],
+            );
+        }
+    }
+
+    #[test]
+    fn each_missing_weather_value_is_reported_once_per_world() {
+        let night = ("ambient", TimeOfDay::Night);
+        let day = ("ambient", TimeOfDay::Day);
+        let sun = ("sunlight", TimeOfDay::Night);
+        let mut reported = HashSet::new();
+        assert_eq!(unreported_gaps(&mut reported, WORLD, &[night]), [night]);
+        assert!(unreported_gaps(&mut reported, WORLD, &[night]).is_empty());
+        assert_eq!(
+            unreported_gaps(&mut reported, WORLD, &[night, day, sun]),
+            [day, sun]
+        );
+        assert_eq!(unreported_gaps(&mut reported, WORLD + 1, &[night]), [night]);
+    }
+
+    /// `fSunAlphaTransTime = 14` gives the test climate no sun path (`sun::sun_path_problem`).
+    #[test]
+    fn a_world_without_a_sun_direction_is_recorded_for_its_one_warning() {
+        let mut config = EngineConfig {
+            visual_profile: VisualProfile::Skyrim,
+            ..default()
+        };
+        config.sun_settings_overrides[4] = Some(14.0);
+        let mut app = tree_lighting_app(config);
+        let handle = insert_tree_material(&mut app);
+        app.update();
+        app.update();
+        let trees = app.world().resource::<TreeMaterialCatalog>();
+        assert_eq!(trees.sunless, HashSet::from([WORLD]));
+        let materials = app.world().resource::<Assets<TreeMaterial>>();
+        let lighting = materials.get(&handle).unwrap().extension.lighting;
+        assert_eq!(lighting.sun_direction, Vec4::ZERO);
+
+        app.world_mut()
+            .resource_mut::<EngineConfig>()
+            .sun_settings_overrides[4] = None;
+        app.update();
+        assert!(
+            app.world()
+                .resource::<TreeMaterialCatalog>()
+                .sunless
+                .is_empty()
+        );
     }
 
     #[test]
@@ -481,22 +571,32 @@ mod tests {
         fade + STIPPLE_T[(4 * (x & 3) + (y & 3)) as usize] - 1.0 >= 0.0
     }
 
+    /// The mask this table replaced: standard Bayer axes with thresholds `(m + 0.5) / 16`.
+    fn old_stipple_keeps(x: u32, y: u32, fade: f32) -> bool {
+        const BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+        let threshold = (f32::from(BAYER[(4 * (y & 3) + (x & 3)) as usize]) + 0.5) / 16.0;
+        fade >= 1.0 || (fade > 0.0 && fade >= threshold)
+    }
+
     #[test]
     fn stipple_keeps_the_retail_pixel_counts() {
-        // The pixel-count table of the research note, per 4 x 4 block.
-        for (fade, kept) in [
-            (0.0, 0),
-            (0.004, 1),
-            (0.25, 4),
-            (0.5, 8),
-            (0.75, 12),
-            (1.0, 16),
+        // The pixel-count table of RF-S9-B3, per 4 x 4 block: the retail pixels kept, and those
+        // that the old mask kept too.
+        for (fade, kept, same) in [
+            (0.0, 0, 0),
+            (0.004, 1, 0),
+            (0.25, 4, 0),
+            (0.5, 8, 0),
+            (0.75, 12, 8),
+            (1.0, 16, 16),
         ] {
-            let count = (0..4)
-                .flat_map(|x| (0..4).map(move |y| (x, y)))
-                .filter(|&(x, y)| stipple_keeps(x, y, fade))
-                .count();
+            let pixels = || (0..4).flat_map(|x| (0..4).map(move |y| (x, y)));
+            let count = pixels().filter(|&(x, y)| stipple_keeps(x, y, fade)).count();
             assert_eq!(count, kept, "F = {fade}");
+            let shared = pixels()
+                .filter(|&(x, y)| stipple_keeps(x, y, fade) && old_stipple_keeps(x, y, fade))
+                .count();
+            assert_eq!(shared, same, "F = {fade}");
         }
         // The one pixel at F = 0.004, and the pattern repeats every 4 pixels.
         assert!(stipple_keeps(3, 0, 0.004));
