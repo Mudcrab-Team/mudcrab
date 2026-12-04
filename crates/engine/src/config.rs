@@ -30,9 +30,10 @@ const IO_THREADS_EXPECTED: &str = "a thread count from 0 to 64";
 /// `fBlockLevel1Distance`, scaled by the worldspace NAMA value, and drop beyond
 /// `fBlockMaximumDistance`.
 ///
-/// What each key does today: `fSplitDistanceMult` and `fBlockMaximumDistance` drive terrain (the
-/// split rule, and the outer reach of tier 16 as an engineering guard, see
-/// [`Self::terrain_tier`]). `fBlockLevel0Distance` and `fBlockLevel1Distance` drive the object
+/// What each key does today: `fSplitDistanceMult` drives the terrain split rule
+/// ([`Self::terrain_tier`]). Terrain selection reads no maximum distance (RF-S9-A3-8, unreviewed
+/// transfer); `fBlockMaximumDistance` x `fSplitDistanceMult` only bounds the chunk query radius of
+/// tier 16 ([`Self::reach_cells`]). `fBlockLevel0Distance` and `fBlockLevel1Distance` drive the object
 /// LOD rule ([`Self::object_tier`]). `fTreeLoadDistance` is parsed and kept until tree LOD draws
 /// (#736, #901).
 ///
@@ -43,9 +44,9 @@ pub struct TerrainLodDistances {
     pub block_level0_distance: f32,
     /// `fBlockLevel1Distance`: object LOD, level 16 hands over to level 8.
     pub block_level1_distance: f32,
-    /// `fBlockMaximumDistance`: object LOD drops beyond it (RF-LOD-004). Terrain has no such cut
-    /// in retail. Mudcrab keeps it, times `fSplitDistanceMult`, as the outer reach of tier 16
-    /// until a level-32 terrain tier exists (engineering guard, see [`Self::terrain_tier`]).
+    /// `fBlockMaximumDistance`: object LOD drops beyond it (RF-LOD-004). Terrain selection has no
+    /// such cut. Mudcrab uses it, times `fSplitDistanceMult`, only to bound the chunk queries of
+    /// tier 16 (engineering guard, see [`Self::reach_cells`]).
     pub block_maximum_distance: f32,
     /// `fSplitDistanceMult`: the terrain split multiplier (RF-LOD-003).
     pub split_distance_mult: f32,
@@ -99,11 +100,16 @@ impl Default for TerrainLodDistances {
 /// Skyrim's LOD fade settings that have no consumer yet: object, actor and item fade-out
 /// multipliers (`[LOD]`) and the mesh LOD fade distances (`[Display]`).
 ///
-/// The defaults are the Ultra preset (#949), read from `Ultra.ini`. Nothing reads these values
-/// until object LOD fade (#716) and mesh LOD (no issue yet) exist; the engine parses and keeps them so
-/// `--ini` can override them and so a later change starts from the cited default.
+/// The object, actor, item and mesh defaults are the Ultra preset (#949), read from `Ultra.ini`.
+/// Nothing reads those values until object LOD fade (#716) and mesh LOD (no issue yet) exist; the
+/// engine parses and keeps them so `--ini` can override them and so a later change starts from the
+/// cited default. The two land fade values drive the LOD land lowering rectangle (RF-S9-A7-3).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LodFadeSettings {
+    /// `[Display] bEnableLandFade`.
+    pub land_fade_enabled: bool,
+    /// `[LOD] fFadeInTime`, in seconds.
+    pub land_fade_in_time: f32,
     /// `[LOD] fLODFadeOutMultObjects`.
     pub fade_out_mult_objects: f32,
     /// `[LOD] fLODFadeOutMultActors`.
@@ -116,11 +122,38 @@ pub struct LodFadeSettings {
     pub mesh_lod_level2_fade_distance: f32,
 }
 
+impl LodFadeSettings {
+    /// The land fade value of a cell whose near land has just arrived: 0 with the fade on
+    /// (RF-S9-A7-3, unreviewed transfer). STAND-IN(#1224): the value with the fade off is not
+    /// known, so such a cell starts at 1.
+    pub fn land_fade_start(&self) -> f32 {
+        if self.land_fade_enabled { 0.0 } else { 1.0 }
+    }
+
+    /// One step of a land fade value: it adds `min(frame time / fFadeInTime, 0.1)`, up to 1
+    /// (RF-S9-A7-3, unreviewed transfer).
+    pub fn advance_land_fade(&self, value: f32, frame_seconds: f32) -> f32 {
+        (value + (frame_seconds / self.land_fade_in_time).min(0.1)).min(1.0)
+    }
+
+    /// Whether a cell with this fade value still holds its rectangle edge in. A cell with no value
+    /// yet has just arrived.
+    pub fn land_still_fading(&self, value: Option<f32>) -> bool {
+        value.unwrap_or_else(|| self.land_fade_start()) < 1.0
+    }
+}
+
 impl Default for LodFadeSettings {
     /// `Ultra.ini` `[LOD]` lines 32-34 and `[Display]` lines 17-18 (#949). The compiled defaults
     /// are 5 / 6 / 3 and 9999999 / 9999999 (community dump, unverified for 1.7.104).
+    ///
+    /// No preset sets the two land fade values, so these are the compiled ones (RF-S9-A2-11,
+    /// unreviewed transfer). The value in effect in retail play is unverified; `--ini` overrides
+    /// them.
     fn default() -> Self {
         Self {
+            land_fade_enabled: true,
+            land_fade_in_time: 1.2,
             fade_out_mult_objects: 30.0,
             fade_out_mult_actors: 15.0,
             fade_out_mult_items: 10.0,
@@ -149,6 +182,36 @@ pub const LOD_LAND_DROP_AMOUNT: f32 = 230.0;
 /// of that level is not split. Level 32 is absent: no level-32 tier is compiled.
 const TERRAIN_LEVELS: [(i32, LodTier); 2] = [(16, LodTier::Tier16), (8, LodTier::Tier8)];
 
+/// One block of the terrain tree: `level` cells on a side, `index` blocks from the worldspace LOD
+/// origin on each axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TerrainBlock {
+    level: i32,
+    index: IVec2,
+}
+
+impl TerrainBlock {
+    /// The aligned block of `level` cells that holds `cell`.
+    pub fn containing(cell: IVec2, origin: IVec2, level: i32) -> Self {
+        let level = level.max(1);
+        // f64 holds every i32 cell coordinate exactly, so extreme cells cannot overflow.
+        let index = ((cell.as_dvec2() - origin.as_dvec2()) / f64::from(level)).floor();
+        Self {
+            level,
+            index: index.as_ivec2(),
+        }
+    }
+
+    /// The planar distance in Creation units from `camera` to this block's box; zero inside it.
+    fn distance(self, camera: DVec2, origin: IVec2) -> f32 {
+        let cell_size = f64::from(CELL_SIZE);
+        let level = f64::from(self.level);
+        let min = (origin.as_dvec2() + self.index.as_dvec2() * level) * cell_size;
+        let max = min + DVec2::splat(level * cell_size);
+        (min - camera).max(camera - max).max(DVec2::ZERO).length() as f32
+    }
+}
+
 impl TerrainLodDistances {
     /// RF-LOD-003: a terrain block of `level` cells is replaced by its four children while the
     /// distance to its box is under `fSplitDistanceMult` x level x 2,048 x sqrt(2) units. That
@@ -165,62 +228,46 @@ impl TerrainLodDistances {
     /// world XY units to the box of the aligned `level`-cell block that holds `cell`; zero inside
     /// the box. Blocks start at the worldspace LOD origin (RF-LOD-001, block coordinate formula).
     pub fn terrain_block_distance(camera: DVec2, cell: IVec2, origin: IVec2, level: i32) -> f32 {
-        let cell_size = f64::from(CELL_SIZE);
-        let level = f64::from(level.max(1));
-        let grid_origin = origin.as_dvec2();
-        // f64 holds every i32 cell coordinate exactly, so extreme cells cannot overflow.
-        let min =
-            (grid_origin + ((cell.as_dvec2() - grid_origin) / level).floor() * level) * cell_size;
-        let max = min + DVec2::splat(level * cell_size);
-        (min - camera).max(camera - max).max(DVec2::ZERO).length() as f32
+        TerrainBlock::containing(cell, origin, level).distance(camera, origin)
     }
 
-    /// The tier retail's terrain rule draws for `cell`, or `None` beyond the outer reach.
+    /// RF-LOD-003: whether the block's box distance is strictly under its split distance.
+    pub fn terrain_block_splits(&self, camera: DVec2, origin: IVec2, block: TerrainBlock) -> bool {
+        block.distance(camera, origin) < self.terrain_split_distance(block.level)
+    }
+
+    /// The tier retail's terrain rule draws for `cell`.
     ///
     /// Retail walks the block tree from level 32 down (RF-LOD-003, RF-LOD-011): a block draws its
     /// own mesh unless its box distance is under its split distance, then its four children are
     /// tested. A block of level 16 that is not split draws tier 16. A block of level 8 that is
     /// not split draws tier 8. Otherwise tier 4 draws. The edges are block-aligned steps, not
-    /// circles, so where a tier ends depends on where the camera sits in its block.
+    /// circles, so where a tier ends depends on where the camera sits in its block. Terrain
+    /// selection reads no maximum distance (RF-S9-A3-8, unreviewed transfer).
     ///
-    /// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that
-    /// touches the `uLargeRefLODGridSize` square. At the default High preset it changes nothing,
-    /// because such a block is always under the smallest split distance (34,756). At Low
-    /// (`fSplitDistanceMult` 0.5, split distance 11,585) retail would force level 4 out to about
-    /// 18,000 units and this function does not. Only a Low-preset `--ini` shows the difference.
+    /// Not implemented: the `uGridsToLoad` forced split and the cell visibility bitset
+    /// (RF-S9-A3-5 and RF-S9-A3-6, unreviewed transfer).
     ///
     /// Engineering guard: Mudcrab compiles no level-32 tier, so the level-32 step is skipped and
-    /// tier 16 draws wherever retail would draw level 16 or 32. The outer reach is
-    /// `fBlockMaximumDistance` x `fSplitDistanceMult` from the cell's own box (the previous
-    /// reach of tier 16), because retail's far plane (353,840, RF-FOG-003) is not applied yet.
-    pub fn terrain_tier(&self, camera: DVec2, cell: IVec2, origin: IVec2) -> Option<LodTier> {
-        self.terrain_tier_with_margin(camera, cell, origin).0
+    /// tier 16 draws wherever retail would draw level 16 or 32.
+    pub fn terrain_tier(&self, camera: DVec2, cell: IVec2, origin: IVec2) -> LodTier {
+        Self::terrain_tier_walk(cell, origin, |block| {
+            self.terrain_block_splits(camera, origin, block)
+        })
     }
 
-    /// Computes [`Self::terrain_tier`] together with the minimum Euclidean camera movement distance
-    /// required to cross any outer or split threshold for `cell`.
-    pub fn terrain_tier_with_margin(
-        &self,
-        camera: DVec2,
+    /// Walks the block tree for `cell`. `splits` answers each split test that the walk reaches.
+    pub fn terrain_tier_walk(
         cell: IVec2,
         origin: IVec2,
-    ) -> (Option<LodTier>, f64) {
-        let outer = f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult);
-        let cell_distance = f64::from(Self::terrain_block_distance(camera, cell, origin, 1));
-        let mut margin = (cell_distance - outer).abs();
-        if cell_distance >= outer {
-            return (None, margin);
-        }
+        mut splits: impl FnMut(TerrainBlock) -> bool,
+    ) -> LodTier {
         for (level, tier) in TERRAIN_LEVELS {
-            let block_distance =
-                f64::from(Self::terrain_block_distance(camera, cell, origin, level));
-            let split = f64::from(self.terrain_split_distance(level));
-            margin = margin.min((block_distance - split).abs());
-            if block_distance >= split {
-                return (Some(tier), margin);
+            if !splits(TerrainBlock::containing(cell, origin, level)) {
+                return tier;
             }
         }
-        (Some(LodTier::Tier4), margin)
+        LodTier::Tier4
     }
 
     /// The object LOD (`.bto`) tier retail draws for `cell`, or `None` when the block is dropped
@@ -336,8 +383,9 @@ impl TerrainLodDistances {
     /// The Chebyshev cell radius around the camera's cell within which `tier` chunks can be
     /// drawn, used to query, keep and drop chunks. Tier 4 draws in blocks of level 8 that are
     /// split, so it reaches the level-8 split distance plus the 8 cells of the block. Tier 8
-    /// reaches the level-16 split distance plus 16 cells. Tier 16 reaches the outer reach of
-    /// [`Self::terrain_tier`].
+    /// reaches the level-16 split distance plus 16 cells. Tier 16 reaches `fBlockMaximumDistance`
+    /// x `fSplitDistanceMult`: an engineering bound on the chunk queries. Retail terrain selection
+    /// has no such cut (RF-S9-A3-8, unverified transfer).
     pub fn reach_cells(&self, tier: LodTier) -> i32 {
         let cells = |units: f64| (units / f64::from(CELL_SIZE)).ceil() as i32;
         match tier {
@@ -1187,6 +1235,11 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl EngineConfig {
+    /// The terrain and object LOD distances in force.
+    pub fn lod_distances(&self) -> TerrainLodDistances {
+        self.terrain_lod
+    }
+
     pub(crate) fn assets_dir(&self) -> &std::path::Path {
         &self.assets_dir
     }
@@ -5968,16 +6021,18 @@ mod tests {
         let cam = DVec2::splat(f64::from(CELL_SIZE) * 0.5);
         let tier = |x: i32| high.terrain_tier(cam, IVec2::new(x, 0), IVec2::ZERO);
         // Block [0, 8) holds the camera.
-        assert_eq!(tier(7), Some(LodTier::Tier4));
+        assert_eq!(tier(7), LodTier::Tier4);
         // Block [8, 16) is 30,720 units away: under 34,756, split.
-        assert_eq!(tier(12), Some(LodTier::Tier4));
+        assert_eq!(tier(12), LodTier::Tier4);
         // Block [16, 24) is 63,488 away: level 8 is not split. Block [16, 32) is under 69,512.
-        assert_eq!(tier(20), Some(LodTier::Tier8));
+        assert_eq!(tier(20), LodTier::Tier8);
         // Block [32, 48) is 129,024 away: level 16 is not split.
-        assert_eq!(tier(40), Some(LodTier::Tier16));
-        // Outer reach: 250,000 x 1.5 = 375,000 units from the cell's own box.
-        assert_eq!(tier(92), Some(LodTier::Tier16));
-        assert_eq!(tier(93), None);
+        assert_eq!(tier(40), LodTier::Tier16);
+        // RF-S9-A3-8: selection has no maximum distance. fBlockMaximumDistance x
+        // fSplitDistanceMult (375,000 units) only bounds the chunk queries.
+        assert_eq!(tier(93), LodTier::Tier16);
+        assert_eq!(tier(10_000), LodTier::Tier16);
+        assert_eq!(high.reach_cells(LodTier::Tier16), 92);
     }
 
     /// RF-LOD-004 for Tamriel (NAMA 1.0) with the High defaults: objects split at 35,000 and
@@ -6030,6 +6085,9 @@ mod tests {
         assert_eq!(lod.split_distance_mult, 1.5, "fSplitDistanceMult");
         assert_eq!(lod.tree_load_distance, 75_000.0, "fTreeLoadDistance");
         let fade = config.lod_fade;
+        // RF-S9-A2-11: no preset sets these two, so they are the compiled values.
+        assert!(fade.land_fade_enabled, "bEnableLandFade");
+        assert_eq!(fade.land_fade_in_time, 1.2, "fFadeInTime");
         assert_eq!(fade.fade_out_mult_objects, 30.0, "fLODFadeOutMultObjects");
         assert_eq!(fade.fade_out_mult_actors, 15.0, "fLODFadeOutMultActors");
         assert_eq!(fade.fade_out_mult_items, 10.0, "fLODFadeOutMultItems");
@@ -6191,12 +6249,12 @@ mod tests {
         // the block [16, 24) is not (15.5 cells = 63,488 > 34,756). So, east of the camera and with the camera at the start of its block, tier 4 stops at cell 15.
         let cam = DVec2::splat(f64::from(CELL_SIZE) * 0.5);
         let tier = |x: i32| high.terrain_tier(cam, IVec2::new(x, 0), IVec2::ZERO);
-        assert_eq!(tier(15), Some(LodTier::Tier4));
-        assert_eq!(tier(16), Some(LodTier::Tier8));
+        assert_eq!(tier(15), LodTier::Tier4);
+        assert_eq!(tier(16), LodTier::Tier8);
         // Tier 8 stops where block [32, 48) (31.5 cells = 129,024) is past 69,512 but the level-16
         // block [16, 32) (15.5 cells = 63,488) is inside it: cell 31 is tier 8, cell 32 is tier 16.
-        assert_eq!(tier(31), Some(LodTier::Tier8));
-        assert_eq!(tier(32), Some(LodTier::Tier16));
+        assert_eq!(tier(31), LodTier::Tier8);
+        assert_eq!(tier(32), LodTier::Tier16);
     }
 
     #[test]
@@ -6210,11 +6268,11 @@ mod tests {
         assert_eq!(cell_of(x - 1.0), cell_of(x + 1.0));
         assert_eq!(
             high.terrain_tier(DVec2::new(x + 1.0, 0.0), IVec2::new(16, 0), IVec2::ZERO),
-            Some(LodTier::Tier4)
+            LodTier::Tier4
         );
         assert_eq!(
             high.terrain_tier(DVec2::new(x - 1.0, 0.0), IVec2::new(16, 0), IVec2::ZERO),
-            Some(LodTier::Tier8)
+            LodTier::Tier8
         );
     }
 

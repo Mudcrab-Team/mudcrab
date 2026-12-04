@@ -82,10 +82,6 @@
       "disposition": "dropped",
       "evidence": [
         {
-          "anchor": "/// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that",
-          "path": "crates/engine/src/config.rs"
-        },
-        {
           "anchor": "//! Streaming of object LOD chunks: the retail `.bto` blocks the converter imports into the",
           "path": "crates/engine/src/streaming/lod_objects.rs"
         },
@@ -969,10 +965,6 @@
     "ARMO.RecordHeader.bit15": {
       "disposition": "dropped",
       "evidence": [
-        {
-          "anchor": "/// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that",
-          "path": "crates/engine/src/config.rs"
-        },
         {
           "anchor": "//! Streaming of object LOD chunks: the retail `.bto` blocks the converter imports into the",
           "path": "crates/engine/src/streaming/lod_objects.rs"
@@ -3866,10 +3858,6 @@
     "COMMON.RecordHeader.bit15": {
       "disposition": "dropped",
       "evidence": [
-        {
-          "anchor": "/// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that",
-          "path": "crates/engine/src/config.rs"
-        },
         {
           "anchor": "//! Streaming of object LOD chunks: the retail `.bto` blocks the converter imports into the",
           "path": "crates/engine/src/streaming/lod_objects.rs"
@@ -34749,10 +34737,6 @@
       "disposition": "dropped",
       "evidence": [
         {
-          "anchor": "/// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that",
-          "path": "crates/engine/src/config.rs"
-        },
-        {
           "anchor": "//! Streaming of object LOD chunks: the retail `.bto` blocks the converter imports into the",
           "path": "crates/engine/src/streaming/lod_objects.rs"
         },
@@ -35008,10 +34992,6 @@
       "disposition": "dropped",
       "evidence": [
         {
-          "anchor": "/// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that",
-          "path": "crates/engine/src/config.rs"
-        },
-        {
           "anchor": "//! Streaming of object LOD chunks: the retail `.bto` blocks the converter imports into the",
           "path": "crates/engine/src/streaming/lod_objects.rs"
         },
@@ -35266,10 +35246,6 @@
     "REFR.TREE.RecordHeader.bit15": {
       "disposition": "dropped",
       "evidence": [
-        {
-          "anchor": "/// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that",
-          "path": "crates/engine/src/config.rs"
-        },
         {
           "anchor": "//! Streaming of object LOD chunks: the retail `.bto` blocks the converter imports into the",
           "path": "crates/engine/src/streaming/lod_objects.rs"

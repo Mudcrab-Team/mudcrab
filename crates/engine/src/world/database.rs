@@ -159,6 +159,9 @@ pub struct CellPayload {
     pub references: Vec<ReferenceRow>,
     /// Low nibble of the exterior `CELL` `XCLC` land-hide flags (`bit q` hides quadrant `q`).
     pub land_hide_flags: u8,
+    /// The database holds a `LAND` record or a `land` row for this exterior cell. A cell with one
+    /// and no terrain snapshot has land that the pack omitted (#1210).
+    pub authors_land: bool,
 }
 
 #[derive(Debug)]
@@ -2425,6 +2428,8 @@ struct ReferenceQuery {
     parent_sql: String,
     has_named_room_targets: bool,
     has_cell_data: bool,
+    /// Whether a cell holds land; `None` for a database that cannot say.
+    land_presence_sql: Option<&'static str>,
     enable_states: EnableStateResolver,
     enable_errors: HashSet<EnableStateError>,
     cell_xclc_warnings: HashSet<CellXclcWarning>,
@@ -2591,6 +2596,7 @@ impl ReferenceQuery {
             parent_sql: format!("SELECT {enable_columns} FROM \"references\" WHERE id=?1"),
             has_named_room_targets,
             has_cell_data,
+            land_presence_sql: land_presence_sql(connection)?,
             enable_states: EnableStateResolver::default(),
             enable_errors: HashSet::new(),
             cell_xclc_warnings: HashSet::new(),
@@ -2927,6 +2933,12 @@ fn load_cell(
     } else {
         0
     };
+    let authors_land = match (key, query.land_presence_sql) {
+        (CellKey::Exterior { .. }, Some(sql)) => connection
+            .prepare_cached(sql)?
+            .query_row([cell_id], |row| row.get(0))?,
+        _ => false,
+    };
     let references = resolve_reference_rows(connection, query, rows, &named_room_targets)?;
     Ok(CellPayload {
         generation,
@@ -2934,7 +2946,31 @@ fn load_cell(
         cell_id,
         references,
         land_hide_flags,
+        authors_land,
     })
+}
+
+/// The query that says whether a cell holds land. The `land` table has a row only for a `LAND`
+/// record with heights; the `records` table also keeps the records the converter omitted (#1210).
+/// The unary `+` keeps `SQLite` on the cell index.
+fn land_presence_sql(connection: &Connection) -> Result<Option<&'static str>> {
+    let has_both: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('land') WHERE name='cell_id')
+            AND (SELECT COUNT(*) FROM pragma_table_info('records')
+                 WHERE name IN ('cell_id','record_type'))=2",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_both {
+        bevy::log::warn!(
+            "world database cannot say which cells hold LAND (land.cell_id, records.cell_id or records.record_type is missing); a cell whose LAND the converter omitted counts as land-free"
+        );
+        return Ok(None);
+    }
+    Ok(Some(
+        "SELECT EXISTS(SELECT 1 FROM land WHERE cell_id=?1)
+             OR EXISTS(SELECT 1 FROM records WHERE cell_id=?1 AND +record_type='LAND')",
+    ))
 }
 
 fn resolve_reference_rows(
@@ -3291,6 +3327,36 @@ pub(crate) mod tests {
                 INSERT INTO exterior_spatial VALUES(31,8250,8250,-12150,-12150,55,55,99,60);"#,
             )
             .unwrap();
+    }
+
+    /// #1210: the `land` table lacks a `LAND` record that the converter omitted. The `records`
+    /// table keeps it, so the cell still reports land.
+    #[test]
+    fn a_cell_reports_land_that_the_converter_omitted() {
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        connection
+            .execute_batch(
+                "CREATE TABLE records(form_id INTEGER PRIMARY KEY,record_type TEXT NOT NULL,cell_id INTEGER);
+                 INSERT INTO records VALUES(500,'REFR',10);",
+            )
+            .unwrap();
+        let key = CellKey::Exterior {
+            worldspace_id: 60,
+            grid_x: 2,
+            grid_y: -3,
+        };
+        let authors_land = |key| load_cell(&connection, 1, key).unwrap().authors_land;
+        assert!(!authors_land(key), "a cell without LAND is land-free");
+        connection
+            .execute("INSERT INTO records VALUES(501,'LAND',10)", [])
+            .unwrap();
+        assert!(authors_land(key), "an omitted LAND still counts");
+        connection
+            .execute_batch("DELETE FROM records; INSERT INTO land VALUES(10);")
+            .unwrap();
+        assert!(authors_land(key), "a land row counts");
+        assert!(!authors_land(CellKey::Interior(10)));
     }
 
     fn enable_columns(connection: &Connection) {

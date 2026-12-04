@@ -742,6 +742,7 @@ fn spawn_merged_cell(
             cell_id: CELL,
             references: Vec::new(),
             land_hide_flags: 0,
+            authors_land: false,
         },
         Some(snapshot),
         Some(MergedSpawn {
@@ -832,7 +833,8 @@ fn a_merged_cell_spawns_one_terrain_entity_with_one_collider() {
             .terrain_patches_validated,
         1
     );
-    assert!(world.resource::<lod::LodStreaming>().visibility_dirty);
+    // #1193: LOD selection does not read merged readiness, so it does not force a refresh.
+    assert!(!world.resource::<lod::LodStreaming>().visibility_dirty);
 }
 
 #[test]
@@ -844,8 +846,13 @@ fn a_merged_cell_activates_lowering_rect_once_drawn() {
     let mut app = App::new();
     app.insert_resource(EngineConfig {
         stream_radius: 0,
+        lod_fade: crate::config::LodFadeSettings {
+            land_fade_enabled: false,
+            ..default()
+        },
         ..default()
     })
+    .init_resource::<Time>()
     .insert_resource(RenderOrigin(IVec2::ZERO))
     .insert_resource(StreamingMetrics::default())
     .insert_resource(ProfilingState::default())
@@ -1078,6 +1085,7 @@ fn payload_for(key: CellKey, cell_id: u32) -> Result<CellPayload, String> {
         cell_id,
         references: Vec::new(),
         land_hide_flags: 0,
+        authors_land: false,
     })
 }
 
@@ -1256,6 +1264,7 @@ fn merged_mesh_and_collider_omit_hidden_quadrants_for_0x04_and_0x0f() {
                         cell_id: CELL,
                         references: Vec::new(),
                         land_hide_flags: flags,
+                        authors_land: false,
                     },
                     Some(snapshot),
                     Some(MergedSpawn {
@@ -1364,8 +1373,13 @@ fn partial_hide_flags_on_merged_cell_suppress_hidden_lod_and_lower_drawn_rest() 
     let mut app = App::new();
     app.insert_resource(EngineConfig {
         stream_radius: 0,
+        lod_fade: crate::config::LodFadeSettings {
+            land_fade_enabled: false,
+            ..default()
+        },
         ..default()
     })
+    .init_resource::<Time>()
     .insert_resource(RenderOrigin(IVec2::ZERO))
     .insert_resource(StreamingMetrics::default())
     .insert_resource(ProfilingState::default())

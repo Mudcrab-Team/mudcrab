@@ -445,6 +445,9 @@ pub struct SettleCounts {
     pub pending_tree_lod: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub failed_tree_lod: usize,
+    /// Cells whose land fade still runs, so the LOD land lowering rectangle can still move.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub pending_land_fades: usize,
 }
 
 /// Omit idle room-graph counters from capture receipts.
@@ -532,6 +535,7 @@ impl SettleCounts {
             quiet_frames,
             pending_lod_queries: streaming.pending_lod_queries,
             pending_lod_chunks: streaming.pending_lod_chunks,
+            pending_land_fades: streaming.land_fades_pending(),
             failed_lod_work: now.failed_lod_work.saturating_sub(baseline.failed_lod_work),
             ..default()
         }
@@ -592,6 +596,7 @@ impl SettleCounts {
             && self.failed_room_graphs == 0
             && self.pending_tree_lod == 0
             && self.failed_tree_lod == 0
+            && self.pending_land_fades == 0
             && self.renderer_ready
     }
 
@@ -614,7 +619,7 @@ impl SettleCounts {
             self.grass_failures,
             self.renderer_ready
         ) + &format!(
-            " lod_queries={} lod_chunks={} lod_failures={} terrain_transfers={} batch_cpu={} initial_uploads={} selection_uploads={} specializations={:?} render_transfers={:?} room_graphs={} room_graph_failures={} tree_lod={} tree_lod_failures={}",
+            " lod_queries={} lod_chunks={} lod_failures={} terrain_transfers={} batch_cpu={} initial_uploads={} selection_uploads={} specializations={:?} render_transfers={:?} room_graphs={} room_graph_failures={} tree_lod={} tree_lod_failures={} land_fades={}",
             self.pending_lod_queries,
             self.pending_lod_chunks,
             self.failed_lod_work,
@@ -627,7 +632,8 @@ impl SettleCounts {
             self.pending_room_graphs,
             self.failed_room_graphs,
             self.pending_tree_lod,
-            self.failed_tree_lod
+            self.failed_tree_lod,
+            self.pending_land_fades
         )
     }
 }
@@ -1195,6 +1201,7 @@ fn run_shots(
             );
             counts.pending_lod_queries = streaming.pending_lod_queries;
             counts.pending_lod_chunks = streaming.pending_lod_chunks;
+            counts.pending_land_fades = streaming.land_fades_pending();
             counts.outstanding_terrain_uploads = uploads.outstanding();
             counts.pending_batch_cpu = profiler
                 .gauge("lod/pending_terrain_batch_chunks")
@@ -2625,6 +2632,10 @@ mod tests {
             },
             SettleCounts {
                 pending_lod_chunks: 1,
+                ..ready
+            },
+            SettleCounts {
+                pending_land_fades: 1,
                 ..ready
             },
             SettleCounts {

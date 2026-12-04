@@ -26,12 +26,14 @@
 //! | `[General]` | `fFlickeringLightDistance` | distance from the player within which flickering and pulsing lights update (retail compiled default 1024; above 0) |
 //! | `[Display]` | `bDrawLandShadows` | 1 makes terrain cast sun shadows; the default 0 matches [Skyrim](https://github.com/Mudcrab-Team/skyrim_decomp/blob/main/findings/sun-shadows-retail-facts.md#4-object-and-terrain-lod). In retail it affects near land only; here it also affects LOD land until a later change limits it |
 //! | `[TerrainManager]` | `fSplitDistanceMult` | terrain LOD split rule: a block of `level` cells splits into its four children under `fSplitDistanceMult` x `level` x 2,048 x sqrt(2) units (34,756 / 69,512 at levels 8 / 16 with 1.5) |
-//! | `[TerrainManager]` | `fBlockMaximumDistance` | outer reach of tier 16, times `fSplitDistanceMult`, until a level-32 tier exists (not a retail terrain cut) |
+//! | `[TerrainManager]` | `fBlockMaximumDistance` | object LOD drops beyond it. For terrain it only bounds the chunk queries of tier 16, times `fSplitDistanceMult` (not a retail terrain cut) |
 //! | `[TerrainManager]` | `fBlockLevel0Distance` | object LOD rule: level 8 hands over to level 4 (default 60,000, `Ultra.ini`); does not affect terrain |
 //! | `[TerrainManager]` | `fBlockLevel1Distance` | object LOD rule: level 16 hands over to level 8 (default 90,000, `Ultra.ini`); does not affect terrain |
 //! | `[TerrainManager]` | `fTreeLoadDistance` | parsed and kept for tree LOD (default 75,000, `Ultra.ini`); changes nothing on screen until tree LOD draws (#736, #901) |
 //! | `[LOD]` | `fLODFadeOutMultObjects`, `fLODFadeOutMultActors`, `fLODFadeOutMultItems` | parsed and kept (defaults 30 / 15 / 10, `Ultra.ini`); changes nothing on screen until LOD fade-out exists (#716) |
 //! | `[Display]` | `fMeshLODLevel1FadeDist`, `fMeshLODLevel2FadeDist` | parsed and kept (defaults 999999, `Ultra.ini`); changes nothing on screen until mesh LOD exists |
+//! | `[Display]` | `bEnableLandFade` | 1 (compiled default) keeps LOD land unlowered under a grid-edge cell while its near land fades in |
+//! | `[LOD]` | `fFadeInTime` | seconds of that land fade (compiled default 1.2) |
 //! | `[General]` | `uLargeRefLODGridSize` | side of the large-reference grid in cells, an odd number (default 11, `Ultra.ini`) |
 //! | `[Grass]` | `iMinGrassSize` | candidate-count spacing |
 //! | `[Grass]` | `iMaxGrassTypesPerTexure` | species cap per texture |
@@ -625,8 +627,18 @@ impl SkyrimIni {
                 None => eprintln!("warning: ignoring {key}={raw:?}; expected a positive number"),
             }
         }
+        if let Some(raw) = self.get("Display", "bEnableLandFade") {
+            match parse_flag(raw) {
+                Some(value) => {
+                    config.lod_fade.land_fade_enabled = value;
+                    config.settings_overrides.push("ini:bEnableLandFade".into());
+                }
+                None => eprintln!("warning: ignoring bEnableLandFade={raw:?}; expected 0 or 1"),
+            }
+        }
         let fade = &mut config.lod_fade;
         for (section, key, setting) in [
+            ("LOD", "fFadeInTime", &mut fade.land_fade_in_time),
             (
                 "LOD",
                 "fLODFadeOutMultObjects",
@@ -1243,7 +1255,7 @@ Display bUseMultipleLuminanceReferences 1 - -
             (40_000.0, 80_000.0, 300_000.0, 2.0)
         );
         // Query radius: tier 4 = ceil(2 * 8 * 2048 * sqrt(2) / 4096) + 8 = 12 + 8; tier 8 =
-        // ceil(2 * 16 * 2048 * sqrt(2) / 4096) + 16 = 23 + 16; tier 16 = the outer reach,
+        // ceil(2 * 16 * 2048 * sqrt(2) / 4096) + 16 = 23 + 16; tier 16 = the query bound,
         // 300000 * 2 / 4096 = 146.5 cells.
         assert_eq!(
             LodTier::ALL.map(|tier| lod.reach_cells(tier)),
@@ -1258,8 +1270,11 @@ Display bUseMultipleLuminanceReferences 1 - -
             "[TerrainManager]\nfBlockLevel0Distance=35000\nfBlockLevel1Distance=70000\n\
              fTreeLoadDistance=12500\n[LOD]\nfLODFadeOutMultObjects=5\nfLODFadeOutMultActors=6\n\
              fLODFadeOutMultItems=3\n[Display]\nfMeshLODLevel1FadeDist=4000\n\
-             fMeshLODLevel2FadeDist=1600\n[General]\nuLargeRefLODGridSize=9\n",
+             fMeshLODLevel2FadeDist=1600\n[General]\nuLargeRefLODGridSize=9\n\
+             [Display]\nbEnableLandFade=0\n[LOD]\nfFadeInTime=2.5\n",
         );
+        assert!(!config.lod_fade.land_fade_enabled);
+        assert_eq!(config.lod_fade.land_fade_in_time, 2.5);
         assert_eq!(config.terrain_lod.block_level0_distance, 35_000.0);
         assert_eq!(config.terrain_lod.block_level1_distance, 70_000.0);
         assert_eq!(config.terrain_lod.tree_load_distance, 12_500.0);
@@ -1279,6 +1294,8 @@ Display bUseMultipleLuminanceReferences 1 - -
             "[General]\nuLargeRefLODGridSize=10\n",
             "[General]\nuLargeRefLODGridSize=0\n",
             "[General]\nuLargeRefLODGridSize=33\n",
+            "[Display]\nbEnableLandFade=yes\n",
+            "[LOD]\nfFadeInTime=0\n",
             // Keys outside their section change nothing.
             "[Display]\nfLODFadeOutMultObjects=5\n",
         ] {
