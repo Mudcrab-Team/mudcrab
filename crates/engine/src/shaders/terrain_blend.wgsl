@@ -15,13 +15,25 @@ fn retail_land_alpha(distant_alpha: f32, multiplier: f32, s: f32, vertex_alpha: 
     return distant_alpha * multiplier * s * vertex_alpha;
 }
 
-// Sample at three times the UV and use the non-projected 0.8h weight
-// from https://github.com/Mudcrab-Team/skyrim_decomp/pull/946, G02.
+// Sample at three times the block UV and use the non-projected 0.8h weight
+// (https://github.com/Mudcrab-Team/skyrim_decomp/pull/946, G02; RF-S9-A1-2 and RF-S9-A1-3).
+// The noise is sampled with wrap addressing, linear filtering and mip 0 (RF-S9-A1-5).
 fn noisy_land_colour(
     base: vec3<f32>, noise: texture_2d<f32>, noise_sampler: sampler, uv: vec2<f32>,
 ) -> vec3<f32> {
-    let red = textureSample(noise, noise_sampler, 3.0 * uv).r;
+    let red = textureSampleLevel(noise, noise_sampler, 3.0 * uv, 0.0).r;
     return base * noise_multiplier(base, red);
+}
+
+// The lit normal of a LOD land pixel: `2 rgb - 1` of the block normal map, not normalized
+// (https://github.com/Mudcrab-Team/skyrim_decomp/pull/946, G04; RF-S9-A1-6). The chunk map holds
+// the retail channels moved into the tangent frame (east, north, up), so red is retail red, green
+// is retail blue and blue is retail green.
+fn lod_block_normal(
+    sample_rgb: vec3<f32>, tangent: vec3<f32>, bitangent: vec3<f32>, normal: vec3<f32>,
+) -> vec3<f32> {
+    let n = 2.0 * sample_rgb - 1.0;
+    return n.x * tangent + n.y * bitangent + n.z * normal;
 }
 
 struct NearTerrainBlendSettings {

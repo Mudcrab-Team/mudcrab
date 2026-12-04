@@ -115,18 +115,20 @@ fn load_land_noise(mut commands: Commands, config: Res<EngineConfig>, server: Re
     if config.visual_profile != VisualProfile::Skyrim {
         return;
     }
-    // Skyrim's shared terrain noise texture, with the pack's KTX2 extension.
+    // Skyrim's shared terrain noise texture, with the pack's KTX2 extension (RF-S9-A1-4).
     // https://github.com/Mudcrab-Team/skyrim_decomp/pull/946, G02.
     let image = server
         .load_builder()
         .with_settings(|settings: &mut ImageLoaderSettings| {
             settings.is_srgb = false;
-            // stand-in(#939): The slot 15 address, filter, and mip rules are unverified.
+            // Wrap, linear filtering, point mip selection and maximum LOD 0 (RF-S9-A1-5):
+            // https://github.com/Mudcrab-Team/skyrim_decomp/pull/946, G03.
             settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                 address_mode_u: ImageAddressMode::Repeat,
                 address_mode_v: ImageAddressMode::Repeat,
                 mag_filter: ImageFilterMode::Linear,
                 min_filter: ImageFilterMode::Linear,
+                mipmap_filter: ImageFilterMode::Nearest,
                 lod_max_clamp: 0.0,
                 ..default()
             });
@@ -146,6 +148,7 @@ fn report_land_noise_load_failure(
     let Some(image) = image else {
         return;
     };
+    // STAND-IN(#1222): LOD land without the noise image draws the plain block colour.
     if let Some(LoadState::Failed(error)) = server.get_load_state(image.0.id()) {
         error!("Terrain LOD land noise failed to load; using the base colour: {error}");
         *reported = true;
@@ -268,6 +271,36 @@ mod tests {
             );
             assert!((value - expected).abs() < 0.000002);
         }
+    }
+
+    /// RF-S9-A1-6: the block normal is `2 rgb - 1` in the tangent frame and keeps its length.
+    #[test]
+    fn lod_block_normal_decodes_the_block_texel_without_normalizing() {
+        // East, up and north of the chunk frame in Bevy axes.
+        let frame = "const tangent = vec3<f32>(1.0, 0.0, 0.0); \
+                     const bitangent = vec3<f32>(0.0, 0.0, -1.0); \
+                     const normal = vec3<f32>(0.0, 1.0, 0.0); \
+                     const sample_rgb = vec3<f32>(0.75, 0.875, 0.9375);";
+        // Red 0.75 is 0.5 east, green 0.875 is 0.75 north and blue 0.9375 is 0.875 up. The length
+        // is above 1, so a normalized result would differ.
+        for (component, expected) in [(".x", 0.5), (".y", 0.875), (".z", -0.75)] {
+            let value = evaluate("lod_block_normal", frame, component);
+            assert!((value - expected).abs() < 1e-6, "{component}: {value}");
+        }
+    }
+
+    /// RF-S9-A1-5 and RF-S9-A1-6: under the retail path the LOD land shader reads the block
+    /// diffuse and normal at level 0 and replaces Bevy's normalized normal.
+    #[test]
+    fn lod_land_reads_both_block_maps_at_level_zero() {
+        let shader = include_str!("shaders/terrain_lod_noise.wgsl");
+        for slot in ["base_color", "normal_map"] {
+            let call = format!("pbr_bindings::{slot}_texture, pbr_bindings::{slot}_sampler, ");
+            let (_, rest) = shader.split_once(&call).expect("block map read");
+            let arguments = rest.split_once(')').expect("call end").0;
+            assert!(arguments.ends_with(", 0.0"), "{slot}: {arguments}");
+        }
+        assert!(shader.contains("input.N = lod_block_normal("));
     }
 
     #[test]

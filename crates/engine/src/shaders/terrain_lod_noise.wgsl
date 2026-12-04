@@ -1,12 +1,20 @@
-#import engine::terrain_blend::{TerrainLodSettings, lod_clip_z_bias, lod_land_drop, noisy_land_colour}
+#import engine::terrain_blend::{TerrainLodSettings, lod_block_normal, lod_clip_z_bias, lod_land_drop, noisy_land_colour}
 
 #import bevy_pbr::{
     forward_io::{Vertex, VertexOutput, FragmentOutput},
     mesh_bindings::mesh,
     mesh_functions,
-    pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
+    pbr_bindings,
+    pbr_types::{
+        STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT,
+        STANDARD_MATERIAL_FLAGS_RETAIL_LIGHTING_BIT,
+        STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
+    },
     pbr_fragment::pbr_input_from_standard_material,
-    pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
+    pbr_functions::{
+        alpha_discard, apply_pbr_lighting, calculate_tbn_mikktspace,
+        main_pass_post_lighting_processing,
+    },
     view_transformations::position_world_to_clip,
 }
 
@@ -58,20 +66,48 @@ fn vertex(in: Vertex) -> VertexOutput {
 
 // Ordinary exterior terrain LOD uses the non-projected key 12000005.
 // Key selection: https://github.com/Mudcrab-Team/skyrim_decomp/pull/947, G01.
+//
+// A retail surface (the `skyrim` profile) takes the LOD land inputs of
+// https://github.com/Mudcrab-Team/skyrim_decomp/pull/946, G02 to G05: the block diffuse and normal
+// are read at mip 0 with the chunk material's clamp, linear sampler (RF-S9-A1-5), the vertex colour
+// is white (RF-S9-A1-7), and the normal keeps its length (RF-S9-A1-6). The explicit level also
+// keeps the engine's anisotropic world sampler from filtering these maps. The light sum, the
+// output tail, the lack of a sun shadow and the lack of specular come from the matte retail path
+// (RF-S9-A1-8).
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var input = pbr_input_from_standard_material(in, is_front);
-    if lod_settings.flags.x > 0.5 {
+    let retail = (input.material.flags & STANDARD_MATERIAL_FLAGS_RETAIL_LIGHTING_BIT) != 0u;
 #ifdef VERTEX_UVS_A
 #ifdef STANDARD_MATERIAL_BASE_COLOR_UV_B
-        let base_uv = (input.material.uv_transform * vec3<f32>(in.uv_b, 1.0)).xy;
+    let base_uv = (input.material.uv_transform * vec3<f32>(in.uv_b, 1.0)).xy;
 #else
-        let base_uv = (input.material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
+    let base_uv = (input.material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
 #endif
+    if retail && (input.material.flags & STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
+        input.material.base_color = pbr_bindings::material.base_color * textureSampleLevel(
+            pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, base_uv, 0.0);
+    }
+    if lod_settings.flags.x > 0.5 {
         let base = input.material.base_color;
         input.material.base_color = vec4<f32>(noisy_land_colour(base.rgb, land_noise, land_noise_sampler, base_uv), base.a);
-#endif
     }
+#ifdef VERTEX_TANGENTS
+#ifdef STANDARD_MATERIAL_NORMAL_MAP
+    if retail {
+#ifdef STANDARD_MATERIAL_NORMAL_MAP_UV_B
+        let normal_uv = (input.material.uv_transform * vec3<f32>(in.uv_b, 1.0)).xy;
+#else
+        let normal_uv = (input.material.uv_transform * vec3<f32>(in.uv, 1.0)).xy;
+#endif
+        let texel = textureSampleLevel(
+            pbr_bindings::normal_map_texture, pbr_bindings::normal_map_sampler, normal_uv, 0.0);
+        let tbn = calculate_tbn_mikktspace(in.world_normal, in.world_tangent);
+        input.N = lod_block_normal(texel.rgb, tbn[0], tbn[1], tbn[2]);
+    }
+#endif
+#endif
+#endif
     input.material.base_color = alpha_discard(input.material, input.material.base_color);
     var out: FragmentOutput;
     if (input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
