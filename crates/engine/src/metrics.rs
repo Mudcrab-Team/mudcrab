@@ -586,8 +586,10 @@ fn record_tier4_object_lod_gauges(profiler: &mut ProfilingState, measurements: &
                 attribute_errors = attribute_errors.saturating_add(1);
             }
         }
-        match mesh.try_indices() {
-            Ok(indices) => {
+        // A mesh without an index buffer is valid (non-indexed draw): zero index bytes.
+        match mesh.try_indices_option() {
+            Ok(None) => {}
+            Ok(Some(indices)) => {
                 let elem_bytes = match indices {
                     bevy::mesh::Indices::U16(_) => 2u64,
                     bevy::mesh::Indices::U32(_) => 4u64,
@@ -2458,6 +2460,42 @@ mod tests {
         assert_eq!(
             profiler.gauge("lod/tier4_cell_segment_index_errors"),
             Some(1.0)
+        );
+    }
+
+    #[test]
+    fn tier4_object_lod_gauges_accept_non_indexed_meshes() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::PrimitiveTopology;
+
+        let mut app = tier4_gauge_test_app();
+        let handle = {
+            let mut mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::default(),
+            );
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            );
+            app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh)
+        };
+        app.world_mut().spawn((
+            crate::streaming::lod_objects::LodObjectCell::test_cell(),
+            Mesh3d(handle),
+        ));
+
+        app.update();
+
+        let profiler = app.world().resource::<ProfilingState>();
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_vertices"), Some(3.0));
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_index_bytes"),
+            Some(0.0)
+        );
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_index_errors"),
+            Some(0.0)
         );
     }
 }
