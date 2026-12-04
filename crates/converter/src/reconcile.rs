@@ -1086,7 +1086,7 @@ fn read_chunk_facts(
     for (world_id, entry) in facts.iter_mut() {
         entry.chunk_count = Some(counts.get(world_id).copied().unwrap_or(0));
     }
-    // A readable retail terrain state has already checked every row and its file.
+    // For the packaged-terrain state, `terrain_state` has already checked every row and its file.
     if !counts.is_empty() && !matches!(terrain, TerrainState::Retail(_)) {
         let manifest_fault = match manifest {
             Ok(Some(_)) => None,
