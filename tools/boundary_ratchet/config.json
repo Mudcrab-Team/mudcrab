@@ -422,7 +422,8 @@
         "frame_budget",
         "schedule_timing",
         "render_timing",
-        "hdr_probe"
+        "hdr_probe",
+        "perf_span"
       ],
       "paths": [
         "crates/engine/src/metrics.rs",
@@ -432,7 +433,8 @@
         "crates/engine/src/frame_budget.rs",
         "crates/engine/src/schedule_timing.rs",
         "crates/engine/src/render_timing.rs",
-        "crates/engine/src/hdr_probe.rs"
+        "crates/engine/src/hdr_probe.rs",
+        "crates/engine/src/perf_span.rs"
       ],
       "api": [],
       "enforce_api": false,

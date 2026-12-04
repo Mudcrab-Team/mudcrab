@@ -14,6 +14,8 @@ pub(crate) mod retail_terrain_import;
 pub mod retail_terrain_source;
 pub(crate) mod reuse;
 pub mod terrain;
+pub mod tree_stage;
+pub mod trees;
 
 /// Explicit LOD producer revision; ordinary conversion bytes are unchanged.
 pub(crate) const TERRAIN_COMPILER_VERSION: u32 = 5;

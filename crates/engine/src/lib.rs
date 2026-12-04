@@ -119,5 +119,8 @@ mod mesh_residency_audit;
 #[doc(hidden)]
 pub mod collision_measure;
 
+#[doc(hidden)]
+pub mod perf_span;
+
 #[cfg(feature = "collision-measure")]
 mod scene_placement_probe;

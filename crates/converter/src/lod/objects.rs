@@ -37,8 +37,9 @@ use shared::lod::{
 use std::path::Path;
 
 /// Explicit producer revision of the object chunk compiler. Terrain chunk reuse is unaffected.
-/// Version 6 keeps the authored basis for sampling the object normal atlas.
-pub const OBJECT_COMPILER_VERSION: u32 = 6;
+/// Version 6 kept the authored basis for sampling the object normal atlas; version 7 compacts
+/// tier-4 segment vertex ranges so each `object_cell_*` mesh uploads only its referenced vertices.
+pub const OBJECT_COMPILER_VERSION: u32 = 7;
 
 /// Alpha-test reference of the retail object LOD material: 128 of 255, discard strictly below.
 pub const ALPHA_CUTOFF: f64 = 128.0 / 255.0;
@@ -363,85 +364,78 @@ fn compile_with_atlas(
             "object chunk {key:?}: shape at block {} is empty",
             shape.block_index
         );
-        let vertex_start = streams.positions.len() / 3;
-        let index_start = streams.indices.len();
-        let normal_start = optional_stream_start(
-            shape,
-            streams.normals.len(),
-            |vertex| vertex.normal.is_some(),
-            "NORMAL",
-        )?;
-        let basis_start = optional_stream_start(
-            shape,
-            streams.atlas_red_axes.len(),
-            |vertex| vertex.atlas_basis.is_some(),
-            "atlas basis",
-        )?;
-        let color_start = optional_stream_start(
-            shape,
-            streams.colors.len(),
-            |vertex| vertex.color.is_some(),
-            "COLOR_0",
-        )?;
-        for vertex in &shape.vertices {
-            let moved = transform(shape, vertex.position, true);
-            let local = [
-                moved[0] - block_origin[0],
-                moved[1] - block_origin[1],
-                moved[2] - block_origin[2],
-            ];
-            ensure!(
-                local.iter().all(|value| value.is_finite()),
-                "object chunk {key:?}: a vertex is not finite after the shape transform"
-            );
-            for axis in 0..3 {
-                min[axis] = min[axis].min(local[axis] + block_origin[axis]);
-                max[axis] = max[axis].max(local[axis] + block_origin[axis]);
-            }
-            streams.positions.extend(local);
-            let uv = vertex.uv.ok_or(MissingObjectUv(shape.block_index))?;
-            streams.uvs.extend(uv);
-            if let Some(normal) = vertex.normal {
-                streams.normals.extend(transform(shape, normal, false));
-            }
-            if let Some([red, green]) = vertex.atlas_basis {
-                let red = transform(shape, red, false);
-                let green = transform(shape, green, false);
-                if !red.into_iter().chain(green).all(f32::is_finite) {
-                    return Err(NonfiniteObjectBasis {
-                        block_index: shape.block_index,
-                        vertex_count: shape.vertices.len(),
-                    }
-                    .into());
-                }
-                streams.atlas_red_axes.extend(red);
-                streams.atlas_green_axes.extend(green);
-            }
-            if let Some(color) = vertex.color {
-                streams
-                    .colors
-                    .extend(color.map(|byte| f32::from(byte) / 255.0));
-            }
-        }
-        for triangle in &shape.triangles {
-            streams.indices.extend(triangle.map(u32::from));
-        }
+        let transformed = transform_shape(key, shape, block_origin)?;
         triangles += shape.triangles.len();
-        let ranges = if key.tier == LodTier::Tier4 {
-            segment_ranges(shape)?
-        } else {
-            vec![(0, 0..shape.triangles.len() * 3)]
-        };
-        for (slot, range) in ranges {
-            let cell = if key.tier == LodTier::Tier4 {
-                Some(segment_cell((cell_x, cell_y), slot).ok_or_else(|| {
+        if key.tier == LodTier::Tier4 {
+            let ranges = segment_ranges(shape)?;
+            let mut remap = vec![u32::MAX; shape.vertices.len()];
+            let mut used = Vec::new();
+            for (slot, range) in ranges {
+                let cell = segment_cell((cell_x, cell_y), slot).ok_or_else(|| {
                     color_eyre::eyre::eyre!(
                         "object chunk {key:?}: slot {slot} has no cell in its block"
                     )
-                })?)
-            } else {
-                None
-            };
+                })?;
+                let (vertex_start, normal_start, basis_start, color_start) =
+                    transformed.stream_starts(&streams);
+                let index_start = streams.indices.len();
+                used.clear();
+                for triangle in &shape.triangles[range.start / 3..range.end / 3] {
+                    for &old in triangle {
+                        let old_index = usize::from(old);
+                        ensure!(
+                            old_index < shape.vertices.len(),
+                            "object chunk {key:?}: shape at block {} references vertex {old_index} out of {}",
+                            shape.block_index,
+                            shape.vertices.len()
+                        );
+                        if remap[old_index] == u32::MAX {
+                            remap[old_index] = 0;
+                            used.push(old_index);
+                        }
+                    }
+                }
+                used.sort_unstable();
+                for (new_index, &old_index) in used.iter().enumerate() {
+                    remap[old_index] = u32::try_from(new_index)?;
+                    transformed.push_vertex(
+                        &mut streams,
+                        old_index,
+                        block_origin,
+                        &mut min,
+                        &mut max,
+                    );
+                }
+                for triangle in &shape.triangles[range.start / 3..range.end / 3] {
+                    for &old in triangle {
+                        streams.indices.push(remap[usize::from(old)]);
+                    }
+                }
+                for &old_index in &used {
+                    remap[old_index] = u32::MAX;
+                }
+                pieces.push(Piece {
+                    shape: shape_index,
+                    vertex_start,
+                    vertex_count: used.len(),
+                    normal_start,
+                    basis_start,
+                    color_start,
+                    index_start,
+                    index_count: range.len(),
+                    cell: Some(cell),
+                });
+            }
+        } else {
+            let (vertex_start, normal_start, basis_start, color_start) =
+                transformed.stream_starts(&streams);
+            let index_start = streams.indices.len();
+            for index in 0..shape.vertices.len() {
+                transformed.push_vertex(&mut streams, index, block_origin, &mut min, &mut max);
+            }
+            for triangle in &shape.triangles {
+                streams.indices.extend(triangle.map(u32::from));
+            }
             pieces.push(Piece {
                 shape: shape_index,
                 vertex_start,
@@ -449,9 +443,9 @@ fn compile_with_atlas(
                 normal_start,
                 basis_start,
                 color_start,
-                index_start: index_start + range.start,
-                index_count: range.len(),
-                cell,
+                index_start,
+                index_count: shape.triangles.len() * 3,
+                cell: None,
             });
         }
     }
@@ -475,12 +469,127 @@ fn compile_with_atlas(
     })
 }
 
-fn optional_stream_start(
+struct TransformedShape {
+    positions: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    normals: Option<Vec<[f32; 3]>>,
+    atlas_red_axes: Option<Vec<[f32; 3]>>,
+    atlas_green_axes: Option<Vec<[f32; 3]>>,
+    colors: Option<Vec<[f32; 4]>>,
+}
+
+impl TransformedShape {
+    fn stream_starts(
+        &self,
+        streams: &Streams,
+    ) -> (usize, Option<usize>, Option<usize>, Option<usize>) {
+        (
+            streams.positions.len() / 3,
+            self.normals.as_ref().map(|_| streams.normals.len()),
+            self.atlas_red_axes
+                .as_ref()
+                .map(|_| streams.atlas_red_axes.len()),
+            self.colors.as_ref().map(|_| streams.colors.len()),
+        )
+    }
+
+    fn push_vertex(
+        &self,
+        streams: &mut Streams,
+        index: usize,
+        block_origin: [f32; 3],
+        min: &mut [f32; 3],
+        max: &mut [f32; 3],
+    ) {
+        let local = self.positions[index];
+        for axis in 0..3 {
+            min[axis] = min[axis].min(local[axis] + block_origin[axis]);
+            max[axis] = max[axis].max(local[axis] + block_origin[axis]);
+        }
+        streams.positions.extend(local);
+        streams.uvs.extend(self.uvs[index]);
+        if let Some(normals) = &self.normals {
+            streams.normals.extend(normals[index]);
+        }
+        if let (Some(reds), Some(greens)) = (&self.atlas_red_axes, &self.atlas_green_axes) {
+            streams.atlas_red_axes.extend(reds[index]);
+            streams.atlas_green_axes.extend(greens[index]);
+        }
+        if let Some(colors) = &self.colors {
+            streams.colors.extend(colors[index]);
+        }
+    }
+}
+
+fn transform_shape(
+    key: ChunkKey,
     shape: &ObjectLodShape,
-    start: usize,
+    block_origin: [f32; 3],
+) -> Result<TransformedShape> {
+    let has_normals = optional_stream_present(shape, |vertex| vertex.normal.is_some(), "NORMAL")?;
+    let has_basis =
+        optional_stream_present(shape, |vertex| vertex.atlas_basis.is_some(), "atlas basis")?;
+    let has_colors = optional_stream_present(shape, |vertex| vertex.color.is_some(), "COLOR_0")?;
+    let mut positions = Vec::with_capacity(shape.vertices.len());
+    let mut uvs = Vec::with_capacity(shape.vertices.len());
+    let mut normals = has_normals.then(|| Vec::with_capacity(shape.vertices.len()));
+    let mut atlas_red_axes = has_basis.then(|| Vec::with_capacity(shape.vertices.len()));
+    let mut atlas_green_axes = has_basis.then(|| Vec::with_capacity(shape.vertices.len()));
+    let mut colors = has_colors.then(|| Vec::with_capacity(shape.vertices.len()));
+
+    for vertex in &shape.vertices {
+        let moved = transform(shape, vertex.position, true);
+        let local = [
+            moved[0] - block_origin[0],
+            moved[1] - block_origin[1],
+            moved[2] - block_origin[2],
+        ];
+        ensure!(
+            local.iter().all(|value| value.is_finite()),
+            "object chunk {key:?}: a vertex is not finite after the shape transform"
+        );
+        positions.push(local);
+        uvs.push(vertex.uv.ok_or(MissingObjectUv(shape.block_index))?);
+        if let (Some(normals_out), Some(normal)) = (&mut normals, vertex.normal) {
+            normals_out.push(transform(shape, normal, false));
+        }
+        if let (Some(reds_out), Some(greens_out), Some([red, green])) = (
+            &mut atlas_red_axes,
+            &mut atlas_green_axes,
+            vertex.atlas_basis,
+        ) {
+            let red = transform(shape, red, false);
+            let green = transform(shape, green, false);
+            if !red.into_iter().chain(green).all(f32::is_finite) {
+                return Err(NonfiniteObjectBasis {
+                    block_index: shape.block_index,
+                    vertex_count: shape.vertices.len(),
+                }
+                .into());
+            }
+            reds_out.push(red);
+            greens_out.push(green);
+        }
+        if let (Some(colors_out), Some(color)) = (&mut colors, vertex.color) {
+            colors_out.push(color.map(|byte| f32::from(byte) / 255.0));
+        }
+    }
+
+    Ok(TransformedShape {
+        positions,
+        uvs,
+        normals,
+        atlas_red_axes,
+        atlas_green_axes,
+        colors,
+    })
+}
+
+fn optional_stream_present(
+    shape: &ObjectLodShape,
     present: impl Fn(&super::retail::bto::ObjectLodVertex) -> bool,
     name: &str,
-) -> Result<Option<usize>> {
+) -> Result<bool> {
     let count = shape
         .vertices
         .iter()
@@ -491,7 +600,7 @@ fn optional_stream_start(
         "shape block {} has an incomplete {name} stream",
         shape.block_index
     );
-    Ok((count > 0).then_some(start))
+    Ok(count > 0)
 }
 
 fn emit_object_glb(
@@ -690,14 +799,33 @@ fn bounds(positions: &[f32]) -> ([f32; 3], [f32; 3]) {
     (min, max)
 }
 
-/// Creates the additive object LOD tables. They are made only when object chunks are published,
-/// so a pack without object LOD has no extra table and its database is unchanged. The columns and
-/// the R-tree mirror `lod_chunks` and `lod_chunks_spatial`; the primary key and the payload path
-/// differ so object rows never collide with terrain rows.
-pub fn create_object_chunk_tables(connection: &Connection) -> Result<()> {
+/// Static table names for an additive LOD chunk family (`lod_object_*` or `lod_tree_*`).
+#[derive(Clone, Copy)]
+pub(crate) struct LodTableSpec {
+    pub chunks: &'static str,
+    pub spatial: &'static str,
+    pub atlases: &'static str,
+    pub kind_label: &'static str,
+}
+
+pub(crate) const OBJECT_TABLES: LodTableSpec = LodTableSpec {
+    chunks: "lod_object_chunks",
+    spatial: "lod_object_chunks_spatial",
+    atlases: "lod_object_atlases",
+    kind_label: "object LOD",
+};
+
+pub(crate) const TREE_TABLES: LodTableSpec = LodTableSpec {
+    chunks: "lod_tree_chunks",
+    spatial: "lod_tree_chunks_spatial",
+    atlases: "lod_tree_atlases",
+    kind_label: "tree LOD",
+};
+
+pub(crate) fn create_lod_tables(connection: &Connection, tables: LodTableSpec) -> Result<()> {
     connection
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS lod_object_chunks (
+        .execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS {chunks} (
                  worldspace_id INTEGER NOT NULL, tier INTEGER NOT NULL,
                  anchor_x INTEGER NOT NULL, anchor_y INTEGER NOT NULL,
                  payload_path TEXT NOT NULL, content_hash TEXT NOT NULL,
@@ -706,15 +834,26 @@ pub fn create_object_chunk_tables(connection: &Connection) -> Result<()> {
                  source_cells TEXT NOT NULL DEFAULT '',
                  PRIMARY KEY (worldspace_id, tier, anchor_x, anchor_y)
              );
-             CREATE VIRTUAL TABLE IF NOT EXISTS lod_object_chunks_spatial USING rtree(
+             CREATE VIRTUAL TABLE IF NOT EXISTS {spatial} USING rtree(
                  id, minX, maxX, minY, maxY, +worldspace_id, +tier, +anchor_x, +anchor_y
              );
-             CREATE TABLE IF NOT EXISTS lod_object_atlases (
+             CREATE TABLE IF NOT EXISTS {atlases} (
                  worldspace_id INTEGER PRIMARY KEY,
                  payload_path TEXT NOT NULL, content_hash TEXT NOT NULL
              );",
-        )
-        .wrap_err("failed to create the object LOD tables")
+            chunks = tables.chunks,
+            spatial = tables.spatial,
+            atlases = tables.atlases,
+        ))
+        .wrap_err_with(|| format!("failed to create the {} tables", tables.kind_label))
+}
+
+/// Creates the additive object LOD tables. They are made only when object chunks are published,
+/// so a pack without object LOD has no extra table and its database is unchanged. The columns and
+/// the R-tree mirror `lod_chunks` and `lod_chunks_spatial`; the primary key and the payload path
+/// differ so object rows never collide with terrain rows.
+pub fn create_object_chunk_tables(connection: &Connection) -> Result<()> {
+    create_lod_tables(connection, OBJECT_TABLES)
 }
 
 /// Reads a JSON number as `usize`, naming `what` in the error.
@@ -1071,6 +1210,38 @@ pub fn publish_object_normal_atlas(
     Ok((relative, crate::cache::hash_bytes(&ktx2)))
 }
 
+pub(crate) fn publish_lod_atlas_file(
+    connection: &Connection,
+    staging_root: &Path,
+    worldspace_id: u32,
+    relative: String,
+    ktx2: &[u8],
+    tables: LodTableSpec,
+) -> Result<(String, String)> {
+    validate_atlas_ktx2(ktx2)?;
+    let path = staging_root.join(&relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, ktx2)?;
+    let written = std::fs::read(&path)?;
+    validate_atlas_ktx2(&written).wrap_err_with(|| format!("invalid atlas {relative}"))?;
+    let hash = crate::cache::hash_bytes(&written);
+    ensure!(
+        hash == crate::cache::hash_bytes(ktx2),
+        "atlas changed while being written: {relative}"
+    );
+    create_lod_tables(connection, tables)?;
+    connection.execute(
+        &format!(
+            "INSERT OR REPLACE INTO {}(worldspace_id, payload_path, content_hash) VALUES (?1, ?2, ?3)",
+            tables.atlases
+        ),
+        params![worldspace_id, relative, hash],
+    )?;
+    Ok((relative, hash))
+}
+
 /// Writes the worldspace's shared atlas, validates what was written and records its row in
 /// `lod_object_atlases`. Returns the payload path and the SHA-256 of the file.
 pub fn publish_object_atlas(
@@ -1079,26 +1250,14 @@ pub fn publish_object_atlas(
     worldspace_id: u32,
     ktx2: &[u8],
 ) -> Result<(String, String)> {
-    validate_atlas_ktx2(ktx2)?;
-    let relative = object_atlas_path(worldspace_id);
-    let path = staging_root.join(&relative);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, ktx2)?;
-    let written = std::fs::read(&path)?;
-    validate_atlas_ktx2(&written).wrap_err_with(|| format!("invalid object atlas {relative}"))?;
-    let hash = crate::cache::hash_bytes(&written);
-    ensure!(
-        hash == crate::cache::hash_bytes(ktx2),
-        "object atlas changed while being written: {relative}"
-    );
-    create_object_chunk_tables(connection)?;
-    connection.execute(
-        "INSERT OR REPLACE INTO lod_object_atlases(worldspace_id, payload_path, content_hash) VALUES (?1, ?2, ?3)",
-        params![worldspace_id, relative, hash],
-    )?;
-    Ok((relative, hash))
+    publish_lod_atlas_file(
+        connection,
+        staging_root,
+        worldspace_id,
+        object_atlas_path(worldspace_id),
+        ktx2,
+        OBJECT_TABLES,
+    )
 }
 
 /// Identity of the inputs of one object chunk, recorded as `object_chunk_inputs` in
@@ -1351,6 +1510,96 @@ fn validate_object_atlases(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_lod_chunk_payload(
+    connection: &Connection,
+    staging_root: &Path,
+    key: ChunkKey,
+    cells: &[(i32, i32)],
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    relative: String,
+    payload: &[u8],
+    validate: impl FnOnce(&[u8]) -> Result<()>,
+    tables: LodTableSpec,
+) -> Result<()> {
+    let path = staging_root.join(&relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, payload)?;
+    let written = std::fs::read(&path)?;
+    validate(&written)
+        .wrap_err_with(|| format!("invalid {} chunk {relative}", tables.kind_label))?;
+    let content_hash = crate::cache::hash_bytes(&written);
+    ensure!(
+        content_hash == crate::cache::hash_bytes(payload),
+        "{} chunk payload changed while being written: {relative}",
+        tables.kind_label
+    );
+    let source_cells = cells
+        .iter()
+        .map(|(x, y)| format!("{x},{y}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    create_lod_tables(connection, tables)?;
+    connection.execute(
+        &format!(
+            "INSERT OR REPLACE INTO {}(worldspace_id, tier, anchor_x, anchor_y, payload_path, content_hash, \
+             bounds_min_x, bounds_min_y, bounds_min_z, bounds_max_x, bounds_max_y, bounds_max_z, source_cells) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            tables.chunks
+        ),
+        params![
+            key.worldspace_id,
+            key.tier.side_cells(),
+            key.anchor.x,
+            key.anchor.y,
+            relative,
+            content_hash,
+            bounds_min[0],
+            bounds_min[1],
+            bounds_min[2],
+            bounds_max[0],
+            bounds_max[1],
+            bounds_max[2],
+            source_cells,
+        ],
+    )?;
+    connection.execute(
+        &format!(
+            "DELETE FROM {} WHERE worldspace_id = ?1 AND tier = ?2 AND anchor_x = ?3 AND anchor_y = ?4",
+            tables.spatial
+        ),
+        params![
+            key.worldspace_id,
+            key.tier.side_cells(),
+            key.anchor.x,
+            key.anchor.y,
+        ],
+    )?;
+    connection
+        .execute(
+            &format!(
+                "INSERT OR REPLACE INTO {spatial}(id, minX, maxX, minY, maxY, worldspace_id, tier, anchor_x, anchor_y) \
+                 VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM {spatial}), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                spatial = tables.spatial
+            ),
+            params![
+                bounds_min[0],
+                bounds_max[0],
+                bounds_min[1],
+                bounds_max[1],
+                key.worldspace_id,
+                key.tier.side_cells(),
+                key.anchor.x,
+                key.anchor.y,
+            ],
+        )
+        .wrap_err_with(|| format!("failed to index {} chunk bounds", tables.kind_label))?;
+    Ok(())
+}
+
 /// Publishes one compiled object chunk: writes the payload, validates what was written, and
 /// inserts the row and its R-tree entry within the caller's transaction.
 pub fn publish_object_chunk(
@@ -1358,73 +1607,18 @@ pub fn publish_object_chunk(
     staging_root: &Path,
     chunk: &ObjectChunk,
 ) -> Result<()> {
-    let relative = object_chunk_payload_path(chunk.key);
-    let path = staging_root.join(&relative);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, &chunk.glb)?;
-    let written = std::fs::read(&path)?;
-    validate_object_glb(&written)
-        .wrap_err_with(|| format!("invalid object chunk GLB {relative}"))?;
-    let content_hash = crate::cache::hash_bytes(&written);
-    ensure!(
-        content_hash == crate::cache::hash_bytes(&chunk.glb),
-        "object chunk payload changed while being written: {relative}"
-    );
-    let source_cells = chunk
-        .cells
-        .iter()
-        .map(|(x, y)| format!("{x},{y}"))
-        .collect::<Vec<_>>()
-        .join(";");
-    create_object_chunk_tables(connection)?;
-    connection.execute(
-        "INSERT OR REPLACE INTO lod_object_chunks(worldspace_id, tier, anchor_x, anchor_y, payload_path, content_hash, \
-         bounds_min_x, bounds_min_y, bounds_min_z, bounds_max_x, bounds_max_y, bounds_max_z, source_cells) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![
-            chunk.key.worldspace_id,
-            chunk.key.tier.side_cells(),
-            chunk.key.anchor.x,
-            chunk.key.anchor.y,
-            relative,
-            content_hash,
-            chunk.bounds_min[0],
-            chunk.bounds_min[1],
-            chunk.bounds_min[2],
-            chunk.bounds_max[0],
-            chunk.bounds_max[1],
-            chunk.bounds_max[2],
-            source_cells,
-        ],
-    )?;
-    connection.execute(
-        "DELETE FROM lod_object_chunks_spatial WHERE worldspace_id = ?1 AND tier = ?2 AND anchor_x = ?3 AND anchor_y = ?4",
-        params![
-            chunk.key.worldspace_id,
-            chunk.key.tier.side_cells(),
-            chunk.key.anchor.x,
-            chunk.key.anchor.y,
-        ],
-    )?;
-    connection
-        .execute(
-            "INSERT OR REPLACE INTO lod_object_chunks_spatial(id, minX, maxX, minY, maxY, worldspace_id, tier, anchor_x, anchor_y) \
-             VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM lod_object_chunks_spatial), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                chunk.bounds_min[0],
-                chunk.bounds_max[0],
-                chunk.bounds_min[1],
-                chunk.bounds_max[1],
-                chunk.key.worldspace_id,
-                chunk.key.tier.side_cells(),
-                chunk.key.anchor.x,
-                chunk.key.anchor.y,
-            ],
-        )
-        .wrap_err("failed to index object chunk bounds")?;
-    Ok(())
+    publish_lod_chunk_payload(
+        connection,
+        staging_root,
+        chunk.key,
+        &chunk.cells,
+        chunk.bounds_min,
+        chunk.bounds_max,
+        object_chunk_payload_path(chunk.key),
+        &chunk.glb,
+        validate_object_glb,
+        OBJECT_TABLES,
+    )
 }
 
 #[cfg(test)]
@@ -2025,7 +2219,7 @@ mod tests {
 
     #[test]
     fn compiler_version_includes_the_object_atlas_basis() {
-        assert_eq!(OBJECT_COMPILER_VERSION, 6);
+        assert_eq!(OBJECT_COMPILER_VERSION, 7);
         let mut shape = shape(1, [0.0; 3]);
         for vertex in &mut shape.vertices {
             vertex.atlas_basis = Some([[0.75, 0.0, 0.0], [0.0, 0.25, 0.0]]);
@@ -2037,6 +2231,165 @@ mod tests {
         let attributes = &json["meshes"][0]["primitives"][0]["attributes"];
         assert!(attributes[shared::lod::OBJECT_ATLAS_RED].is_u64());
         assert!(attributes[shared::lod::OBJECT_ATLAS_GREEN].is_u64());
+    }
+
+    #[test]
+    fn tier_four_compacts_segment_vertices_and_preserves_geometry() {
+        let tier4 = ChunkKey::new(60, LodTier::Tier4, ChunkAnchor::new(24, 20));
+        let make_vertex = |idx: u8| {
+            let f = f32::from(idx);
+            let nx = f * 0.05;
+            let ny = 0.1 + f * 0.05;
+            let nz = 1.0f32;
+            let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+            ObjectLodVertex {
+                position: [f * 10.0, f * 5.0, f],
+                atlas_basis: Some([[0.5 + f * 0.01, 0.0, 0.0], [0.0, 0.25 + f * 0.01, 0.0]]),
+                normal: Some([nx / nlen, ny / nlen, nz / nlen]),
+                uv: Some([f * 0.1, 1.0 - f * 0.1]),
+                color: Some([idx.saturating_mul(20), 128, 64, 255]),
+            }
+        };
+        let mut s = shape(1, [0.0; 3]);
+        s.large_reference = true;
+        s.vertices = (0..8u8).map(make_vertex).collect();
+        s.triangles = vec![[0, 1, 2], [2, 3, 4], [4, 5, 2], [6, 7, 5]];
+        s.segments = vec![
+            ObjectLodSegment {
+                flag: 0,
+                start_index: 0,
+                num_primitives: 1,
+            },
+            ObjectLodSegment {
+                flag: 0,
+                start_index: 3,
+                num_primitives: 0,
+            },
+            ObjectLodSegment {
+                flag: 0,
+                start_index: 3,
+                num_primitives: 2,
+            },
+            ObjectLodSegment {
+                flag: 0,
+                start_index: 9,
+                num_primitives: 1,
+            },
+        ];
+
+        let chunk = compile_object_chunk(tier4, ORIGIN, &block(vec![s.clone()]), &atlas()).unwrap();
+        validate_object_glb(&chunk.glb).unwrap();
+        assert_eq!(chunk.cell_pieces, 3);
+        assert_eq!(chunk.triangles, 4);
+        // 3 + 4 + 3 unique segment vertices instead of 3 * 8 = 24 duplicated vertices.
+        assert_eq!(chunk.vertices, 10);
+
+        let document = json_of(&chunk.glb);
+        let views = document["bufferViews"].as_array().unwrap();
+        let accessors = document["accessors"].as_array().unwrap();
+        let bin = binary(&chunk.glb);
+        let json_usize = |value: &serde_json::Value| -> usize {
+            usize::try_from(value.as_u64().unwrap()).unwrap()
+        };
+
+        let read_vec = |accessor_idx: usize, comps: usize| -> Vec<Vec<f32>> {
+            let acc = &accessors[accessor_idx];
+            let view = &views[json_usize(&acc["bufferView"])];
+            let start = json_usize(&view["byteOffset"]) + json_usize(&acc["byteOffset"]);
+            let count = json_usize(&acc["count"]);
+            let all = floats(&bin[start..start + count * comps * 4]);
+            all.chunks_exact(comps).map(|c| c.to_vec()).collect()
+        };
+
+        let expected_segment_counts = [3usize, 4usize, 3usize];
+        let expected_segment_tris: Vec<&[[u16; 3]]> =
+            vec![&s.triangles[0..1], &s.triangles[1..3], &s.triangles[3..4]];
+        for (piece_idx, (&exp_vcount, exp_tris)) in expected_segment_counts
+            .iter()
+            .zip(expected_segment_tris)
+            .enumerate()
+        {
+            let prim = &document["meshes"][piece_idx]["primitives"][0];
+            let attrs = &prim["attributes"];
+            assert_eq!(
+                accessors[json_usize(&attrs["POSITION"])]["count"],
+                exp_vcount
+            );
+            assert_eq!(
+                accessors[json_usize(&attrs["TEXCOORD_0"])]["count"],
+                exp_vcount
+            );
+            assert_eq!(accessors[json_usize(&attrs["NORMAL"])]["count"], exp_vcount);
+
+            assert_eq!(
+                accessors[json_usize(&attrs[shared::lod::OBJECT_ATLAS_GREEN])]["count"],
+                exp_vcount
+            );
+
+            let pos = read_vec(json_usize(&attrs["POSITION"]), 3);
+            let uv = read_vec(json_usize(&attrs["TEXCOORD_0"]), 2);
+            let norm = read_vec(json_usize(&attrs["NORMAL"]), 3);
+            let red = read_vec(json_usize(&attrs[shared::lod::OBJECT_ATLAS_RED]), 3);
+            let green = read_vec(json_usize(&attrs[shared::lod::OBJECT_ATLAS_GREEN]), 3);
+            let col = read_vec(json_usize(&attrs["COLOR_0"]), 4);
+
+            let idx_acc = &accessors[json_usize(&prim["indices"])];
+            let idx_view = &views[json_usize(&idx_acc["bufferView"])];
+            let idx_start =
+                json_usize(&idx_view["byteOffset"]) + json_usize(&idx_acc["byteOffset"]);
+            let idx_count = json_usize(&idx_acc["count"]);
+            let indices: Vec<usize> = bin[idx_start..idx_start + idx_count * 4]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| usize::try_from(u32::from_le_bytes(*c)).unwrap())
+                .collect();
+
+            let block_origin = [0.0f32, -16.0 * 4096.0, 0.0];
+            for (tri_i, exp_tri) in exp_tris.iter().enumerate() {
+                for corner in 0..3 {
+                    let got_idx = indices[tri_i * 3 + corner];
+                    let orig_v = &s.vertices[usize::from(exp_tri[corner])];
+                    let exp_pos = [
+                        orig_v.position[0] * s.scale + s.translation[0] - block_origin[0],
+                        orig_v.position[1] * s.scale + s.translation[1] - block_origin[1],
+                        orig_v.position[2] * s.scale + s.translation[2] - block_origin[2],
+                    ];
+                    assert_eq!(pos[got_idx], exp_pos);
+                    assert_eq!(uv[got_idx], orig_v.uv.unwrap());
+                    assert_eq!(norm[got_idx], orig_v.normal.unwrap());
+                    assert_eq!(red[got_idx], orig_v.atlas_basis.unwrap()[0]);
+                    assert_eq!(green[got_idx], orig_v.atlas_basis.unwrap()[1]);
+                    assert_eq!(
+                        col[got_idx],
+                        orig_v.color.unwrap().map(|b| f32::from(b) / 255.0).to_vec()
+                    );
+                }
+            }
+        }
+
+        // Vertex 2 is shared between segment 0 (`[0, 1, 2]`, local index 2) and segment 1
+        // (`{2, 3, 4, 5}`, local index 0); verify both segments emit identical compacted copies.
+        let read_piece_pos = |piece_idx: usize, local_idx: usize| -> Vec<f32> {
+            let acc_idx = json_usize(
+                &document["meshes"][piece_idx]["primitives"][0]["attributes"]["POSITION"],
+            );
+            read_vec(acc_idx, 3).swap_remove(local_idx)
+        };
+        assert_eq!(read_piece_pos(0, 2), read_piece_pos(1, 0));
+        // Vertex 5 is shared between segment 1 (local index 3) and segment 2 (`{5, 6, 7}`, local index 0).
+        assert_eq!(read_piece_pos(1, 3), read_piece_pos(2, 0));
+
+        // Out-of-range vertex index in a tier-4 segment must hit the compaction `ensure!`.
+        let mut oob = s;
+        oob.triangles[1][2] = 8;
+        let Err(err) = compile_object_chunk(tier4, ORIGIN, &block(vec![oob]), &atlas()) else {
+            panic!("out-of-range vertex index must fail compaction");
+        };
+        assert!(
+            err.to_string().contains("references vertex 8 out of 8"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

@@ -730,6 +730,9 @@ fn replace_complete_snapshot(tx: &Transaction<'_>) -> Result<()> {
         DROP TABLE IF EXISTS lod_object_atlases;
         DROP TABLE IF EXISTS lod_object_chunks_spatial;
         DROP TABLE IF EXISTS lod_object_chunks;
+        DROP TABLE IF EXISTS lod_tree_atlases;
+        DROP TABLE IF EXISTS lod_tree_chunks_spatial;
+        DROP TABLE IF EXISTS lod_tree_chunks;
         DROP TABLE IF EXISTS subset_placement_deletions;
         DROP TABLE IF EXISTS reference_link_subset_sources;
         DROP TABLE IF EXISTS reference_authored_targets;

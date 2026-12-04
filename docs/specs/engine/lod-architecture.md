@@ -131,13 +131,15 @@ additive table `lod_object_chunks`, with its own R-tree and the same row contrac
 chunks. A pack without the table has no object LOD and the engine does nothing for it. The
 object path (`streaming/lod_objects.rs`) works as follows.
 
-- **Rule (RF-LOD-004, RF-LOD-005).** A block is dropped when its box distance is at or beyond
+- **Rule (RF-LOD-004, RF-LOD-005, RF-LOD-006).** A block is dropped when its box distance is at or beyond
   `fBlockMaximumDistance`, checked at every visited block and never scaled. Otherwise a level-16
   block splits under `fBlockLevel1Distance` x sqrt(NAMA) and a level-8 block under
-  `fBlockLevel0Distance` x sqrt(NAMA). `NAMA` is read from the active worldspace's `WRLD NAMA`
-  (falling back to `1.0` when absent or invalid; retail uses `0.25` for Whiterun, Markarth,
-  Windhelm and Alftand), while block selection follows `WRLD PNAM` bit `0x02` to the parent
-  worldspace when set.
+  `fBlockLevel0Distance` x sqrt(NAMA), or whenever its closed cell-edge rectangle overlaps
+  `[camera_cell - floor(uLargeRefLODGridSize / 2), + uLargeRefLODGridSize]` on both axes
+  (counting boundary contact, while exterior LOD draws and `uLargeRefLODGridSize > 0`).
+  `NAMA` is read from the active worldspace's `WRLD NAMA` (falling back to `1.0` when absent or
+  invalid; retail uses `0.25` for Whiterun, Markarth, Windhelm and Alftand), while block selection
+  follows `WRLD PNAM` bit `0x02` to the parent worldspace when set.
 - **Tiers (RF-LOD-004).** The engine measures squared XY distance from the continuous camera
   position to the block rectangle. It uses strict comparisons at the default distances of 60,000,
   90,000 and 250,000 world units (the Ultra preset, #949). Movement within a cell can change the selected tier.
@@ -196,6 +198,27 @@ object path (`streaming/lod_objects.rs`) works as follows.
   drops the roots but does not read or hash the rows again.
 - **Not yet.** Fade and scene-name validation of object chunk GLBs remain unimplemented.
 
+### Tree LOD at run time
+
+The converter publishes retail tree LOD (`.lst`, `.btt`, and atlas) as additive world-database
+tables `lod_tree_chunks` and `lod_tree_atlases` (`crates/converter/src/lod/trees.rs`, `#901`). A
+pack without those tables has no tree LOD. The runtime path (`streaming/lod_trees.rs`,
+`streaming/lod_tree_material.rs`) works as follows:
+
+- **Selection.** Only 4-cell (`LodTier::Tier4`) blocks load. A block loads while the planar squared
+  distance from the continuous camera XY position to its box is strictly below
+  `fTreeLoadDistance` squared (`75,000` default; `[TerrainManager]` in `Skyrim.ini`).
+- **Geometry and atlas.** Each tree instance expands into two crossed upright quads (`8` vertices,
+  `12` indices) rotated around the vertical axis without billboarding toward the camera, sampling
+  its UV sub-rectangle from the worldspace's shared `trees_atlas.opensky-srgb.ktx2` atlas.
+- **Lighting and fade.** Under `skyrim`, `shaders/lod_tree.wgsl` and `lod_tree_prepass.wgsl` apply
+  raw directional sun diffuse plus ambient (no `SunlightScale` or specular), alpha discard at `128 / 255`,
+  and a 4×4 Bayer stipple fade driven by `F = 1 - full_fade` per
+  tree (`DisabledCellRefs` forces `F = 0.0` immediately when initially disabled; see `#1213`).
+- **Fail closed.** Chunk files and the shared atlas pass SHA-256 checks before admission; missing or
+  corrupted payloads log once and disable tree LOD cleanly for the pack. Transient I/O and query
+  errors retry up to three times with capped backoff before disabling cleanly.
+
 Terrain chunks cut from retail `.btr` blocks (see the
 [LOD compiler](../converters/lod-compiler.md#retail-terrain-import-the-default-source)) use the
 same quadrant nodes and handoff. A quadrant mesh may have any vertex count and no vertex
@@ -223,10 +246,9 @@ replaced it, so `--ini` values no longer reproduce those runs.
 The camera far plane follows the largest configured reach.
 
 Not yet honoured: level-32 terrain (no compiled tier), `fTreeLoadDistance`
-(Phase 3), the `[LOD]` fade-out multipliers, the mesh LOD fade distances and retail's
-flag 0x8000, RF-LOD-006, which forces level 4 in blocks touching that square: no
-difference at the High preset, but at Low, `fSplitDistanceMult` 0.5,
-retail would force level 4 out to about 18,000 units and Mudcrab does not), and the
+(Phase 3), the `[LOD]` fade-out multipliers, the mesh LOD fade distances, and retail's
+flag 0x8000 (RF-LOD-006) on terrain chunks (#1195; already honoured on object LOD chunks, whereas
+terrain selection does not yet force level 4 at low `fSplitDistanceMult`), and the
 Skyrim quality presets themselves. The engine does not search for the user's
 `My Games` INI files; a launcher or script passes them explicitly.
 

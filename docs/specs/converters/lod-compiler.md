@@ -459,6 +459,27 @@ LOD-B13|2026-09-30|coarse quadrant edges omitted intermediate full terrain heigh
 LOD-B14|2026-09-30|globally generated atlas mips outgrew tile gutters and could sample adjacent or unused tiles|LOD-V11
 LOD-B15|2026-12-02|self-built terrain LOD baked sRGB-decoded diffuse multiplied by raw VCLR tint and re-encoded sRGB while `skyrim` loaded chunk albedo as UNORM (#1090)|LOD-V9, LOD-V11
 
+### Per-worldspace terrain LOD coverage (#688)
+
+`converter reconcile` reports per-worldspace terrain LOD coverage in `ReconcileReport::terrain_coverage` (`worldspaces`, `LAND` cells, `lod_origin_present`, `chunk_count`, `disposition`, and `reason`). On the registered Skyrim SE + CC pack (`52` worldspaces, `4,673` terrain LOD chunks):
+
+- **Covered (`14` worldspaces, `51,257` `LAND` cells)**: the `14` worlds shipping retail `lodsettings/<world>.lod` and `meshes/terrain/<world>/` blocks (`DLC2SolstheimWorld`, `Tamriel`, `Sovngarde`, `DLC01SoulCairn`, `DLC01FalmerValley`, `SkuldafnWorld`, `JaphetsFollyWorld`, `MarkarthWorld`, `Blackreach`, `DLC2ApocryphaWorld`, `DLC1HunterHQWorld`, `DeepwoodRedoubtWorld`, `ccBGSSSE067DeadlandsWorld`, `ccKRTSSE001QNWorld`).
+- **Acceptable gaps (`32` worldspaces)**:
+  - `4` worlds with `0` `LAND` cells (`no_land_cells`): `WhiterunDragonsreachWorld`, `FXLightWorldSpace`, `KatariahWorld`, `LabyrinthianMazeWorld`.
+  - `28` enclosed/cave/test worlds (`no_lodsettings_small_world`, `725` `LAND` cells): applied to chunkless worlds with `LAND` cells, no pack `lod_origin`, no retail `lodsettings/<world>.lod`, `WRLD.PNAM` bit `0x02` (`Use LOD Data`) unset, and `WRLD.DATA` flag bit `0x01` (`Small World`) set (`acceptable_gap` here is a Mudcrab project heuristic rather than verified retail proof that `Small World` suppresses distant views; `unverified` in SPEC-8). In the observed Skyrim SE + CC pack audit, these `28` worlds also ship no `.btr` terrain blocks (including `TestSnow`, `FallowstoneCaveWorldEnd`, `BluePalaceWingWorld`, `ccBGSSSE031BlackboneIsle`, `AlftandWorld`).
+- **Flagged review gaps (`5` worldspaces, `43` `LAND` cells)**:
+  - `SolitudeWorld` (`21`), `RiftenWorld` (`12`), `WhiterunWorld` (`7`), `WindhelmWorld` (`2`), and `WindhelmPitWorldspace` (`1`): each sets `WRLD.PNAM` bit `0x02` (`Use LOD Data`) with a non-zero `parent_world` (and also sets `Small World`), has no `lodsettings/<world>.lod` or `.btr` blocks, and stays `review_gap` (`no_lodsettings_uses_parent_lod`) while parent-world terrain LOD inheritance remains open (`#1038`).
+- **Unexplained gap (`1` worldspace, `337` `LAND` cells)**:
+  - `DLC01Boneyard` (`0x0200528D`, `337` `LAND` cells, `no_lodsettings_missing`): `WRLD.DATA` does not set `Small World` (`data_flags = 2`), `parent_flags = 4` sets only `Use Map Data` (`0x04`) with `Use LOD Data` (`0x02`) unset and `parent_world = Tamriel`, and archives ship no `lodsettings/dlc01boneyard.lod` and no `meshes/terrain/dlc01boneyard/` blocks; why no terrain LOD origin or `.btr` exists remains open for triage (`#1204`).
+
+An input that cannot be read is reported as unknown, never as zero or covered, and the other audit categories still run:
+
+- A failed `LAND` or worldspace flag query leaves those values unknown (`land_cells_unknown`, `worldspace_flags_unknown`).
+- Without a `lod_chunks` table, a chunk count is `0` only if `lod-manifest.json` is absent or declares no terrain chunk. Otherwise it is unknown (`lod_chunks_unreadable`).
+- A world is `covered` only if its chunk rows and files pass the path, origin and hash checks and the manifest can be read. If not, the row count stays, the disposition is `unexplained_gap`, and its `LAND` cells count as unknown.
+- A chunk that the manifest lists without a row gives `terrain_manifest_row_missing`. A world with no row at all then has an unknown count.
+- A `.btr` with an unrecognised name leaves retail mesh presence unknown (`retail_terrain_mesh_unrecognised`).
+
 ## Owned blocking compilation
 
 Terrain compilation runs on Tokio's blocking pool with owned configuration,
