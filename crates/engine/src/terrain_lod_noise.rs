@@ -327,16 +327,32 @@ mod tests {
         }
     }
 
-    /// Retail applies the distant clip bias and the near-terrain lowering to LOD land only. Object
-    /// LOD and tree LOD get neither, so where land and object LOD overlap, the bias on the land
-    /// puts the object in front (static, two independent reads; unverified in game). A new shader
-    /// that needs either one, such as LOD water (#1196), must change this list.
+    /// Retail applies the near-terrain lowering to LOD land only, and the distant clip bias to LOD
+    /// land and to every water vertex shader (SPEC-9 rows RF-S9-A2-4 and RF-S9-A2-6, unreviewed
+    /// transfer). Object LOD and tree LOD get neither, so where land and object LOD overlap, the
+    /// bias on the land puts the object in front (static, two independent reads; unverified in
+    /// game). A new shader that needs either one must change these lists.
     #[test]
-    fn only_the_lod_land_shaders_bias_and_lower_vertices() {
+    fn only_land_and_water_shaders_bias_and_only_lod_land_lowers() {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut shaders = Vec::new();
         engine_shaders(&source, &mut shaders);
-        for function in ["lod_clip_z_bias", "lod_land_drop"] {
+        // The definition, then the LOD land main pass and prepass.
+        let land = [
+            "terrain_blend.wgsl",
+            "terrain_lod_noise.wgsl",
+            "terrain_lod_prepass.wgsl",
+        ];
+        let land_and_water = [
+            "terrain_blend.wgsl",
+            "terrain_lod_noise.wgsl",
+            "terrain_lod_prepass.wgsl",
+            "water.wgsl",
+        ];
+        for (function, expected) in [
+            ("lod_clip_z_bias", &land_and_water[..]),
+            ("lod_land_drop", &land[..]),
+        ] {
             let mut users: Vec<String> = shaders
                 .iter()
                 .filter(|path| {
@@ -350,18 +366,12 @@ mod tests {
                 })
                 .collect();
             users.sort();
-            assert_eq!(
-                users,
-                [
-                    // The definition.
-                    "terrain_blend.wgsl",
-                    // The LOD land main pass and prepass.
-                    "terrain_lod_noise.wgsl",
-                    "terrain_lod_prepass.wgsl",
-                ],
-                "{function}"
-            );
+            assert_eq!(users, expected, "{function}");
         }
+        // The water vertex shader writes the biased depth and leaves the world position alone.
+        let water = include_str!("shaders/water.wgsl");
+        assert!(water.contains("clip.z = lod_clip_z_bias(clip.z, clip.w);"));
+        assert!(!water.contains("out.world_position.y -="));
         // Object LOD projects its unmodified world position.
         let object = include_str!("streaming/lod_object.wgsl");
         assert!(object.contains("out.position = position_world_to_clip(out.world_position.xyz);"));

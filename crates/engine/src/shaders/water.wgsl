@@ -9,10 +9,12 @@
 // `TESWaterForm.h` (MIT, b93280e). `docs/research/water.md` lists each source and what is still
 // UNKNOWN. Every number in this file is a WATR field, a retail number from those sources, or an
 // engineering guard.
+#import engine::terrain_blend::lod_clip_z_bias
 #import bevy_pbr::{
+    mesh_functions,
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::main_pass_post_lighting_processing,
-    forward_io::{VertexOutput, FragmentOutput},
+    forward_io::{Vertex, VertexOutput, FragmentOutput},
     view_transformations::{depth_ndc_to_view_z, position_ndc_to_world, position_world_to_clip, position_world_to_view},
 }
 #import bevy_pbr::mesh_view_bindings::{globals, lights, view, view_transmission_sampler, view_transmission_texture}
@@ -390,6 +392,44 @@ fn reflection_image_uv(world_direction: vec3<f32>) -> vec2<f32> {
     let v = (view.view_from_world * vec4<f32>(mirrored, 0.0)).xyz;
     let ndc = vec2<f32>(view.clip_from_view[0][0] * v.x, -view.clip_from_view[1][1] * v.y) / max(-v.z, 1.0e-3);
     return vec2<f32>(0.5 + 0.5 * ndc.x, 0.5 - 0.5 * ndc.y);
+}
+
+// Bevy's mesh vertex shader plus the distant clip-Z bias that retail water vertex shaders share
+// with LOD land: near and far water get it, and water has no lowering (SPEC-9 rows RF-S9-A2-4 and
+// RF-S9-A2-1, unreviewed transfer). The world position stays unbiased, so shading and fog do not
+// move. Water is drawn in the transmissive phase only, so no prepass has to agree with this depth.
+@vertex
+fn vertex(in: Vertex) -> VertexOutput {
+    var out: VertexOutput;
+    let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
+#ifdef VERTEX_NORMALS
+    out.world_normal = mesh_functions::mesh_normal_local_to_world(in.normal, in.instance_index);
+#endif
+#ifdef VERTEX_POSITIONS
+    out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(in.position, 1.0));
+    var clip = position_world_to_clip(out.world_position.xyz);
+    clip.z = lod_clip_z_bias(clip.z, clip.w);
+    out.position = clip;
+#endif
+#ifdef VERTEX_UVS_A
+    out.uv = in.uv;
+#endif
+#ifdef VERTEX_UVS_B
+    out.uv_b = in.uv_b;
+#endif
+#ifdef VERTEX_TANGENTS
+    out.world_tangent = mesh_functions::mesh_tangent_local_to_world(world_from_local, in.tangent, in.instance_index);
+#endif
+#ifdef VERTEX_COLORS
+    out.color = in.color;
+#endif
+#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
+    out.instance_index = in.instance_index;
+#endif
+#ifdef VISIBILITY_RANGE_DITHER
+    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(in.instance_index, world_from_local[3]);
+#endif
+    return out;
 }
 
 @fragment

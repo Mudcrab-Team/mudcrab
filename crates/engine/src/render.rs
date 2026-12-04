@@ -1706,6 +1706,10 @@ impl WaterExtension {
 }
 
 impl MaterialExtension for WaterExtension {
+    fn vertex_shader() -> ShaderRef {
+        "embedded://engine/shaders/water.wgsl".into()
+    }
+
     fn fragment_shader() -> ShaderRef {
         "embedded://engine/shaders/water.wgsl".into()
     }
