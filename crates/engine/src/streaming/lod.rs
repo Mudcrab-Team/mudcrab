@@ -2180,6 +2180,10 @@ fn enqueue_due_lod_retries(streaming: &mut LodStreaming, now: Instant) {
     }
 }
 
+pub(crate) fn transient_retry_deadline(retry_count: u8, now: Instant) -> Option<Instant> {
+    lod_retry_deadline(LodChunkFailureClass::Transient, retry_count, now)
+}
+
 fn lod_retry_deadline(
     class: LodChunkFailureClass,
     retry_count: u8,

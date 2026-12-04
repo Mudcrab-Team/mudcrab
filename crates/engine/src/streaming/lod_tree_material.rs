@@ -24,6 +24,7 @@ use std::{
     path::PathBuf,
 };
 
+// STAND-IN(#1213): 128/255 alpha cutout threshold replaces the unverified retail DistantTree cutoff.
 pub(crate) const TREE_ALPHA_CUTOFF: f32 = 128.0 / 255.0;
 const FRAGMENT_SHADER: &str = "embedded://engine/shaders/lod_tree.wgsl";
 const PREPASS_SHADER: &str = "embedded://engine/shaders/lod_tree_prepass.wgsl";

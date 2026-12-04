@@ -36,6 +36,7 @@ use std::{
     time::Instant,
 };
 
+// STAND-IN(#1213): smooth 0.25s cross-fade rate per second replaces the unverified retail DistantTree fade timing.
 /// Smooth cross-fade rate per second between full trees and distant billboard stipple (`0.25s`).
 const TREE_FADE_RATE_PER_SEC: f32 = 4.0;
 /// Maximum SHA-256 verification tasks active at once for tree LOD chunks.
@@ -90,6 +91,8 @@ pub struct LodTrees {
     active: bool,
     generation: u64,
     requested: bool,
+    query_retries: u8,
+    query_retry_at: Option<Instant>,
     rows_received: bool,
     failure: Option<String>,
     atlas_meta: Option<LodTreeAtlas>,
@@ -211,6 +214,8 @@ impl LodTrees {
         self.active = worldspace_id.is_some();
         self.generation = self.generation.wrapping_add(1);
         self.requested = false;
+        self.query_retries = 0;
+        self.query_retry_at = None;
         self.rows_received = false;
         self.atlas_meta = None;
         self.atlas_handle = None;
@@ -240,13 +245,60 @@ impl LodTrees {
         self.atlas_handle = None;
     }
 
-    fn submit_request(&mut self, database: &WorldDatabase, worldspace_id: u32) {
-        if self.requested {
+    fn retry_or_fail_query(
+        &mut self,
+        commands: &mut Commands,
+        query_name: &str,
+        reason: &str,
+        always_warn: bool,
+    ) {
+        let now = Instant::now();
+        if let Some(deadline) = super::lod::transient_retry_deadline(self.query_retries, now) {
+            if always_warn || self.query_retries > 0 {
+                warn!(error = %reason, "transient {query_name} error; retrying");
+            } else {
+                debug!(error = %reason, "{query_name} will be retried");
+            }
+            self.query_retries = self.query_retries.saturating_add(1);
+            self.query_retry_at = Some(deadline);
+            self.requested = false;
+        } else {
+            warn!(error = %reason, "tree LOD {query_name} retries exhausted; disabling tree LOD");
+            self.fail(
+                commands,
+                format!(
+                    "tree LOD is off for this pack: {query_name} failed after retries: {reason}"
+                ),
+            );
+        }
+    }
+
+    fn submit_request(
+        &mut self,
+        commands: &mut Commands,
+        database: &WorldDatabase,
+        worldspace_id: u32,
+    ) {
+        if self.requested
+            || self
+                .query_retry_at
+                .is_some_and(|deadline| Instant::now() < deadline)
+        {
             return;
         }
         match database.request_lod_tree_chunks(self.generation, worldspace_id) {
-            Ok(()) => self.requested = true,
-            Err(error) => debug!(%error, "tree LOD chunk request will be retried"),
+            Ok(()) => {
+                self.requested = true;
+                self.query_retry_at = None;
+            }
+            Err(error) => {
+                self.retry_or_fail_query(
+                    commands,
+                    "lod_tree_chunks request",
+                    &format!("{error:#}"),
+                    false,
+                );
+            }
         }
     }
 
@@ -357,7 +409,7 @@ impl LodTrees {
                     self.fail(
                         commands,
                         format!(
-                            "tree LOD is off for this pack: tree LOD chunk {:?} failed its integrity check: {}",
+                            "tree LOD is off for this pack: tree LOD chunk {:?} exhausted transient read retries: {}",
                             key,
                             failure.reason()
                         ),
@@ -588,7 +640,10 @@ pub(super) fn update_lod_trees(
     if trees.failure.is_some() {
         return;
     }
-    trees.submit_request(&database, worldspace_id);
+    trees.submit_request(&mut commands, &database, worldspace_id);
+    if trees.failure.is_some() {
+        return;
+    }
 
     let camera_world = origin.0.as_dvec2() * f64::from(CELL_SIZE)
         + DVec2::new(
@@ -603,8 +658,15 @@ pub(super) fn update_lod_trees(
         let chunks = match response.result {
             Ok(chunks) => chunks,
             Err(failure) if failure.transient => {
-                warn!(error = %failure.reason, "transient tree LOD chunk query error; retrying");
-                trees.requested = false;
+                trees.retry_or_fail_query(
+                    &mut commands,
+                    "lod_tree_chunks query",
+                    &failure.reason,
+                    true,
+                );
+                if trees.failure.is_some() {
+                    return;
+                }
                 continue;
             }
             Err(failure) => {
@@ -618,8 +680,15 @@ pub(super) fn update_lod_trees(
         let atlas = match response.atlas {
             Ok(atlas) => atlas,
             Err(failure) if failure.transient => {
-                warn!(error = %failure.reason, "transient tree LOD atlas query error; retrying");
-                trees.requested = false;
+                trees.retry_or_fail_query(
+                    &mut commands,
+                    "lod_tree_atlases query",
+                    &failure.reason,
+                    true,
+                );
+                if trees.failure.is_some() {
+                    return;
+                }
                 continue;
             }
             Err(failure) => {
@@ -630,6 +699,8 @@ pub(super) fn update_lod_trees(
                 return;
             }
         };
+        trees.query_retries = 0;
+        trees.query_retry_at = None;
         trees.rows_received = true;
         if chunks.is_empty() {
             trees.atlas_checked = true;
@@ -787,10 +858,15 @@ pub(super) fn update_lod_trees(
                         );
                         trees.decode_retries.insert(key, (count + 1, deadline));
                     } else {
-                        trees.fail(
-                            &mut commands,
-                            format!("tree LOD chunk {key:?} failed: {}", failure.reason()),
-                        );
+                        let detail = if failure.is_transient() {
+                            format!(
+                                "tree LOD chunk {key:?} exhausted transient read retries: {}",
+                                failure.reason()
+                            )
+                        } else {
+                            format!("tree LOD chunk {key:?} failed: {}", failure.reason())
+                        };
+                        trees.fail(&mut commands, detail);
                         return;
                     }
                 }
@@ -1422,6 +1498,138 @@ mod tests {
             let mut commands = world.commands();
             trees.poll_checks(&mut commands, dir.path());
         }
-        assert!(trees.failure().is_some());
+        assert!(
+            trees
+                .failure()
+                .is_some_and(|msg| msg.contains("exhausted transient read retries"))
+        );
+    }
+
+    #[test]
+    fn transient_chunk_and_atlas_query_errors_retry_with_backoff_then_disable() {
+        use crate::world::database::{DatabaseRequest, LodQueryFailure, LodTreeResponse};
+        use bevy::asset::AssetPlugin;
+        use std::time::Duration;
+
+        for fail_atlas in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (database, requests, tree_tx) = WorldDatabase::channel_fixture_with_lod_trees(2);
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+                .init_asset::<Mesh>()
+                .init_asset::<Image>()
+                .init_asset::<TreeMaterial>()
+                .init_resource::<TreeMaterialCatalog>()
+                .init_resource::<LodTrees>()
+                .init_resource::<StreamingCommitBudget>()
+                .insert_resource(RenderOrigin(IVec2::ZERO))
+                .insert_resource(database)
+                .insert_resource(EngineConfig {
+                    assets_dir: dir.path().to_owned(),
+                    worldspace_id: 60,
+                    ..default()
+                })
+                .add_systems(Update, update_lod_trees);
+            app.world_mut()
+                .spawn((StreamingCamera, Transform::default()));
+
+            // 3 transient retries remain active with backoff; 4th failure disables tree LOD.
+            for attempt in 0..4 {
+                app.update();
+                let Ok(DatabaseRequest::LoadLodTreeChunks { generation, .. }) = requests.try_recv()
+                else {
+                    panic!("expected query request on attempt {attempt}");
+                };
+                let (result, atlas) = if fail_atlas {
+                    (
+                        Ok(Vec::new()),
+                        Err(LodQueryFailure {
+                            transient: true,
+                            reason: "busy atlas".to_owned(),
+                        }),
+                    )
+                } else {
+                    (
+                        Err(LodQueryFailure {
+                            transient: true,
+                            reason: "busy chunks".to_owned(),
+                        }),
+                        Ok(None),
+                    )
+                };
+                tree_tx
+                    .send(LodTreeResponse {
+                        generation,
+                        worldspace_id: 60,
+                        result,
+                        atlas,
+                    })
+                    .unwrap();
+                app.update();
+                let mut trees = app.world_mut().resource_mut::<LodTrees>();
+                if attempt < 3 {
+                    assert!(trees.failure().is_none());
+                    assert_eq!(trees.query_retries, attempt + 1);
+                    assert!(trees.query_retry_at.is_some());
+                    // Still waiting on backoff deadline: no new request is sent yet.
+                    assert_eq!(trees.pending_count(false), 1);
+                    trees.query_retry_at = Some(Instant::now() - Duration::from_secs(1));
+                } else {
+                    assert!(trees.failure().is_some());
+                    assert_eq!(trees.pending_count(false), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn request_enqueue_error_retries_with_backoff_then_disables() {
+        use bevy::asset::AssetPlugin;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (database, _requests, _tree_tx) = WorldDatabase::channel_fixture_with_lod_trees(1);
+        // Saturate the single-slot request queue so submit_request receives an error every attempt.
+        database.request_lod_tree_chunks(0, 99).unwrap();
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<Image>()
+            .init_asset::<TreeMaterial>()
+            .init_resource::<TreeMaterialCatalog>()
+            .init_resource::<LodTrees>()
+            .init_resource::<StreamingCommitBudget>()
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(database)
+            .insert_resource(EngineConfig {
+                assets_dir: dir.path().to_owned(),
+                worldspace_id: 60,
+                ..default()
+            })
+            .add_systems(Update, update_lod_trees);
+        app.world_mut()
+            .spawn((StreamingCamera, Transform::default()));
+
+        for attempt in 0..4 {
+            app.update();
+            if attempt < 3 {
+                {
+                    let trees = app.world().resource::<LodTrees>();
+                    assert!(trees.failure().is_none());
+                    assert_eq!(trees.query_retries, attempt + 1);
+                    assert_eq!(trees.pending_count(false), 1);
+                }
+                // While backoff deadline is active, updating again does not advance query_retries.
+                app.update();
+                let mut trees = app.world_mut().resource_mut::<LodTrees>();
+                assert_eq!(trees.query_retries, attempt + 1);
+                trees.query_retry_at = Some(Instant::now() - Duration::from_secs(1));
+            } else {
+                let trees = app.world().resource::<LodTrees>();
+                assert!(trees.failure().is_some());
+                assert_eq!(trees.pending_count(false), 0);
+            }
+        }
     }
 }

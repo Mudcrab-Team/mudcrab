@@ -370,6 +370,7 @@ pub struct WorldDatabase {
     worker_stopped: Arc<AtomicBool>,
     lod_worker: Option<thread::JoinHandle<()>>,
     lod_worker_stopped: Arc<AtomicBool>,
+    lod_tree_disconnect_warned: AtomicBool,
 }
 
 /// A water's above-water fog, read from its WATR `DNAM` in the record bytes (`waters.data`), so it
@@ -987,6 +988,7 @@ impl WorldDatabase {
                 worker_stopped: Arc::new(AtomicBool::new(true)),
                 lod_worker: None,
                 lod_worker_stopped: Arc::new(AtomicBool::new(true)),
+                lod_tree_disconnect_warned: AtomicBool::new(false),
             },
             request_rx,
             response_tx,
@@ -1016,6 +1018,7 @@ impl WorldDatabase {
                 worker_stopped: Arc::new(AtomicBool::new(true)),
                 lod_worker: None,
                 lod_worker_stopped: Arc::new(AtomicBool::new(true)),
+                lod_tree_disconnect_warned: AtomicBool::new(false),
             },
             request_rx,
             lod_object_tx,
@@ -1045,6 +1048,7 @@ impl WorldDatabase {
                 worker_stopped: Arc::new(AtomicBool::new(true)),
                 lod_worker: None,
                 lod_worker_stopped: Arc::new(AtomicBool::new(true)),
+                lod_tree_disconnect_warned: AtomicBool::new(false),
             },
             request_rx,
             lod_tree_tx,
@@ -1131,6 +1135,7 @@ impl WorldDatabase {
             worker_stopped,
             lod_worker: Some(lod_worker),
             lod_worker_stopped,
+            lod_tree_disconnect_warned: AtomicBool::new(false),
         })
     }
 
@@ -1199,7 +1204,12 @@ impl WorldDatabase {
             Ok(response) => Some(response),
             Err(crossbeam_channel::TryRecvError::Empty) => None,
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                bevy::log::warn!("tree LOD database worker stopped");
+                if !self
+                    .lod_tree_disconnect_warned
+                    .swap(true, Ordering::Relaxed)
+                {
+                    bevy::log::warn!("tree LOD database worker stopped");
+                }
                 None
             }
         }
@@ -6282,6 +6292,7 @@ pub(crate) mod tests {
             worker_stopped: cell_worker_stopped,
             lod_worker: None,
             lod_worker_stopped: Arc::new(AtomicBool::new(true)),
+            lod_tree_disconnect_warned: AtomicBool::new(false),
         };
 
         isolated

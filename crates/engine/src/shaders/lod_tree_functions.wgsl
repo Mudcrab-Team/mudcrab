@@ -1,5 +1,7 @@
 // Helpers shared between the distant tree LOD forward and prepass shaders.
 // Spec #901: DistantTree alpha test (cutout 128/255) and 4x4 Bayer screen-space stipple fade.
+// STAND-IN(#1213): 128/255 alpha cutout cutoff and 4x4 ordered Bayer stipple mask replace
+// unverified retail DistantTree alpha-test and transition stipple parameters.
 #define_import_path engine::lod_tree
 
 #import bevy_pbr::{

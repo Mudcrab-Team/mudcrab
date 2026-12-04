@@ -159,9 +159,21 @@ fn read_retail_trees_from_catalog(
         .filter(|(path, _)| is_world_tree_block(path, world_file))
     {
         let Some(name) = parse_lod_file_name(relative) else {
+            skipped.push(SkippedBlock {
+                level: 4,
+                cell: (0, 0),
+                class: "block file name cannot be parsed",
+                detail: format!("{relative}: unrecognised tree LOD file name"),
+            });
             continue;
         };
         let Some(cell) = name.cell else {
+            skipped.push(SkippedBlock {
+                level: 4,
+                cell: (0, 0),
+                class: "block file name lacks cell coordinates",
+                detail: format!("{relative}: parsed tree LOD file name has no cell coordinates"),
+            });
             continue;
         };
         let read = match read_provider_bytes(relative, options, &extracted) {

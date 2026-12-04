@@ -192,11 +192,12 @@ pack without those tables has no tree LOD. The runtime path (`streaming/lod_tree
   `12` indices) rotated around the vertical axis without billboarding toward the camera, sampling
   its UV sub-rectangle from the worldspace's shared `trees_atlas.opensky-srgb.ktx2` atlas.
 - **Lighting and fade.** Under `skyrim`, `shaders/lod_tree.wgsl` and `lod_tree_prepass.wgsl` apply
-  raw directional sun diffuse plus ambient (no `SunlightScale` or specular), alpha discard at `128 / 255`
-  (when alpha test is active), and a 4×4 Bayer stipple fade driven by `F = 1 - full_fade` per
-  tree (`DisabledCellRefs` forces `F = 0.0` immediately when initially disabled).
+  raw directional sun diffuse plus ambient (no `SunlightScale` or specular), alpha discard at `128 / 255`,
+  and a 4×4 Bayer stipple fade driven by `F = 1 - full_fade` per
+  tree (`DisabledCellRefs` forces `F = 0.0` immediately when initially disabled; see `#1213`).
 - **Fail closed.** Chunk files and the shared atlas pass SHA-256 checks before admission; missing or
-  corrupted payloads log once and disable tree LOD cleanly for the pack.
+  corrupted payloads log once and disable tree LOD cleanly for the pack. Transient I/O and query
+  errors retry up to three times with capped backoff before disabling cleanly.
 
 Terrain chunks cut from retail `.btr` blocks (see the
 [LOD compiler](../converters/lod-compiler.md#retail-terrain-import-the-default-source)) use the
