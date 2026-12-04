@@ -811,7 +811,7 @@
     "streaming|config|foreign_field_reach|EngineConfig.streaming_frame_ms": 1,
     "streaming|config|foreign_field_reach|EngineConfig.streaming_memory_mib": 1,
     "streaming|config|foreign_field_reach|EngineConfig.sun_position": 1,
-    "streaming|config|foreign_field_reach|EngineConfig.terrain_lod": 10,
+    "streaming|config|foreign_field_reach|EngineConfig.terrain_lod": 6,
     "streaming|config|foreign_field_reach|EngineConfig.unload_radius": 3,
     "streaming|config|foreign_field_reach|EngineConfig.visual_profile": 5,
     "streaming|config|foreign_field_reach|EngineConfig.worldspace_id": 11,
@@ -965,5 +965,5 @@
     "world|streaming|non_pub_reach|creation_to_bevy": 2,
     "world|streaming|non_pub_reach|streaming::lod::verify_payload_hash": 2
   },
-  "revision": 6
+  "revision": 7
 }

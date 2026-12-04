@@ -1,7 +1,7 @@
 //! Native LOD chunk contracts shared by the offline compiler and the runtime.
 //!
-//! Fixed spatial tiers past the full-detail grid (ADR-0011): 4-, 8-, and
-//! 16-cell blocks. Chunk payloads are GLB files; the database holds the
+//! Fixed spatial tiers past the full-detail grid (ADR-0011): 4-, 8-, 16- and
+//! 32-cell blocks. Chunk payloads are GLB files; the database holds the
 //! spatial index, never blobs (ADR-0010). Anchoring uses per-worldspace
 //! origins with floor division toward negative infinity, so a position just
 //! west of zero lands in cell -1 (GEOM-02).
@@ -16,8 +16,12 @@ pub enum LodTier {
     Tier4 = 4,
     /// 8x8-cell chunks.
     Tier8 = 8,
-    /// 16x16-cell chunks, the farthest compiled tier.
+    /// 16x16-cell chunks.
     Tier16 = 16,
+    /// 32x32-cell terrain blocks, the widest tier that draws (RF-S9-A3-2, unreviewed transfer).
+    /// Only the retail terrain import compiles it: self-built terrain, object LOD and tree LOD
+    /// stop at [`LodTier::Tier16`] or below.
+    Tier32 = 32,
 }
 
 /// Full LAND sample intervals along one terrain quadrant edge.
@@ -29,7 +33,15 @@ pub const TERRAIN_QUADRANT_INDEX_COUNT: usize = 3 * (TERRAIN_QUADRANT_VERTEX_COU
 
 impl LodTier {
     /// All tiers from nearest to farthest.
-    pub const ALL: [LodTier; 3] = [LodTier::Tier4, LodTier::Tier8, LodTier::Tier16];
+    pub const ALL: [LodTier; 4] = [
+        LodTier::Tier4,
+        LodTier::Tier8,
+        LodTier::Tier16,
+        LodTier::Tier32,
+    ];
+
+    /// The tiers that Mudcrab compiles itself, from LAND and from object LOD blocks.
+    pub const SELF_BUILT: [LodTier; 3] = [LodTier::Tier4, LodTier::Tier8, LodTier::Tier16];
 
     /// Chunk side length in exterior cells.
     pub const fn side_cells(self) -> i32 {
@@ -43,17 +55,19 @@ impl LodTier {
             4 => Some(LodTier::Tier4),
             8 => Some(LodTier::Tier8),
             16 => Some(LodTier::Tier16),
+            32 => Some(LodTier::Tier32),
             _ => None,
         }
     }
 
     /// The next coarser tier, if any. Tier selection walks outward; there is
-    /// nothing past [`LodTier::Tier16`].
+    /// nothing past [`LodTier::Tier32`].
     pub const fn coarser(self) -> Option<LodTier> {
         match self {
             LodTier::Tier4 => Some(LodTier::Tier8),
             LodTier::Tier8 => Some(LodTier::Tier16),
-            LodTier::Tier16 => None,
+            LodTier::Tier16 => Some(LodTier::Tier32),
+            LodTier::Tier32 => None,
         }
     }
 
@@ -64,6 +78,7 @@ impl LodTier {
             LodTier::Tier4 => None,
             LodTier::Tier8 => Some(LodTier::Tier4),
             LodTier::Tier16 => Some(LodTier::Tier8),
+            LodTier::Tier32 => Some(LodTier::Tier16),
         }
     }
 }
@@ -481,16 +496,20 @@ mod tests {
 
     #[test]
     fn tiers_order_nearest_to_farthest() {
-        assert_eq!(LodTier::ALL.map(LodTier::side_cells), [4, 8, 16]);
+        assert_eq!(LodTier::ALL.map(LodTier::side_cells), [4, 8, 16, 32]);
+        assert_eq!(LodTier::SELF_BUILT.map(LodTier::side_cells), [4, 8, 16]);
         assert_eq!(LodTier::Tier4.coarser(), Some(LodTier::Tier8));
         assert_eq!(LodTier::Tier8.coarser(), Some(LodTier::Tier16));
-        assert_eq!(LodTier::Tier16.coarser(), None);
+        assert_eq!(LodTier::Tier16.coarser(), Some(LodTier::Tier32));
+        assert_eq!(LodTier::Tier32.coarser(), None);
+        assert_eq!(LodTier::Tier32.finer(), Some(LodTier::Tier16));
         assert_eq!(LodTier::Tier4.finer(), None);
         assert_eq!(LodTier::Tier16.finer(), Some(LodTier::Tier8));
         assert_eq!(LodTier::from_side_cells(4), Some(LodTier::Tier4));
         assert_eq!(LodTier::from_side_cells(8), Some(LodTier::Tier8));
         assert_eq!(LodTier::from_side_cells(16), Some(LodTier::Tier16));
-        assert_eq!(LodTier::from_side_cells(32), None);
+        assert_eq!(LodTier::from_side_cells(32), Some(LodTier::Tier32));
+        assert_eq!(LodTier::from_side_cells(64), None);
         assert_eq!(LodTier::from_side_cells(0), None);
         assert_eq!(LodTier::from_side_cells(-4), None);
     }

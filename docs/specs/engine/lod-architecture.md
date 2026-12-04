@@ -30,8 +30,9 @@ then SSR with probes and the planar camera disabled, each with its own gates.
 
 ## Tier model
 
-Fixed spatial tiers past the full-detail grid: 4-, 8-, and 16-cell blocks
-(`side_cells` 4/8/16, DynDOLOD GEOM-01). Block size, mesh source, distance
+Fixed spatial tiers past the full-detail grid: 4-, 8-, 16- and 32-cell blocks
+(`side_cells` 4/8/16/32, DynDOLOD GEOM-01). Only terrain imported from the retail files has the
+32-cell tier. Self-built terrain, object LOD and tree LOD stop earlier. Block size, mesh source, distance
 policy, and variant stay separate dimensions (ARCH-03). Per-worldspace LOD
 origins anchor chunks; floor division rounds toward negative infinity so a
 position just west of zero lands in cell -1 (GEOM-02). `worldspaces` needs
@@ -52,8 +53,8 @@ so fast travel cannot strand half-loaded chunks. Unload uses hysteresis:
 drop a tier only when the camera leaves tier range plus a margin ring, so
 boundary oscillation does not thrash loads.
 Each tier queries, admits, retains and unloads at its own reach plus two
-cells. With the default reach of 17/33/92 cells that is 19/35/94 cells for
-tiers 4/8/16. Coarse tiers retain inner coverage for fallback while finer data is
+cells. With the default reach of 17/33/66/92 cells that is 19/35/68/94 cells for
+tiers 4/8/16/32. Coarse tiers retain inner coverage for fallback while finer data is
 pending or unavailable.
 
 ## Distance configuration (Skyrim INI parity)
@@ -83,16 +84,24 @@ block of `level` cells is replaced by its four children while the planar
 distance from the camera to the block's box is under `fSplitDistanceMult` x
 `level` x 2,048 x sqrt(2) units: 34,756 / 69,512 / 139,023 units at levels 8 /
 16 / 32 with the default 1.5. The blocks are the aligned `level`-cell blocks
-that start at the worldspace LOD origin. A level-16 block that is not split
-draws tier 16, a level-8 block that is not split draws tier 8, and otherwise
-tier 4 draws. The edges are block-aligned steps, not circles, so where a tier
+that start at the worldspace LOD origin. Wider nodes always split. A level-32,
+level-16 or level-8 block that is not split draws its own tier, and otherwise
+tier 4 draws (SPEC-9 rows RF-S9-A3-2 and RF-S9-A3-3, unreviewed transfer). A block
+that touches the whole `uGridsToLoad` square around the camera's cell always
+splits (row RF-S9-A3-5, unreviewed transfer). The edges are block-aligned steps, not circles, so where a tier
 ends depends on where the camera is inside its block. For example, put the camera
 at the centre of the cell that starts an aligned block (origin 0 or -96). East of
 it, tier 4 covers cells 0 to 15 and tier 8 covers cells 16 to 31. West of it,
-tier 4 stops at cell -8 and tier 8 at cell -32. No level-32 tier is compiled, so tier 16 draws wherever retail
-would draw level 16 or 32. Terrain draws out to `fBlockMaximumDistance` x
-`fSplitDistanceMult` (375,000 units, 92 cells), measured from the centre of the camera's cell. A
-coarser ready tier stands in until the wanted tier is ready.
+tier 4 stops at cell -8 and tier 8 at cell -32. A pack that holds no level-32 chunk near the camera,
+such as a pack converted before this tier existed, draws tier 16 wherever level 32 would draw.
+STAND-IN(#1231): retail also reads a cell visibility bitset (SPEC-9 row RF-S9-A3-6, unreviewed transfer); Mudcrab permits every block.
+
+Terrain blocks replace each other as whole blocks (SPEC-9 row RF-S9-A3-9, unreviewed transfer).
+A drawn parent block stays until every child chunk that the pack lists for it is ready. Child
+chunks stay until their parent is ready. The retail time between attach and removal is not known.
+
+Terrain draws out to `fBlockMaximumDistance` x
+`fSplitDistanceMult` (375,000 units, 92 cells), measured from the centre of the camera's cell.
 STAND-IN(#1232): retail terrain selection reads no maximum distance (SPEC-9 row RF-S9-A3-8, unreviewed transfer) and its projection limits the view.
 
 Near-to-LOD overlap uses retail's vertex-shader lowering rule: LOD land vertices stay in the
@@ -132,7 +141,9 @@ way, and a cell that is not loaded yet keep their LOD land up. The engine logs e
 STAND-IN(#1223): the retail rule knows no cell that is still loading, so this limit is a Mudcrab choice.
 
 The query and keep radius of a tier is its parent's split distance plus the
-parent's cells: 17 / 33 / 92 cells at the defaults
+parent's cells, or the reach of the `uGridsToLoad` forced split when that is
+larger. The widest tier reaches the view reach: 17 / 33 / 66 / 92 cells at the
+defaults, and 17 / 33 / 92 cells without level-32 chunks
 (`TerrainLodDistances::reach_cells`).
 
 Child worldspaces whose `WRLD PNAM` bit `0x02` (`Use LOD Data`) is set inherit
@@ -261,11 +272,11 @@ that reach was deferred and has not been measured. The retail terrain rule above
 replaced it, so `--ini` values no longer reproduce those runs.
 The camera far plane follows the largest configured reach.
 
-Not yet honoured: level-32 terrain (no compiled tier), `fTreeLoadDistance`
-(Phase 3), the `[LOD]` fade-out multipliers, the mesh LOD fade distances, and retail's
-flag 0x8000 (RF-LOD-006) on terrain chunks (#1195; already honoured on object LOD chunks, whereas
-terrain selection does not yet force level 4 at low `fSplitDistanceMult`), and the
-Skyrim quality presets themselves. The engine does not search for the user's
+Terrain selection does not read the large-reference grid flag 0x8000 of object LOD (SPEC-9 rows
+RF-S9-A6-1 and RF-S9-A6-2, unreviewed transfer).
+
+Not yet honoured: `fTreeLoadDistance` (Phase 3), the `[LOD]` fade-out multipliers, the mesh LOD
+fade distances, and the Skyrim quality presets themselves. The engine does not search for the user's
 `My Games` INI files; a launcher or script passes them explicitly.
 
 Handoff: each GLB chunk has a stable source-cell node with separately

@@ -34,7 +34,7 @@ use bevy::{
     world_serialization::{WorldAsset, WorldAssetRoot, WorldInstanceReady},
 };
 use sha2::{Digest, Sha256};
-use shared::lod::{ChunkKey, LodOrigin, LodTier, TERRAIN_QUADRANT_INDEX_COUNT, nodes};
+use shared::lod::{ChunkAnchor, ChunkKey, LodOrigin, LodTier, TERRAIN_QUADRANT_INDEX_COUNT, nodes};
 use std::{
     any::TypeId,
     collections::{HashMap, HashSet, VecDeque},
@@ -74,20 +74,22 @@ impl SplitTests {
     }
 
     /// The tier for `cell`, or `None` beyond the view reach, with each split test that the walk
-    /// reaches recorded.
+    /// reaches recorded. A block in `held` stays whole although its test is true.
     fn tier(
         &mut self,
         distances: &TerrainLodDistances,
         camera: DVec2,
         cell: IVec2,
+        held: &HashSet<TerrainBlock>,
     ) -> Option<LodTier> {
         let origin = self.origin;
         distances.terrain_within_view_reach(camera, cell).then(|| {
-            TerrainLodDistances::terrain_tier_walk(cell, origin, |block| {
-                *self
+            distances.terrain_tier_walk(cell, origin, |block| {
+                let splits = *self
                     .answers
                     .entry(block)
-                    .or_insert_with(|| distances.terrain_block_splits(camera, origin, block))
+                    .or_insert_with(|| distances.terrain_block_splits(camera, origin, block));
+                splits && !held.contains(&block)
             })
         })
     }
@@ -180,6 +182,11 @@ pub(super) struct LodStreaming {
     visibility_revision: u64,
     terrain_batch_commit_used: bool,
     split_tests: SplitTests,
+    /// The blocks that the last selection kept whole ([`Self::blocks_waiting_for_children`]).
+    held_blocks: HashSet<TerrainBlock>,
+    /// Whether a level-32 chunk of the current worldspace is known. A pack converted without the
+    /// level-32 tier holds none, and then tier 16 is the widest tier.
+    level32_present: bool,
     land_fades: LandFades,
     pub(super) overlap_rect: Vec4,
     /// The inclusive cell bounds behind `overlap_rect`. Absolute cells, so a render-origin
@@ -218,6 +225,8 @@ impl Default for LodStreaming {
             visibility_revision: 0,
             terrain_batch_commit_used: false,
             split_tests: SplitTests::default(),
+            held_blocks: HashSet::new(),
+            level32_present: false,
             land_fades: LandFades::default(),
             overlap_rect: TerrainLodSettings::EMPTY_RECT,
             overlap_bounds: None,
@@ -248,7 +257,9 @@ impl LodStreaming {
         let lod_worldspace = lod_data_worldspace(worldspace, environment)?;
         // stand-in(#939): The seam pairing is inferred. Query the loaded LOD tree at the
         // land cell centre using Mudcrab's tier selector before full-detail visibility hides it.
-        let wanted = distances.terrain_tier(camera, cell, self.grid_origin)?;
+        let wanted =
+            self.terrain_distances(*distances)
+                .terrain_tier(camera, cell, self.grid_origin)?;
         let origin = LodOrigin::new(self.grid_origin.x, self.grid_origin.y);
         for tier in LodTier::ALL.into_iter().filter(|tier| *tier >= wanted) {
             let anchor = origin.chunk_for_cell(tier, cell.x, cell.y);
@@ -288,6 +299,41 @@ impl LodStreaming {
         let count = self.query_retries.get(&tier).map_or(0, |(count, _)| *count);
         let retry_at = lod_retry_deadline(class, count, now);
         self.query_retries.insert(tier, (count, retry_at));
+    }
+
+    /// The terrain distances in force for the current worldspace of the pack.
+    fn terrain_distances(&self, distances: TerrainLodDistances) -> TerrainLodDistances {
+        if self.level32_present {
+            distances
+        } else {
+            distances.without_level32()
+        }
+    }
+
+    /// The blocks that stay whole although their split test is true: the block's own chunk is
+    /// drawn and a child chunk that the pack lists is not ready yet. A parent block and its
+    /// children replace each other as whole blocks (RF-S9-A3-9, unreviewed transfer).
+    fn blocks_waiting_for_children(&self) -> HashSet<TerrainBlock> {
+        let queued = self
+            .pending_chunks
+            .iter()
+            .filter(|(generation, _, _)| *generation == self.generation)
+            .map(|(_, metadata, _)| metadata.key)
+            .filter(|key| !self.chunks.contains_key(key));
+        self.chunks
+            .iter()
+            .filter(|(_, status)| !matches!(status, LodChunkStatus::Ready { .. }))
+            .map(|(key, _)| *key)
+            .chain(queued)
+            .filter_map(|child| {
+                let tier = child.tier.coarser()?;
+                let anchor =
+                    ChunkAnchor::new(child.anchor.x.div_euclid(2), child.anchor.y.div_euclid(2));
+                let parent = ChunkKey::new(child.worldspace_id, tier, anchor);
+                matches!(self.chunks.get(&parent), Some(LodChunkStatus::Ready { .. }))
+                    .then(|| TerrainBlock::of_chunk(tier, IVec2::new(anchor.x, anchor.y)))
+            })
+            .collect()
     }
 
     fn has_queued_chunks(&self) -> bool {
@@ -618,11 +664,15 @@ pub(super) fn plan_lod_chunks(
         // would otherwise re-select their tier while the camera stands still.
         streaming.visibility_dirty = true;
     }
+    if streaming.worldspace_id != Some(worldspace_id) {
+        streaming.level32_present = false;
+    }
+    let terrain = streaming.terrain_distances(config.lod_distances());
     if streaming.center != Some(center)
         || streaming.worldspace_id != Some(worldspace_id)
         || distances_changed
     {
-        streaming.move_center(center, worldspace_id, &config.terrain_lod);
+        streaming.move_center(center, worldspace_id, &terrain);
     }
     let generation = streaming.generation;
     for tier in LodTier::ALL {
@@ -639,7 +689,7 @@ pub(super) fn plan_lod_chunks(
             worldspace_id,
             tier,
             center,
-            query_unload_radius(config.terrain_lod.reach_cells(tier)),
+            query_unload_radius(terrain.reach_cells(tier)),
         );
         match database.request_lod_chunks(generation, query) {
             Ok(()) => {
@@ -658,13 +708,7 @@ pub(super) fn plan_lod_chunks(
 
     let center64 = (i64::from(center.x), i64::from(center.y));
     streaming.chunks.retain(|key, status| {
-        let keep = keep_resident_chunk(
-            *key,
-            status.origin(),
-            worldspace_id,
-            center64,
-            &config.terrain_lod,
-        );
+        let keep = keep_resident_chunk(*key, status.origin(), worldspace_id, center64, &terrain);
         if !keep {
             if let Some(root) = status.root() {
                 commands.entity(root).try_despawn();
@@ -754,6 +798,13 @@ pub(super) fn collect_lod_chunks(
             }
             Ok(chunks) => {
                 streaming.query_retries.remove(&response.query.tier);
+                if response.query.tier == LodTier::Tier32
+                    && !chunks.is_empty()
+                    && !streaming.level32_present
+                {
+                    streaming.level32_present = true;
+                    streaming.visibility_dirty = true;
+                }
                 if !chunks.is_empty()
                     && let Ok(mut projection) = camera_projection.single_mut()
                     && let Projection::Perspective(perspective) = &mut *projection
@@ -817,7 +868,11 @@ pub(super) fn collect_lod_chunks(
             metadata.key,
             metadata.origin,
             (i64::from(center.x), i64::from(center.y)),
-            query_unload_radius(config.terrain_lod.reach_cells(metadata.key.tier)),
+            query_unload_radius(
+                streaming
+                    .terrain_distances(config.lod_distances())
+                    .reach_cells(metadata.key.tier),
+            ),
         ) {
             continue;
         }
@@ -1722,9 +1777,11 @@ pub(super) fn update_terrain_lod_visibility(
     };
     let camera_pos = streaming_camera_xy(config.acceptance_screenshot.is_some(), origin.0, camera);
     let upload_completed = batches.upload_completed();
-    let distances = config.lod_distances();
+    let distances = streaming.p0().terrain_distances(config.lod_distances());
     let grid_origin = streaming.p0().grid_origin;
     let split_started = Instant::now();
+    let held = streaming.p0().blocks_waiting_for_children();
+    let held_changed = held != streaming.p0().held_blocks;
     let (force_apply, split_changed, radius_changed) = {
         let state = streaming.p0();
         (
@@ -1736,8 +1793,12 @@ pub(super) fn update_terrain_lod_visibility(
         )
     };
     profiler.record_elapsed("lod/split_tests", split_started);
-    let full_refresh =
-        force_apply || split_changed || radius_changed || batches_removed || hidden_changed;
+    let full_refresh = force_apply
+        || split_changed
+        || held_changed
+        || radius_changed
+        || batches_removed
+        || hidden_changed;
     // The index's own change set joins the semantic event flags: a patch that just became ready
     // or departed is exactly what a refresh exists to apply.
     let refresh = full_refresh || real_removals || !index.changed.is_empty();
@@ -1795,7 +1856,7 @@ pub(super) fn update_terrain_lod_visibility(
         let mut wanted_for_cell = |cell: IVec2| -> Option<LodTier> {
             *cell_tiers
                 .entry(cell)
-                .or_insert_with(|| split_tests.tier(&distances, camera_pos, cell))
+                .or_insert_with(|| split_tests.tier(&distances, camera_pos, cell, &held))
         };
         // A move recomputes every quadrant's selection but writes only the quadrants whose
         // selection changed, matching the index's external-mutation contract; an explicit
@@ -1867,6 +1928,7 @@ pub(super) fn update_terrain_lod_visibility(
         {
             let mut state = streaming.p1();
             state.split_tests = split_tests;
+            state.held_blocks = held;
             state.visibility_stream_radius = Some(config.stream_radius);
             state.visibility_revision = state.visibility_revision.wrapping_add(1);
         }
@@ -2225,18 +2287,28 @@ fn validate_lod_quadrant_mesh(mesh: &Mesh) -> Result<(), String> {
     }
 }
 
-/// The finest ready tier at least as coarse as the tier retail's terrain rule draws for `cell`
-/// ([`TerrainLodDistances::terrain_tier`]), or `None` when no such tier is ready. A coarser ready tier
-/// stands in until the wanted tier is ready: retail keeps the parent block until its children are
-/// loaded (RF-LOD-011, apply list item 7).
+/// The tier to draw for a cell that wants `wanted` ([`TerrainLodDistances::terrain_tier`]), or
+/// `None` when no tier is ready. The finest ready tier at least as coarse stands in first: retail
+/// keeps the parent block until its children are loaded (RF-LOD-011, apply list item 7). Without
+/// one, the coarsest ready finer tier stays until the parent arrives, because retail attaches the
+/// replacement before it unloads the old blocks (RF-S9-A3-9, unreviewed transfer).
 ///
 /// Near-to-LOD takeover never hides LOD land here (#948): the LOD vertex shader lowers vertices
 /// strictly inside the loaded-grid rectangle instead.
 fn select_tier_for_wanted(wanted: Option<LodTier>, available: u8) -> Option<LodTier> {
     let wanted = wanted?;
+    let ready = |tier: &LodTier| available & (*tier as u8) != 0;
     LodTier::ALL
         .into_iter()
-        .find(|tier| *tier >= wanted && available & (*tier as u8) != 0)
+        .filter(|tier| *tier >= wanted)
+        .find(ready)
+        .or_else(|| {
+            LodTier::ALL
+                .into_iter()
+                .rev()
+                .filter(|tier| *tier < wanted)
+                .find(ready)
+        })
 }
 
 #[cfg(test)]
@@ -3120,6 +3192,11 @@ mod tests {
         LodTier::ALL
             .into_iter()
             .find(|tier| *tier >= wanted && available.contains(tier))
+            .or_else(|| {
+                LodTier::ALL
+                    .into_iter()
+                    .rfind(|tier| *tier < wanted && available.contains(tier))
+            })
     }
 
     #[test]
@@ -3136,7 +3213,7 @@ mod tests {
             },
         ];
         let camera = DVec2::splat(f64::from(CELL_SIZE) * 0.5);
-        for subset in 0u8..8 {
+        for subset in 0u8..(1 << LodTier::ALL.len()) {
             let reference: HashSet<_> = LodTier::ALL
                 .into_iter()
                 .enumerate()
@@ -3159,7 +3236,7 @@ mod tests {
                     assert_eq!(
                         select_terrain_lod_tier(camera, cell, IVec2::ZERO, available, distances),
                         reference_tier_selection(camera, cell, &reference, distances),
-                        "subset {subset:03b}, distance {distance}"
+                        "subset {subset:04b}, distance {distance}"
                     );
                 }
             }
@@ -3171,7 +3248,7 @@ mod tests {
         let distances = side_reach();
         let center = IVec2::new(-32, -16);
         let camera = (center.as_dvec2() + 0.5) * f64::from(CELL_SIZE);
-        for subset in 0u8..8 {
+        for subset in 0u8..(1 << LodTier::ALL.len()) {
             let reference: HashSet<_> = LodTier::ALL
                 .into_iter()
                 .enumerate()
@@ -3185,7 +3262,10 @@ mod tests {
             world.insert_resource(RenderOrigin(center));
             world.insert_resource(StreamingMetrics::default());
             world.insert_resource(ProfilingState::default());
-            world.insert_resource(LodStreaming::default());
+            world.insert_resource(LodStreaming {
+                level32_present: true,
+                ..default()
+            });
             world.spawn((
                 StreamingCamera,
                 Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
@@ -3228,7 +3308,7 @@ mod tests {
                 assert_eq!(
                     *world.get::<Visibility>(entity).unwrap(),
                     expected_visibility,
-                    "subset {subset:03b} changed rebased negative-grid coverage"
+                    "subset {subset:04b} changed rebased negative-grid coverage"
                 );
             }
             assert_eq!(
@@ -3256,16 +3336,17 @@ mod tests {
         )
     }
 
-    /// The retail terrain rule (RF-LOD-003) with the High-preset defaults: a level-8 block splits
-    /// to tier 4 below 34,756 units, a level-16 block to tier 8 below 69,512, and the rest is
-    /// tier 16 out to the outer reach. The camera is the centre of cell zero.
+    /// The retail terrain rule (RF-LOD-003) with the default `fSplitDistanceMult` of 1.5: a
+    /// level-8 block splits to tier 4 below 34,756 units, a level-16 block to tier 8 below
+    /// 69,512, a level-32 block to tier 16 below 139,023, and the rest is tier 32 out to the
+    /// view reach. The camera is the centre of cell zero.
     #[test]
     fn configured_skyrim_distances_set_each_tier_reach() {
         let skyrim = TerrainLodDistances::default();
         // Query radius: split distance of the parent level plus the parent's cells.
         assert_eq!(
             LodTier::ALL.map(|tier| skyrim.reach_cells(tier)),
-            [17, 33, 92]
+            [17, 33, 66, 92]
         );
         let available = tier_mask(LodTier::ALL);
         // The level-8 block [8, 16) starts 30,720 units from the camera: split, so tier 4.
@@ -3273,15 +3354,17 @@ mod tests {
         // The level-8 block [16, 24) starts 63,488 units away: not split. The level-16 block
         // [16, 32) is under 69,512 units: split, so tier 8 draws.
         assert_eq!(select_east(17, available, &skyrim), Some(LodTier::Tier8));
-        // The level-16 block [32, 48) starts 129,024 units away: tier 16 (no tier 32 compiled).
+        // The level-16 block [32, 48) starts 129,024 units away: not split, so tier 16. Its
+        // level-32 block is under 139,023 units.
         assert_eq!(select_east(40, available, &skyrim), Some(LodTier::Tier16));
-        assert_eq!(select_east(92, available, &skyrim), Some(LodTier::Tier16));
+        // The level-32 block [64, 96) starts 260,096 units away: not split.
+        assert_eq!(select_east(92, available, &skyrim), Some(LodTier::Tier32));
         assert_eq!(select_east(93, available, &skyrim), None);
         // A smaller `fSplitDistanceMult` shortens the terrain tiers, not the chunk sizes.
         let short = side_reach();
         assert_eq!(
             LodTier::ALL.map(|tier| short.reach_cells(tier)),
-            [14, 28, 16]
+            [14, 28, 16, 16]
         );
         assert_eq!(select_east(12, available, &short), Some(LodTier::Tier8));
         assert_eq!(query_unload_radius(skyrim.reach_cells(LodTier::Tier4)), 19);
@@ -3292,6 +3375,7 @@ mod tests {
             ..skyrim
         };
         assert_eq!(unbounded.reach_cells(LodTier::Tier16), i32::MAX);
+        assert_eq!(unbounded.reach_cells(LodTier::Tier32), i32::MAX);
         assert_eq!(query_unload_radius(i32::MAX), i32::MAX);
     }
 
@@ -3330,8 +3414,8 @@ mod tests {
 
     #[test]
     fn tier_residency_bounds_near_chunks_and_preserves_coarse_inner_fallback() {
-        // The query radius of each tier plus the unload margin: 14, 28 and 16 cells of reach.
-        assert_eq!(LodTier::ALL.map(default_unload_radius), [16, 30, 18]);
+        // The query radius of each tier plus the unload margin: 14, 28, 16 and 16 cells of reach.
+        assert_eq!(LodTier::ALL.map(default_unload_radius), [16, 30, 18, 18]);
         for tier in LodTier::ALL {
             let origin = LodOrigin::new(-4, -4);
             let inner = ChunkKey::new(1, tier, origin.chunk_for_cell(tier, -1, -1));
@@ -3394,8 +3478,10 @@ mod tests {
                     }
                 }
                 assert!(bounded < previous, "a wider radius keeps more chunks");
-                for dx in -tier.side_cells()..=tier.side_cells() {
-                    for dy in -tier.side_cells()..=tier.side_cells() {
+                // The side reach of the widest tier is shorter than its own side.
+                let span = tier.side_cells().min(radius);
+                for dx in -span..=span {
+                    for dy in -span..=span {
                         let cell = center + IVec2::new(dx, dy);
                         let key =
                             ChunkKey::new(1, tier, origin.chunk_for_cell(tier, cell.x, cell.y));
@@ -3851,6 +3937,71 @@ mod tests {
         );
         assert_eq!(select_east(17, coarse_only, &defaults), None);
         assert_eq!(select_east(2, 0, &defaults), None);
+
+        // Until the wanted tier or a coarser one is ready, the coarsest ready finer tier stays
+        // (RF-S9-A3-9, unreviewed transfer).
+        assert_eq!(
+            select_east(16, tier_mask([LodTier::Tier4, LodTier::Tier8]), &defaults),
+            Some(LodTier::Tier8)
+        );
+        assert_eq!(
+            select_east(16, tier_mask([LodTier::Tier4]), &defaults),
+            Some(LodTier::Tier4)
+        );
+    }
+
+    /// RF-S9-A3-9 (unreviewed transfer): a drawn parent block stays whole while a listed child
+    /// chunk is not ready, and splits when every listed child is ready.
+    #[test]
+    fn a_drawn_parent_block_waits_for_all_listed_children() {
+        let ready = || LodChunkStatus::Ready {
+            root: Entity::PLACEHOLDER,
+            origin: LodOrigin::new(0, 0),
+        };
+        let key = |tier, x, y| ChunkKey::new(1, tier, ChunkAnchor::new(x, y));
+        let mut streaming = LodStreaming::default();
+        streaming
+            .chunks
+            .insert(key(LodTier::Tier16, -1, 0), ready());
+        streaming.chunks.insert(key(LodTier::Tier8, -2, 0), ready());
+        assert!(streaming.blocks_waiting_for_children().is_empty());
+        let late = key(LodTier::Tier8, -1, 1);
+        streaming.chunks.insert(
+            late,
+            LodChunkStatus::Loading {
+                root: Entity::PLACEHOLDER,
+                generation: 0,
+                origin: LodOrigin::new(0, 0),
+            },
+        );
+        assert_eq!(
+            streaming.blocks_waiting_for_children(),
+            HashSet::from([TerrainBlock::of_chunk(LodTier::Tier16, IVec2::new(-1, 0))])
+        );
+        // A held block draws its own tier although its split test is true.
+        let distances = TerrainLodDistances::default();
+        let camera = DVec2::new(-0.5, 0.5) * f64::from(CELL_SIZE);
+        let cell = IVec2::new(-1, 0);
+        let mut tests = SplitTests::default();
+        assert_eq!(
+            tests.tier(
+                &distances,
+                camera,
+                cell,
+                &streaming.blocks_waiting_for_children()
+            ),
+            Some(LodTier::Tier16)
+        );
+        streaming.chunks.insert(late, ready());
+        assert_eq!(
+            tests.tier(
+                &distances,
+                camera,
+                cell,
+                &streaming.blocks_waiting_for_children()
+            ),
+            Some(LodTier::Tier4)
+        );
     }
 
     #[test]
@@ -4603,7 +4754,10 @@ mod tests {
         world.insert_resource(RenderOrigin(IVec2::ZERO));
         world.insert_resource(StreamingMetrics::default());
         world.insert_resource(ProfilingState::default());
-        world.insert_resource(LodStreaming::default());
+        world.insert_resource(LodStreaming {
+            level32_present: true,
+            ..default()
+        });
         let camera = world
             .spawn((
                 StreamingCamera,
@@ -4734,35 +4888,39 @@ mod tests {
         let visible_before_removal = world
             .resource::<StreamingMetrics>()
             .visible_lod_terrain_patches;
-        world
-            .entity_mut(lod_patches[&(IVec2::ZERO, LodTier::Tier8, 1)])
-            .despawn();
-        world
-            .run_system_once(update_terrain_lod_visibility)
-            .unwrap();
-        assert_eq!(
+        let visible = |world: &mut World| {
+            world
+                .run_system_once(update_terrain_lod_visibility)
+                .unwrap();
             world
                 .resource::<StreamingMetrics>()
-                .visible_lod_terrain_patches,
-            visible_before_removal,
-            "the ready coarser tier stands in for a removed patch (retail keeps the parent)"
-        );
+                .visible_lod_terrain_patches
+        };
+        // Cell zero wants tier 8. Without it the coarser tiers stand in, finest first (retail
+        // keeps the parent). Without those the ready finer tier stays (RF-S9-A3-9, unreviewed
+        // transfer).
+        for (removed, shown) in [
+            (LodTier::Tier8, LodTier::Tier16),
+            (LodTier::Tier16, LodTier::Tier32),
+            (LodTier::Tier32, LodTier::Tier4),
+        ] {
+            world.despawn(lod_patches[&(IVec2::ZERO, removed, 1)]);
+            assert_eq!(
+                visible(&mut world),
+                visible_before_removal,
+                "a ready tier stands in for removed {removed:?}"
+            );
+            assert_eq!(
+                *world
+                    .get::<Visibility>(lod_patches[&(IVec2::ZERO, shown, 1)])
+                    .unwrap(),
+                Visibility::Inherited,
+                "{shown:?} stands in for removed {removed:?}"
+            );
+        }
+        world.despawn(lod_patches[&(IVec2::ZERO, LodTier::Tier4, 1)]);
         assert_eq!(
-            *world
-                .get::<Visibility>(lod_patches[&(IVec2::ZERO, LodTier::Tier16, 1)])
-                .unwrap(),
-            Visibility::Inherited
-        );
-        world
-            .entity_mut(lod_patches[&(IVec2::ZERO, LodTier::Tier16, 1)])
-            .despawn();
-        world
-            .run_system_once(update_terrain_lod_visibility)
-            .unwrap();
-        assert_eq!(
-            world
-                .resource::<StreamingMetrics>()
-                .visible_lod_terrain_patches,
+            visible(&mut world),
             visible_before_removal - 1,
             "removing the last ready patch updates visibility metrics"
         );
@@ -5403,7 +5561,10 @@ mod tests {
             ..EngineConfig::default()
         })
         .insert_resource(RenderOrigin(IVec2::ZERO))
-        .insert_resource(LodStreaming::default())
+        .insert_resource(LodStreaming {
+            level32_present: true,
+            ..default()
+        })
         .insert_resource(StreamingCommitBudget::default())
         .insert_resource(StreamingMetrics::default())
         .insert_resource(ProfilingState::default())

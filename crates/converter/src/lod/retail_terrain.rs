@@ -1,6 +1,6 @@
 //! Compiles retail terrain LOD blocks (`.btr`, colour map, normal map) into terrain LOD chunks.
 //!
-//! One retail block of level 4, 8 or 16 becomes one chunk of the same tier and anchor. The chunk
+//! One retail block of level 4, 8, 16 or 32 becomes one chunk of the same tier and anchor. The chunk
 //! keeps the layout the runtime already reads: a node per source cell, a `terrain` group, and four
 //! quadrant nodes with one mesh each, so handoff to full-detail cells works as before.
 //!
@@ -380,7 +380,7 @@ pub struct BlockStats {
     pub bytes: usize,
 }
 
-/// The tier of a retail block level, or `None` when the runtime has no such tier (level 32).
+/// The tier of a retail block level, or `None` when the runtime has no such tier.
 pub fn tier_for_level(level: u32) -> Option<LodTier> {
     // silent-ok: a level that does not fit i32 has no tier, which callers count as no_runtime_tier
     i32::try_from(level).ok().and_then(LodTier::from_side_cells)
@@ -392,7 +392,7 @@ pub fn tier_for_level(level: u32) -> Option<LodTier> {
     clippy::cast_sign_loss,
     clippy::cast_possible_wrap,
     clippy::float_cmp,
-    reason = "cell offsets are bounded by the tier side (4, 8 or 16); bounds are stored as f32"
+    reason = "cell offsets are bounded by the tier side (at most 32); bounds are stored as f32"
 )]
 pub fn compile_block(block: &RetailBlock<'_>) -> Result<(TerrainChunk, BlockStats)> {
     let tier = tier_for_level(block.level)
@@ -1240,10 +1240,11 @@ mod tests {
     }
 
     #[test]
-    fn tiers_exist_for_levels_4_8_16_only() {
+    fn tiers_exist_for_levels_4_8_16_32_only() {
         assert_eq!(tier_for_level(4), Some(LodTier::Tier4));
         assert_eq!(tier_for_level(16), Some(LodTier::Tier16));
-        assert_eq!(tier_for_level(32), None);
+        assert_eq!(tier_for_level(32), Some(LodTier::Tier32));
+        assert_eq!(tier_for_level(64), None);
         assert_eq!(tier_for_level(0), None);
     }
 

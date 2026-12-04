@@ -1255,11 +1255,12 @@ Display bUseMultipleLuminanceReferences 1 - -
             (40_000.0, 80_000.0, 300_000.0, 2.0)
         );
         // Query radius: tier 4 = ceil(2 * 8 * 2048 * sqrt(2) / 4096) + 8 = 12 + 8; tier 8 =
-        // ceil(2 * 16 * 2048 * sqrt(2) / 4096) + 16 = 23 + 16; tier 16 = the query bound,
+        // ceil(2 * 16 * 2048 * sqrt(2) / 4096) + 16 = 23 + 16; tier 16 =
+        // ceil(2 * 32 * 2048 * sqrt(2) / 4096) + 32 = 46 + 32; tier 32 = the view reach,
         // 300000 * 2 / 4096 = 146.5 cells.
         assert_eq!(
             LodTier::ALL.map(|tier| lod.reach_cells(tier)),
-            [20, 39, 146]
+            [20, 39, 78, 146]
         );
     }
 
