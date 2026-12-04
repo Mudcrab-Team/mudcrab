@@ -472,6 +472,14 @@ LOD-B15|2026-12-02|self-built terrain LOD baked sRGB-decoded diffuse multiplied 
 - **Unexplained gap (`1` worldspace, `337` `LAND` cells)**:
   - `DLC01Boneyard` (`0x0200528D`, `337` `LAND` cells, `no_lodsettings_missing`): `WRLD.DATA` does not set `Small World` (`data_flags = 2`), `parent_flags = 4` sets only `Use Map Data` (`0x04`) with `Use LOD Data` (`0x02`) unset and `parent_world = Tamriel`, and archives ship no `lodsettings/dlc01boneyard.lod` and no `meshes/terrain/dlc01boneyard/` blocks; why no terrain LOD origin or `.btr` exists remains open for triage (`#1204`).
 
+An input that cannot be read is reported as unknown, never as zero or covered, and the other audit categories still run:
+
+- A failed `LAND` or worldspace flag query leaves those values unknown (`land_cells_unknown`, `worldspace_flags_unknown`).
+- Without a `lod_chunks` table, a chunk count is `0` only if `lod-manifest.json` is absent or declares no terrain chunk. Otherwise it is unknown (`lod_chunks_unreadable`).
+- A world is `covered` only if its chunk rows and files pass the path, origin and hash checks and the manifest can be read. If not, the row count stays, the disposition is `unexplained_gap`, and its `LAND` cells count as unknown.
+- A chunk that the manifest lists without a row gives `terrain_manifest_row_missing`. A world with no row at all then has an unknown count.
+- A `.btr` with an unrecognised name leaves retail mesh presence unknown (`retail_terrain_mesh_unrecognised`).
+
 ## Owned blocking compilation
 
 Terrain compilation runs on Tokio's blocking pool with owned configuration,

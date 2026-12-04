@@ -155,6 +155,7 @@ pub struct TerrainCoverageTotals {
     pub with_lod_origin: usize,
     pub with_chunks: usize,
     pub without_chunks_with_land: usize,
+    /// Worldspaces whose chunk count is unknown, or whose chunk rows fail a check.
     pub unknown_chunk_worlds: usize,
     pub total_land_cells: u64,
     pub covered_land_cells: u64,
@@ -271,6 +272,15 @@ pub fn run(options: &Options) -> Result<ReconcileReport> {
     Ok(report)
 }
 
+/// A fact in the terminal table. A missing observation must not look like "no".
+fn yes_no(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    }
+}
+
 /// Prints the human table and the operator-only examples.
 pub fn print_report(report: &ReconcileReport) {
     println!("| category | world | level | retail | pack | explained | unexplained | status |");
@@ -294,12 +304,12 @@ pub fn print_report(report: &ReconcileReport) {
     if !coverage.worldspaces.is_empty() {
         println!("\nTerrain LOD worldspace coverage:");
         println!(
-            "| worldspace | form_id | land_cells | lod_origin | chunks | disposition | reason |"
+            "| worldspace | form_id | land_cells | lod_origin | chunks | small_world | parent_lod | retail_lodsettings | retail_blocks | disposition | reason |"
         );
-        println!("|---|---|---:|:---:|---:|---|---|");
+        println!("|---|---|---:|:---:|---:|:---:|:---:|:---:|:---:|---|---|");
         for row in &coverage.worldspaces {
             println!(
-                "| {} | {} | {} | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 row.editor_id,
                 row.worldspace_hex,
                 row.land_cells
@@ -307,6 +317,10 @@ pub fn print_report(report: &ReconcileReport) {
                 if row.lod_origin_present { "yes" } else { "no" },
                 row.chunk_count
                     .map_or_else(|| "unknown".to_owned(), |chunks| chunks.to_string()),
+                yes_no(row.small_world),
+                yes_no(row.uses_parent_lod),
+                yes_no(row.retail_lodsettings),
+                yes_no(row.retail_terrain_blocks),
                 gap_disposition_label(row.disposition),
                 row.reason.unwrap_or("-"),
             );
@@ -732,6 +746,8 @@ impl PackRnam {
 struct PackWorldTerrainFacts {
     land_cells: Option<u64>,
     chunk_count: Option<u64>,
+    /// Why the chunk count is unknown, or why the counted rows do not prove coverage.
+    chunk_fault: Option<&'static str>,
     small_world: Option<bool>,
     uses_parent_lod: Option<bool>,
 }
@@ -775,7 +791,6 @@ impl Pack {
         .wrap_err_with(|| format!("cannot open {}", database.display()))?;
         let (worlds, worlds_by_id) = read_worlds(&connection)
             .wrap_err("the pack has no readable worldspace table; it is not a converter pack")?;
-        let world_terrain_facts = read_world_terrain_facts(&connection, &worlds_by_id)?;
         let manifest = read_manifest(root);
         let (terrain, reconciliation) = match &manifest {
             Ok(Some(manifest)) => (
@@ -791,6 +806,8 @@ impl Pack {
                 (TerrainState::Unknown("lod_manifest_unreadable"), None)
             }
         };
+        let world_terrain_facts =
+            read_world_terrain_facts(root, &connection, &worlds_by_id, &manifest, &terrain);
         let terrain_listing_failed = reconciliation
             .as_ref()
             .is_some_and(|counts| counts.terrain_listing_failed);
@@ -898,97 +915,326 @@ fn read_worlds(
     Ok((by_name, by_id))
 }
 
+/// Reads the per-worldspace inputs of the terrain coverage report. Every input is optional: one
+/// that cannot be read is printed and left unknown, so the other audit categories still run.
 fn read_world_terrain_facts(
+    root: &Path,
     connection: &Connection,
     worlds_by_id: &BTreeMap<u32, PackWorld>,
-) -> Result<BTreeMap<u32, PackWorldTerrainFacts>> {
+    manifest: &Result<Option<LodManifest>>,
+    terrain: &TerrainState,
+) -> BTreeMap<u32, PackWorldTerrainFacts> {
     let mut facts: BTreeMap<u32, PackWorldTerrainFacts> = worlds_by_id
         .keys()
         .map(|&id| (id, PackWorldTerrainFacts::default()))
         .collect();
-    if has_table(connection, "cells")? && has_table(connection, "land")? {
-        for entry in facts.values_mut() {
-            entry.land_cells = Some(0);
-        }
-        let mut statement = connection.prepare(
-            "SELECT c.worldspace_id, COUNT(*) \
-             FROM cells c JOIN land l ON l.cell_id = c.id \
-             WHERE c.worldspace_id IS NOT NULL \
-             GROUP BY c.worldspace_id",
-        )?;
-        let rows =
-            statement.query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)))?;
-        for row in rows {
-            let (world_id, count) = row?;
-            if let Some(entry) = facts.get_mut(&world_id) {
-                entry.land_cells = Some(u64::try_from(count)?);
+    match read_land_counts(connection) {
+        Ok(counts) => {
+            for (world_id, entry) in &mut facts {
+                // The query succeeded, so a world without a group has no LAND.
+                entry.land_cells = Some(counts.get(world_id).copied().unwrap_or(0));
             }
         }
+        Err(error) => eprintln!("Terrain LOD coverage LAND counts are unknown: {error:#}"),
     }
-    if has_table(connection, "lod_chunks")? {
-        let mut counts = BTreeMap::new();
-        let readable = (|| -> rusqlite::Result<()> {
-            let mut statement = connection
-                .prepare("SELECT worldspace_id, COUNT(*) FROM lod_chunks GROUP BY worldspace_id")?;
-            let rows = statement
-                .query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)))?;
-            for row in rows {
-                let (world_id, count) = row?;
-                counts.insert(
-                    world_id,
-                    u64::try_from(count).map_err(|err| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            1,
-                            rusqlite::types::Type::Integer,
-                            Box::new(err),
-                        )
-                    })?,
-                );
-            }
-            Ok(())
-        })();
-        match readable {
-            Ok(()) => {
-                for (&world_id, entry) in &mut facts {
-                    entry.chunk_count = Some(counts.get(&world_id).copied().unwrap_or(0));
+    read_chunk_facts(
+        root,
+        connection,
+        worlds_by_id,
+        manifest,
+        terrain,
+        &mut facts,
+    );
+    match read_world_flags(connection) {
+        Ok(flags) => {
+            for world in flags {
+                if let Some(entry) = facts.get_mut(&world.id) {
+                    entry.small_world = world.small_world;
+                    entry.uses_parent_lod = world.uses_parent_lod;
                 }
             }
+        }
+        Err(error) => eprintln!("Terrain LOD coverage worldspace flags are unknown: {error:#}"),
+    }
+    facts
+}
+
+fn require_tables(connection: &Connection, names: &[&str]) -> Result<()> {
+    for name in names {
+        ensure!(
+            has_table(connection, name)?,
+            "the pack database has no {name} table"
+        );
+    }
+    Ok(())
+}
+
+/// Exterior `LAND` cells by worldspace. Returns counts only after every row was read.
+fn read_land_counts(connection: &Connection) -> Result<BTreeMap<u32, u64>> {
+    require_tables(connection, &["cells", "land"])?;
+    let mut statement = connection.prepare(
+        "SELECT c.worldspace_id, COUNT(*) \
+         FROM cells c JOIN land l ON l.cell_id = c.id \
+         WHERE c.worldspace_id IS NOT NULL \
+         GROUP BY c.worldspace_id",
+    )?;
+    let rows = statement.query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)))?;
+    let mut counts = BTreeMap::new();
+    for row in rows {
+        let (world_id, count) = row?;
+        counts.insert(world_id, u64::try_from(count)?);
+    }
+    Ok(counts)
+}
+
+/// The terrain LOD flags of one worldspace. `None` means the record value is not known.
+struct WorldFlags {
+    id: u32,
+    small_world: Option<bool>,
+    uses_parent_lod: Option<bool>,
+}
+
+/// Returns flags only after every row was read.
+fn read_world_flags(connection: &Connection) -> Result<Vec<WorldFlags>> {
+    require_tables(connection, &["worldspace_environment"])?;
+    let mut statement = connection.prepare(
+        "SELECT w.id, w.parent_world, we.data_flags, we.parent_flags \
+         FROM worldspaces w \
+         LEFT JOIN worldspace_environment we ON we.worldspace_id = w.id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, u32>(0)?,
+            row.get::<_, Option<u32>>(1)?,
+            row.get::<_, Option<u32>>(2)?,
+            row.get::<_, Option<u32>>(3)?,
+        ))
+    })?;
+    let mut flags = Vec::new();
+    for row in rows {
+        let (world_id, parent_world, data_flags, parent_flags) = row?;
+        let small_world = data_flags.map(|flags| (flags & 0x01) != 0);
+        // WRLD.PNAM bit 0x02 is "Use LOD Data" (0x04 is "Use Map Data").
+        let uses_parent_lod = match parent_world.filter(|&id| id != 0) {
+            Some(_) => parent_flags.map(|flags| (flags & 0x02) != 0),
+            None => Some(false),
+        };
+        flags.push(WorldFlags {
+            id: world_id,
+            small_world,
+            uses_parent_lod,
+        });
+    }
+    Ok(flags)
+}
+
+fn read_chunk_counts(connection: &Connection) -> Result<BTreeMap<u32, u64>> {
+    let mut statement = connection
+        .prepare("SELECT worldspace_id, COUNT(*) FROM lod_chunks GROUP BY worldspace_id")?;
+    let rows = statement.query_map([], |row| Ok((row.get::<_, u32>(0)?, row.get::<_, i64>(1)?)))?;
+    let mut counts = BTreeMap::new();
+    for row in rows {
+        let (world_id, count) = row?;
+        counts.insert(world_id, u64::try_from(count)?);
+    }
+    Ok(counts)
+}
+
+/// Whether the manifest says that the pack holds terrain chunks.
+fn declares_terrain_chunks(manifest: &LodManifest) -> bool {
+    manifest.chunks > 0
+        || !manifest.chunk_inputs.is_empty()
+        || !manifest.retail_terrain_inputs.is_empty()
+}
+
+/// Sets the chunk count of every worldspace, and why a count is unknown or proves no coverage.
+fn read_chunk_facts(
+    root: &Path,
+    connection: &Connection,
+    worlds_by_id: &BTreeMap<u32, PackWorld>,
+    manifest: &Result<Option<LodManifest>>,
+    terrain: &TerrainState,
+    facts: &mut BTreeMap<u32, PackWorldTerrainFacts>,
+) {
+    let counts = match has_table(connection, "lod_chunks") {
+        Ok(true) => read_chunk_counts(connection),
+        // Without the table the pack has no chunks, unless the manifest says otherwise or
+        // cannot be asked.
+        Ok(false) => match manifest {
+            Ok(Some(manifest)) if declares_terrain_chunks(manifest) => {
+                Err(color_eyre::eyre::eyre!(
+                    "lod-manifest.json declares terrain chunks but there is no lod_chunks table"
+                ))
+            }
+            Err(_) => Err(color_eyre::eyre::eyre!(
+                "there is no lod_chunks table and lod-manifest.json cannot be read"
+            )),
+            Ok(_) => Ok(BTreeMap::new()),
+        },
+        Err(error) => Err(error),
+    };
+    let counts = match counts {
+        Ok(counts) => counts,
+        Err(error) => {
+            eprintln!("Terrain LOD coverage chunk counts are unknown: {error:#}");
+            for entry in facts.values_mut() {
+                entry.chunk_fault = Some("lod_chunks_unreadable");
+            }
+            return;
+        }
+    };
+    for (world_id, entry) in facts.iter_mut() {
+        entry.chunk_count = Some(counts.get(world_id).copied().unwrap_or(0));
+    }
+    // A readable retail terrain state has already checked every row and its file.
+    if !counts.is_empty() && !matches!(terrain, TerrainState::Retail(_)) {
+        let manifest_fault = match manifest {
+            Ok(Some(_)) => None,
+            Ok(None) => Some("no_lod_manifest"),
+            Err(_) => Some("lod_manifest_unreadable"),
+        };
+        if let Some(reason) = manifest_fault {
+            for entry in facts.values_mut() {
+                if entry.chunk_count != Some(0) {
+                    entry.chunk_fault = Some(reason);
+                }
+            }
+        } else if let Err(error) = check_chunk_rows(root, connection, worlds_by_id, facts) {
+            eprintln!("Terrain LOD coverage chunk rows cannot be checked: {error:#}");
+            for entry in facts.values_mut() {
+                if entry.chunk_count != Some(0) {
+                    entry.chunk_fault = Some("lod_chunks_unreadable");
+                }
+            }
+        }
+    }
+    let Ok(Some(manifest)) = manifest else {
+        return;
+    };
+    if matches!(terrain, TerrainState::Retail(_)) {
+        return;
+    }
+    // A chunk that the manifest lists without a row: its world is not covered by the rows alone,
+    // and a world with no row at all has an unknown count, not zero.
+    if manifest.retail_terrain_inputs.is_empty() {
+        return;
+    }
+    let row_paths = read_chunk_paths(connection).unwrap_or_else(|error| {
+        // No readable path proves no row.
+        eprintln!("Terrain LOD row paths cannot be read: {error:#}");
+        BTreeSet::new()
+    });
+    for (world_id, entry) in facts.iter_mut() {
+        let prefix = format!("lod/{world_id:08x}/");
+        let missing = manifest
+            .retail_terrain_inputs
+            .range(prefix.clone()..)
+            .map(|(path, _)| path)
+            .take_while(|path| path.starts_with(&prefix))
+            .find(|path| !row_paths.contains(*path));
+        if let Some(path) = missing {
+            eprintln!("Terrain chunk {path} is listed in lod-manifest.json but has no row");
+            entry
+                .chunk_fault
+                .get_or_insert("terrain_manifest_row_missing");
+            if entry.chunk_count == Some(0) {
+                entry.chunk_count = None;
+            }
+        }
+    }
+}
+
+fn read_chunk_paths(connection: &Connection) -> Result<BTreeSet<String>> {
+    let mut statement = connection.prepare("SELECT payload_path FROM lod_chunks")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Checks every chunk row and its file, and marks each worldspace that has a failing one.
+fn check_chunk_rows(
+    root: &Path,
+    connection: &Connection,
+    worlds_by_id: &BTreeMap<u32, PackWorld>,
+    facts: &mut BTreeMap<u32, PackWorldTerrainFacts>,
+) -> Result<()> {
+    let mut statement = connection.prepare(
+        "SELECT worldspace_id, tier, anchor_x, anchor_y, payload_path, content_hash \
+         FROM lod_chunks",
+    )?;
+    let rows = statement.query_map([], ChunkRow::from_row)?;
+    for row in rows {
+        let row = row?;
+        let Some(entry) = facts.get_mut(&row.world_id) else {
+            continue;
+        };
+        if entry.chunk_fault.is_some() {
+            continue;
+        }
+        if let Err(reason) = row.check(root, worlds_by_id) {
+            entry.chunk_fault = Some(reason);
+        }
+    }
+    Ok(())
+}
+
+/// One `lod_chunks` row, as the file checks read it.
+struct ChunkRow {
+    world_id: u32,
+    tier: i32,
+    anchor_x: i32,
+    anchor_y: i32,
+    path: String,
+    hash: String,
+}
+
+impl ChunkRow {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            world_id: row.get(0)?,
+            tier: row.get(1)?,
+            anchor_x: row.get(2)?,
+            anchor_y: row.get(3)?,
+            path: row.get(4)?,
+            hash: row.get(5)?,
+        })
+    }
+
+    /// The tier and LOD origin of a row whose key, path and file are all sound.
+    fn check(
+        &self,
+        root: &Path,
+        worlds_by_id: &BTreeMap<u32, PackWorld>,
+    ) -> std::result::Result<(LodTier, (i32, i32)), &'static str> {
+        let Some(tier) = LodTier::from_side_cells(self.tier) else {
+            return Err("terrain_chunk_tier_invalid");
+        };
+        let key = ChunkKey::new(
+            self.world_id,
+            tier,
+            ChunkAnchor::new(self.anchor_x, self.anchor_y),
+        );
+        let path = &self.path;
+        if &chunk_payload_path(key) != path {
+            return Err("terrain_chunk_path_not_canonical");
+        }
+        let Some(world) = worlds_by_id.get(&self.world_id) else {
+            return Err("terrain_chunk_world_missing");
+        };
+        let Some(origin) = world.origin else {
+            return Err("terrain_chunk_world_has_no_lod_origin");
+        };
+        let actual = match crate::cache::hash_file(&root.join(path)) {
+            Ok(actual) => actual,
             Err(error) => {
-                eprintln!("Terrain LOD coverage chunk query failed: {error:#}");
+                eprintln!("Terrain chunk {path} cannot be hashed: {error:#}");
+                return Err("terrain_chunk_payload_missing");
             }
+        };
+        if actual != self.hash {
+            return Err("terrain_chunk_hash_mismatch");
         }
-    } else {
-        for entry in facts.values_mut() {
-            entry.chunk_count = Some(0);
-        }
+        Ok((tier, origin))
     }
-    if has_table(connection, "worldspace_environment")? {
-        let mut statement = connection.prepare(
-            "SELECT w.id, w.parent_world, we.data_flags, we.parent_flags \
-             FROM worldspaces w \
-             LEFT JOIN worldspace_environment we ON we.worldspace_id = w.id",
-        )?;
-        let rows = statement.query_map([], |row| {
-            Ok((
-                row.get::<_, u32>(0)?,
-                row.get::<_, Option<u32>>(1)?,
-                row.get::<_, Option<u32>>(2)?,
-                row.get::<_, Option<u32>>(3)?,
-            ))
-        })?;
-        for row in rows {
-            let (world_id, parent_world, data_flags, parent_flags) = row?;
-            if let Some(entry) = facts.get_mut(&world_id) {
-                entry.small_world = data_flags.map(|flags| (flags & 0x01) != 0);
-                // WRLD.PNAM bit 0x02 is "Use LOD Data" (0x04 is "Use Map Data").
-                entry.uses_parent_lod = match parent_world.filter(|&id| id != 0) {
-                    Some(_) => parent_flags.map(|flags| (flags & 0x02) != 0),
-                    None => Some(false),
-                };
-            }
-        }
-    }
-    Ok(facts)
 }
 
 fn terrain_state(
@@ -1026,16 +1272,7 @@ fn terrain_state(
             return TerrainState::Unknown("lod_chunks_unreadable");
         }
     };
-    let rows = match statement.query_map([], |row| {
-        Ok((
-            row.get::<_, u32>(0)?,
-            row.get::<_, i32>(1)?,
-            row.get::<_, i32>(2)?,
-            row.get::<_, i32>(3)?,
-            row.get::<_, String>(4)?,
-            row.get::<_, String>(5)?,
-        ))
-    }) {
+    let rows = match statement.query_map([], ChunkRow::from_row) {
         Ok(rows) => rows,
         Err(error) => {
             eprintln!("Terrain LOD rows cannot be read: {error:#}");
@@ -1046,36 +1283,24 @@ fn terrain_state(
     let mut chunks: BTreeMap<(u32, u32), BTreeSet<(i32, i32)>> = BTreeMap::new();
     let mut row_paths = BTreeSet::new();
     for row in rows {
-        let (world_id, tier, anchor_x, anchor_y, path, hash) = match row {
+        let row = match row {
             Ok(row) => row,
             Err(error) => {
                 eprintln!("Terrain LOD row cannot be read: {error:#}");
                 return TerrainState::Unknown("lod_chunks_unreadable");
             }
         };
-        let Some(tier) = LodTier::from_side_cells(tier) else {
-            return TerrainState::Unknown("terrain_chunk_tier_invalid");
+        let (tier, (origin_x, origin_y)) = match row.check(root, worlds_by_id) {
+            Ok(checked) => checked,
+            Err(reason) => return TerrainState::Unknown(reason),
         };
-        let key = ChunkKey::new(world_id, tier, ChunkAnchor::new(anchor_x, anchor_y));
-        if chunk_payload_path(key) != path {
-            return TerrainState::Unknown("terrain_chunk_path_not_canonical");
-        }
-        let Some(world) = worlds_by_id.get(&world_id) else {
-            return TerrainState::Unknown("terrain_chunk_world_missing");
-        };
-        let Some((origin_x, origin_y)) = world.origin else {
-            return TerrainState::Unknown("terrain_chunk_world_has_no_lod_origin");
-        };
-        let actual = match crate::cache::hash_file(&root.join(&path)) {
-            Ok(actual) => actual,
-            Err(error) => {
-                eprintln!("Terrain chunk {path} cannot be hashed: {error:#}");
-                return TerrainState::Unknown("terrain_chunk_payload_missing");
-            }
-        };
-        if actual != hash {
-            return TerrainState::Unknown("terrain_chunk_hash_mismatch");
-        }
+        let ChunkRow {
+            world_id,
+            anchor_x,
+            anchor_y,
+            path,
+            ..
+        } = row;
         row_paths.insert(path.clone());
         if mixed && !manifest.retail_terrain_inputs.contains_key(&path) {
             continue;
@@ -1484,20 +1709,30 @@ fn build_terrain_world_coverage(
         let lod_origin_present = world.origin.is_some();
         let lower_name = world.editor_id.to_ascii_lowercase();
         let retail_lodsettings = retail.map(|data| data.lodsettings.contains(&lower_name));
-        let retail_terrain_blocks = retail.map(|data| {
-            data.terrain.get(&lower_name).is_some_and(|levels| {
+        // A `.btr` whose name no parser accepts may be a block, so it leaves presence unknown.
+        let unrecognised_mesh = retail.is_some_and(|data| {
+            data.unclassified
+                .keys()
+                .any(|(category, world, _)| *category == "terrain_mesh" && *world == lower_name)
+        });
+        let retail_terrain_blocks = retail.and_then(|data| {
+            let recognised = data.terrain.get(&lower_name).is_some_and(|levels| {
                 levels
                     .values()
                     .flat_map(|blocks| blocks.values())
                     .any(|presence| presence.mesh)
-            })
+            });
+            (recognised || !unrecognised_mesh).then_some(recognised)
         });
         let (disposition, reason) = match facts.chunk_count {
             None => (
                 TerrainGapDisposition::UnexplainedGap,
-                Some("lod_chunks_unreadable"),
+                Some(facts.chunk_fault.unwrap_or("lod_chunks_unreadable")),
             ),
-            Some(chunks) if chunks > 0 => (TerrainGapDisposition::Covered, None),
+            Some(chunks) if chunks > 0 => match facts.chunk_fault {
+                Some(fault) => (TerrainGapDisposition::UnexplainedGap, Some(fault)),
+                None => (TerrainGapDisposition::Covered, None),
+            },
             Some(_) => match facts.land_cells {
                 None => (
                     TerrainGapDisposition::UnexplainedGap,
@@ -1543,6 +1778,10 @@ fn build_terrain_world_coverage(
                         TerrainGapDisposition::ReviewGap,
                         Some("lod_origin_without_retail_terrain"),
                     ),
+                    None if unrecognised_mesh => (
+                        TerrainGapDisposition::UnexplainedGap,
+                        Some("retail_terrain_mesh_unrecognised"),
+                    ),
                     _ => (
                         TerrainGapDisposition::UnexplainedGap,
                         Some("lod_origin_present_no_chunks"),
@@ -1577,7 +1816,13 @@ fn build_terrain_world_coverage(
             }
             Some(chunks) => {
                 totals.total_chunks += chunks;
-                if chunks > 0 {
+                if chunks > 0 && facts.chunk_fault.is_some() {
+                    // The rows exist but do not prove coverage.
+                    totals.unknown_chunk_worlds += 1;
+                    if let Some(cells) = facts.land_cells {
+                        totals.unknown_land_cells += cells;
+                    }
+                } else if chunks > 0 {
                     totals.with_chunks += 1;
                     if let Some(cells) = facts.land_cells {
                         totals.covered_land_cells += cells;
@@ -4499,6 +4744,7 @@ mod tests {
                 chunk_count: Some(0),
                 small_world: Some(true),
                 uses_parent_lod: Some(false),
+                ..Default::default()
             },
         );
         pack.world_terrain_facts.insert(
@@ -4508,6 +4754,7 @@ mod tests {
                 chunk_count: Some(0),
                 small_world: Some(false),
                 uses_parent_lod: Some(false),
+                ..Default::default()
             },
         );
         pack.world_terrain_facts.insert(
@@ -4517,6 +4764,7 @@ mod tests {
                 chunk_count: None,
                 small_world: Some(false),
                 uses_parent_lod: Some(false),
+                ..Default::default()
             },
         );
 
@@ -4619,5 +4867,178 @@ mod tests {
             assert_eq!(row.disposition, TerrainGapDisposition::UnexplainedGap);
             assert_eq!(row.reason, Some("land_cells_unknown"));
         }
+    }
+
+    fn coverage_row<'a>(report: &'a ReconcileReport, name: &str) -> &'a TerrainWorldCoverage {
+        report
+            .terrain_coverage
+            .worldspaces
+            .iter()
+            .find(|row| row.editor_id == name)
+            .unwrap_or_else(|| panic!("no coverage row for {name}"))
+    }
+
+    /// Gives each world one exterior `LAND` cell.
+    fn add_land(pack: &Path, worlds: &[u32]) {
+        let connection = Connection::open(pack.join("skyrim_world.db")).unwrap();
+        for world in worlds {
+            connection
+                .execute(
+                    "INSERT INTO cells(id, worldspace_id, grid_x, grid_y, flags, data) \
+                     VALUES (?1, ?2, 0, 0, 0, X'')",
+                    rusqlite::params![world * 100, world],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO land(cell_id, heightmap) VALUES (?1, X'00')",
+                    [world * 100],
+                )
+                .unwrap();
+        }
+    }
+
+    fn sql(pack: &Path, batch: &str) {
+        Connection::open(pack.join("skyrim_world.db"))
+            .unwrap()
+            .execute_batch(batch)
+            .unwrap();
+    }
+
+    #[test]
+    fn terrain_world_coverage_does_not_claim_chunks_that_fail_their_file_checks() {
+        let data = full_data();
+        let pack = pack_with(&[(1, "Broken"), (2, "Sound")]);
+        add_land(pack.path(), &[1, 2]);
+        let mut manifest = retail_manifest(&[]);
+        let broken = add_terrain_chunk(pack.path(), &mut manifest, 1, 4, (0, 0));
+        add_terrain_chunk(pack.path(), &mut manifest, 2, 4, (0, 0));
+        write_manifest(pack.path(), &manifest);
+
+        for (damage, reason) in [
+            (Some(b"changed".as_slice()), "terrain_chunk_hash_mismatch"),
+            (None, "terrain_chunk_payload_missing"),
+        ] {
+            match damage {
+                Some(bytes) => fs::write(pack.path().join(&broken), bytes).unwrap(),
+                None => fs::remove_file(pack.path().join(&broken)).unwrap(),
+            }
+            let report = check(data.path(), pack.path());
+            let row = coverage_row(&report, "Broken");
+            assert_eq!(row.chunk_count, Some(1));
+            assert_eq!(row.disposition, TerrainGapDisposition::UnexplainedGap);
+            assert_eq!(row.reason, Some(reason));
+            assert_eq!(
+                coverage_row(&report, "Sound").disposition,
+                TerrainGapDisposition::Covered
+            );
+            let totals = &report.terrain_coverage.totals;
+            assert_eq!(totals.with_chunks, 1);
+            assert_eq!(totals.covered_land_cells, 1);
+            assert_eq!(totals.unknown_chunk_worlds, 1);
+            assert_eq!(totals.unknown_land_cells, 1);
+            assert_eq!(totals.uncovered_land_cells, 0);
+        }
+
+        // Without a readable manifest no row proves coverage.
+        fs::write(pack.path().join("lod-manifest.json"), b"not json").unwrap();
+        let report = check(data.path(), pack.path());
+        assert_eq!(
+            coverage_row(&report, "Sound").reason,
+            Some("lod_manifest_unreadable")
+        );
+        assert_eq!(report.terrain_coverage.totals.covered_land_cells, 0);
+    }
+
+    #[test]
+    fn terrain_world_coverage_keeps_listed_chunks_without_rows_unknown() {
+        let data = full_data();
+        let pack = pack_with(&[(1, "Listed"), (2, "Unlisted")]);
+        add_land(pack.path(), &[1, 2]);
+        let mut manifest = retail_manifest(&[]);
+        add_terrain_chunk(pack.path(), &mut manifest, 1, 4, (0, 0));
+        write_manifest(pack.path(), &manifest);
+
+        sql(pack.path(), "DELETE FROM lod_chunks;");
+        let report = check(data.path(), pack.path());
+        let row = coverage_row(&report, "Listed");
+        assert_eq!(row.chunk_count, None);
+        assert_eq!(row.reason, Some("terrain_manifest_row_missing"));
+        assert_eq!(coverage_row(&report, "Unlisted").chunk_count, Some(0));
+
+        // A manifest that lists chunks and a pack without the table: no count is zero.
+        sql(pack.path(), "DROP TABLE lod_chunks;");
+        let report = check(data.path(), pack.path());
+        for name in ["Listed", "Unlisted"] {
+            let row = coverage_row(&report, name);
+            assert_eq!(row.chunk_count, None, "{name}");
+            assert_eq!(row.reason, Some("lod_chunks_unreadable"), "{name}");
+        }
+        assert_eq!(report.terrain_coverage.totals.uncovered_land_cells, 0);
+        assert_eq!(report.terrain_coverage.totals.unknown_land_cells, 2);
+
+        // A manifest that declares no chunk agrees with the absent table.
+        write_manifest(pack.path(), &retail_manifest(&[]));
+        let report = check(data.path(), pack.path());
+        assert_eq!(coverage_row(&report, "Listed").chunk_count, Some(0));
+    }
+
+    #[test]
+    fn terrain_world_coverage_survives_unreadable_land_and_flag_queries() {
+        let data = full_data();
+        let pack = pack_with(&[(1, "W")]);
+        add_land(pack.path(), &[1]);
+        sql(
+            pack.path(),
+            "DROP TABLE worldspace_environment;
+             CREATE TABLE worldspace_environment(worldspace_id INTEGER, data_flags INTEGER);",
+        );
+        let report = check(data.path(), pack.path());
+        let row = coverage_row(&report, "W");
+        assert_eq!((row.land_cells, row.chunk_count), (Some(1), Some(0)));
+        assert_eq!((row.small_world, row.uses_parent_lod), (None, None));
+
+        sql(
+            pack.path(),
+            "DROP TABLE land; CREATE TABLE land(heightmap BLOB);",
+        );
+        let report = check(data.path(), pack.path());
+        let row = coverage_row(&report, "W");
+        assert_eq!(row.land_cells, None);
+        assert_eq!(row.reason, Some("land_cells_unknown"));
+        assert!(
+            !report.categories.is_empty(),
+            "the other audit categories still run"
+        );
+    }
+
+    #[test]
+    fn terrain_world_coverage_does_not_read_an_unrecognised_mesh_as_absent() {
+        let data = full_data();
+        let meshes = data.path().join("meshes/terrain/odd");
+        fs::create_dir_all(&meshes).unwrap();
+        fs::write(meshes.join("odd.04.0.0.btr"), b"mesh").unwrap();
+        let pack = pack_with(&[(1, "Odd")]);
+        add_land(pack.path(), &[1]);
+        let report = check(data.path(), pack.path());
+        let row = coverage_row(&report, "Odd");
+        assert_eq!(row.retail_terrain_blocks, None);
+        assert_eq!(row.disposition, TerrainGapDisposition::UnexplainedGap);
+        assert_eq!(row.reason, Some("retail_terrain_mesh_unrecognised"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retail_listing_does_not_enter_folders_below_lodsettings() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let data = full_data();
+        let backup = data.path().join("lodsettings/backup");
+        fs::create_dir_all(&backup).unwrap();
+        fs::write(data.path().join("lodsettings/w.lod"), [0u8; 8]).unwrap();
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o000)).unwrap();
+        let retail = Retail::list(data.path());
+        fs::set_permissions(&backup, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(retail.unwrap().lodsettings.contains("w"));
     }
 }

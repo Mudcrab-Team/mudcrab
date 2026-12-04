@@ -254,10 +254,11 @@ fn providers_in(
                 let relative = relative.join(&name);
                 let path = entry.path();
                 if path.is_dir() {
-                    // Only terrain trees under `meshes`/`textures` can hold retail LOD files.
-                    if root != "lodsettings"
-                        && relative.components().count() == 2
-                        && name != "terrain"
+                    // Settings files are direct children of `lodsettings`. A folder below it
+                    // holds none, and an unreadable one must not fail the whole listing. Only
+                    // terrain trees under `meshes`/`textures` can hold retail LOD files.
+                    if root == "lodsettings"
+                        || (relative.components().count() == 2 && name != "terrain")
                     {
                         continue;
                     }
