@@ -53,6 +53,13 @@ pub struct TerrainLodDistances {
     /// `fTreeLoadDistance`: tree LOD (`.btt`) loads within this distance. No consumer until tree
     /// LOD draws (#736, #901).
     pub tree_load_distance: f32,
+    /// The widest terrain tier the walk may draw. Not an INI key: it is
+    /// [`LodTier::Tier32`], or [`LodTier::Tier16`] while no level-32 block of the pack is known
+    /// ([`Self::without_level32`]).
+    pub widest_terrain_tier: LodTier,
+    /// Not an INI key of its own: the radius of the `uGridsToLoad` square in cells around the
+    /// camera's cell, which forces the terrain split. `None` without full-detail streaming.
+    pub near_grid_radius: Option<i32>,
 }
 
 impl TerrainLodDistances {
@@ -79,6 +86,8 @@ impl TerrainLodDistances {
             block_maximum_distance: 250_000.0,
             split_distance_mult: 1.5,
             tree_load_distance: 75_000.0,
+            widest_terrain_tier: LodTier::Tier32,
+            near_grid_radius: None,
         }
     }
 }
@@ -93,6 +102,8 @@ impl Default for TerrainLodDistances {
             block_maximum_distance: Self::ULTRA_BLOCK_MAXIMUM_DISTANCE,
             split_distance_mult: Self::ULTRA_SPLIT_DISTANCE_MULT,
             tree_load_distance: Self::ULTRA_TREE_LOAD_DISTANCE,
+            widest_terrain_tier: LodTier::Tier32,
+            near_grid_radius: None,
         }
     }
 }
@@ -179,8 +190,13 @@ pub const ULTRA_LARGE_REF_LOD_GRID_SIZE: i32 = 11;
 pub const LOD_LAND_DROP_AMOUNT: f32 = 230.0;
 
 /// The block levels the terrain rule tests, coarse to fine, with the tier that draws when a block
-/// of that level is not split. Level 32 is absent: no level-32 tier is compiled.
-const TERRAIN_LEVELS: [(i32, LodTier); 2] = [(16, LodTier::Tier16), (8, LodTier::Tier8)];
+/// of that level is not split. Wider tree nodes only organise the tree and always split, so the
+/// walk starts at level 32 (RF-S9-A3-2, unreviewed transfer).
+const TERRAIN_LEVELS: [(i32, LodTier); 3] = [
+    (32, LodTier::Tier32),
+    (16, LodTier::Tier16),
+    (8, LodTier::Tier8),
+];
 
 /// One block of the terrain tree: `level` cells on a side, `index` blocks from the worldspace LOD
 /// origin on each axis.
@@ -191,6 +207,14 @@ pub struct TerrainBlock {
 }
 
 impl TerrainBlock {
+    /// The block that a terrain chunk of `tier` at `anchor` covers.
+    pub fn of_chunk(tier: LodTier, anchor: IVec2) -> Self {
+        Self {
+            level: tier.side_cells(),
+            index: anchor,
+        }
+    }
+
     /// The aligned block of `level` cells that holds `cell`.
     pub fn containing(cell: IVec2, origin: IVec2, level: i32) -> Self {
         let level = level.max(1);
@@ -231,9 +255,36 @@ impl TerrainLodDistances {
         TerrainBlock::containing(cell, origin, level).distance(camera, origin)
     }
 
-    /// RF-LOD-003: whether the block's box distance is strictly under its split distance.
+    /// These distances for a pack in which no level-32 block is known: tier 16 is the widest.
+    pub fn without_level32(self) -> Self {
+        Self {
+            widest_terrain_tier: LodTier::Tier16,
+            ..self
+        }
+    }
+
+    /// The ordered terrain split test of a block wider than the minimum width (RF-S9-A3-3,
+    /// unreviewed transfer): a block that touches the `uGridsToLoad` square splits, and any other
+    /// block splits while its box distance is strictly under its split distance. The map-mode
+    /// override of the same row is not drawn by Mudcrab.
     pub fn terrain_block_splits(&self, camera: DVec2, origin: IVec2, block: TerrainBlock) -> bool {
-        block.distance(camera, origin) < self.terrain_split_distance(block.level)
+        self.touches_near_grid(camera, origin, block)
+            || block.distance(camera, origin) < self.terrain_split_distance(block.level)
+    }
+
+    /// Whether the block's rectangle overlaps or touches the whole `uGridsToLoad` square around
+    /// the camera's cell (RF-S9-A3-5, unreviewed transfer).
+    fn touches_near_grid(&self, camera: DVec2, origin: IVec2, block: TerrainBlock) -> bool {
+        let Some(radius) = self.near_grid_radius else {
+            return false;
+        };
+        let camera_cell = (camera / f64::from(CELL_SIZE)).floor();
+        let grid_min = camera_cell - DVec2::splat(f64::from(radius));
+        let grid_max = camera_cell + DVec2::splat(f64::from(radius) + 1.0);
+        let level = f64::from(block.level);
+        let min = origin.as_dvec2() + block.index.as_dvec2() * level;
+        let max = min + DVec2::splat(level);
+        min.x <= grid_max.x && max.x >= grid_min.x && min.y <= grid_max.y && max.y >= grid_min.y
     }
 
     /// Whether terrain LOD draws `cell` at all: its box is nearer than `fBlockMaximumDistance` x
@@ -259,14 +310,11 @@ impl TerrainLodDistances {
     /// not split draws tier 8. Otherwise tier 4 draws. The edges are block-aligned steps, not
     /// circles, so where a tier ends depends on where the camera sits in its block.
     ///
-    /// Not implemented: the `uGridsToLoad` forced split and the cell visibility bitset
-    /// (RF-S9-A3-5 and RF-S9-A3-6, unreviewed transfer).
-    ///
-    /// Engineering guard: Mudcrab compiles no level-32 tier, so the level-32 step is skipped and
-    /// tier 16 draws wherever retail would draw level 16 or 32.
+    /// STAND-IN(#1231): the cell visibility bitset of retail (RF-S9-A3-6, unreviewed transfer)
+    /// is not read, so every block is permitted.
     pub fn terrain_tier(&self, camera: DVec2, cell: IVec2, origin: IVec2) -> Option<LodTier> {
         self.terrain_within_view_reach(camera, cell).then(|| {
-            Self::terrain_tier_walk(cell, origin, |block| {
+            self.terrain_tier_walk(cell, origin, |block| {
                 self.terrain_block_splits(camera, origin, block)
             })
         })
@@ -274,11 +322,15 @@ impl TerrainLodDistances {
 
     /// Walks the block tree for `cell`. `splits` answers each split test that the walk reaches.
     pub fn terrain_tier_walk(
+        &self,
         cell: IVec2,
         origin: IVec2,
         mut splits: impl FnMut(TerrainBlock) -> bool,
     ) -> LodTier {
-        for (level, tier) in TERRAIN_LEVELS {
+        let levels = TERRAIN_LEVELS
+            .into_iter()
+            .filter(|(_, tier)| *tier <= self.widest_terrain_tier);
+        for (level, tier) in levels {
             if !splits(TerrainBlock::containing(cell, origin, level)) {
                 return tier;
             }
@@ -397,24 +449,32 @@ impl TerrainLodDistances {
     }
 
     /// The Chebyshev cell radius around the camera's cell within which `tier` chunks can be
-    /// drawn, used to query, keep and drop chunks. Tier 4 draws in blocks of level 8 that are
-    /// split, so it reaches the level-8 split distance plus the 8 cells of the block. Tier 8
-    /// reaches the level-16 split distance plus 16 cells. Tier 16 reaches the view reach of
-    /// [`Self::terrain_within_view_reach`].
+    /// drawn, used to query, keep and drop chunks. A tier draws where its parent block splits, so
+    /// it reaches the parent split distance plus the parent's cells, and further where the
+    /// `uGridsToLoad` square forces that split. The widest tier reaches the view reach of
+    /// [`Self::terrain_within_view_reach`], and so does a tier whose parent tier is not drawn.
     pub fn reach_cells(&self, tier: LodTier) -> i32 {
         let cells = |units: f64| (units / f64::from(CELL_SIZE)).ceil() as i32;
+        // A cell `n` cells away has its box `n - 0.5` cells from the camera cell's centre, so it
+        // is inside the view reach while `n < outer / cell + 0.5`.
+        let view = ((f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult)
+            / f64::from(CELL_SIZE)
+            + 0.5)
+            .ceil()
+            - 1.0) as i32;
+        let below = |parent: i32| {
+            let split =
+                cells(f64::from(self.terrain_split_distance(parent))).saturating_add(parent);
+            let forced = self
+                .near_grid_radius
+                .map_or(0, |radius| radius.saturating_add(1).saturating_add(parent));
+            split.max(forced)
+        };
         match tier {
-            LodTier::Tier4 => cells(f64::from(self.terrain_split_distance(8))).saturating_add(8),
-            LodTier::Tier8 => cells(f64::from(self.terrain_split_distance(16))).saturating_add(16),
-            // A cell `n` cells away has its box `n - 0.5` cells from the camera cell's centre, so
-            // it is inside the outer reach while `n < outer / cell + 0.5`.
-            LodTier::Tier16 => {
-                ((f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult)
-                    / f64::from(CELL_SIZE)
-                    + 0.5)
-                    .ceil()
-                    - 1.0) as i32
-            }
+            LodTier::Tier4 => below(8),
+            LodTier::Tier8 => below(16),
+            LodTier::Tier16 if self.widest_terrain_tier == LodTier::Tier32 => below(32).min(view),
+            LodTier::Tier16 | LodTier::Tier32 => view,
         }
     }
 
@@ -1252,7 +1312,10 @@ impl std::error::Error for ConfigError {}
 impl EngineConfig {
     /// The terrain and object LOD distances in force.
     pub fn lod_distances(&self) -> TerrainLodDistances {
-        self.terrain_lod
+        TerrainLodDistances {
+            near_grid_radius: (self.stream_radius >= 0).then_some(self.stream_radius),
+            ..self.terrain_lod
+        }
     }
 
     pub(crate) fn assets_dir(&self) -> &std::path::Path {
@@ -6043,9 +6106,55 @@ mod tests {
         assert_eq!(tier(20), Some(LodTier::Tier8));
         // Block [32, 48) is 129,024 away: level 16 is not split.
         assert_eq!(tier(40), Some(LodTier::Tier16));
+        // Block [64, 96) is 260,096 away: past 139,023, so level 32 is not split.
+        assert_eq!(tier(64), Some(LodTier::Tier32));
         // Outer reach: 250,000 x 1.5 = 375,000 units from the cell's own box.
-        assert_eq!(tier(92), Some(LodTier::Tier16));
+        assert_eq!(tier(92), Some(LodTier::Tier32));
         assert_eq!(tier(93), None);
+        // A pack with no level-32 block draws tier 16 there.
+        let narrow = high.without_level32();
+        assert_eq!(
+            narrow.terrain_tier(cam, IVec2::new(92, 0), IVec2::ZERO),
+            Some(LodTier::Tier16)
+        );
+    }
+
+    /// RF-S9-A3-5 (unreviewed transfer): every block that overlaps or touches the whole
+    /// `uGridsToLoad` square splits, whatever the split distances are. Without full-detail
+    /// streaming there is no square.
+    #[test]
+    fn terrain_blocks_that_touch_the_loaded_grid_square_always_split() {
+        // Tiny split distances, with the same view reach as the defaults.
+        let short = TerrainLodDistances {
+            split_distance_mult: 0.001,
+            block_maximum_distance: 3.75e8,
+            ..TerrainLodDistances::default()
+        };
+        // Camera in cell (5, 0) with radius 2: the square is cells [3, 8) x [-2, 3).
+        let camera = DVec2::new(5.5, 0.5) * f64::from(CELL_SIZE);
+        let forced = TerrainLodDistances {
+            near_grid_radius: Some(2),
+            ..short
+        };
+        let tier = |distances: &TerrainLodDistances, x: i32, y: i32| {
+            distances.terrain_tier(camera, IVec2::new(x, y), IVec2::ZERO)
+        };
+        // The level-8 block [8, 16) x [0, 8) only touches the square, at x = 8.
+        assert_eq!(tier(&forced, 12, 0), Some(LodTier::Tier4));
+        // The level-8 block [16, 24) does not touch it, but its level-16 parent [16, 32) does
+        // not either: the level-32 block [0, 32) splits, and the level-16 block stays whole.
+        assert_eq!(tier(&forced, 20, 0), Some(LodTier::Tier16));
+        // The level-8 block [8, 16) x [8, 16) starts at y = 8, past the square, while its
+        // level-16 parent [0, 16) x [0, 16) overlaps.
+        assert_eq!(tier(&forced, 12, 12), Some(LodTier::Tier8));
+        // Without the square the level-8 block [8, 16) x [0, 8) stays whole.
+        let free = TerrainLodDistances {
+            near_grid_radius: None,
+            ..short
+        };
+        assert_eq!(tier(&free, 12, 0), Some(LodTier::Tier8));
+        // The query reach covers the forced split.
+        assert_eq!(forced.reach_cells(LodTier::Tier4), 2 + 1 + 8);
     }
 
     /// RF-LOD-004 for Tamriel (NAMA 1.0) with the High defaults: objects split at 35,000 and
@@ -6268,6 +6377,10 @@ mod tests {
         // block [16, 32) (15.5 cells = 63,488) is inside it: cell 31 is tier 8, cell 32 is tier 16.
         assert_eq!(tier(31), Some(LodTier::Tier8));
         assert_eq!(tier(32), Some(LodTier::Tier16));
+        // The level-32 block [32, 64) (31.5 cells = 129,024) is under 139,023 and splits. The
+        // block [64, 96) does not.
+        assert_eq!(tier(63), Some(LodTier::Tier16));
+        assert_eq!(tier(64), Some(LodTier::Tier32));
     }
 
     #[test]
