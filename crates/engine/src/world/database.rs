@@ -5230,6 +5230,7 @@ pub(crate) mod tests {
             response_tx,
             unbounded().0,
             unbounded().0,
+            unbounded().0,
         );
 
         let responses: Vec<DatabaseResponse> = response_rx.try_iter().collect();
