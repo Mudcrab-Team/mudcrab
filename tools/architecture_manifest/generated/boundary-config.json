@@ -1,0 +1,1611 @@
+{
+  "schema": 1,
+  "generated_from": "architecture.toml (generate_tables.py). Do not edit by hand.",
+  "state": "proposed",
+  "missing": [
+    "module paths of crates that do not exist yet",
+    "api items",
+    "owners",
+    "Rust type names of state items"
+  ],
+  "l0_forbidden_dependencies": [
+    "bevy",
+    "bevy_*",
+    "bevy_rapier3d",
+    "rapier3d",
+    "wgpu",
+    "naga"
+  ],
+  "line_ratchet": [
+    "collision",
+    "forms",
+    "shared",
+    "world-data",
+    "world-state"
+  ],
+  "systems": {
+    "shared": {
+      "layer": 0,
+      "status": "existing",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [
+        "crates/shared/src"
+      ],
+      "api": [],
+      "owner": null,
+      "may_name": []
+    },
+    "retail-rules": {
+      "layer": 0,
+      "status": "existing",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [
+        "crates/retail-rules/src"
+      ],
+      "api": [],
+      "owner": null,
+      "may_name": []
+    },
+    "config-core": {
+      "layer": 0,
+      "status": "extract",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": []
+    },
+    "grass-rules": {
+      "layer": 0,
+      "status": "extract",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "script-api": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "scripting": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "script-api",
+        "shared"
+      ]
+    },
+    "condition-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "save-format": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "save-importer": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "actor-rules",
+        "ai-rules",
+        "animation-rules",
+        "audio-rules",
+        "doors-rules",
+        "effects-rules",
+        "forms-rules",
+        "inventory-rules",
+        "magic-rules",
+        "physics-rules",
+        "quests-rules",
+        "save-format",
+        "script-api",
+        "scripting",
+        "shared",
+        "sky-rules",
+        "ui-rules",
+        "world-state-rules"
+      ]
+    },
+    "forms-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "world-state-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "sky-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "audio-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "physics-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "effects-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "doors-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "inventory-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "animation-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "actor-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "retail-rules",
+        "shared"
+      ]
+    },
+    "magic-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "ai-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "quests-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "ui-rules": {
+      "layer": 0,
+      "status": "new",
+      "bevy_free": true,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "diagnostics": {
+      "layer": 1,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": []
+    },
+    "save-core": {
+      "layer": 1,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "save-format",
+        "shared"
+      ]
+    },
+    "host-api": {
+      "layer": 1,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "config-core"
+      ]
+    },
+    "forms": {
+      "layer": 1,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "forms-rules",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared"
+      ]
+    },
+    "world-data": {
+      "layer": 1,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "diagnostics",
+        "forms",
+        "shared"
+      ]
+    },
+    "collision": {
+      "layer": 1,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "shared"
+      ]
+    },
+    "render-core": {
+      "layer": 1,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "diagnostics",
+        "shared"
+      ]
+    },
+    "script-registry": {
+      "layer": 1,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "save-core",
+        "save-format",
+        "script-api",
+        "shared"
+      ]
+    },
+    "conditions": {
+      "layer": 1,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "condition-rules",
+        "save-format",
+        "shared"
+      ]
+    },
+    "test-support": {
+      "layer": 1,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": true,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "forms",
+        "save-core",
+        "shared",
+        "world-data"
+      ]
+    },
+    "world-state": {
+      "layer": 2,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "forms",
+        "host-api",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared",
+        "world-data",
+        "world-state-rules"
+      ]
+    },
+    "materials": {
+      "layer": 2,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "diagnostics",
+        "forms",
+        "render-core",
+        "shared",
+        "world-data"
+      ]
+    },
+    "audio": {
+      "layer": 2,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "audio-rules",
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "forms",
+        "host-api",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "script-host": {
+      "layer": 2,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "forms",
+        "host-api",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "scripting",
+        "shared",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "sky": {
+      "layer": 2,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "audio",
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "forms",
+        "host-api",
+        "materials",
+        "render-core",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared",
+        "sky-rules",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "streaming": {
+      "layer": 2,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "audio",
+        "collision",
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "forms",
+        "host-api",
+        "materials",
+        "render-core",
+        "script-api",
+        "script-registry",
+        "shared",
+        "sky",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "effects": {
+      "layer": 2,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "effects-rules",
+        "forms",
+        "host-api",
+        "render-core",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared",
+        "streaming",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "physics": {
+      "layer": 2,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "collision",
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "effects",
+        "forms",
+        "host-api",
+        "physics-rules",
+        "retail-rules",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared",
+        "streaming",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "room-culling": {
+      "layer": 2,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "diagnostics",
+        "host-api",
+        "render-core",
+        "shared",
+        "streaming",
+        "world-data"
+      ]
+    },
+    "grass": {
+      "layer": 2,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "diagnostics",
+        "forms",
+        "grass-rules",
+        "host-api",
+        "materials",
+        "render-core",
+        "shared",
+        "sky",
+        "streaming",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "render": {
+      "layer": 2,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "diagnostics",
+        "effects",
+        "forms",
+        "host-api",
+        "materials",
+        "render-core",
+        "room-culling",
+        "script-api",
+        "script-registry",
+        "shared",
+        "sky",
+        "streaming",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "inventory": {
+      "layer": 2,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "forms",
+        "host-api",
+        "inventory-rules",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared",
+        "streaming",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "animation": {
+      "layer": 2,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "animation-rules",
+        "audio",
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "forms",
+        "host-api",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared",
+        "streaming",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "actors": {
+      "layer": 2,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "actor-rules",
+        "animation",
+        "audio",
+        "collision",
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "effects",
+        "forms",
+        "host-api",
+        "inventory",
+        "materials",
+        "physics",
+        "render-core",
+        "retail-rules",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared",
+        "sky",
+        "streaming",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "doors": {
+      "layer": 2,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "actors",
+        "audio",
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "doors-rules",
+        "forms",
+        "host-api",
+        "physics",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared",
+        "sky",
+        "streaming",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "magic": {
+      "layer": 2,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "actors",
+        "animation",
+        "audio",
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "effects",
+        "forms",
+        "host-api",
+        "inventory",
+        "magic-rules",
+        "materials",
+        "physics",
+        "render-core",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared",
+        "sky",
+        "streaming",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "ai": {
+      "layer": 2,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "actors",
+        "ai-rules",
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "doors",
+        "forms",
+        "host-api",
+        "inventory",
+        "magic",
+        "physics",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared",
+        "streaming",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "quests": {
+      "layer": 2,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "actors",
+        "ai",
+        "audio",
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "doors",
+        "forms",
+        "host-api",
+        "inventory",
+        "magic",
+        "quests-rules",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared",
+        "streaming",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "ui": {
+      "layer": 2,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": true,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "actors",
+        "ai",
+        "animation",
+        "audio",
+        "condition-rules",
+        "conditions",
+        "diagnostics",
+        "doors",
+        "effects",
+        "forms",
+        "grass",
+        "host-api",
+        "inventory",
+        "magic",
+        "materials",
+        "physics",
+        "quests",
+        "render",
+        "room-culling",
+        "save-core",
+        "save-format",
+        "script-api",
+        "script-registry",
+        "shared",
+        "sky",
+        "streaming",
+        "ui-rules",
+        "world-data",
+        "world-state"
+      ]
+    },
+    "shots": {
+      "layer": 3,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "diagnostics",
+        "host-api",
+        "render",
+        "shared",
+        "sky",
+        "streaming",
+        "world-data"
+      ]
+    },
+    "capture": {
+      "layer": 3,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "diagnostics",
+        "host-api",
+        "render",
+        "script-api",
+        "script-registry",
+        "shared",
+        "shots"
+      ]
+    },
+    "metrics": {
+      "layer": 3,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "diagnostics",
+        "grass",
+        "host-api",
+        "physics",
+        "render",
+        "shared",
+        "streaming"
+      ]
+    },
+    "bug-report": {
+      "layer": 3,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "conditions",
+        "diagnostics",
+        "host-api",
+        "script-registry",
+        "shared"
+      ]
+    },
+    "console": {
+      "layer": 3,
+      "status": "extract",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "conditions",
+        "diagnostics",
+        "forms",
+        "host-api",
+        "shared",
+        "shots",
+        "world-data"
+      ]
+    },
+    "save-orchestrator": {
+      "layer": 3,
+      "status": "new",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "diagnostics",
+        "host-api",
+        "save-core",
+        "save-format",
+        "save-importer",
+        "script-api",
+        "script-registry",
+        "shared"
+      ]
+    },
+    "engine": {
+      "layer": 4,
+      "status": "existing",
+      "bevy_free": false,
+      "dev_only": false,
+      "provisional": false,
+      "paths": [
+        "crates/engine/src"
+      ],
+      "api": [],
+      "owner": null,
+      "may_name": [
+        "actor-rules",
+        "actors",
+        "ai",
+        "ai-rules",
+        "animation",
+        "animation-rules",
+        "audio",
+        "audio-rules",
+        "bug-report",
+        "capture",
+        "collision",
+        "condition-rules",
+        "conditions",
+        "config-core",
+        "console",
+        "diagnostics",
+        "doors",
+        "doors-rules",
+        "effects",
+        "effects-rules",
+        "forms",
+        "forms-rules",
+        "grass",
+        "grass-rules",
+        "host-api",
+        "inventory",
+        "inventory-rules",
+        "magic",
+        "magic-rules",
+        "materials",
+        "metrics",
+        "physics",
+        "physics-rules",
+        "quests",
+        "quests-rules",
+        "render",
+        "render-core",
+        "retail-rules",
+        "room-culling",
+        "save-core",
+        "save-format",
+        "save-importer",
+        "save-orchestrator",
+        "script-api",
+        "script-host",
+        "script-registry",
+        "scripting",
+        "shared",
+        "shots",
+        "sky",
+        "sky-rules",
+        "streaming",
+        "ui",
+        "ui-rules",
+        "world-data",
+        "world-state",
+        "world-state-rules"
+      ]
+    }
+  },
+  "published_state": {
+    "RecordStore": {
+      "writer": "forms",
+      "class": "derived"
+    },
+    "ReferenceIndex": {
+      "writer": "forms",
+      "class": "derived"
+    },
+    "CreatedFormAllocator": {
+      "writer": "forms",
+      "class": "persistent"
+    },
+    "CreatedFormDirectory": {
+      "writer": "forms",
+      "class": "persistent"
+    },
+    "ViewPoolBindings": {
+      "writer": "forms",
+      "class": "persistent"
+    },
+    "BaseFormOverlays": {
+      "writer": "forms",
+      "class": "persistent"
+    },
+    "CellDataCaches": {
+      "writer": "world-data",
+      "class": "derived"
+    },
+    "ProfilerCounters": {
+      "writer": "diagnostics",
+      "class": "transient"
+    },
+    "ConsoleRegistry": {
+      "writer": "host-api",
+      "class": "derived"
+    },
+    "SettingsRegistry": {
+      "writer": "host-api",
+      "class": "derived"
+    },
+    "SaveRegistry": {
+      "writer": "save-core",
+      "class": "derived"
+    },
+    "SaveRequestQueue": {
+      "writer": "save-core",
+      "class": "transient"
+    },
+    "SaveAllowedHolds": {
+      "writer": "save-core",
+      "class": "transient",
+      "entry_writers": [
+        "world-state"
+      ]
+    },
+    "NativeRegistry": {
+      "writer": "script-registry",
+      "class": "derived"
+    },
+    "ScriptEventInbox": {
+      "writer": "script-registry",
+      "class": "persistent"
+    },
+    "ScriptCompletionInbox": {
+      "writer": "script-registry",
+      "class": "persistent"
+    },
+    "QueuedHostCalls": {
+      "writer": "script-registry",
+      "class": "persistent"
+    },
+    "ScriptSubscriptions": {
+      "writer": "script-registry",
+      "class": "persistent"
+    },
+    "FactProviderRegistry": {
+      "writer": "conditions",
+      "class": "derived"
+    },
+    "UnknownFactReport": {
+      "writer": "conditions",
+      "class": "transient"
+    },
+    "ConditionRandomSource": {
+      "writer": "conditions",
+      "class": "transient"
+    },
+    "ScriptTicketCounter": {
+      "writer": "script-registry",
+      "class": "persistent"
+    },
+    "ScheduleRunCounter": {
+      "writer": "script-registry",
+      "class": "persistent"
+    },
+    "ExtensionScriptData": {
+      "writer": "script-registry",
+      "class": "persistent"
+    },
+    "SettingOverrideRequests": {
+      "writer": "host-api",
+      "class": "transient",
+      "entry_writers": [
+        "script-host"
+      ]
+    },
+    "ProjectilesAndHazards": {
+      "writer": "physics",
+      "class": "persistent"
+    },
+    "CameraState": {
+      "writer": "physics",
+      "class": "persistent"
+    },
+    "FastTravelState": {
+      "writer": "doors",
+      "class": "persistent"
+    },
+    "ActorLightLevel": {
+      "writer": "actors",
+      "class": "derived"
+    },
+    "ReferenceChangeLog": {
+      "writer": "world-state",
+      "class": "persistent"
+    },
+    "PublishedReferenceState": {
+      "writer": "world-state",
+      "class": "derived"
+    },
+    "GameClock": {
+      "writer": "world-state",
+      "class": "persistent"
+    },
+    "LocationState": {
+      "writer": "world-state",
+      "class": "persistent"
+    },
+    "EncounterZoneState": {
+      "writer": "world-state",
+      "class": "persistent"
+    },
+    "CellResetState": {
+      "writer": "world-state",
+      "class": "persistent"
+    },
+    "VisitedWorldspaces": {
+      "writer": "world-state",
+      "class": "persistent"
+    },
+    "PauseHolds": {
+      "writer": "world-state",
+      "class": "transient",
+      "entry_writers": [
+        "ui"
+      ]
+    },
+    "MaterialCaches": {
+      "writer": "materials",
+      "class": "derived"
+    },
+    "AudioPersistentState": {
+      "writer": "audio",
+      "class": "persistent"
+    },
+    "AudioPlayback": {
+      "writer": "audio",
+      "class": "transient"
+    },
+    "ScriptVmState": {
+      "writer": "script-host",
+      "class": "persistent"
+    },
+    "ScriptTimers": {
+      "writer": "script-host",
+      "class": "persistent"
+    },
+    "LoadedScriptPrograms": {
+      "writer": "script-host",
+      "class": "derived"
+    },
+    "ScriptFrameBudget": {
+      "writer": "script-host",
+      "class": "transient"
+    },
+    "WeatherState": {
+      "writer": "sky",
+      "class": "persistent"
+    },
+    "ImageSpaceModifierList": {
+      "writer": "sky",
+      "class": "persistent"
+    },
+    "SkyEnvironment": {
+      "writer": "sky",
+      "class": "derived"
+    },
+    "SkyCurrentSpace": {
+      "writer": "sky",
+      "class": "derived",
+      "entry_writers": [
+        "streaming"
+      ]
+    },
+    "ResidencyState": {
+      "writer": "streaming",
+      "class": "derived"
+    },
+    "ActiveSpace": {
+      "writer": "streaming",
+      "class": "derived"
+    },
+    "RenderOrigin": {
+      "writer": "streaming",
+      "class": "derived"
+    },
+    "CommittedSurface": {
+      "writer": "streaming",
+      "class": "derived"
+    },
+    "CoverageRequests": {
+      "writer": "streaming",
+      "class": "transient",
+      "entry_writers": [
+        "grass"
+      ]
+    },
+    "LoadingHolds": {
+      "writer": "streaming",
+      "class": "transient",
+      "entry_writers": [
+        "physics"
+      ]
+    },
+    "StreamingCounters": {
+      "writer": "streaming",
+      "class": "transient"
+    },
+    "PhysicsWorld": {
+      "writer": "physics",
+      "class": "derived"
+    },
+    "CharacterControllerState": {
+      "writer": "physics",
+      "class": "derived"
+    },
+    "PlayerControlFlags": {
+      "writer": "physics",
+      "class": "persistent"
+    },
+    "PhysicsCounters": {
+      "writer": "physics",
+      "class": "transient"
+    },
+    "RoomVisibility": {
+      "writer": "room-culling",
+      "class": "derived"
+    },
+    "GrassInstances": {
+      "writer": "grass",
+      "class": "derived"
+    },
+    "GrassProviders": {
+      "writer": "grass",
+      "class": "transient"
+    },
+    "FrameResources": {
+      "writer": "render",
+      "class": "derived"
+    },
+    "ExposureAdaptation": {
+      "writer": "render",
+      "class": "transient"
+    },
+    "TemporaryEffects": {
+      "writer": "effects",
+      "class": "persistent"
+    },
+    "InventoryChanges": {
+      "writer": "inventory",
+      "class": "persistent"
+    },
+    "AnimatedObjectAttachments": {
+      "writer": "animation",
+      "class": "persistent"
+    },
+    "AnimationGraphState": {
+      "writer": "animation",
+      "class": "transient"
+    },
+    "ActorRuntimeState": {
+      "writer": "actors",
+      "class": "persistent"
+    },
+    "ActorValues": {
+      "writer": "actors",
+      "class": "persistent"
+    },
+    "LeveledActorRolls": {
+      "writer": "actors",
+      "class": "persistent"
+    },
+    "FactionState": {
+      "writer": "actors",
+      "class": "persistent"
+    },
+    "ActorVisuals": {
+      "writer": "actors",
+      "class": "derived"
+    },
+    "DoorTransition": {
+      "writer": "doors",
+      "class": "transient"
+    },
+    "ActiveEffects": {
+      "writer": "magic",
+      "class": "persistent"
+    },
+    "KnownSpellsAndPerks": {
+      "writer": "magic",
+      "class": "persistent"
+    },
+    "CreatedMagicDefinitions": {
+      "writer": "magic",
+      "class": "persistent"
+    },
+    "IngredientKnowledge": {
+      "writer": "magic",
+      "class": "persistent"
+    },
+    "PackageRuntimeState": {
+      "writer": "ai",
+      "class": "persistent"
+    },
+    "CombatState": {
+      "writer": "ai",
+      "class": "persistent"
+    },
+    "DetectionState": {
+      "writer": "ai",
+      "class": "persistent"
+    },
+    "CrimeState": {
+      "writer": "ai",
+      "class": "persistent"
+    },
+    "QuestState": {
+      "writer": "quests",
+      "class": "persistent"
+    },
+    "AliasMembership": {
+      "writer": "quests",
+      "class": "persistent"
+    },
+    "SceneState": {
+      "writer": "quests",
+      "class": "persistent"
+    },
+    "DialogueState": {
+      "writer": "quests",
+      "class": "persistent"
+    },
+    "StoryManagerQueue": {
+      "writer": "quests",
+      "class": "persistent"
+    },
+    "MiscStats": {
+      "writer": "quests",
+      "class": "persistent"
+    },
+    "InterfaceState": {
+      "writer": "ui",
+      "class": "persistent"
+    },
+    "MenuStack": {
+      "writer": "ui",
+      "class": "transient"
+    },
+    "SaveFence": {
+      "writer": "save-orchestrator",
+      "class": "transient"
+    },
+    "CleanChunkCache": {
+      "writer": "save-orchestrator",
+      "class": "derived"
+    },
+    "ShotRunState": {
+      "writer": "shots",
+      "class": "transient"
+    },
+    "CaptureState": {
+      "writer": "capture",
+      "class": "transient"
+    },
+    "MetricsReport": {
+      "writer": "metrics",
+      "class": "transient"
+    },
+    "BugReportState": {
+      "writer": "bug-report",
+      "class": "transient"
+    },
+    "ConsoleSession": {
+      "writer": "console",
+      "class": "transient"
+    }
+  }
+}

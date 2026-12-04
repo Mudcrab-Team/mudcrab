@@ -86,6 +86,7 @@ jobs:
           check_pattern "check_enum_audit" '^(crates/.*\.rs|vendor/project-wormhole-nif/src/.*\.rs|tools/enum_audit/.*|tools/unwrap_ratchet/unwrap_ratchet\.py|\.github/workflows/run_tests\.yml)$'
           check_pattern "check_defaults_ratchet" '^(crates/.*\.rs|vendor/project-wormhole-nif/src/.*\.rs|tools/defaults_ratchet/.*|tools/unwrap_ratchet/unwrap_ratchet\.py|tools/silent_failure_ratchet/silent_failure_ratchet\.py|scripts/check_retail_claims\.py|\.github/workflows/run_tests\.yml)$'
           check_pattern "check_boundary_ratchet" '^(crates/.*\.rs|(.*/)?Cargo\.toml|tools/boundary_ratchet/.*|tools/unwrap_ratchet/unwrap_ratchet\.py|\.github/workflows/run_tests\.yml)$'
+          check_pattern "check_architecture_manifest" '^(tools/architecture_manifest/.*|\.github/workflows/run_tests\.yml)$'
     outputs:
       check_rust: ${{ steps.filter.outputs.check_rust }}
       check_scripts: ${{ steps.filter.outputs.check_scripts }}
@@ -102,6 +103,7 @@ jobs:
       check_enum_audit: ${{ steps.filter.outputs.check_enum_audit }}
       check_defaults_ratchet: ${{ steps.filter.outputs.check_defaults_ratchet }}
       check_boundary_ratchet: ${{ steps.filter.outputs.check_boundary_ratchet }}
+      check_architecture_manifest: ${{ steps.filter.outputs.check_architecture_manifest }}
 
   format:
     needs: [orchestrate]
@@ -571,6 +573,34 @@ jobs:
             python3 -B tools/boundary_ratchet/boundary_ratchet.py --check --strict --base "$base"
           fi
 
+  architecture_manifest:
+    needs: [orchestrate]
+    if: needs.orchestrate.outputs.check_architecture_manifest == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # The checker needs tomllib, so Python 3.11 or later.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Test the architecture manifest checker
+        run: python3 -B -m unittest discover -s tools/architecture_manifest -p 'test_*.py' -v
+
+      # The native names and event source names are not committed. The checker prints PART or
+      # SKIP for the invariants that need them.
+      - name: Check the architecture manifest invariants
+        run: python3 -I -B tools/architecture_manifest/check_manifest.py --public-only
+
+      - name: Generated tables match the manifest
+        run: python3 -I -B tools/architecture_manifest/generate_tables.py --check
+
   clippy:
     needs: [orchestrate]
     if: needs.orchestrate.outputs.check_rust == 'true'
@@ -965,6 +995,7 @@ jobs:
       - enum_audit
       - defaults_ratchet
       - boundary_ratchet
+      - architecture_manifest
       - clippy
       - test_build
       - jump_replay
@@ -999,6 +1030,7 @@ jobs:
           check_result "enum_audit" "$RESULT_ENUM_AUDIT"
           check_result "defaults_ratchet" "$RESULT_DEFAULTS_RATCHET"
           check_result "boundary_ratchet" "$RESULT_BOUNDARY_RATCHET"
+          check_result "architecture_manifest" "$RESULT_ARCHITECTURE_MANIFEST"
           check_result "clippy" "$RESULT_CLIPPY"
           check_result "test_build" "$RESULT_TEST_BUILD"
           check_result "jump_replay" "$RESULT_JUMP_REPLAY"
@@ -1033,6 +1065,7 @@ jobs:
           RESULT_ENUM_AUDIT: ${{ needs.enum_audit.result }}
           RESULT_DEFAULTS_RATCHET: ${{ needs.defaults_ratchet.result }}
           RESULT_BOUNDARY_RATCHET: ${{ needs.boundary_ratchet.result }}
+          RESULT_ARCHITECTURE_MANIFEST: ${{ needs.architecture_manifest.result }}
           RESULT_CLIPPY: ${{ needs.clippy.result }}
           RESULT_TEST_BUILD: ${{ needs.test_build.result }}
           RESULT_JUMP_REPLAY: ${{ needs.jump_replay.result }}
