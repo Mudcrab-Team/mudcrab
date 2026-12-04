@@ -183,6 +183,7 @@ fn returned_cell(generation: u64, key: CellKey) -> DatabaseResponse {
             references: vec![],
             land_hide_flags: 0,
         }),
+        no_cell_record: false,
         query_micros: 0,
         queue_wait_micros: 0,
         total_request_micros: 0,
@@ -1739,6 +1740,7 @@ fn unfit_deferred_cell_does_not_block_affordable_cells_or_fresh_stale_responses(
             references: vec![],
             land_hide_flags: 0,
         }),
+        no_cell_record: false,
         query_micros: 0,
         queue_wait_micros: 0,
         total_request_micros: 0,
@@ -2563,4 +2565,36 @@ fn a_current_held_response_keeps_its_slot_and_replays_once_when_setup_ends() {
         metrics.stale_responses, 1,
         "the replay is not counted stale"
     );
+}
+
+/// #1208: a failed load keeps the cell's land unknown unless the database holds no `CELL` for it.
+#[test]
+fn a_failed_cell_load_is_land_free_only_without_a_cell_record() {
+    use crate::streaming::{collect_cells, plan_cells};
+    use bevy::ecs::system::RunSystemOnce;
+
+    for no_cell_record in [false, true] {
+        let (mut app, _directory, requests, responses) = cell_pipeline_fixture(4);
+        app.world_mut().run_system_once(plan_cells).unwrap();
+        let DatabaseRequest::Load {
+            generation, key, ..
+        } = requests.try_recv().unwrap()
+        else {
+            panic!("expected a cell request");
+        };
+        assert!(
+            !app.world()
+                .resource::<StreamingWorld>()
+                .has_no_unloaded_land(key),
+            "a load in flight proves nothing"
+        );
+        let mut response = returned_cell(generation, key);
+        response.result = Err("load failed".to_owned());
+        response.no_cell_record = no_cell_record;
+        responses.send(response).unwrap();
+        app.world_mut().run_system_once(collect_cells).unwrap();
+        let streaming = app.world().resource::<StreamingWorld>();
+        assert!(streaming.is_failed(key));
+        assert_eq!(streaming.has_no_unloaded_land(key), no_cell_record);
+    }
 }

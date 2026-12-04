@@ -44,3 +44,35 @@ fn terrain_atlas_uv(cell_uv: vec2<f32>, atlas: vec4<f32>) -> vec2<f32> {
     let uv = atlas.xy + cell_uv * atlas.z;
     return vec2<f32>(uv.x, 1.0 - uv.y);
 }
+
+struct TerrainLodSettings {
+    // xy = loaded-grid rectangle centre in render-origin Creation XY.
+    // zw = half extents minus 15.0 (negative when no lowering rectangle is active).
+    overlap_rect: vec4<f32>,
+    // x > 0.5 when land noise is active; y = base local drop (230.0);
+    // z = chunk tier width scale in cells (4.0, 8.0, or 16.0).
+    flags: vec4<f32>,
+}
+
+// Retail near-to-LOD overlap: lower LOD land vertices strictly inside the loaded-grid
+// rectangle by `width * (230.0 + pre_drop_transformed_z / 1e9)` along Creation +Z (Bevy +Y).
+fn lod_land_drop(
+    creation_xy: vec2<f32>,
+    transformed_z: f32,
+    overlap_rect: vec4<f32>,
+    drop_amount: f32,
+    width_scale: f32,
+) -> f32 {
+    let delta = abs(creation_xy - overlap_rect.xy);
+    let inside = delta.x < overlap_rect.z && delta.y < overlap_rect.w;
+    return select(0.0, width_scale * (drop_amount + transformed_z * 1e-9), inside);
+}
+
+// Beyond 70,000 units, bias LOD clip Z slightly farther away (`+0.5 * saturate((clipZ - 70000) * 0.0001)`).
+// `clip.w` (the view depth in Bevy's infinite reverse-Z) approximates retail's forward-Z pre-divide
+// `clipZ`, which is about 12 units lower at 70,000, so this ramp starts that much early. Bevy depth
+// precision runs in the opposite direction (0 is far), so subtract `bias` from `clip.z`.
+fn lod_clip_z_bias(clip_z: f32, clip_w: f32) -> f32 {
+    let bias = 0.5 * clamp((clip_w - 70000.0) * 0.0001, 0.0, 1.0);
+    return max(clip_z - bias, 0.0);
+}

@@ -618,7 +618,10 @@ fn lod_materials_reject_bad_noise_and_normal_atlas() {
             base_color_texture: Some(srgb.clone()),
             ..default()
         },
-        extension: LandNoise { image: Some(srgb) },
+        extension: LandNoise {
+            image: Some(srgb),
+            ..default()
+        },
     };
     assert_eq!(
         sanitize_noisy_terrain_lod_material(&mut noisy, &images, "lod-noise"),

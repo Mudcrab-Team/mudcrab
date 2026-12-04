@@ -2,9 +2,9 @@
 //! https://github.com/Mudcrab-Team/skyrim_decomp/pull/947
 
 use super::{
-    ActiveSpace, MergedTerrainCoverage, StreamingMetrics, StreamingWorld, TerrainCoverage,
-    TerrainPatch,
-    lod::{LodStreaming, TerrainLodOverlay},
+    ActiveSpace, MergedTerrainCoverage, RenderOrigin, StreamingMetrics, StreamingWorld,
+    TerrainCoverage, TerrainPatch,
+    lod::{LodStreaming, TerrainLodOverlay, streaming_camera_xy},
 };
 use crate::{
     config::EngineConfig,
@@ -14,9 +14,23 @@ use crate::{
     terrain_lod_noise::LandNoiseImage,
     terrain_merge::material::MergedTerrainMaterial,
     visual_profile::VisualProfile,
-    world::{components::CELL_SIZE, database::CellKey, environment::EnvironmentCatalog},
+    world::{
+        components::{CELL_SIZE, StreamingCamera},
+        database::CellKey,
+        environment::EnvironmentCatalog,
+    },
 };
-use bevy::{prelude::*, render::render_resource::ShaderType};
+use bevy::{ecs::system::SystemParam, prelude::*, render::render_resource::ShaderType};
+
+#[derive(SystemParam)]
+pub(super) struct BlendWorldContext<'w, 's> {
+    config: Res<'w, EngineConfig>,
+    space: Res<'w, ActiveSpace>,
+    streaming: Res<'w, StreamingWorld>,
+    origin: Option<Res<'w, RenderOrigin>>,
+    camera: Query<'w, 's, &'static Transform, With<StreamingCamera>>,
+    clock: Option<Res<'w, GameClock>>,
+}
 
 #[derive(ShaderType, Reflect, Debug, Default, Clone, PartialEq)]
 pub(crate) struct NearTerrainBlendSettings {
@@ -113,13 +127,10 @@ fn record_missing_blend_bindings(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn update_near_terrain_blend(
     mut commands: Commands,
-    config: Res<EngineConfig>,
-    space: Res<ActiveSpace>,
     environment: Option<Res<EnvironmentCatalog>>,
-    streaming: Res<StreamingWorld>,
+    world: BlendWorldContext,
     mut metrics: ResMut<StreamingMetrics>,
     lod: Res<LodStreaming>,
-    clock: Option<Res<GameClock>>,
     asset_server: Res<AssetServer>,
     land_noise: Option<Res<LandNoiseImage>>,
     overlays: Query<&TerrainLodOverlay>,
@@ -141,25 +152,32 @@ pub(super) fn update_near_terrain_blend(
     merged_materials: Option<ResMut<Assets<MergedTerrainMaterial>>>,
     mut interpolation: Local<GridCentre>,
 ) {
-    if config.visual_profile != VisualProfile::Skyrim {
+    if world.config.visual_profile != VisualProfile::Skyrim {
         return;
     }
-    let worldspace = space.exterior_worldspace(config.worldspace_id);
-    let centre = streaming
+    let worldspace = world.space.exterior_worldspace(world.config.worldspace_id);
+    let centre = world
+        .streaming
         .planned_center
-        .filter(|_| space.interior.is_none());
-    let position = centre.map(|cell| interpolation.update(worldspace, cell, clock.as_deref()));
+        .filter(|_| world.space.interior.is_none());
+    let position =
+        centre.map(|cell| interpolation.update(worldspace, cell, world.clock.as_deref()));
     if centre.is_none() {
         interpolation.worldspace = None;
     }
     // stand-in(#939): The transition ends with interpolation. Mudcrab has no retail pending pointer.
     let transitioning = interpolation.from != interpolation.to
-        && clock.as_ref().is_some_and(|clock| {
+        && world.clock.as_ref().is_some_and(|clock| {
             clock.timescale != 0.0 && interpolation.fraction(clock.hour * 3600.0) < 1.0
         });
     let noise = land_noise
         .as_ref()
         .and_then(|image| image.loaded(&asset_server));
+    // silent-ok: test worlds and pre-camera frames have no StreamingCamera yet
+    let camera = world.camera.single().ok();
+    let camera_xy = world.origin.as_deref().zip(camera).map(|(origin, cam)| {
+        streaming_camera_xy(world.config.acceptance_screenshot.is_some(), origin.0, cam)
+    });
     let mut cells = bevy::platform::collections::HashMap::new();
     let mut select = |grid: IVec2, parent: Entity| {
         cells
@@ -167,9 +185,9 @@ pub(super) fn update_near_terrain_blend(
             .or_insert_with(|| {
                 let cell = centre?;
                 // #947 G01 covers the technique mask for a 5×5 exterior grid.
-                if config.stream_radius != 2
+                if world.config.stream_radius != 2
                     || !uses_distant_blend(grid - cell, transitioning)
-                    || streaming.resident_root(CellKey::Exterior {
+                    || world.streaming.resident_root(CellKey::Exterior {
                         worldspace_id: worldspace,
                         grid_x: grid.x,
                         grid_y: grid.y,
@@ -177,13 +195,15 @@ pub(super) fn update_near_terrain_blend(
                 {
                     return None;
                 }
+                let camera =
+                    camera_xy.unwrap_or_else(|| (cell.as_dvec2() + 0.5) * f64::from(CELL_SIZE));
                 let overlay = lod.near_terrain_overlay(
                     &overlays,
                     worldspace,
                     environment.as_deref(),
-                    cell,
+                    camera,
                     grid,
-                    &config.terrain_lod,
+                    &world.config.terrain_lod,
                 );
                 record_missing_blend_bindings(&mut metrics, noise.is_none(), overlay.is_none());
                 let (image, base, width) = overlay?;

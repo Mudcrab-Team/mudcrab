@@ -7,6 +7,7 @@ use bevy::{
     },
     pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
     prelude::*,
+    render::render_resource::ShaderType,
     shader::{ShaderRef, load_shader_library},
 };
 
@@ -14,16 +15,41 @@ use crate::{config::EngineConfig, visual_profile::VisualProfile};
 
 pub(crate) type NoisyTerrainLodMaterial = ExtendedMaterial<StandardMaterial, LandNoise>;
 
-#[derive(Asset, TypePath, Clone, bevy::render::render_resource::AsBindGroup)]
+#[derive(ShaderType, Reflect, Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct TerrainLodSettings {
+    /// `xy`: loaded-grid rectangle centre in render-origin Creation XY.
+    /// `zw`: half extents minus 15.0 (negative when no lowering rectangle is active).
+    pub overlap_rect: Vec4,
+    /// `x`: 1.0 when land noise is enabled, else 0.0.
+    /// `y`: base local Z drop (`230.0`, retail `fLODLandDropAmount`).
+    /// `z`: chunk tier width scale in cells (`4.0`, `8.0`, or `16.0`).
+    pub flags: Vec4,
+}
+
+impl TerrainLodSettings {
+    pub const EMPTY_RECT: Vec4 = Vec4::new(0.0, 0.0, -1.0, -1.0);
+}
+
+#[derive(Asset, TypePath, Clone, Default, bevy::render::render_resource::AsBindGroup)]
 pub(crate) struct LandNoise {
     #[texture(100)]
     #[sampler(101)]
     pub image: Option<Handle<Image>>,
+    #[uniform(102)]
+    pub settings: TerrainLodSettings,
 }
 
 impl MaterialExtension for LandNoise {
+    fn vertex_shader() -> ShaderRef {
+        "embedded://engine/shaders/terrain_lod_noise.wgsl".into()
+    }
+
     fn fragment_shader() -> ShaderRef {
         "embedded://engine/shaders/terrain_lod_noise.wgsl".into()
+    }
+
+    fn prepass_vertex_shader() -> ShaderRef {
+        "embedded://engine/shaders/terrain_lod_prepass.wgsl".into()
     }
 }
 
@@ -78,6 +104,7 @@ impl Plugin for TerrainLodNoisePlugin {
             app.add_plugins(TerrainBlendShaderPlugin);
         }
         embedded_asset!(app, "shaders/terrain_lod_noise.wgsl");
+        embedded_asset!(app, "shaders/terrain_lod_prepass.wgsl");
         app.add_plugins(MaterialPlugin::<NoisyTerrainLodMaterial>::default())
             .add_systems(Startup, load_land_noise)
             .add_systems(Update, report_land_noise_load_failure);
@@ -240,6 +267,169 @@ mod tests {
                 "",
             );
             assert!((value - expected).abs() < 0.000002);
+        }
+    }
+
+    #[test]
+    fn lod_land_drop_lowers_only_strictly_inside_overlap_rect() {
+        // Rect covering [-10240, 10240]^2 minus 15 => centre (0, 0), half extent 10225.
+        let rect = "const overlap_rect = vec4<f32>(0.0, 0.0, 10225.0, 10225.0);";
+        // Static retail finding (unverified in-game): drops `(230 + transformedZ / 1e9)` before
+        // multiplying by chunk width (4, 8, 16, 32).
+        for width in [4.0f32, 8.0, 16.0, 32.0] {
+            let drop_amount = crate::config::LOD_LAND_DROP_AMOUNT;
+            let expected = width * (drop_amount + 1e-6);
+            let inside = evaluate(
+                "lod_land_drop",
+                &format!(
+                    "{rect} const drop_amount: f32 = {drop_amount:.1}; \
+                     const width_scale: f32 = {width:.1}; \
+                     const creation_xy = vec2<f32>(5000.0, -5000.0); const transformed_z: f32 = 1000.0;"
+                ),
+                "",
+            );
+            assert!(
+                (inside - f64::from(expected)).abs() < 1e-3,
+                "width={width} inside={inside} expected={expected}"
+            );
+            // On the cell boundary (10240 >= 10225): un-lowered so the skirt edge meets near land.
+            let boundary = evaluate(
+                "lod_land_drop",
+                &format!(
+                    "{rect} const drop_amount: f32 = {drop_amount:.1}; \
+                     const width_scale: f32 = {width:.1}; \
+                     const creation_xy = vec2<f32>(10240.0, 0.0); const transformed_z: f32 = 1000.0;"
+                ),
+                "",
+            );
+            assert_eq!(boundary, 0.0, "width={width} boundary={boundary}");
+        }
+        // Empty rect (-1, -1): nothing lowers.
+        let empty = evaluate(
+            "lod_land_drop",
+            "const overlap_rect = vec4<f32>(0.0, 0.0, -1.0, -1.0); const drop_amount: f32 = 230.0; const width_scale: f32 = 4.0; const creation_xy = vec2<f32>(0.0, 0.0); const transformed_z: f32 = 1000.0;",
+            "",
+        );
+        assert_eq!(empty, 0.0);
+    }
+
+    fn engine_shaders(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(directory).expect("engine source directory") {
+            let path = entry.expect("engine source entry").path();
+            if path.is_dir() {
+                engine_shaders(&path, found);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "wgsl")
+            {
+                found.push(path);
+            }
+        }
+    }
+
+    /// Retail applies the distant clip bias and the near-terrain lowering to LOD land only. Object
+    /// LOD and tree LOD get neither, so where land and object LOD overlap, the bias on the land
+    /// puts the object in front (static, two independent reads; unverified in game). A new shader
+    /// that needs either one, such as LOD water (#1196), must change this list.
+    #[test]
+    fn only_the_lod_land_shaders_bias_and_lower_vertices() {
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut shaders = Vec::new();
+        engine_shaders(&source, &mut shaders);
+        for function in ["lod_clip_z_bias", "lod_land_drop"] {
+            let mut users: Vec<String> = shaders
+                .iter()
+                .filter(|path| {
+                    std::fs::read_to_string(path)
+                        .expect("engine shader")
+                        .contains(function)
+                })
+                .map(|path| {
+                    let name = path.file_name().expect("shader file name");
+                    name.to_string_lossy().into_owned()
+                })
+                .collect();
+            users.sort();
+            assert_eq!(
+                users,
+                [
+                    // The definition.
+                    "terrain_blend.wgsl",
+                    // The LOD land main pass and prepass.
+                    "terrain_lod_noise.wgsl",
+                    "terrain_lod_prepass.wgsl",
+                ],
+                "{function}"
+            );
+        }
+        // Object LOD projects its unmodified world position.
+        let object = include_str!("streaming/lod_object.wgsl");
+        assert!(object.contains("out.position = position_world_to_clip(out.world_position.xyz);"));
+        assert!(!object.contains("out.position.z"));
+        assert!(!object.contains("out.world_position.y -="));
+    }
+
+    #[test]
+    fn lod_clip_z_bias_applies_beyond_70000_in_reverse_z() {
+        let near = evaluate(
+            "lod_clip_z_bias",
+            "const clip_z: f32 = 15.0; const clip_w: f32 = 50000.0;",
+            "",
+        );
+        assert_eq!(near, 15.0);
+        let far = evaluate(
+            "lod_clip_z_bias",
+            "const clip_z: f32 = 15.0; const clip_w: f32 = 81000.0;",
+            "",
+        );
+        assert_eq!(far, 14.5);
+        let ortho = evaluate(
+            "lod_clip_z_bias",
+            "const clip_z: f32 = 0.5; const clip_w: f32 = 1.0;",
+            "",
+        );
+        assert_eq!(ortho, 0.5);
+    }
+
+    /// Retail adds `0.5 * saturate((clipZ - 70000) * 0.0001)` to the clip Z of a forward-Z
+    /// projection, `clipZ = f / (f - n) * (d - n)` (static reading; unverified in game). Mudcrab's
+    /// shader takes the view depth `d` (`clip.w`) for `clipZ`, so its ramp starts about 12 units
+    /// early. This compares the view depth that each form moves a vertex to, on the ramp and past
+    /// it.
+    #[test]
+    fn lod_clip_z_bias_follows_the_retail_forward_clip_z_on_the_ramp() {
+        let near_plane = f64::from(crate::config::RETAIL_NEAR_DISTANCE);
+        let far_plane = 353_840.0_f64;
+        let scale = far_plane / (far_plane - near_plane);
+        // View depth units. The approximation is largest on the ramp, about 3 units.
+        let tolerance = 4.0;
+        for (depth, shader_bias) in [(72_000.0, 0.1), (75_000.0, 0.25), (81_000.0, 0.5)] {
+            // Bevy's infinite reverse-Z projection has `clip.z = near` and `clip.w = depth`.
+            let biased = evaluate(
+                "lod_clip_z_bias",
+                &format!("const clip_z: f32 = {near_plane:?}; const clip_w: f32 = {depth:?};"),
+                "",
+            );
+            assert!(
+                (near_plane - biased - shader_bias).abs() < 1e-5,
+                "{depth}: {biased}"
+            );
+            let shader_depth = near_plane * depth / biased;
+
+            let clip_z = scale * (depth - near_plane);
+            let retail_bias = 0.5 * ((clip_z - 70_000.0) * 0.0001).clamp(0.0, 1.0);
+            // Forward-Z depth buffer value, then back to a view depth.
+            let ndc = (clip_z + retail_bias) / depth;
+            let retail_depth = near_plane / (1.0 - ndc / scale);
+
+            assert!(
+                retail_depth > depth,
+                "{depth}: retail moves the vertex away"
+            );
+            assert!(
+                (shader_depth - retail_depth).abs() < tolerance,
+                "{depth}: shader {shader_depth}, retail {retail_depth}"
+            );
         }
     }
 }

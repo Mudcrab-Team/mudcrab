@@ -84,18 +84,36 @@ distance from the camera to the block's box is under `fSplitDistanceMult` x
 that start at the worldspace LOD origin. A level-16 block that is not split
 draws tier 16, a level-8 block that is not split draws tier 8, and otherwise
 tier 4 draws. The edges are block-aligned steps, not circles, so where a tier
-ends depends on where the camera cell sits in its block. East of the camera,
-with the camera cell at the start of its aligned block (origin 0 or -96), tier 4
-covers cells 0 to 15 and tier 8 covers cells 16 to 31. West of the camera, tier 4
-stops at cell -8 and tier 8 at cell -32. No level-32 tier is compiled, so tier 16 draws wherever retail
+ends depends on where the camera is inside its block. For example, put the camera
+at the centre of the cell that starts an aligned block (origin 0 or -96). East of
+it, tier 4 covers cells 0 to 15 and tier 8 covers cells 16 to 31. West of it,
+tier 4 stops at cell -8 and tier 8 at cell -32. No level-32 tier is compiled, so tier 16 draws wherever retail
 would draw level 16 or 32, out to `fBlockMaximumDistance` x `fSplitDistanceMult`
 (375,000 units, 92 cells) as an engineering guard. Retail has no such cut for
 terrain. A coarser ready tier stands in until the wanted tier is ready.
 
-Engineering guard: the camera position is the centre of its cell, because the
-selection refreshes when the camera crosses a cell. The position error in the
-plane is up to 2,048 x sqrt(2) = 2,896 units, 8.3% of the smallest default split
-distance (34,756).
+Near-to-LOD overlap uses retail's vertex-shader lowering rule: LOD land vertices stay in the
+drawn scene and drop inside the loaded near-terrain rectangle minus 15 units, while distant LOD
+beyond 70,000 units receives retail's clip-depth bias. Tier selection evaluates continuous
+planar camera coordinates (`update_terrain_lod_visibility`), refreshing only when camera motion
+exceeds the nearest active boundary slack or a 256-unit minimum step floor.
+STAND-IN(#1205): Mudcrab chose the 256-unit floor (`MIN_VISIBILITY_CAMERA_STEP_UNITS`) for cost.
+
+Only LOD land gets the lowering and the clip-depth bias. Object LOD and tree LOD get neither, and
+the bias changes clip Z only, not clip W. Retail draws object and tree LOD before LOD land in the same
+pass with no hardware depth bias, so the land bias alone puts land behind object LOD where the two
+overlap (static, two independent reads; unverified in game). LOD water is not drawn yet; its bias is
+tracked in #1196.
+
+Two `PostUpdate` passes own the rectangle. The pass before the asset events removes lost cells and
+applies a render-origin rebase, so both reach the render world in their own frame. The pass after
+`CheckVisibility` adds cells. An added cell can reach the render world one frame later, which only
+delays the lowering.
+
+The rectangle grows over a cell only if its near terrain is ready, or if the cell is proven to have
+no near land: it is resident without terrain, or the database has no `CELL` record for its grid
+square. A cell whose load failed in any other way, and a cell that is not loaded yet, keep their LOD
+land up. The engine logs each failed load (#1208).
 
 The query and keep radius of a tier is its parent's split distance plus the
 parent's cells: 17 / 33 / 92 cells at the defaults
@@ -236,9 +254,12 @@ Skyrim quality presets themselves. The engine does not search for the user's
 
 Handoff: each GLB chunk has a stable source-cell node with separately
 hideable terrain and object groups, and compatible material batches beneath
-each group. A group hides its LOD only when the matching full cell or nearer
-tier has passed scene/dependency validation and
-is ready to present; `CellStatus::Resident` alone is insufficient. Phase 2
+each group. A terrain group hands over to another LOD tier only when that tier
+has passed scene/dependency validation and is ready to present. Near terrain
+does not hide LOD land: the vertex shader lowers it inside the rectangle of
+ready near terrain, and only `XCLC` land-hide flags hide a LOD quadrant. An
+object group hides its LOD only when the matching full cell is ready to present;
+`CellStatus::Resident` alone is insufficient. Phase 2
 must settle how a group with mixed-ready or failed near models transitions
 without holes or duplicates. Bounds are conservative and include every
 emitted component, tested across chunk and world boundaries (GEOM-05/06,
@@ -373,8 +394,10 @@ Build the offline input/publication contract, versioned chunk metadata and
 R-tree, validated GLB payload path, and epoch-safe streaming. Compile a coarse
 terrain ring from the cell cache beyond the full-detail unload ring. Preserve
 negative-grid anchoring, conservative bounds, and a declared seam/skirt policy.
-Handoff must hide only the covered source cell when its full terrain or nearer
-tier is drawable, then recover on failed or cancelled loads.
+A handoff to a nearer LOD tier must hide only the covered source cell, and only
+when that tier is drawable. Full terrain does not hide LOD land: the vertex shader
+lowers it inside the overlap rectangle. Both must recover on failed or cancelled
+loads.
 
 Gate: the two-cell fixture proves independent visibility through load, failure,
 unload, teleport, and tier transitions, with no persistent hole or duplicate.
@@ -400,11 +423,13 @@ Capture invariants:
   assets match exactly. Record both raw identities and the comparison method;
   this comparison does not establish collision correctness or authored
   collision support in the runtime.
-- LOD-CV4: unchanged camera cell/radius and terrain coverage/readiness leaves
-  selected LOD patches and cached visibility metrics unchanged without
-  rebuilding coverage maps. Camera-cell movement, full/LOD readiness changes,
-  and patch/component removal recompute selection with the existing fallback
-  and handoff rules. Origin rebasing alone does not change absolute coverage.
+- LOD-CV4: camera movement inside the refresh slack (at least the 256-unit
+  floor), with unchanged radius and LOD coverage/readiness, leaves selected LOD
+  patches and cached visibility metrics unchanged without rebuilding coverage
+  maps. Movement past the slack, LOD readiness changes, `XCLC` land-hide changes
+  and patch/component removal outside near terrain recompute selection with the existing fallback
+  and handoff rules. Near-terrain readiness moves only the lowering rectangle.
+  Origin rebasing alone does not change absolute coverage.
 
 Capture bug history:
 

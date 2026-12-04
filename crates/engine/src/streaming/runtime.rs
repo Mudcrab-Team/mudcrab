@@ -1261,7 +1261,7 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
             let streaming = world.resource::<StreamingWorld>();
             !streaming.outstanding_cells.contains_key(key)
                 && (!cells.contains(key)
-                    || matches!(streaming.cells.get(key), Some(CellStatus::Failed)))
+                    || matches!(streaming.cells.get(key), Some(CellStatus::Failed { .. })))
         })
         .copied()
         .collect();
