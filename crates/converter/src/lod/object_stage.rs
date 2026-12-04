@@ -173,12 +173,43 @@ pub(crate) fn is_terrain_entry_name(name: &str) -> bool {
     name.starts_with("meshes/terrain/") || name.starts_with("textures/terrain/")
 }
 
+fn is_reconcile_entry_name(name: &str) -> bool {
+    let name = name.replace('\\', "/").to_ascii_lowercase();
+    name.starts_with("meshes/terrain/")
+        || name.starts_with("textures/terrain/")
+        || name.starts_with("lodsettings/")
+}
+
 /// Finds the files `wanted` accepts in loose files and archives of `data`. Loose files win over
 /// archives; otherwise every archive that has the file is listed. The index holds every terrain
 /// file that was listed, wanted or not, for near-match reports.
 pub(crate) fn providers(
     data: &Path,
     wanted: &dyn Fn(&str) -> bool,
+) -> Result<(BTreeMap<String, Vec<Provider>>, FileIndex)> {
+    providers_in(data, wanted, is_terrain_entry_name, &["meshes", "textures"])
+}
+
+/// Like [`providers`], also searching `lodsettings/` in archives and loose files so
+/// reconciliation can detect shipped `.lod` settings files alongside terrain blocks.
+pub(crate) fn reconcile_providers(
+    data: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<(BTreeMap<String, Vec<Provider>>, FileIndex)> {
+    providers_in(
+        data,
+        wanted,
+        is_reconcile_entry_name,
+        &["meshes", "textures", "lodsettings"],
+    )
+}
+
+/// Lists every BSA in `data` in name order, then searches them and the loose `roots`.
+fn providers_in(
+    data: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+    archive_filter: fn(&str) -> bool,
+    roots: &[&str],
 ) -> Result<(BTreeMap<String, Vec<Provider>>, FileIndex)> {
     let mut archives: Vec<PathBuf> = fs::read_dir(data)
         .wrap_err_with(|| format!("cannot read the game data folder {}", data.display()))?
@@ -191,7 +222,7 @@ pub(crate) fn providers(
         })
         .collect();
     archives.sort();
-    providers_in_archives(data, &archives, wanted)
+    providers_in_archives_with(data, &archives, wanted, archive_filter, roots)
 }
 
 /// Like [`providers`], restricted to the given active BSA list plus loose files under `data`.
@@ -199,6 +230,22 @@ pub(crate) fn providers_in_archives(
     data: &Path,
     archives: &[PathBuf],
     wanted: &dyn Fn(&str) -> bool,
+) -> Result<(BTreeMap<String, Vec<Provider>>, FileIndex)> {
+    providers_in_archives_with(
+        data,
+        archives,
+        wanted,
+        is_terrain_entry_name,
+        &["meshes", "textures"],
+    )
+}
+
+fn providers_in_archives_with(
+    data: &Path,
+    archives: &[PathBuf],
+    wanted: &dyn Fn(&str) -> bool,
+    archive_filter: fn(&str) -> bool,
+    roots: &[&str],
 ) -> Result<(BTreeMap<String, Vec<Provider>>, FileIndex)> {
     let mut found: BTreeMap<String, Vec<Provider>> = BTreeMap::new();
     let mut index = FileIndex::default();
@@ -209,7 +256,7 @@ pub(crate) fn providers_in_archives(
             .ok_or_else(|| {
                 color_eyre::eyre::eyre!("archive path {} has no file name", archive.display())
             })?;
-        let paths = ArchiveExtractor::list_paths_with_filter(archive, is_terrain_entry_name)
+        let paths = ArchiveExtractor::list_paths_with_filter(archive, archive_filter)
             .wrap_err_with(|| format!("cannot list archive {name}"))?;
         index.note_archive();
         for path in paths {
@@ -223,8 +270,8 @@ pub(crate) fn providers_in_archives(
             }
         }
     }
-    // Loose files: walk the two terrain folders (found case-insensitively).
-    for root in ["meshes", "textures"] {
+    // Loose files: walk the selected roots (found case-insensitively).
+    for &root in roots {
         let mut stack = vec![(PathBuf::from(root), child_ci(data, root)?)];
         while let Some((relative, Some(directory))) = stack.pop() {
             for entry in fs::read_dir(&directory)? {
@@ -233,8 +280,12 @@ pub(crate) fn providers_in_archives(
                 let relative = relative.join(&name);
                 let path = entry.path();
                 if path.is_dir() {
-                    // Only terrain trees can hold object LOD files.
-                    if relative.components().count() == 2 && name != "terrain" {
+                    // Settings files are direct children of `lodsettings`. A folder below it
+                    // holds none, and an unreadable one must not fail the whole listing. Only
+                    // terrain trees under `meshes`/`textures` can hold retail LOD files.
+                    if root == "lodsettings"
+                        || (relative.components().count() == 2 && name != "terrain")
+                    {
                         continue;
                     }
                     stack.push((relative, Some(path)));
