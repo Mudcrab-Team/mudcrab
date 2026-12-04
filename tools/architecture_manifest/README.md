@@ -125,4 +125,4 @@ A pass does not show any of these:
 `tools/boundary_ratchet/config.json`, which describes the **current** modules of `engine`. The two
 do not agree, so the ratchet config stays hand-written and is the truth for the ratchet. The
 manifest has no module paths, API items or Rust type names yet; the generated file lists them in
-`missing`.
+`missing`. [#1219](https://github.com/Mudcrab-Team/mudcrab/issues/1219) tracks this gap.
