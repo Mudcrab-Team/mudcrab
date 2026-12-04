@@ -329,8 +329,8 @@ mod tests {
 
     /// Retail applies the distant clip bias and the near-terrain lowering to LOD land only. Object
     /// LOD and tree LOD get neither, so where land and object LOD overlap, the bias on the land
-    /// puts the object in front. A new shader that needs either one, such as LOD water (#1196),
-    /// must change this list.
+    /// puts the object in front (static, two independent reads; unverified in game). A new shader
+    /// that needs either one, such as LOD water (#1196), must change this list.
     #[test]
     fn only_the_lod_land_shaders_bias_and_lower_vertices() {
         let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -392,9 +392,10 @@ mod tests {
     }
 
     /// Retail adds `0.5 * saturate((clipZ - 70000) * 0.0001)` to the clip Z of a forward-Z
-    /// projection, `clipZ = f / (f - n) * (d - n)`. Mudcrab's shader takes the view depth `d`
-    /// (`clip.w`) for `clipZ`, so its ramp starts about 12 units early. This compares the view
-    /// depth that each form moves a vertex to, on the ramp and past it.
+    /// projection, `clipZ = f / (f - n) * (d - n)` (static reading; unverified in game). Mudcrab's
+    /// shader takes the view depth `d` (`clip.w`) for `clipZ`, so its ramp starts about 12 units
+    /// early. This compares the view depth that each form moves a vertex to, on the ramp and past
+    /// it.
     #[test]
     fn lod_clip_z_bias_follows_the_retail_forward_clip_z_on_the_ramp() {
         let near_plane = f64::from(crate::config::RETAIL_NEAR_DISTANCE);
