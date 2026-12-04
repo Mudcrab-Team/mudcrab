@@ -200,11 +200,35 @@ pub struct LargeReferenceRows {
     pub(crate) missing: usize,
 }
 
+/// The database was read and holds no `CELL` for an exterior grid square, such as past the edge of
+/// a worldspace.
+#[derive(Debug)]
+struct NoExteriorCell {
+    worldspace_id: u32,
+    grid_x: i32,
+    grid_y: i32,
+}
+
+impl std::fmt::Display for NoExteriorCell {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "no CELL record in worldspace {:08X} at grid ({}, {})",
+            self.worldspace_id, self.grid_x, self.grid_y
+        )
+    }
+}
+
+impl std::error::Error for NoExteriorCell {}
+
 #[derive(Debug)]
 pub struct DatabaseResponse {
     pub generation: u64,
     pub key: CellKey,
     pub result: std::result::Result<CellPayload, String>,
+    /// `result` failed because the database holds no `CELL` for this exterior grid square. Only
+    /// this failure proves that the square has no land. After any other failure its land is unknown.
+    pub no_cell_record: bool,
     pub query_micros: u64,
     pub queue_wait_micros: u64,
     pub total_request_micros: u64,
@@ -1488,9 +1512,13 @@ fn worker(
             } => {
                 let queue_wait_micros = elapsed_micros(queued_at);
                 let started = Instant::now();
+                let mut no_cell_record = false;
                 let result = match &mut setup {
                     Ok((connection, query)) => load_cell(connection, query, generation, key)
-                        .map_err(|error| format!("{error:#}")),
+                        .map_err(|error| {
+                            no_cell_record = error.downcast_ref::<NoExteriorCell>().is_some();
+                            format!("{error:#}")
+                        }),
                     Err(error) => Err(error.clone()),
                 };
                 let query_micros = elapsed_micros(started);
@@ -1502,6 +1530,7 @@ fn worker(
                         generation,
                         key,
                         result,
+                        no_cell_record,
                         query_micros,
                         queue_wait_micros,
                         total_request_micros: elapsed_micros(queued_at),
@@ -2826,11 +2855,18 @@ fn load_cell(
             worldspace_id,
             grid_x,
             grid_y,
-        } => connection.query_row(
-            EXTERIOR_CELL_ID_SQL,
-            params![worldspace_id, grid_x, grid_y],
-            |row| row.get(0),
-        )?,
+        } => connection
+            .query_row(
+                EXTERIOR_CELL_ID_SQL,
+                params![worldspace_id, grid_x, grid_y],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(NoExteriorCell {
+                worldspace_id,
+                grid_x,
+                grid_y,
+            })?,
         CellKey::Interior(cell_id) => cell_id,
     };
     let rows = match key {
@@ -5146,11 +5182,64 @@ pub(crate) mod tests {
         let responses: Vec<DatabaseResponse> = response_rx.try_iter().collect();
         assert_eq!(responses.len(), 2, "every request is answered");
         for response in responses {
+            assert!(!response.no_cell_record);
             let error = response
                 .result
                 .expect_err("the cell fails instead of loading");
             assert!(error.contains("is unusable"), "{error}");
         }
+    }
+
+    /// #1208: only a grid square without a `CELL` row is proven to hold no land. A load that fails
+    /// for a cell the database does hold proves nothing.
+    #[test]
+    fn only_a_missing_cell_record_proves_a_failed_exterior_cell_has_no_land() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("world.db");
+        let connection = Connection::open(&path).unwrap();
+        fixture(&connection);
+        // The reference at (2, -3) cannot be read, so the load of that cell fails.
+        connection
+            .execute(
+                "UPDATE \"references\" SET base_form_id='broken' WHERE id=30",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+        let (request_tx, request_rx) = bounded(4);
+        let (response_tx, response_rx) = unbounded();
+        for grid_x in [2, 9] {
+            request_tx
+                .send(DatabaseRequest::Load {
+                    generation: 1,
+                    key: CellKey::Exterior {
+                        worldspace_id: 60,
+                        grid_x,
+                        grid_y: -3,
+                    },
+                    queued_at: Instant::now(),
+                })
+                .unwrap();
+        }
+        request_tx.send(DatabaseRequest::Shutdown).unwrap();
+
+        worker(
+            path,
+            WorldDatabaseFeatures::default(),
+            request_rx,
+            response_tx,
+            unbounded().0,
+            unbounded().0,
+            unbounded().0,
+        );
+
+        let responses: Vec<DatabaseResponse> = response_rx.try_iter().collect();
+        assert_eq!(responses.len(), 2);
+        assert!(responses[0].result.is_err());
+        assert!(!responses[0].no_cell_record);
+        let error = responses[1].result.as_ref().unwrap_err();
+        assert!(error.contains("no CELL record"), "{error}");
+        assert!(responses[1].no_cell_record);
     }
 
     #[test]

@@ -807,14 +807,14 @@
     "streaming|config|foreign_field_reach|EngineConfig.max_scene_loads": 4,
     "streaming|config|foreign_field_reach|EngineConfig.no_object_lod": 1,
     "streaming|config|foreign_field_reach|EngineConfig.prioritize_streaming": 5,
-    "streaming|config|foreign_field_reach|EngineConfig.stream_radius": 13,
+    "streaming|config|foreign_field_reach|EngineConfig.stream_radius": 12,
     "streaming|config|foreign_field_reach|EngineConfig.streaming_frame_ms": 1,
     "streaming|config|foreign_field_reach|EngineConfig.streaming_memory_mib": 1,
     "streaming|config|foreign_field_reach|EngineConfig.sun_position": 1,
-    "streaming|config|foreign_field_reach|EngineConfig.terrain_lod": 14,
+    "streaming|config|foreign_field_reach|EngineConfig.terrain_lod": 10,
     "streaming|config|foreign_field_reach|EngineConfig.unload_radius": 3,
-    "streaming|config|foreign_field_reach|EngineConfig.visual_profile": 6,
-    "streaming|config|foreign_field_reach|EngineConfig.worldspace_id": 12,
+    "streaming|config|foreign_field_reach|EngineConfig.visual_profile": 5,
+    "streaming|config|foreign_field_reach|EngineConfig.worldspace_id": 11,
     "streaming|console|foreign_field_reach|ConsoleCommand.handler": 2,
     "streaming|console|foreign_field_reach|ConsoleCommand.help": 2,
     "streaming|console|foreign_field_reach|ConsoleCommand.name": 2,
@@ -843,8 +843,8 @@
     "streaming|render_passes|foreign_field_reach|DeferredPointLight.dynamics": 1,
     "streaming|render_passes|foreign_field_reach|DeferredPointLight.light": 1,
     "streaming|render_passes|foreign_field_reach|DeferredPointLight.marker": 1,
-    "streaming|render_passes|foreign_field_reach|GameClock.hour": 4,
-    "streaming|render_passes|foreign_field_reach|GameClock.timescale": 2,
+    "streaming|render_passes|foreign_field_reach|GameClock.hour": 3,
+    "streaming|render_passes|foreign_field_reach|GameClock.timescale": 1,
     "streaming|render_passes|foreign_field_reach|SkyrimLight.cell_id": 1,
     "streaming|render_passes|foreign_field_reach|SkyrimLight.form_id": 1,
     "streaming|render_passes|foreign_field_reach|SkyrimLight.shadow_flagged": 1,
@@ -965,5 +965,5 @@
     "world|streaming|non_pub_reach|creation_to_bevy": 2,
     "world|streaming|non_pub_reach|streaming::lod::verify_payload_hash": 2
   },
-  "revision": 5
+  "revision": 6
 }

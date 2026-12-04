@@ -126,8 +126,9 @@ pub(crate) struct MergedTerrainCoverage {
 }
 
 /// Quadrants of an exterior cell hidden by its `XCLC` land-hide flags (`bit q` hides quadrant
-/// `q`), spawned when no `TerrainPatch` or `MergedTerrainCoverage` already covers them so near
-/// terrain LOD tiles do not show through hidden quadrants.
+/// `q`). The cell root carries it whenever a flag is set, also when a merged mesh covers the cell,
+/// so LOD land does not show through the hole. The LOD selector suppresses these quadrants and
+/// the lowering rectangle counts them as covered.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct HiddenTerrainQuadrants {
     pub(crate) grid: IVec2,
@@ -254,12 +255,15 @@ impl Plugin for StreamingPlugin {
                         requests::dispatch_scene_requests,
                         arm_pending_models,
                         (track_asset_readiness, large_references::set_deadlines).chain(),
-                        track_surface_readiness,
-                        track_merged_surface_readiness,
-                        lod::track_lod_readiness,
-                        lod::batch_ready_lod_chunks,
-                        lod::update_terrain_lod_visibility,
-                        near_terrain_blend::update_near_terrain_blend,
+                        (
+                            track_surface_readiness,
+                            track_merged_surface_readiness,
+                            lod::track_lod_readiness,
+                            lod::batch_ready_lod_chunks,
+                            lod::update_terrain_lod_visibility,
+                            near_terrain_blend::update_near_terrain_blend,
+                        )
+                            .chain(),
                         finish_streaming_commit_budget,
                         update_render_origin,
                         validate_streaming_lifecycle,
@@ -282,6 +286,7 @@ impl Plugin for StreamingPlugin {
                 ),
             );
         register_lod_shadow_policy(app);
+        lod::register_terrain_lod_overlap(app);
         // The world-ready scan walks the whole stream window every frame and only feeds the pacing
         // report, so an ordinary play session installs none of it.
         if app
@@ -328,7 +333,23 @@ impl StreamingWorld {
 
     /// Whether the load of `key` failed.
     pub(crate) fn is_failed(&self, key: CellKey) -> bool {
-        matches!(self.cells.get(&key), Some(CellStatus::Failed))
+        matches!(self.cells.get(&key), Some(CellStatus::Failed { .. }))
+    }
+
+    /// Whether `key` is proven to hold no land that failed to load: it is resident, or its load
+    /// failed only because the database has no `CELL` for it. A resident cell may still have
+    /// terrain, which its terrain patches show. Every other failure, a load in flight and a cell
+    /// that was never requested leave the land unknown (#1208).
+    pub(crate) fn has_no_unloaded_land(&self, key: CellKey) -> bool {
+        matches!(
+            self.cells.get(&key),
+            Some(
+                CellStatus::Resident { .. }
+                    | CellStatus::Failed {
+                        proven_no_land: true
+                    }
+            )
+        )
     }
 
     #[cfg(test)]
@@ -338,7 +359,22 @@ impl StreamingWorld {
 
     #[cfg(test)]
     pub(crate) fn set_failed_for_test(&mut self, key: CellKey) {
-        self.cells.insert(key, CellStatus::Failed);
+        self.cells.insert(
+            key,
+            CellStatus::Failed {
+                proven_no_land: false,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_without_cell_record_for_test(&mut self, key: CellKey) {
+        self.cells.insert(
+            key,
+            CellStatus::Failed {
+                proven_no_land: true,
+            },
+        );
     }
 
     #[cfg(test)]
@@ -372,7 +408,7 @@ impl StreamingWorld {
                     Some(CellStatus::Resident { .. } | CellStatus::Retiring { .. }) => {
                         resident += 1
                     }
-                    Some(CellStatus::Failed) => failed += 1,
+                    Some(CellStatus::Failed { .. }) => failed += 1,
                     _ => {}
                 }
             }
@@ -391,7 +427,7 @@ impl StreamingWorld {
         if let Some(cell) = space.interior {
             return match self.cells.get(&CellKey::Interior(cell)) {
                 Some(CellStatus::Resident { .. } | CellStatus::Retiring { .. }) => (1, 1, 0),
-                Some(CellStatus::Failed) => (1, 0, 1),
+                Some(CellStatus::Failed { .. }) => (1, 0, 1),
                 _ => (1, 0, 0),
             };
         }
@@ -1045,7 +1081,10 @@ enum CellStatus {
     Retiring {
         root: Entity,
     },
-    Failed,
+    Failed {
+        /// The load failed only because the database has no `CELL` for this grid square.
+        proven_no_land: bool,
+    },
 }
 
 #[derive(Resource, Debug, Clone, Copy)]
@@ -1250,7 +1289,7 @@ fn plan_cells(
             CellStatus::Retiring { .. } => true,
             // Nothing was spawned, so there is no subtree to pace: drop the entry now and let the
             // in-flight response turn into a stale one.
-            CellStatus::Loading { .. } | CellStatus::Failed => {
+            CellStatus::Loading { .. } | CellStatus::Failed { .. } => {
                 continuity.edges.remove(key);
                 profiler.event(format!("{key:?}"), "unload_dropped", None);
                 false
@@ -1649,7 +1688,12 @@ fn collect_cells(
                             dependency_chain: vec![reason],
                         });
                         profiler.increment("terrain/validation_failures", 1);
-                        streaming.cells.insert(response.key, CellStatus::Failed);
+                        streaming.cells.insert(
+                            response.key,
+                            CellStatus::Failed {
+                                proven_no_land: false,
+                            },
+                        );
                         continue;
                     }
                 }
@@ -1724,13 +1768,31 @@ fn collect_cells(
                             cell_id,
                             dependency_chain: vec![reason],
                         });
-                        streaming.cells.insert(response.key, CellStatus::Failed);
+                        streaming.cells.insert(
+                            response.key,
+                            CellStatus::Failed {
+                                proven_no_land: false,
+                            },
+                        );
                     }
                 }
             }
             Err(error) => {
-                debug!(?response.key, %error, "cell could not be streamed");
-                streaming.cells.insert(response.key, CellStatus::Failed);
+                if response.no_cell_record {
+                    debug!(?response.key, %error, "cell could not be streamed");
+                } else {
+                    warn!(
+                        ?response.key,
+                        %error,
+                        "cell could not be streamed; its land is unknown, so LOD land is not lowered under it"
+                    );
+                }
+                streaming.cells.insert(
+                    response.key,
+                    CellStatus::Failed {
+                        proven_no_land: response.no_cell_record,
+                    },
+                );
                 metrics.failed_cells += 1;
                 profiler.increment("streaming/failed_cells", 1);
             }
@@ -2004,7 +2066,9 @@ fn spawn_cell(
     ));
     if let CellKey::Exterior { grid_x, grid_y, .. } = payload.key {
         root_commands.insert(ExteriorCellGrid(IVec2::new(grid_x, grid_y)));
-        if merged_cell.is_none() && terrain_hide_flags != 0 {
+        // Insert for both unmerged and merged terrain so LOD tiles stay suppressed in partial
+        // `XCLC` land holes where the merged mesh already omits those quadrants.
+        if terrain_hide_flags != 0 {
             root_commands.insert(HiddenTerrainQuadrants {
                 grid: IVec2::new(grid_x, grid_y),
                 mask: terrain_hide_flags,
