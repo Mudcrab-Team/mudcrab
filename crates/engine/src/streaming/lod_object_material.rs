@@ -146,7 +146,7 @@ struct Atlases {
 struct PendingObjectAtlas;
 
 // skyrim_decomp#948: both atlas slots use the same clamp sampler with anisotropy and mips.
-fn atlas_sampler() -> ImageSampler {
+pub(super) fn atlas_sampler() -> ImageSampler {
     ImageSampler::Descriptor(ImageSamplerDescriptor {
         anisotropy_clamp: 16,
         ..ImageSamplerDescriptor::linear()
@@ -176,7 +176,7 @@ struct LodAtlases {
     object_normal_atlases: HashMap<String, String>,
 }
 
-fn world_editor_id(pack: &std::path::Path, world: u32) -> String {
+pub(super) fn world_editor_id(pack: &std::path::Path, world: u32) -> String {
     let editor_id = rusqlite::Connection::open_with_flags(
         pack.join("skyrim_world.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -433,8 +433,8 @@ fn warn_unlit(config: &EngineConfig, unlit: &mut HashSet<u32>, world: u32, reaso
     }
 }
 
-/// Why `object_lighting` has no rows for a world.
-fn missing_lighting_reason(catalog: &EnvironmentCatalog, world: u32) -> &'static str {
+/// Why world-space LOD lighting has no rows for a world.
+pub(super) fn missing_lighting_reason(catalog: &EnvironmentCatalog, world: u32) -> &'static str {
     if catalog.weather(DEFAULT_WEATHER_FORM_ID).is_none() {
         "the default exterior weather is missing"
     } else if catalog
@@ -470,6 +470,21 @@ fn mudcrab_lighting(catalog: &EnvironmentCatalog, hour: f64, world: u32) -> Opti
         }
     }
     Some(lighting)
+}
+
+pub(super) fn resolved_sun_direction(
+    catalog: &EnvironmentCatalog,
+    config: &EngineConfig,
+    hour: f64,
+    world: u32,
+) -> Vec4 {
+    let direction = world_sun_direction(config, hour, Some(catalog), world);
+    if config.sun_position.is_some() {
+        crate::sun::sun_rotation(config, direction) * Vec3::Z
+    } else {
+        direction.unwrap_or(Vec3::ZERO)
+    }
+    .extend(0.0)
 }
 
 /// The retail directional ambient rows, sun RGB and sun direction for one worldspace and hour.
@@ -529,13 +544,7 @@ fn object_lighting(
     // product of the two sums differs from the sum of the products. Retail takes the scale from
     // the active image space after its own blend (G03). Whether the two agree is unverified.
     lighting.sun_rgb *= sunlight_scale;
-    let direction = world_sun_direction(config, hour, Some(catalog), world);
-    lighting.sun_direction = if config.sun_position.is_some() {
-        crate::sun::sun_rotation(config, direction) * Vec3::Z
-    } else {
-        direction.unwrap_or(Vec3::ZERO)
-    }
-    .extend(0.0);
+    lighting.sun_direction = resolved_sun_direction(catalog, config, hour, world);
     Some(lighting)
 }
 

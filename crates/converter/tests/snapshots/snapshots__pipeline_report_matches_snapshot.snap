@@ -1,5 +1,6 @@
 ---
 source: crates/converter/tests/snapshots.rs
+assertion_line: 738
 expression: report
 ---
 {
@@ -157,7 +158,8 @@ expression: report
   "lod_warnings": [],
   "notices": [
     "Terrain LOD GeneratedWorld: 0 reused, 6 rebuilt, 6 total chunks",
-    "Object LOD: 1 worldspace(s) with terrain LOD have no level 16, 8 or 4 object blocks in the game data"
+    "Object LOD: 1 worldspace(s) with terrain LOD have no level 16, 8 or 4 object blocks in the game data",
+    "Tree LOD: 1 worldspace(s) with terrain LOD have no level-4 tree blocks in the game data"
   ],
   "object_lod_chunks": 0,
   "object_lod_elapsed_ms": "[object_lod_elapsed_ms]",
@@ -204,5 +206,7 @@ expression: report
   "terrain": null,
   "terrain_elapsed_ms": 0,
   "terrain_warnings": [],
+  "tree_lod_chunks": 0,
+  "tree_lod_elapsed_ms": "[tree_lod_elapsed_ms]",
   "warnings": []
 }

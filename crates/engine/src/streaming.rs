@@ -68,6 +68,8 @@ mod local_light_tests;
 pub(crate) mod lod;
 pub(crate) mod lod_object_material;
 pub mod lod_objects;
+pub(crate) mod lod_tree_material;
+pub mod lod_trees;
 #[cfg(test)]
 mod merged_tests;
 pub(crate) mod near_terrain_blend;
@@ -171,7 +173,11 @@ pub enum StaticColliderSource {
 impl Plugin for StreamingPlugin {
     fn build(&self, app: &mut App) {
         if app.world().contains_resource::<Assets<Shader>>() {
+            bevy::shader::load_shader_library!(app, "shaders/lod_tree_functions.wgsl");
+            bevy::asset::embedded_asset!(app, "shaders/lod_tree.wgsl");
+            bevy::asset::embedded_asset!(app, "shaders/lod_tree_prepass.wgsl");
             lod_object_material::build(app);
+            lod_tree_material::build(app);
         }
         app.init_resource::<StreamingWorld>()
             .init_resource::<StreamingMetrics>()
@@ -179,6 +185,7 @@ impl Plugin for StreamingPlugin {
             .insert_resource(LoadingPhase::initial_startup())
             .init_resource::<lod::LodStreaming>()
             .init_resource::<lod_objects::LodObjects>()
+            .init_resource::<lod_trees::LodTrees>()
             .init_resource::<large_references::LargeReferences>()
             .init_resource::<DiagnosticFallbackAssets>()
             .init_resource::<TerrainContinuity>()
@@ -200,6 +207,7 @@ impl Plugin for StreamingPlugin {
                     lod_objects::tag_object_cells,
                     large_references::resolve_visibility,
                     lod_objects::hide_loaded_object_cells,
+                    lod_trees::update_tree_lod_fade,
                 )
                     .chain()
                     .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
@@ -216,6 +224,19 @@ impl Plugin for StreamingPlugin {
                     .after(lod::collect_lod_chunks)
                     .before(finish_streaming_commit_budget)
                     .before(update_render_origin),
+            )
+            .add_systems(
+                Update,
+                lod_trees::update_lod_trees
+                    .after(lod::plan_lod_chunks)
+                    .after(collect_cells)
+                    .after(lod::collect_lod_chunks)
+                    .before(finish_streaming_commit_budget)
+                    .before(update_render_origin)
+                    .run_if(
+                        resource_exists::<Assets<lod_tree_material::TreeMaterial>>
+                            .and_then(resource_exists::<lod_tree_material::TreeMaterialCatalog>),
+                    ),
             )
             .add_systems(
                 Update,
@@ -1998,6 +2019,15 @@ fn spawn_cell(
             &payload.references,
             actor_catalog,
         ));
+    }
+    let disabled_refs: Vec<u32> = payload
+        .references
+        .iter()
+        .filter(|reference| !reference.initially_enabled)
+        .map(|reference| reference.form_id)
+        .collect();
+    if !disabled_refs.is_empty() {
+        root_commands.insert(lod_trees::DisabledCellRefs(disabled_refs));
     }
     let root = root_commands.id();
     commands.entity(root).with_children(|parent| {
@@ -4052,7 +4082,10 @@ fn track_asset_readiness(
             if let Some(mut model) = large_model {
                 model.ready = true;
             }
-            commands.entity(entity).remove::<PendingAssetProfile>();
+            commands
+                .entity(entity)
+                .insert(lod_trees::DrawableReplacementReady)
+                .remove::<PendingAssetProfile>();
             completed_this_scan += 1;
         }
     }

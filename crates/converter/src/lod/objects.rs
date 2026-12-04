@@ -690,14 +690,33 @@ fn bounds(positions: &[f32]) -> ([f32; 3], [f32; 3]) {
     (min, max)
 }
 
-/// Creates the additive object LOD tables. They are made only when object chunks are published,
-/// so a pack without object LOD has no extra table and its database is unchanged. The columns and
-/// the R-tree mirror `lod_chunks` and `lod_chunks_spatial`; the primary key and the payload path
-/// differ so object rows never collide with terrain rows.
-pub fn create_object_chunk_tables(connection: &Connection) -> Result<()> {
+/// Static table names for an additive LOD chunk family (`lod_object_*` or `lod_tree_*`).
+#[derive(Clone, Copy)]
+pub(crate) struct LodTableSpec {
+    pub chunks: &'static str,
+    pub spatial: &'static str,
+    pub atlases: &'static str,
+    pub kind_label: &'static str,
+}
+
+pub(crate) const OBJECT_TABLES: LodTableSpec = LodTableSpec {
+    chunks: "lod_object_chunks",
+    spatial: "lod_object_chunks_spatial",
+    atlases: "lod_object_atlases",
+    kind_label: "object LOD",
+};
+
+pub(crate) const TREE_TABLES: LodTableSpec = LodTableSpec {
+    chunks: "lod_tree_chunks",
+    spatial: "lod_tree_chunks_spatial",
+    atlases: "lod_tree_atlases",
+    kind_label: "tree LOD",
+};
+
+pub(crate) fn create_lod_tables(connection: &Connection, tables: LodTableSpec) -> Result<()> {
     connection
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS lod_object_chunks (
+        .execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS {chunks} (
                  worldspace_id INTEGER NOT NULL, tier INTEGER NOT NULL,
                  anchor_x INTEGER NOT NULL, anchor_y INTEGER NOT NULL,
                  payload_path TEXT NOT NULL, content_hash TEXT NOT NULL,
@@ -706,15 +725,26 @@ pub fn create_object_chunk_tables(connection: &Connection) -> Result<()> {
                  source_cells TEXT NOT NULL DEFAULT '',
                  PRIMARY KEY (worldspace_id, tier, anchor_x, anchor_y)
              );
-             CREATE VIRTUAL TABLE IF NOT EXISTS lod_object_chunks_spatial USING rtree(
+             CREATE VIRTUAL TABLE IF NOT EXISTS {spatial} USING rtree(
                  id, minX, maxX, minY, maxY, +worldspace_id, +tier, +anchor_x, +anchor_y
              );
-             CREATE TABLE IF NOT EXISTS lod_object_atlases (
+             CREATE TABLE IF NOT EXISTS {atlases} (
                  worldspace_id INTEGER PRIMARY KEY,
                  payload_path TEXT NOT NULL, content_hash TEXT NOT NULL
              );",
-        )
-        .wrap_err("failed to create the object LOD tables")
+            chunks = tables.chunks,
+            spatial = tables.spatial,
+            atlases = tables.atlases,
+        ))
+        .wrap_err_with(|| format!("failed to create the {} tables", tables.kind_label))
+}
+
+/// Creates the additive object LOD tables. They are made only when object chunks are published,
+/// so a pack without object LOD has no extra table and its database is unchanged. The columns and
+/// the R-tree mirror `lod_chunks` and `lod_chunks_spatial`; the primary key and the payload path
+/// differ so object rows never collide with terrain rows.
+pub fn create_object_chunk_tables(connection: &Connection) -> Result<()> {
+    create_lod_tables(connection, OBJECT_TABLES)
 }
 
 /// Reads a JSON number as `usize`, naming `what` in the error.
@@ -1071,6 +1101,38 @@ pub fn publish_object_normal_atlas(
     Ok((relative, crate::cache::hash_bytes(&ktx2)))
 }
 
+pub(crate) fn publish_lod_atlas_file(
+    connection: &Connection,
+    staging_root: &Path,
+    worldspace_id: u32,
+    relative: String,
+    ktx2: &[u8],
+    tables: LodTableSpec,
+) -> Result<(String, String)> {
+    validate_atlas_ktx2(ktx2)?;
+    let path = staging_root.join(&relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, ktx2)?;
+    let written = std::fs::read(&path)?;
+    validate_atlas_ktx2(&written).wrap_err_with(|| format!("invalid atlas {relative}"))?;
+    let hash = crate::cache::hash_bytes(&written);
+    ensure!(
+        hash == crate::cache::hash_bytes(ktx2),
+        "atlas changed while being written: {relative}"
+    );
+    create_lod_tables(connection, tables)?;
+    connection.execute(
+        &format!(
+            "INSERT OR REPLACE INTO {}(worldspace_id, payload_path, content_hash) VALUES (?1, ?2, ?3)",
+            tables.atlases
+        ),
+        params![worldspace_id, relative, hash],
+    )?;
+    Ok((relative, hash))
+}
+
 /// Writes the worldspace's shared atlas, validates what was written and records its row in
 /// `lod_object_atlases`. Returns the payload path and the SHA-256 of the file.
 pub fn publish_object_atlas(
@@ -1079,26 +1141,14 @@ pub fn publish_object_atlas(
     worldspace_id: u32,
     ktx2: &[u8],
 ) -> Result<(String, String)> {
-    validate_atlas_ktx2(ktx2)?;
-    let relative = object_atlas_path(worldspace_id);
-    let path = staging_root.join(&relative);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, ktx2)?;
-    let written = std::fs::read(&path)?;
-    validate_atlas_ktx2(&written).wrap_err_with(|| format!("invalid object atlas {relative}"))?;
-    let hash = crate::cache::hash_bytes(&written);
-    ensure!(
-        hash == crate::cache::hash_bytes(ktx2),
-        "object atlas changed while being written: {relative}"
-    );
-    create_object_chunk_tables(connection)?;
-    connection.execute(
-        "INSERT OR REPLACE INTO lod_object_atlases(worldspace_id, payload_path, content_hash) VALUES (?1, ?2, ?3)",
-        params![worldspace_id, relative, hash],
-    )?;
-    Ok((relative, hash))
+    publish_lod_atlas_file(
+        connection,
+        staging_root,
+        worldspace_id,
+        object_atlas_path(worldspace_id),
+        ktx2,
+        OBJECT_TABLES,
+    )
 }
 
 /// Identity of the inputs of one object chunk, recorded as `object_chunk_inputs` in
@@ -1351,6 +1401,96 @@ fn validate_object_atlases(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn publish_lod_chunk_payload(
+    connection: &Connection,
+    staging_root: &Path,
+    key: ChunkKey,
+    cells: &[(i32, i32)],
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    relative: String,
+    payload: &[u8],
+    validate: impl FnOnce(&[u8]) -> Result<()>,
+    tables: LodTableSpec,
+) -> Result<()> {
+    let path = staging_root.join(&relative);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, payload)?;
+    let written = std::fs::read(&path)?;
+    validate(&written)
+        .wrap_err_with(|| format!("invalid {} chunk {relative}", tables.kind_label))?;
+    let content_hash = crate::cache::hash_bytes(&written);
+    ensure!(
+        content_hash == crate::cache::hash_bytes(payload),
+        "{} chunk payload changed while being written: {relative}",
+        tables.kind_label
+    );
+    let source_cells = cells
+        .iter()
+        .map(|(x, y)| format!("{x},{y}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    create_lod_tables(connection, tables)?;
+    connection.execute(
+        &format!(
+            "INSERT OR REPLACE INTO {}(worldspace_id, tier, anchor_x, anchor_y, payload_path, content_hash, \
+             bounds_min_x, bounds_min_y, bounds_min_z, bounds_max_x, bounds_max_y, bounds_max_z, source_cells) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            tables.chunks
+        ),
+        params![
+            key.worldspace_id,
+            key.tier.side_cells(),
+            key.anchor.x,
+            key.anchor.y,
+            relative,
+            content_hash,
+            bounds_min[0],
+            bounds_min[1],
+            bounds_min[2],
+            bounds_max[0],
+            bounds_max[1],
+            bounds_max[2],
+            source_cells,
+        ],
+    )?;
+    connection.execute(
+        &format!(
+            "DELETE FROM {} WHERE worldspace_id = ?1 AND tier = ?2 AND anchor_x = ?3 AND anchor_y = ?4",
+            tables.spatial
+        ),
+        params![
+            key.worldspace_id,
+            key.tier.side_cells(),
+            key.anchor.x,
+            key.anchor.y,
+        ],
+    )?;
+    connection
+        .execute(
+            &format!(
+                "INSERT OR REPLACE INTO {spatial}(id, minX, maxX, minY, maxY, worldspace_id, tier, anchor_x, anchor_y) \
+                 VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM {spatial}), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                spatial = tables.spatial
+            ),
+            params![
+                bounds_min[0],
+                bounds_max[0],
+                bounds_min[1],
+                bounds_max[1],
+                key.worldspace_id,
+                key.tier.side_cells(),
+                key.anchor.x,
+                key.anchor.y,
+            ],
+        )
+        .wrap_err_with(|| format!("failed to index {} chunk bounds", tables.kind_label))?;
+    Ok(())
+}
+
 /// Publishes one compiled object chunk: writes the payload, validates what was written, and
 /// inserts the row and its R-tree entry within the caller's transaction.
 pub fn publish_object_chunk(
@@ -1358,73 +1498,18 @@ pub fn publish_object_chunk(
     staging_root: &Path,
     chunk: &ObjectChunk,
 ) -> Result<()> {
-    let relative = object_chunk_payload_path(chunk.key);
-    let path = staging_root.join(&relative);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&path, &chunk.glb)?;
-    let written = std::fs::read(&path)?;
-    validate_object_glb(&written)
-        .wrap_err_with(|| format!("invalid object chunk GLB {relative}"))?;
-    let content_hash = crate::cache::hash_bytes(&written);
-    ensure!(
-        content_hash == crate::cache::hash_bytes(&chunk.glb),
-        "object chunk payload changed while being written: {relative}"
-    );
-    let source_cells = chunk
-        .cells
-        .iter()
-        .map(|(x, y)| format!("{x},{y}"))
-        .collect::<Vec<_>>()
-        .join(";");
-    create_object_chunk_tables(connection)?;
-    connection.execute(
-        "INSERT OR REPLACE INTO lod_object_chunks(worldspace_id, tier, anchor_x, anchor_y, payload_path, content_hash, \
-         bounds_min_x, bounds_min_y, bounds_min_z, bounds_max_x, bounds_max_y, bounds_max_z, source_cells) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        params![
-            chunk.key.worldspace_id,
-            chunk.key.tier.side_cells(),
-            chunk.key.anchor.x,
-            chunk.key.anchor.y,
-            relative,
-            content_hash,
-            chunk.bounds_min[0],
-            chunk.bounds_min[1],
-            chunk.bounds_min[2],
-            chunk.bounds_max[0],
-            chunk.bounds_max[1],
-            chunk.bounds_max[2],
-            source_cells,
-        ],
-    )?;
-    connection.execute(
-        "DELETE FROM lod_object_chunks_spatial WHERE worldspace_id = ?1 AND tier = ?2 AND anchor_x = ?3 AND anchor_y = ?4",
-        params![
-            chunk.key.worldspace_id,
-            chunk.key.tier.side_cells(),
-            chunk.key.anchor.x,
-            chunk.key.anchor.y,
-        ],
-    )?;
-    connection
-        .execute(
-            "INSERT OR REPLACE INTO lod_object_chunks_spatial(id, minX, maxX, minY, maxY, worldspace_id, tier, anchor_x, anchor_y) \
-             VALUES ((SELECT COALESCE(MAX(id), 0) + 1 FROM lod_object_chunks_spatial), ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                chunk.bounds_min[0],
-                chunk.bounds_max[0],
-                chunk.bounds_min[1],
-                chunk.bounds_max[1],
-                chunk.key.worldspace_id,
-                chunk.key.tier.side_cells(),
-                chunk.key.anchor.x,
-                chunk.key.anchor.y,
-            ],
-        )
-        .wrap_err("failed to index object chunk bounds")?;
-    Ok(())
+    publish_lod_chunk_payload(
+        connection,
+        staging_root,
+        chunk.key,
+        &chunk.cells,
+        chunk.bounds_min,
+        chunk.bounds_max,
+        object_chunk_payload_path(chunk.key),
+        &chunk.glb,
+        validate_object_glb,
+        OBJECT_TABLES,
+    )
 }
 
 #[cfg(test)]

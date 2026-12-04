@@ -21,7 +21,7 @@ const GROUP_HEADER_BYTES: usize = 8;
 /// One tree billboard.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TreeBillboard {
-    /// Block-local position as stored, in Creation units.
+    /// World-space position as stored, in Creation units.
     pub position: [f32; 3],
     /// Rotation about Z, radians.
     pub rotation_z: f32,
