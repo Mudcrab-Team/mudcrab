@@ -7,6 +7,10 @@ on:
       - '.github/workflows/m1-workspace.yml'
   workflow_dispatch:
 
+concurrency:
+  group: m1-workspace-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

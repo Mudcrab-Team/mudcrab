@@ -2684,6 +2684,19 @@ mod tests {
         ("sync_branch.py", "--theirs"),
         ("sync_branch.py", "--verify"),
         ("sync_branch.py", "--write-tree"),
+        // These M1 runners also drive the converter, fixture generator, xdotool and nvidia-smi.
+        ("m1_conversion_smoke.py", "--bin-dir"),
+        ("m1_conversion_smoke.py", "--formats"),
+        ("m1_conversion_smoke.py", "--full"),
+        ("m1_conversion_smoke.py", "--lod-encoder"),
+        ("m1_conversion_smoke.py", "--report-json"),
+        ("m1_conversion_smoke.py", "--texture-encoder"),
+        ("m1_conversion_smoke.py", "--with-interior"),
+        ("m1_walk_smoke.py", "--doors"),
+        ("m1_walk_smoke.py", "--window"),
+        ("m1_reference_vulkan.sh", "--format"),
+        ("m1_reference_vulkan.sh", "--loop-ms"),
+        ("m1_reference_vulkan.sh", "--query-gpu"),
     ];
 
     /// Flags consumed by Cargo, Git, `world-inspect`, the dynamic loader,
