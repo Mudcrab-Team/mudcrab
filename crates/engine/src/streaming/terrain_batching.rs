@@ -2874,7 +2874,7 @@ mod tests {
                 },
                 extension: LandNoise {
                     settings: TerrainLodSettings::default(),
-                    image: None,
+                    ..default()
                 },
             });
         for &primitive in &fixture.primitives {

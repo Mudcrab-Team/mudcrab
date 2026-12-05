@@ -10,7 +10,8 @@ use crate::{
     profiling::ProfilingState,
     swap_bridge::{SwapDrawn, SwapPrepared, SwapWaiting},
     terrain_lod_noise::{
-        LandNoise, LandNoiseMaterials, NoisyTerrainLodMaterial, TerrainLodSettings,
+        LandNoise, LandNoiseMaterials, LodOverlapBuffer, LodOverlapUpload, NoisyTerrainLodMaterial,
+        TerrainLodSettings,
     },
     visual_profile::VisualProfile,
     world::{
@@ -228,7 +229,7 @@ impl Default for LodStreaming {
             held_blocks: HashSet::new(),
             level32_present: false,
             land_fades: LandFades::default(),
-            overlap_rect: TerrainLodSettings::EMPTY_RECT,
+            overlap_rect: LodOverlapBuffer::EMPTY_RECT,
             overlap_bounds: None,
             applied_overlap_rect: None,
             overlap_admitted: HashSet::new(),
@@ -1191,14 +1192,15 @@ pub(super) fn track_lod_readiness(
         let mut chunk_materials = HashMap::new();
         let mut overlay = None;
         let noise_enabled = f32::from(noise_image.is_some());
-        let overlap_rect = streaming.overlap_rect;
         // Retail subtracts (230 + transformedZ / 1e9) before multiplying by block width (4, 8, or
         // 16); Mudcrab converter pre-scales chunk positions into world units (`Transform::IDENTITY`).
         let width_scale = root.key.tier.side_cells() as f32;
         for (patch, coverage) in &patches {
-            if let (Some(noisy_materials), Ok(primitives)) =
-                (noise.materials.as_deref_mut(), children.get(*patch))
-            {
+            if let (Some(noisy_materials), Some(overlap), Ok(primitives)) = (
+                noise.materials.as_deref_mut(),
+                noise.overlap.as_deref(),
+                children.get(*patch),
+            ) {
                 for primitive in primitives.iter() {
                     if let Ok(material) = materials.get(primitive)
                         && let Some(base) = material_assets.get(&material.0)
@@ -1224,8 +1226,8 @@ pub(super) fn track_lod_readiness(
                                 base,
                                 extension: LandNoise {
                                     image: noise_image.clone(),
+                                    overlap: overlap.0.clone(),
                                     settings: TerrainLodSettings {
-                                        overlap_rect,
                                         flags: Vec4::new(
                                             noise_enabled,
                                             LOD_LAND_DROP_AMOUNT,
@@ -2405,10 +2407,10 @@ fn streamed_cell_bounds(
 }
 
 /// Converts inclusive cell bounds to the render-origin-relative `(centre.xy, half_extents.zw - 15)`
-/// rectangle consumed by the LOD land vertex shader (`TerrainLodSettings::overlap_rect`).
+/// rectangle consumed by the LOD land vertex shader (`LodOverlapBuffer`).
 fn overlap_rect_for_bounds(bounds: Option<(IVec2, IVec2)>, origin: IVec2) -> Vec4 {
     let Some((min_cell, max_cell)) = bounds else {
-        return TerrainLodSettings::EMPTY_RECT;
+        return LodOverlapBuffer::EMPTY_RECT;
     };
     let min_xy = (min_cell - origin).as_vec2() * CELL_SIZE;
     let max_xy = (max_cell + IVec2::ONE - origin).as_vec2() * CELL_SIZE;
@@ -2462,13 +2464,13 @@ pub(super) fn register_terrain_lod_overlap(app: &mut App) {
 pub(super) fn shrink_terrain_lod_overlap(
     inputs: TerrainOverlapInputs,
     mut lod: ResMut<LodStreaming>,
-    materials: Option<ResMut<Assets<NoisyTerrainLodMaterial>>>,
+    upload: LodOverlapUpload,
 ) {
     let allowed = inputs
         .survey(&lod.overlap_admitted, CulledPatches::Wait)
         .bounds(&lod.land_fades, &inputs.config.lod_fade);
     let bounds = intersect_cell_bounds(lod.overlap_bounds, allowed);
-    publish_overlap_bounds(&mut lod, bounds, inputs.origin.0, materials);
+    publish_overlap_bounds(&mut lod, bounds, inputs.origin.0, upload);
 }
 
 /// Advances the land fades, computes the lowering rectangle from this frame's visibility and
@@ -2478,7 +2480,7 @@ pub(super) fn update_terrain_lod_overlap(
     time: Res<Time>,
     mut lod: ResMut<LodStreaming>,
     mut metrics: ResMut<StreamingMetrics>,
-    materials: Option<ResMut<Assets<NoisyTerrainLodMaterial>>>,
+    upload: LodOverlapUpload,
 ) {
     let survey = inputs.survey(&lod.overlap_admitted, CulledPatches::LowerWhenPrepared);
     let fade = &inputs.config.lod_fade;
@@ -2488,7 +2490,7 @@ pub(super) fn update_terrain_lod_overlap(
     metrics.pending_land_fades = lod.land_fades.pending(fade);
     let bounds = survey.bounds(&lod.land_fades, fade);
     lod.overlap_admitted = survey.admitted;
-    publish_overlap_bounds(&mut lod, bounds, inputs.origin.0, materials);
+    publish_overlap_bounds(&mut lod, bounds, inputs.origin.0, upload);
 }
 
 /// The loaded grid that the lowering rectangle covers.
@@ -2546,17 +2548,12 @@ fn publish_overlap_bounds(
     lod: &mut LodStreaming,
     bounds: Option<(IVec2, IVec2)>,
     origin: IVec2,
-    materials: Option<ResMut<Assets<NoisyTerrainLodMaterial>>>,
+    mut upload: LodOverlapUpload,
 ) {
     let overlap_rect = overlap_rect_for_bounds(bounds, origin);
     lod.overlap_bounds = bounds;
     lod.overlap_rect = overlap_rect;
-    if let Some(mut materials) = materials
-        && lod.applied_overlap_rect != Some(overlap_rect)
-    {
-        for (_, material) in materials.iter_mut() {
-            material.extension.settings.overlap_rect = overlap_rect;
-        }
+    if lod.applied_overlap_rect != Some(overlap_rect) && upload.write(overlap_rect) {
         lod.applied_overlap_rect = Some(overlap_rect);
     }
 }
@@ -2958,6 +2955,7 @@ fn update_counts(
 mod tests {
     use super::*;
     use crate::world::database::LodChunkBounds;
+    use bevy::render::storage::ShaderBuffer;
 
     #[test]
     fn near_terrain_overlay_skips_a_ready_tier_without_an_atlas() {
@@ -4471,7 +4469,7 @@ mod tests {
         app.update();
         assert_eq!(
             app.world().resource::<LodStreaming>().overlap_rect,
-            TerrainLodSettings::EMPTY_RECT
+            LodOverlapBuffer::EMPTY_RECT
         );
 
         // Once GPU resources are prepared (SwapPrepared): while in view (`VisibleEntities`
@@ -4486,7 +4484,7 @@ mod tests {
         app.update();
         assert_eq!(
             app.world().resource::<LodStreaming>().overlap_rect,
-            TerrainLodSettings::EMPTY_RECT
+            LodOverlapBuffer::EMPTY_RECT
         );
 
         // Once SwapWaiting clears on that visible quadrant, the remaining prepared culled
@@ -4549,7 +4547,7 @@ mod tests {
         app.update();
         assert_eq!(
             app.world().resource::<LodStreaming>().overlap_rect,
-            TerrainLodSettings::EMPTY_RECT
+            LodOverlapBuffer::EMPTY_RECT
         );
     }
 
@@ -4634,11 +4632,17 @@ mod tests {
                 .init_asset::<Image>()
                 .init_asset::<StandardMaterial>()
                 .init_asset::<NoisyTerrainLodMaterial>()
+                .init_asset::<ShaderBuffer>()
                 .insert_resource(VisualProfile::default())
                 .insert_resource(LodStreaming::default())
                 .insert_resource(StreamingMetrics::default())
                 .insert_resource(ProfilingState::default())
                 .add_systems(Update, track_lod_readiness);
+            let overlap = app
+                .world_mut()
+                .resource_mut::<Assets<ShaderBuffer>>()
+                .add(ShaderBuffer::from(LodOverlapBuffer::EMPTY_RECT));
+            app.insert_resource(LodOverlapBuffer(overlap.clone()));
             let asset = app
                 .world()
                 .resource::<AssetServer>()
@@ -4697,13 +4701,15 @@ mod tests {
                 .world()
                 .get::<MeshMaterial3d<NoisyTerrainLodMaterial>>(primitive)
                 .unwrap_or_else(|| panic!("{tier:?} primitive was not wrapped"));
-            let settings = app
+            let extension = &app
                 .world()
                 .resource::<Assets<NoisyTerrainLodMaterial>>()
                 .get(&wrapped.0)
                 .unwrap()
-                .extension
-                .settings;
+                .extension;
+            // Every material reads the lowering rectangle from the one shared buffer.
+            assert_eq!(extension.overlap, overlap, "{tier:?}");
+            let settings = extension.settings;
             assert_eq!(settings.flags.y, LOD_LAND_DROP_AMOUNT, "{tier:?}");
             assert_eq!(settings.flags.z, width, "{tier:?}");
         }
@@ -5062,7 +5068,7 @@ mod tests {
         for entity in &lod {
             assert_eq!(seam.visibility(*entity), Visibility::Inherited);
         }
-        assert_eq!(seam.overlap_rect(), TerrainLodSettings::EMPTY_RECT);
+        assert_eq!(seam.overlap_rect(), LodOverlapBuffer::EMPTY_RECT);
         // The full-detail quadrants exist but are not surface-ready: LOD stays un-lowered.
         let full: Vec<_> = (0..4)
             .map(|quadrant| seam.full_quadrant(IVec2::ZERO, quadrant, false))
@@ -5071,7 +5077,7 @@ mod tests {
         for entity in &lod {
             assert_eq!(seam.visibility(*entity), Visibility::Inherited);
         }
-        assert_eq!(seam.overlap_rect(), TerrainLodSettings::EMPTY_RECT);
+        assert_eq!(seam.overlap_rect(), LodOverlapBuffer::EMPTY_RECT);
         for entity in full {
             seam.world.entity_mut(entity).insert(TerrainSurfaceReady);
         }
@@ -5079,7 +5085,7 @@ mod tests {
         for entity in &lod {
             assert_eq!(seam.visibility(*entity), Visibility::Inherited);
         }
-        assert_ne!(seam.overlap_rect(), TerrainLodSettings::EMPTY_RECT);
+        assert_ne!(seam.overlap_rect(), LodOverlapBuffer::EMPTY_RECT);
     }
 
     #[test]
@@ -5113,12 +5119,12 @@ mod tests {
             .map(|quadrant| seam.lod_quadrant(IVec2::ZERO, quadrant))
             .collect();
         seam.run();
-        assert_eq!(seam.overlap_rect(), TerrainLodSettings::EMPTY_RECT);
+        assert_eq!(seam.overlap_rect(), LodOverlapBuffer::EMPTY_RECT);
         for quadrant in 1..4 {
             seam.full_quadrant(IVec2::ZERO, quadrant, true);
         }
         seam.run();
-        assert_ne!(seam.overlap_rect(), TerrainLodSettings::EMPTY_RECT);
+        assert_ne!(seam.overlap_rect(), LodOverlapBuffer::EMPTY_RECT);
         for entity in &lod {
             assert_eq!(seam.visibility(*entity), Visibility::Inherited);
         }
@@ -5134,12 +5140,12 @@ mod tests {
             .map(|quadrant| seam.lod_quadrant(IVec2::ZERO, quadrant))
             .collect();
         seam.run();
-        assert_ne!(seam.overlap_rect(), TerrainLodSettings::EMPTY_RECT);
+        assert_ne!(seam.overlap_rect(), LodOverlapBuffer::EMPTY_RECT);
         for entity in full {
             seam.world.entity_mut(entity).despawn();
         }
         seam.run();
-        assert_eq!(seam.overlap_rect(), TerrainLodSettings::EMPTY_RECT);
+        assert_eq!(seam.overlap_rect(), LodOverlapBuffer::EMPTY_RECT);
         for entity in &lod {
             assert_eq!(seam.visibility(*entity), Visibility::Inherited);
         }
@@ -5205,23 +5211,36 @@ mod tests {
         assert_eq!(seam.visibility(lod[0]), Visibility::Hidden);
     }
 
-    /// The rectangle the render world holds: `ExtractSchedule` copies a material only in a frame
+    /// The rectangle the render world holds: `ExtractSchedule` copies the buffer only in a frame
     /// whose asset events name it, and it copies the value the frame ends with.
     #[derive(Resource)]
     struct UploadedRect(Vec4);
 
+    /// LOD land materials that were marked as modified.
+    #[derive(Resource, Default)]
+    struct ModifiedLodMaterials(usize);
+
     fn record_uploaded_rect(
         mut uploaded: ResMut<UploadedRect>,
-        mut events: bevy::ecs::message::MessageReader<AssetEvent<NoisyTerrainLodMaterial>>,
-        materials: Res<Assets<NoisyTerrainLodMaterial>>,
+        mut events: bevy::ecs::message::MessageReader<AssetEvent<ShaderBuffer>>,
+        buffers: Res<Assets<ShaderBuffer>>,
+        mut modified: ResMut<ModifiedLodMaterials>,
+        mut material_events: bevy::ecs::message::MessageReader<AssetEvent<NoisyTerrainLodMaterial>>,
     ) {
         for event in events.read() {
             if let AssetEvent::Added { id } | AssetEvent::Modified { id } = event
-                && let Some(material) = materials.get(*id)
+                && let Some(data) = buffers.get(*id).and_then(|buffer| buffer.data.as_ref())
             {
-                uploaded.0 = material.extension.settings.overlap_rect;
+                let value = |index: usize| {
+                    f32::from_le_bytes(data[index * 4..index * 4 + 4].try_into().unwrap())
+                };
+                uploaded.0 = Vec4::new(value(0), value(1), value(2), value(3));
             }
         }
+        modified.0 += material_events
+            .read()
+            .filter(|event| matches!(event, AssetEvent::Modified { .. }))
+            .count();
     }
 
     /// Nine prepared cells around cell (0, 0). Their quadrants still wait for the swap and the
@@ -5238,6 +5257,7 @@ mod tests {
             CameraPlugin,
         ))
         .init_asset::<NoisyTerrainLodMaterial>()
+        .init_asset::<ShaderBuffer>()
         .insert_resource(EngineConfig {
             stream_radius: 1,
             lod_fade: instant_land(),
@@ -5246,8 +5266,14 @@ mod tests {
         .init_resource::<StreamingMetrics>()
         .insert_resource(RenderOrigin(IVec2::ZERO))
         .insert_resource(LodStreaming::default())
-        .insert_resource(UploadedRect(TerrainLodSettings::EMPTY_RECT))
+        .insert_resource(UploadedRect(LodOverlapBuffer::EMPTY_RECT))
+        .init_resource::<ModifiedLodMaterials>()
         .add_systems(Last, record_uploaded_rect);
+        let overlap = app
+            .world_mut()
+            .resource_mut::<Assets<ShaderBuffer>>()
+            .add(ShaderBuffer::from(LodOverlapBuffer::EMPTY_RECT));
+        app.insert_resource(LodOverlapBuffer(overlap));
         register(&mut app);
         let material = app
             .world_mut()
@@ -5360,11 +5386,14 @@ mod tests {
             assert_eq!(
                 uploaded,
                 if same_frame {
-                    TerrainLodSettings::EMPTY_RECT
+                    LodOverlapBuffer::EMPTY_RECT
                 } else {
                     after_loss
                 }
             );
+            // A modified material is prepared again, and every entity that draws with it is
+            // specialized again. The rectangle changes while land fades in, so it must not do that.
+            assert_eq!(app.world().resource::<ModifiedLodMaterials>().0, 0);
         }
     }
 
@@ -5458,7 +5487,7 @@ mod tests {
         );
         assert_eq!(
             app.world().resource::<LodStreaming>().overlap_rect,
-            TerrainLodSettings::EMPTY_RECT,
+            LodOverlapBuffer::EMPTY_RECT,
             "in-view prepared+waiting quadrants must keep LOD un-lowered until SwapWaiting clears"
         );
 
@@ -5473,7 +5502,7 @@ mod tests {
         assert!(visible_culled.is_empty());
         assert_ne!(
             app.world().resource::<LodStreaming>().overlap_rect,
-            TerrainLodSettings::EMPTY_RECT,
+            LodOverlapBuffer::EMPTY_RECT,
             "frustum-culled prepared quadrants admit into overlap_rect"
         );
 
@@ -5482,7 +5511,7 @@ mod tests {
         app.update();
         assert_ne!(
             app.world().resource::<LodStreaming>().overlap_rect,
-            TerrainLodSettings::EMPTY_RECT,
+            LodOverlapBuffer::EMPTY_RECT,
             "previously admitted patches turning back into view must stay lowered while SwapWaiting"
         );
     }

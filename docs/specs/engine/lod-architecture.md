@@ -119,6 +119,10 @@ pass with no hardware depth bias, so the land bias alone puts land behind object
 overlap (static, two independent reads; unverified in game). LOD water is not drawn yet; its bias is
 tracked in #1196.
 
+All LOD land materials bind one storage buffer that holds the rectangle. A change writes that
+buffer only. It does not modify a material, because Mudcrab would then prepare every LOD land
+material and specialize every entity that draws with one again.
+
 Two `PostUpdate` passes own the rectangle. The pass before the asset events removes lost cells and
 applies a render-origin rebase, so both reach the render world in their own frame. The pass after
 `CheckVisibility` adds cells. An added cell can reach the render world one frame later, which only
@@ -238,10 +242,25 @@ pack without those tables has no tree LOD. The runtime path (`streaming/lod_tree
 - **Geometry and atlas.** Each tree instance expands into two crossed upright quads (`8` vertices,
   `12` indices) rotated around the vertical axis without billboarding toward the camera, sampling
   its UV sub-rectangle from the worldspace's shared `trees_atlas.opensky-srgb.ktx2` atlas.
-- **Lighting and fade.** Under `skyrim`, `shaders/lod_tree.wgsl` and `lod_tree_prepass.wgsl` apply
-  raw directional sun diffuse plus ambient (no `SunlightScale` or specular), alpha discard at `128 / 255`,
-  and a 4×4 Bayer stipple fade driven by `F = 1 - full_fade` per
-  tree (`DisabledCellRefs` forces `F = 0.0` immediately when initially disabled; see `#1213`).
+- **Fade.** A billboard draws `F = 1 − t`, where `t` is the fade-in of the attached full tree:
+  `t` rises by `min(dt / 1.2, 0.1)` per rendered frame from 0 to 1. A billboard without a full tree
+  has `F = 1` at once, with no return ramp. Rows RF-S9-B3-1 to B3-10 of
+  [SPEC-9](../../research/lod-brightness-spec9.md). STAND-IN(#1215): one fade step per rendered
+  frame, and an initially disabled reference hides its billboard at once. The full tree itself does
+  not fade in yet (`#1217`).
+- **Stipple and alpha.** `shaders/lod_tree.wgsl` and `lod_tree_prepass.wgsl` discard a pixel when
+  `F + T − 1 < 0` (the 4 × 4 table of RF-S9-B3-13 and B3-14) and keep alpha at `128 / 255` and
+  above (RF-S9-B3-20, B3-22). The atlas clamps. STAND-IN(#1215): linear filtering with 16x
+  anisotropy. STAND-IN(#1216): the colour pass repeats the stipple instead of testing equal depth.
+- **Lighting.** Under `skyrim` the colour is `atlas × (s × sun + ambient)` with the raw
+  `WTHR.NAM0` sunlight and ambient colours and `s` the unclamped height of the direction toward the
+  sun. It takes no `SunlightScale`, directional ambient, shader fog or output limiter
+  (RF-S9-B3-26 to B3-29); the opaque fog composite fogs it.
+  STAND-IN(#946): the single exterior weather, with no transitions.
+  A weather that lacks a sunlight colour, ambient colour or `DALC` block in any day part is not
+  mixed in part. STAND-IN(#1007): the trees then take the near objects' fixed day light, and each
+  missing value is logged once per world. A world without a sun direction takes no sun and is
+  logged once.
 - **Fail closed.** Chunk files and the shared atlas pass SHA-256 checks before admission; missing or
   corrupted payloads log once and disable tree LOD cleanly for the pack. Transient I/O and query
   errors retry up to three times with capped backoff before disabling cleanly.

@@ -2778,11 +2778,7 @@ fn setup_world(
     let units = crate::retail_lighting::LightUnits::of(config.visual_profile);
     let (sun_illuminance, ambient_brightness) = units.startup_levels();
     let (sun_colour, ambient_colour) = if units.is_retail() {
-        let mean = weather_lighting.directional_ambient().mean;
-        (
-            crate::retail_lighting::raw_colour(weather_lighting.sunlight),
-            Color::linear_rgb(mean.x, mean.y, mean.z),
-        )
+        weather_lighting.retail_flat_colours()
     } else {
         (weather_lighting.sunlight, weather_lighting.mean_ambient())
     };

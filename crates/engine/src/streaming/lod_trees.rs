@@ -2,8 +2,9 @@
 //!
 //! Queries `lod_tree_chunks` + `lod_tree_atlases` from the world database, verifies SHA-256 payload
 //! hashes fail-closed on background workers, builds crossed upright quad meshes per 4-cell chunk,
-//! and drives per-tree 4x4 Bayer stipple fade in vertex alpha (`F = 1.0 - full_fade`) as full 3D
-//! tree references finish loading or are disabled (`InitiallyDisabled`).
+//! and writes each tree's billboard fade `F = 1 - t` into vertex alpha, where `t` is the fade-in of
+//! its attached full 3D tree (RF-S9-B3-1 and B3-3 in `docs/research/lod-brightness-spec9.md`). The
+//! shader turns `F` into a screen-door pattern.
 
 use super::{
     ActiveSpace, RenderOrigin, StreamingCommitBudget,
@@ -36,9 +37,11 @@ use std::{
     time::Instant,
 };
 
-// STAND-IN(#1213): smooth 0.25s cross-fade rate per second replaces the unverified retail DistantTree fade timing.
-/// Smooth cross-fade rate per second between full trees and distant billboard stipple (`0.25s`).
-const TREE_FADE_RATE_PER_SEC: f32 = 4.0;
+/// `fFadeInTime:LOD` in seconds, the compiled value (RF-S9-B3-2,
+/// `docs/research/lod-brightness-spec9.md`).
+const TREE_FADE_IN_SECS: f32 = 1.2;
+/// The largest fade step of one update (RF-S9-B3-2, `docs/research/lod-brightness-spec9.md`).
+const TREE_FADE_STEP_CAP: f32 = 0.1;
 /// Maximum SHA-256 verification tasks active at once for tree LOD chunks.
 const DEFAULT_VERIFY_WORKERS: usize = 4;
 
@@ -117,7 +120,8 @@ pub struct LodTrees {
     cell_disabled: HashMap<Entity, Vec<u32>>,
     disabled_forms: HashSet<u32>,
     loaded_ready_forms: HashSet<u32>,
-    form_fade: HashMap<u32, f32>,
+    /// The fade-in `t` of each attached full tree that has not reached 1 yet.
+    full_tree_fade: HashMap<u32, f32>,
 }
 
 impl Drop for LodTrees {
@@ -170,9 +174,7 @@ impl LodTrees {
     fn has_active_fade(&self) -> bool {
         self.resident.values().any(|chunk| {
             chunk.form_vertices.keys().any(|form_id| {
-                let target = target_fade_for_form(self, *form_id);
-                let current = self.form_fade.get(form_id).copied().unwrap_or(1.0);
-                (current - target).abs() > 1.0e-4
+                !self.disabled_forms.contains(form_id) && self.full_tree_fade.contains_key(form_id)
             })
         })
     }
@@ -908,9 +910,27 @@ pub(super) fn update_lod_trees(
     }
 }
 
-fn target_fade_for_form(trees: &LodTrees, form_id: u32) -> f32 {
-    if trees.disabled_forms.contains(&form_id) || trees.loaded_ready_forms.contains(&form_id) {
+/// One update of the fade-in of an attached full tree: `t = min(t + min(dt / 1.2, 0.1), 1)`
+/// (RF-S9-B3-3, `docs/research/lod-brightness-spec9.md`).
+// STAND-IN(#1215): one step per rendered frame, because the visible calls per tree node are unknown.
+fn tree_fade_in_step(t: f32, dt: f32) -> f32 {
+    (t + (dt / TREE_FADE_IN_SECS).clamp(0.0, TREE_FADE_STEP_CAP)).min(1.0)
+}
+
+/// The billboard fade `F` of one reference (RF-S9-B3-1, `docs/research/lod-brightness-spec9.md`):
+/// `1 - t` while its full tree is attached, and 1 without one. The billboard is hidden at `F <= 0`.
+fn billboard_fade(
+    disabled: &HashSet<u32>,
+    attached: &HashSet<u32>,
+    fading_in: &HashMap<u32, f32>,
+    form_id: u32,
+) -> f32 {
+    // STAND-IN(#1215): an initially disabled reference hides its billboard at once.
+    if disabled.contains(&form_id) {
         0.0
+    } else if attached.contains(&form_id) {
+        // A tree that left the fading map has completed its fade.
+        fading_in.get(&form_id).map_or(0.0, |t| 1.0 - t)
     } else {
         1.0
     }
@@ -927,12 +947,13 @@ fn apply_initial_fade_to_mesh(
         return applied;
     };
     for (&form_id, starts) in form_vertices {
-        let fade = trees
-            .form_fade
-            .get(&form_id)
-            .copied()
-            .unwrap_or_else(|| target_fade_for_form(trees, form_id));
-        if (fade - 1.0).abs() > f32::EPSILON {
+        let fade = billboard_fade(
+            &trees.disabled_forms,
+            &trees.loaded_ready_forms,
+            &trees.full_tree_fade,
+            form_id,
+        );
+        if fade.to_bits() != 1.0f32.to_bits() {
             for &start in starts {
                 for color in &mut colors[start..start + 8] {
                     color[3] = fade;
@@ -946,7 +967,7 @@ fn apply_initial_fade_to_mesh(
 
 pub(super) type ChangedTreeFormFilter = (With<DrawableReplacementReady>, Added<FormId>);
 
-/// Updates disabled-ref suppression and near full-tree 4x4 Bayer stipple fade in vertex alpha.
+/// Advances the fade-in of attached full trees and writes each billboard's fade into vertex alpha.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update_tree_lod_fade(
     time: Res<Time>,
@@ -961,10 +982,7 @@ pub(super) fn update_tree_lod_fade(
     mut removed_forms: RemovedComponents<FormId>,
 ) {
     for (entity, disabled) in &added_disabled {
-        for &form_id in &disabled.0 {
-            trees.disabled_forms.insert(form_id);
-            trees.form_fade.insert(form_id, 0.0);
-        }
+        trees.disabled_forms.extend(disabled.0.iter().copied());
         trees.cell_disabled.insert(entity, disabled.0.clone());
     }
     for entity in removed_cells.read() {
@@ -987,62 +1005,38 @@ pub(super) fn update_tree_lod_fade(
         || !removed_forms.is_empty();
     for _ in removed_ready.read() {}
     for _ in removed_forms.read() {}
-    if need_refresh {
-        trees.loaded_ready_forms = ready_forms.iter().map(|form_id| form_id.0).collect();
-    }
-
-    if trees.resident.is_empty() {
-        return;
-    }
-
-    // Collect every unique FormId represented in resident chunks and advance its fade.
-    let mut active_forms: HashSet<u32> = HashSet::new();
-    for chunk in trees.resident.values() {
-        active_forms.extend(chunk.form_vertices.keys().copied());
-    }
-    trees
-        .form_fade
-        .retain(|form_id, _| active_forms.contains(form_id));
-
-    let dt = time.delta_secs();
-    let step = if dt <= 0.0 {
-        1.0
-    } else {
-        TREE_FADE_RATE_PER_SEC * dt
-    };
     let LodTrees {
         disabled_forms,
         loaded_ready_forms,
-        form_fade,
+        full_tree_fade,
         resident,
         ..
     } = &mut *trees;
-
-    for form_id in active_forms {
-        let disabled = disabled_forms.contains(&form_id);
-        let target = if disabled || loaded_ready_forms.contains(&form_id) {
-            0.0
-        } else {
-            1.0
-        };
-        let current = form_fade.entry(form_id).or_insert(target);
-        if disabled {
-            *current = 0.0;
-        } else if (*current - target).abs() <= step {
-            *current = target;
-        } else if *current < target {
-            *current = (*current + step).min(target);
-        } else {
-            *current = (*current - step).max(target);
+    if need_refresh {
+        let attached: HashSet<u32> = ready_forms.iter().map(|form_id| form_id.0).collect();
+        // A newly attached full tree starts its own fade-in. Retail ramps no billboard on the
+        // way back: `F = 1` at once (RF-S9-B3-10, `docs/research/lod-brightness-spec9.md`).
+        full_tree_fade.retain(|form_id, _| attached.contains(form_id));
+        for &form_id in attached.difference(loaded_ready_forms) {
+            full_tree_fade.insert(form_id, 0.0);
         }
+        *loaded_ready_forms = attached;
     }
 
+    // The fade belongs to the full tree, so it advances whether or not its chunk is resident.
+    let dt = time.delta_secs();
+    full_tree_fade.retain(|_, t| {
+        *t = tree_fade_in_step(*t, dt);
+        *t < 1.0
+    });
+
     for chunk in resident.values_mut() {
-        let mut dirty: Vec<(&u32, f32)> = Vec::new();
-        for form_id in chunk.form_vertices.keys() {
-            let wanted = *form_fade.get(form_id).unwrap_or(&1.0);
-            let prev = chunk.applied_fade.get(form_id).copied().unwrap_or(1.0);
-            if (prev - wanted).abs() > 1.0e-4 {
+        let mut dirty: Vec<(u32, f32)> = Vec::new();
+        for &form_id in chunk.form_vertices.keys() {
+            let wanted =
+                billboard_fade(disabled_forms, loaded_ready_forms, full_tree_fade, form_id);
+            let prev = chunk.applied_fade.get(&form_id).copied().unwrap_or(1.0);
+            if prev.to_bits() != wanted.to_bits() {
                 dirty.push((form_id, wanted));
             }
         }
@@ -1057,7 +1051,7 @@ pub(super) fn update_tree_lod_fade(
         else {
             continue;
         };
-        for (&form_id, wanted) in dirty {
+        for (form_id, wanted) in dirty {
             if let Some(starts) = chunk.form_vertices.get(&form_id) {
                 for &start in starts {
                     for color in &mut colors[start..start + 8] {
@@ -1074,7 +1068,9 @@ pub(super) fn update_tree_lod_fade(
 mod tests {
     use super::*;
     use crate::world::database::LodChunkBounds;
+    use bevy::time::TimeUpdateStrategy;
     use shared::lod::{ChunkAnchor, LodOrigin};
+    use std::time::Duration;
 
     fn tree_chunk_meta(anchor_x: i32, anchor_y: i32) -> LodChunkMetadata {
         let key = ChunkKey::new(60, LodTier::Tier4, ChunkAnchor::new(anchor_x, anchor_y));
@@ -1141,78 +1137,137 @@ mod tests {
         assert_eq!(built.positions[5], [100.0, 30.0, -500.0]);
     }
 
-    #[test]
-    fn disabled_and_ready_full_tree_refs_drive_billboard_alpha_to_zero() {
+    /// An app that runs only the fade system, with `frame` of game time per update.
+    fn fade_app(frame: Duration) -> App {
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
+            .insert_resource(TimeUpdateStrategy::ManualDuration(frame))
             .init_resource::<Assets<Mesh>>()
             .init_resource::<LodTrees>()
             .add_systems(Update, update_tree_lod_fade);
+        // The first update of the clock has no delta.
+        app.update();
+        app
+    }
 
+    /// Makes one resident chunk with a tree per form id.
+    fn resident_trees(app: &mut App, forms: &[u32]) -> Handle<Mesh> {
+        let instances: Vec<_> = forms
+            .iter()
+            .map(|&form_id| CompiledTreeInstance {
+                position: [10.0, 20.0, 0.0],
+                rotation_z: 0.0,
+                scale: 1.0,
+                width: 100.0,
+                height: 200.0,
+                atlas_rect: [0.0, 0.0, 1.0, 1.0],
+                form_id,
+            })
+            .collect();
+        let (mesh, form_vertices) = built_to_mesh(build_tree_chunk_geometry(&instances, &|_| 1.0));
+        let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
         let key = ChunkKey::new(60, LodTier::Tier4, ChunkAnchor::new(0, 0));
-        let built = build_tree_chunk_geometry(
-            &[
-                CompiledTreeInstance {
-                    position: [10.0, 20.0, 0.0],
-                    rotation_z: 0.0,
-                    scale: 1.0,
-                    width: 100.0,
-                    height: 200.0,
-                    atlas_rect: [0.0, 0.0, 1.0, 1.0],
-                    form_id: 11,
-                },
-                CompiledTreeInstance {
-                    position: [50.0, 20.0, 0.0],
-                    rotation_z: 0.0,
-                    scale: 1.0,
-                    width: 100.0,
-                    height: 200.0,
-                    atlas_rect: [0.0, 0.0, 1.0, 1.0],
-                    form_id: 22,
-                },
-                CompiledTreeInstance {
-                    position: [80.0, 20.0, 0.0],
-                    rotation_z: 0.0,
-                    scale: 1.0,
-                    width: 100.0,
-                    height: 200.0,
-                    atlas_rect: [0.0, 0.0, 1.0, 1.0],
-                    form_id: 33,
-                },
-            ],
-            &|_| 1.0,
-        );
-        let (mesh, form_vertices) = built_to_mesh(built);
-        let mesh_handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
         let entity = app.world_mut().spawn(LodTreeRoot { key }).id();
         app.world_mut().resource_mut::<LodTrees>().resident.insert(
             key,
             ResidentTreeChunk {
                 entity,
-                mesh: mesh_handle.clone(),
+                mesh: mesh.clone(),
                 form_vertices,
                 applied_fade: HashMap::new(),
             },
         );
-        // Ref 11 is initially disabled; ref 22 has a validated drawable replacement;
-        // ref 33 lacks DrawableReplacementReady (e.g. failed load) so its billboard stays visible.
-        app.world_mut().spawn(DisabledCellRefs(vec![11]));
-        app.world_mut()
-            .spawn((FormId(22), DrawableReplacementReady));
-        app.world_mut().spawn(FormId(33));
-        app.update();
+        mesh
+    }
 
-        let meshes = app.world().resource::<Assets<Mesh>>();
-        let Some(VertexAttributeValues::Float32x4(colors)) = meshes
-            .get(&mesh_handle)
+    /// The billboard fade in the vertex alpha of tree number `tree`.
+    fn mesh_fade(app: &App, mesh: &Handle<Mesh>, tree: usize) -> f32 {
+        let Some(VertexAttributeValues::Float32x4(colors)) = app
+            .world()
+            .resource::<Assets<Mesh>>()
+            .get(mesh)
             .unwrap()
             .attribute(Mesh::ATTRIBUTE_COLOR)
         else {
             panic!("missing vertex colors");
         };
-        assert_eq!(colors[0][3], 0.0);
-        assert_eq!(colors[8][3], 0.0);
-        assert!((colors[16][3] - 1.0).abs() < 1.0e-5);
+        colors[tree * 8][3]
+    }
+
+    #[test]
+    fn fade_in_step_is_the_frame_time_over_1_2_seconds_capped_at_a_tenth() {
+        assert!((tree_fade_in_step(0.0, 0.06) - 0.05).abs() < 1.0e-6);
+        assert!((tree_fade_in_step(0.5, 1.0 / 60.0) - (0.5 + 1.0 / 72.0)).abs() < 1.0e-6);
+        assert!((tree_fade_in_step(0.0, 5.0) - 0.1).abs() < 1.0e-6);
+        assert_eq!(tree_fade_in_step(0.95, 5.0), 1.0);
+        // A paused clock does not move the fade.
+        assert_eq!(tree_fade_in_step(0.4, 0.0), 0.4);
+    }
+
+    #[test]
+    fn billboard_fades_out_over_the_full_tree_fade_in_and_returns_at_once() {
+        let mut app = fade_app(Duration::from_millis(60));
+        let mesh = resident_trees(&mut app, &[22, 33]);
+        // Ref 22 gets a validated drawable replacement; ref 33 lacks it (e.g. a failed load).
+        let full = app
+            .world_mut()
+            .spawn((FormId(22), DrawableReplacementReady))
+            .id();
+        app.world_mut().spawn(FormId(33));
+        // 60 ms of game time is a step of 0.05, so the fade takes 20 updates.
+        for update in 1..20u8 {
+            app.update();
+            let expected = 1.0 - 0.05 * f32::from(update);
+            let actual = mesh_fade(&app, &mesh, 0);
+            assert!(
+                (actual - expected).abs() < 1.0e-5,
+                "update {update}: {actual}"
+            );
+            assert_eq!(app.world().resource::<LodTrees>().full_tree_fade.len(), 1);
+        }
+        // Float steps may need one more update to reach 1.
+        app.update();
+        app.update();
+        assert_eq!(mesh_fade(&app, &mesh, 0), 0.0);
+        assert!(app.world().resource::<LodTrees>().full_tree_fade.is_empty());
+        assert_eq!(mesh_fade(&app, &mesh, 1), 1.0);
+
+        // The full tree unloads: the billboard is whole in the same update.
+        app.world_mut().despawn(full);
+        app.update();
+        assert_eq!(mesh_fade(&app, &mesh, 0), 1.0);
+
+        // A new full tree starts a new fade.
+        app.world_mut()
+            .spawn((FormId(22), DrawableReplacementReady));
+        app.update();
+        assert!((mesh_fade(&app, &mesh, 0) - 0.95).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn full_tree_fade_runs_before_its_chunk_is_resident() {
+        let mut app = fade_app(Duration::from_millis(240));
+        app.world_mut()
+            .spawn((FormId(22), DrawableReplacementReady));
+        for _ in 0..11 {
+            app.update();
+        }
+        let mesh = resident_trees(&mut app, &[22]);
+        app.update();
+        assert_eq!(mesh_fade(&app, &mesh, 0), 0.0);
+    }
+
+    #[test]
+    fn disabled_refs_hide_their_billboard_at_once() {
+        let mut app = fade_app(Duration::from_millis(60));
+        let mesh = resident_trees(&mut app, &[11, 33]);
+        let cell = app.world_mut().spawn(DisabledCellRefs(vec![11])).id();
+        app.update();
+        assert_eq!(mesh_fade(&app, &mesh, 0), 0.0);
+        assert_eq!(mesh_fade(&app, &mesh, 1), 1.0);
+        app.world_mut().despawn(cell);
+        app.update();
+        assert_eq!(mesh_fade(&app, &mesh, 0), 1.0);
     }
 
     #[test]
@@ -1509,7 +1564,6 @@ mod tests {
     fn transient_chunk_and_atlas_query_errors_retry_with_backoff_then_disable() {
         use crate::world::database::{DatabaseRequest, LodQueryFailure, LodTreeResponse};
         use bevy::asset::AssetPlugin;
-        use std::time::Duration;
 
         for fail_atlas in [false, true] {
             let dir = tempfile::tempdir().unwrap();
@@ -1585,7 +1639,6 @@ mod tests {
     #[test]
     fn request_enqueue_error_retries_with_backoff_then_disables() {
         use bevy::asset::AssetPlugin;
-        use std::time::Duration;
 
         let dir = tempfile::tempdir().unwrap();
         let (database, _requests, _tree_tx) = WorldDatabase::channel_fixture_with_lod_trees(1);
