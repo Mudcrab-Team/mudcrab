@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 if [[ $# -eq 0 ]]; then
-    set -- .mudcrab-local/m1/linux-4bfb8146-binaries/engine \
-        .mudcrab-local/m1/local-conversion-smoke/exterior-pack
+    set -- "$repo/.mudcrab-local/m1/linux-4bfb8146-binaries/engine" \
+        "$repo/.mudcrab-local/m1/local-conversion-smoke/exterior-pack"
 elif [[ $# -ne 2 ]]; then
     printf 'Usage: %s [ENGINE ORIGINAL_EXTERIOR_PACK]\n' "$0" >&2
     exit 2
@@ -16,13 +17,17 @@ if [[ ! -x "$engine" || ! -f "$pack/conversion-manifest.json" ]]; then
 fi
 
 drv=/usr/share/vulkan/icd.d/nvidia_icd.x86_64.json
-if [[ ! -c /dev/nvidia0 || ! -f "$drv" ]]; then
-    printf 'The NVIDIA device and its Vulkan driver must be accessible\n' >&2
+if [[ ! -c /dev/nvidia0 ]]; then
+    printf 'The NVIDIA device /dev/nvidia0 is unavailable in this terminal\n' >&2
+    exit 1
+fi
+if [[ ! -f "$drv" ]]; then
+    printf 'The NVIDIA Vulkan driver manifest is missing at %s\n' "$drv" >&2
     exit 1
 fi
 
-mkdir -p .mudcrab-local/m1
-out=$(mktemp -d "$(realpath .mudcrab-local/m1)/reference-vulkan.XXXXXXXX")
+mkdir -p "$repo/.mudcrab-local/m1"
+out=$(mktemp -d "$repo/.mudcrab-local/m1/reference-vulkan.XXXXXXXX")
 export XDG_CONFIG_HOME="$out/config"
 mkdir -p "$XDG_CONFIG_HOME/Mudcrab"
 printf '{"window_size":2}\n' > "$XDG_CONFIG_HOME/Mudcrab/settings.json"
@@ -30,7 +35,7 @@ export VK_DRIVER_FILES="$drv"
 export WGPU_BACKEND=vulkan
 unset WGPU_FORCE_FALLBACK_ADAPTER
 printf 'Reference output is in %s\n' "$out"
-sha256sum "$engine" "$pack/conversion-manifest.json" Cargo.lock > "$out/inputs.sha256"
+sha256sum "$engine" "$pack/conversion-manifest.json" "$repo/Cargo.lock" > "$out/inputs.sha256"
 nvidia-smi --query-gpu=timestamp,name,driver_version,pstate,memory.total,memory.used \
     --format=csv,nounits --loop-ms=250 > "$out/nvidia.csv" &
 telemetry=$!
