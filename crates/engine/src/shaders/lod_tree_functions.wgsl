@@ -1,7 +1,5 @@
-// Helpers shared between the distant tree LOD forward and prepass shaders.
-// Spec #901: DistantTree alpha test (cutout 128/255) and 4x4 Bayer screen-space stipple fade.
-// STAND-IN(#1213): 128/255 alpha cutout cutoff and 4x4 ordered Bayer stipple mask replace
-// unverified retail DistantTree alpha-test and transition stipple parameters.
+// Helpers shared between the distant tree LOD forward and prepass shaders (#901). The retail rows
+// named here are RF-S9-B3 in docs/research/lod-brightness-spec9.md.
 #define_import_path engine::lod_tree
 
 #import bevy_pbr::{
@@ -10,22 +8,22 @@
     mesh_view_bindings::view,
 }
 
-// 4x4 ordered Bayer threshold normalized to (m + 0.5) / 16.0 in (0.0, 1.0).
-// A vertex fade of <= 0.0 discards every pixel; a fade >= 1.0 keeps every pixel.
-fn tree_bayer_threshold(pixel: vec2<u32>) -> f32 {
+// RF-S9-B3-13 and B3-14: the screen-door table, indexed by 4 * (x & 3) + (y & 3). It is the
+// standard 4 x 4 Bayer order with the axes exchanged, and two end values.
+fn tree_stipple_threshold(pixel: vec2<u32>) -> f32 {
     let cell = pixel & vec2<u32>(3u, 3u);
-    let idx = cell.y * 4u + cell.x;
-    let m = array<f32, 16>(
-         0.0,  8.0,  2.0, 10.0,
-        12.0,  4.0, 14.0,  6.0,
-         3.0, 11.0,  1.0,  9.0,
-        15.0,  7.0, 13.0,  5.0,
+    let t = array<f32, 16>(
+          1.0 / 255.0,  8.0 / 15.0,  2.0 / 15.0, 10.0 / 15.0,
+         12.0 / 15.0,   4.0 / 15.0, 14.0 / 15.0,  6.0 / 15.0,
+          3.0 / 15.0,  11.0 / 15.0,  1.0 / 15.0,  9.0 / 15.0,
+        254.0 / 255.0,  7.0 / 15.0, 13.0 / 15.0,  5.0 / 15.0,
     );
-    return (m[idx] + 0.5) / 16.0;
+    return t[cell.x * 4u + cell.y];
 }
 
+// RF-S9-B3-13: a pixel is discarded when F + T - 1 < 0. F = 1 keeps every pixel and F = 0 none.
 fn tree_stipple_discard(pixel_xy: vec2<f32>, fade: f32) {
-    if fade <= 0.0 || (fade < 1.0 && fade < tree_bayer_threshold(vec2<u32>(pixel_xy))) {
+    if fade + tree_stipple_threshold(vec2<u32>(pixel_xy)) - 1.0 < 0.0 {
         discard;
     }
 }

@@ -1,5 +1,5 @@
 // Prepass fragment shader for DistantTree LOD billboards (#901).
-// Mirrors both the atlas alpha cutout (128/255) and the 4x4 Bayer stipple fade from `lod_tree.wgsl`
+// Mirrors both the atlas alpha cutout (128/255) and the screen-door fade of `lod_tree.wgsl`
 // so prepass depth matches the forward pass and `retail_fog.rs` composites opaque tree pixels.
 #import bevy_pbr::{
     pbr_bindings,
