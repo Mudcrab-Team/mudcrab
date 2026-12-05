@@ -3,6 +3,10 @@ name: M1 original world validation
 on:
   push:
     branches: [m1-validation]
+    paths-ignore:
+      - '.github/workflows/m1-validation.yml'
+      - '.github/workflows/m1-linux-replay.yml'
+      - 'scripts/m1_software_vulkan_smoke.sh'
   workflow_dispatch:
 
 permissions:
@@ -38,7 +42,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev \
+            libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-0 \
             mesa-vulkan-drivers pkg-config xauth xvfb
       - name: Set up the Linux linker
         if: runner.os == 'Linux'
@@ -56,34 +60,11 @@ jobs:
       - name: Launch the original exterior on software Vulkan
         if: runner.os == 'Linux'
         shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
-          test "${#drivers[@]}" -gt 0
-          export VK_DRIVER_FILES="${drivers[0]}"
-          export WGPU_BACKEND=vulkan
-          export WGPU_FORCE_FALLBACK_ADAPTER=1
-          timeout 90s xvfb-run -a "$CARGO_TARGET_DIR/quick/engine" \
-            --assets "$M1_EVIDENCE/conversion/exterior-pack" --worldspace 1 --grid-x 0 --grid-y 0 \
-            --stream-radius 0 --no-grass --benchmark-duration 15 --benchmark-warmup-frames 0 \
-            --benchmark-jump 1,0 --benchmark-output "$M1_EVIDENCE/software-vulkan.json" \
-            --accept-min-fps 0 --accept-p95-ms 100000 --accept-max-memory-growth-gib 1000 \
-            2>&1 | tee "$M1_EVIDENCE/software-vulkan.log"
-          python - "$M1_EVIDENCE/software-vulkan.json" <<'PY'
-          import json
-          from pathlib import Path
-          import sys
-
-          report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-          if not (
-              report["passed"]
-              and report["world_ready_reached"]
-              and report["jump_issued"]
-              and report["time_to_world_ready_after_jump_ms"] is not None
-          ):
-              raise SystemExit("The software Vulkan run did not finish both load checks")
-          PY
+        run: >-
+          bash scripts/m1_software_vulkan_smoke.sh
+          "$CARGO_TARGET_DIR/quick/engine"
+          "$M1_EVIDENCE/conversion/exterior-pack"
+          "$M1_EVIDENCE/software-vulkan"
       - name: Run the converter fixture regression tests
         if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
         run: >-

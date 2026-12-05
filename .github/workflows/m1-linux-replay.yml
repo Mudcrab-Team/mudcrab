@@ -1,0 +1,60 @@
+name: M1 Linux software Vulkan replay
+
+on:
+  push:
+    branches: [m1-validation]
+    paths:
+      - '.github/workflows/m1-linux-replay.yml'
+      - 'scripts/m1_software_vulkan_smoke.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # The first validation run passed the locked Linux build and conversion gates.
+      M1_BUILD_RUN: '47568898046'
+      M1_EVIDENCE: .mudcrab-local/m1/linux-replay
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install the software Vulkan and X11 runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2t64 libudev1 libwayland-client0 libxkbcommon-x11-0 \
+            libvulkan1 mesa-vulkan-drivers xauth xvfb
+      - uses: actions/download-artifact@v4
+        with:
+          name: m1-binaries-Linux
+          path: ${{ runner.temp }}/m1-binaries
+          run-id: ${{ env.M1_BUILD_RUN }}
+          github-token: ${{ github.token }}
+      - name: Regenerate the original world
+        run: |
+          chmod +x "$RUNNER_TEMP/m1-binaries/"{engine,converter,dummy-content,world-inspect}
+          python -B scripts/m1_conversion_smoke.py --bin-dir "$RUNNER_TEMP/m1-binaries" --output "$M1_EVIDENCE/conversion"
+      - name: Measure exterior startup and relocation
+        run: >-
+          bash scripts/m1_software_vulkan_smoke.sh
+          "$RUNNER_TEMP/m1-binaries/engine"
+          "$M1_EVIDENCE/conversion/exterior-pack"
+          "$M1_EVIDENCE/software-vulkan"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: m1-software-vulkan-evidence
+          path: |
+            ${{ env.M1_EVIDENCE }}/conversion/summary.json
+            ${{ env.M1_EVIDENCE }}/software-vulkan.*
+          retention-days: 7
+          if-no-files-found: ignore
