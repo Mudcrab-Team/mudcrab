@@ -141,6 +141,7 @@ changes the picture is unverified.
 | Vertex fog is evaluated per pixel, with camera planes 15 and 10240 | STAND-IN(#891): vertex fog inputs |
 | The composite uses the nearer of copied prepass and colour-pass depth for surfaces such as merged terrain. The depth remap and sky cutoff use the active projection planes | STAND-IN(#362): prepass coverage and camera planes |
 | Shadow masks are Mudcrab's shadow maps; interiors have no sun shadow | STAND-IN(#362): shadow mask production |
+| Stage-1 blended decals draw in `AlphaMask3d` without back-to-front sorting; SPEC-1 section 9.3 does not specify an order within group 4, so overlapping mode-1 decals can draw in arbitrary order | STAND-IN(#1241): stage-1 blended decal draw order |
 | Additive term `cb1[8]` is 0; the specular distance fade is 1 | STAND-IN(#362): open run-time inputs |
 | Ambient specular is not drawn | STAND-IN(#362): key bit 17 predicate |
 | A pack without [material values](#material-values) keeps specular strength and colour clamped to `[0, 1]`, and a surface with only flag 41 loses its strength | STAND-IN(#362): converter publishes clamped values |
