@@ -398,8 +398,9 @@ pub fn generate_walkable_interior(root: &Path) -> Result<Vec<PathBuf>> {
         positions: &[
             [-48.0, 0.0, 0.0],
             [48.0, 0.0, 0.0],
-            [48.0, 0.0, 128.0],
-            [-48.0, 0.0, 128.0],
+            // The fixture's WALK camera is 160.6 units above its floor.
+            [48.0, 0.0, 224.0],
+            [-48.0, 0.0, 224.0],
         ],
         normals: &[[0.0, -1.0, 0.0]; 4],
         uvs: &QUAD_UVS,
