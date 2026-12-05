@@ -5,8 +5,8 @@
 | BSA/VFS, ESM/ESP/ESL, cache and repair | Original conversion, archive-winner and recovery checks pass | Legacy activation, archive precedence and per-format qualification. |
 | NIF, DDS, texture pipeline and spatial cache | Original model, texture, cache and incremental conversion checks pass | Additional model, texture and collision variants. |
 | Localisation and stable source FormKeys | Implemented in source | Mixed native and legacy dependency graph with multiple locales. |
-| Rendering, interiors, terrain, LOD, streaming | Original exterior starts and streams on Linux software Vulkan | Reference GPU and interior playthrough. |
-| Walking, physics and load doors | Grounded exterior crossing and return verified | Reciprocal interactive door crossing with collision and re-entry. |
+| Rendering, interiors, terrain, LOD, streaming | Original exterior and interior run on Linux software Vulkan | Reference GPU profiling and larger streaming routes. |
+| Walking, physics and load doors | Grounded exterior walk and reciprocal interactive doors verified | Broader collision, controller and terrain variation. |
 | Actor looks, animation and equipment | Partial | Full animation state and an actor interaction. |
 | Legacy Papyrus host | Partial and opt-in | Original fixture for every added native binding and event. |
 | Native quest rules | Five headless tests pass | A Bevy interaction and a durable save/reload. |

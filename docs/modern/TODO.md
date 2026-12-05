@@ -26,7 +26,7 @@ Check an item when its result is reproducible and the relevant [feature](FEATURE
 - [x] Verify the winning archive override on Linux and Windows. Interrupt a local pack swap and verify recovery, cache reuse and pack integrity.
 - [x] Launch the converted exterior and measure initial and adjacent cell readiness on Linux software Vulkan.
 - [x] Walk across an exterior cell boundary and return with the normal player controller on Linux. Verify grounded movement in the camera trace.
-- [ ] Cross a generated load door in both directions and verify collisions, transforms, asset eviction and re-entry.
+- [x] Cross a generated load door in both directions. Verify grounded landings and re-entry in the running engine, and use the streaming regressions to verify transforms, collider retention and cell eviction.
 - [ ] Capture a repeatable baseline for build time, import time, startup, CPU/GPU frame time, traversal hitches, RAM and VRAM. Use three matched samples on the reference Linux hardware.
 - [x] Pin the local SE/AE executable, plugin and archive bytes for comparison. Check master closure, build a dependency-ordered candidate from the official masters and Creation Club catalog, and inspect configured locale and archive indexes.
 - [ ] Qualify the local SE/AE release as an interoperability input. Verify runtime activation, archive precedence and localisation, and record official-content provenance. Extend tests to expansion and Creation Club inputs where their formats differ.

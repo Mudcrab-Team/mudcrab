@@ -10,5 +10,6 @@
 - Recorded upstream conversion CI results and a local read-only AE compatibility candidate. Updated the schema evidence test to accept clean nested-JSON rejection on Python 3.14.
 - Added an M1 runner for cold, warm and single-asset conversion, pack inspection and malformed-source diagnostics.
 - Added pinned Linux and Windows M1 validation, repeated Linux Vulkan startup checks and a keyboard-driven exterior crossing. Verified local conversion and recovery after an interrupted publication.
+- Added an original walkable interior with a fixed floor collider and verified both directions through the interactive load doors on Linux.
 
 See [upstream release history](https://github.com/Mudcrab-Team/mudcrab/releases) for changes before the fork baseline.
