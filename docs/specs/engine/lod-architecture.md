@@ -102,8 +102,9 @@ STAND-IN(#1205): Mudcrab chose the 256-unit floor (`MIN_VISIBILITY_CAMERA_STEP_U
 Only LOD land gets the lowering and the clip-depth bias. Object LOD and tree LOD get neither, and
 the bias changes clip Z only, not clip W. Retail draws object and tree LOD before LOD land in the same
 pass with no hardware depth bias, so the land bias alone puts land behind object LOD where the two
-overlap (static, two independent reads; unverified in game). LOD water is not drawn yet; its bias is
-tracked in #1196.
+overlap (static, two independent reads; unverified in game). Water, near water included, gets the
+same clip-depth bias and no lowering (SPEC-9 row RF-S9-A2-4, unreviewed transfer). LOD water is not
+drawn yet.
 
 Two `PostUpdate` passes own the rectangle. The pass before the asset events removes lost cells and
 applies a render-origin rebase, so both reach the render world in their own frame. The pass after
@@ -260,10 +261,12 @@ that reach was deferred and has not been measured. The retail terrain rule above
 replaced it, so `--ini` values no longer reproduce those runs.
 The camera far plane follows the largest configured reach.
 
-Not yet honoured: level-32 terrain (no compiled tier), `fTreeLoadDistance`
-(Phase 3), the `[LOD]` fade-out multipliers, the mesh LOD fade distances, and retail's
-flag 0x8000 (RF-LOD-006) on terrain chunks (#1195; already honoured on object LOD chunks, whereas
-terrain selection does not yet force level 4 at low `fSplitDistanceMult`), and the
+Terrain selection does not read the large-reference grid flag 0x8000 of object LOD: retail terrain
+tests the `uGridsToLoad` overlap flag instead, and RF-LOD-006 is wrong for terrain (SPEC-9 rows
+RF-S9-A6-1 and RF-S9-A6-2, unreviewed transfer).
+
+Not yet honoured: level-32 terrain (no compiled tier), the forced split of the `uGridsToLoad` square,
+`fTreeLoadDistance` (Phase 3), the `[LOD]` fade-out multipliers, the mesh LOD fade distances, and the
 Skyrim quality presets themselves. The engine does not search for the user's
 `My Games` INI files; a launcher or script passes them explicitly.
 
