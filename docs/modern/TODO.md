@@ -28,7 +28,7 @@ Check an item when its result is reproducible and the relevant [feature](FEATURE
 - [x] Launch the converted exterior and measure initial and adjacent cell readiness on Linux software Vulkan.
 - [x] Walk across an exterior cell boundary and return with the normal player controller on Linux. Verify grounded movement in the camera trace.
 - [x] Cross a generated load door in both directions. Verify grounded landings and re-entry in the running engine, and use the streaming regressions to verify transforms, collider retention and cell eviction.
-- [ ] Capture a repeatable baseline for build time, import time, startup, CPU/GPU frame time, traversal hitches, RAM and VRAM. Use three matched samples on the reference Linux hardware.
+- [x] Capture build and import timings and three reference-hardware samples for startup, CPU/GPU frame time, relocation hitches, RAM and device VRAM.
 - [x] Pin the local SE/AE executable, plugin and archive bytes for comparison. Check master closure, build a dependency-ordered candidate from the official masters and Creation Club catalog, and inspect configured locale and archive indexes.
 - [ ] Qualify the local SE/AE release as an interoperability input. Verify runtime activation, archive precedence and localisation, and record official-content provenance. Extend tests to expansion and Creation Club inputs where their formats differ.
 - [x] Record baseline read, conversion, runtime and diagnostic coverage separately for each format in the compatibility matrix.
@@ -36,7 +36,7 @@ Check an item when its result is reproducible and the relevant [feature](FEATURE
 - [x] Verify success and partial-failure receipts on original inputs with a malformed texture, malformed script, missing master and unsupported interface format.
 - [x] Reconcile an original record override with an unavailable model across conversion, SQLite provenance, world inspection and repair preview. Document the manual-repair case.
 
-The locked builds and original conversion run on GitHub Actions. The verified Linux build also runs the converter locally. The current sandbox cannot connect to the local desktop or access the target GPU. [Testing](TESTING.md) · [Known issues](KNOWN_ISSUES.md)
+The locked builds and original conversion run on GitHub Actions. The verified Linux build runs the converter locally and passed the RTX 5060 benchmark from the reference desktop session. [Testing](TESTING.md) · [Performance](PERFORMANCE.md)
 
 ## M2 — Original quest and durable save
 
