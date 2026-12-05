@@ -2,10 +2,11 @@
 
 | Issue | Current evidence | Resolution gate |
 | --- | --- | --- |
-| Workspace dependency availability | Missing pinned registry crates, with `basis-universal` the first blocker. Registry DNS fails in this environment. | Run a locked build with registry access or a complete matching dependency cache. |
-| No graphical baseline | Software Vulkan enumerates llvmpipe with the window environment unset. NVIDIA telemetry and a desktop window surface were unavailable in this session. | Run a headless smoke once the binaries build. Use a GPU-enabled desktop for target profiling. |
-| Shallow fork history | The signed upstream base and working commits are attached to `origin/main`. Direct Git transport still cannot resolve GitHub. | Deepen the history when normal Git transport becomes available. |
+| Local workspace dependency availability | Missing pinned registry crates, with `basis-universal` the first blocker. GitHub Actions built the Linux and Windows binaries with the pinned workspace lock. | Run a local locked build with registry access or a complete matching dependency cache. |
+| Reference graphics baseline | Hosted Xvfb and llvmpipe ran the original exterior. The local sandbox denied the Wayland connection, failed to open X11 and exposed no GPU device node. The current `--headless` path still expects a winit event loop on Linux. | Use a GPU-enabled desktop for target profiling. |
+| Shallow fork history | Verified the signed upstream base and its signed parent. Git connectivity checks passed for the recovered history. Direct Git transport still cannot resolve GitHub. | Deepen the remaining history when normal Git transport becomes available. |
 | Native quest runtime | Headless rules and checkpoint tests pass. The Bevy event and durable save paths are pending. | Complete the original gameplay milestone and persist world effects alongside quest progress. |
 | Legacy numbering | Import admission and some consumers still require packed legacy slots. | Add a native admission path and validate stable cross-package references and save round trips. |
+| Unavailable source asset | A winning record can reference a missing model while conversion and manifest validation succeed. `world-inspect` identifies the path, and `record_overrides` preserves the source plugin and byte offset. | Supply the missing source model or correct the winning record and reconvert. |
 | Upstream acceptance | The public manifest omits its private datasets. The engine's real-asset and visual acceptance campaign remains unverified here. | Run the public and applicable local gates with exact evidence and versioned results. |
 | Mods and old data versions | Actual behavior depends on asset version, record coverage and required native bindings. | Verify each adopted format or mod profile and document unresolved fields and capabilities. |

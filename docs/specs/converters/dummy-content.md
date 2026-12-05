@@ -37,6 +37,7 @@ cargo run -p engine --bin engine -- --assets modern_assets --worldspace 1
 ```text
 dummy-content gen <output-dir> [--seed <n>] [--formats <list>] [--force]
                   [--with-interior | --with-lights]
+dummy-content walkable-interior <output-dir>
 ```
 
 - `--seed <n>` — seed for all generated texture content (SplitMix64). The default is stable.
@@ -55,6 +56,8 @@ dummy-content gen <output-dir> [--seed <n>] [--formats <list>] [--force]
 
 The two presets each replace `Skyrim.esm`, so they are alternatives: passing both is an error.
 The `esm` format has to be included for either.
+
+`walkable-interior` generates the exterior terrain grid and a connected interior in an empty directory. It includes a fixed interior floor collider and a return-door mesh within reach of the arrival pose. The Linux runtime smoke walks into the exterior auto-load door and interacts with the return door from inside.
 
 ## Generated tree
 

@@ -2,7 +2,24 @@
 
 ## Initial environment
 
-The session saw an AMD Ryzen 7 260 with 16 logical CPUs and approximately 15 GiB system RAM. PCI enumeration listed the NVIDIA RTX 5060 Laptop GPU and Radeon 780M-class graphics. `nvidia-smi` could not communicate with the NVIDIA driver, and the display-backed Vulkan diagnostic failed to create a window surface. With display variables unset and the lavapipe ICD selected, `vulkaninfo` enumerated llvmpipe as a CPU device. This is a candidate for headless smoke, and a locked local build still stops at registry access before compilation. CPU and GPU frame times, RSS, VRAM use, loading times and engine FPS are pending.
+The reference machine runs Nobara with an AMD Ryzen 7 260, 16 logical CPUs and approximately 15 GiB system RAM. PCI enumeration listed the NVIDIA RTX 5060 Laptop GPU and Radeon 780M-class graphics. The Codex sandbox exposes neither GPU device node nor a usable display connection. It can run the converter with binaries from the pinned hosted build.
+
+## Measured M1 checks
+
+| Scenario | Build or sample | Outcome |
+| --- | --- | --- |
+| Hosted workspace binary build | Rust 1.98.1, locked `quick` profile | 20m 01s on Linux and 27m 34s on Windows. |
+| Local original conversion | Three samples with CPU texture and LOD encoders | Median 0.465 s cold, 0.164 s unchanged, 0.164 s after one DDS change, and 0.415 s for the original interior. |
+| Hosted original exterior startup and relocation | Three `quick` binary samples on the same Xvfb and llvmpipe runner | Median initial world readiness 418.0 ms, adjacent-cell readiness 136.6 ms, 6.69 FPS and p95 203.5 ms. |
+
+The lockfile SHA-256 is `e1322497d032900f95acb73e2cba48f02270bb310075036954d0e9200ba60555`. The binary build commit is `4bfb8146bf550a591a7396777ffd1025c58ac919`. The exterior checks use streaming radius zero, disabled grass and a scripted relocation. The published JSON receipts retain full timing and available memory telemetry. Reference GPU frame time, VRAM and hardware traversal checks remain open. [Binary builds](https://github.com/TamsynnImogen/mudcrab/actions/runs/47568898046) · [Three-sample runtime and WALK evidence](https://github.com/TamsynnImogen/mudcrab/actions/runs/47572156521)
+
+On the reference Nobara desktop, run the three-sample NVIDIA check with the verified Linux engine and generated exterior pack. It saves reports, per-frame times and device-wide NVIDIA memory samples under `.mudcrab-local/m1/`.
+
+```bash
+bash scripts/m1_reference_vulkan.sh .mudcrab-local/m1/linux-4bfb8146-binaries/engine \
+  .mudcrab-local/m1/local-conversion-smoke/exterior-pack
+```
 
 ## Measurement protocol
 

@@ -15,22 +15,27 @@ Check an item when its result is reproducible and the relevant [feature](FEATURE
 
 - [x] Recover the exact signed source revision, replay the local work on the tracking branch and verify its tree against the ZIP-based branch before switching.
 - [ ] Deepen the initial shallow history when GitHub transport is available for ongoing upstream sync.
-- [ ] Run the pinned build and workspace tests on Linux and Windows. Record the lockfile, toolchain, dependencies and build result. Add a macOS smoke build where practical.
+- [x] Build the locked workspace binaries on Linux and Windows with the pinned toolchain. Record the build and conversion results.
+- [ ] Run the full workspace tests on the fork on Linux and Windows. Add a macOS smoke build where practical.
 - [x] Verify the exact upstream Linux CI revision built and passed the original full-conversion, interior, door projection and incremental archive-repair cases.
 - [x] Generate and hash original schema probes. Run the offline evidence suite on the local Python version.
 - [x] Add a repeatable original-content conversion smoke runner with report and cache checks. Test its orchestration and rejection paths without the Rust binaries.
-- [ ] Generate original fixtures covering an exterior, an interior, collision, terrain, actors and missing-input cases.
-- [ ] Convert the fixture through the normal importer. Check the SQLite projections, cached cells, converted assets, diagnostic report and launch-ready manifest.
-- [ ] Rerun conversion unchanged, then replace a single original input. Verify expected cache reuse, winning overrides, precise invalidation and recovery from an interrupted publish.
-- [ ] Launch the fixture. Walk across an exterior cell boundary, cross a load door in both directions and verify collisions, transforms, asset eviction and re-entry.
+- [x] Generate original exterior, interior, terrain and malformed-input fixtures. Verify the upstream collision, actor and missing-master fixtures at the audited revision.
+- [x] Convert both world fixtures through the normal importer. Check the SQLite projections, cached cells, converted assets, diagnostic report and launch-ready manifest.
+- [x] Rerun conversion unchanged, then replace a single original DDS. Verify full cache reuse, exact invalidation and unchanged mesh output.
+- [x] Verify the winning archive override on Linux and Windows. Interrupt a local pack swap and verify recovery, cache reuse and pack integrity.
+- [x] Launch the converted exterior and measure initial and adjacent cell readiness on Linux software Vulkan.
+- [x] Walk across an exterior cell boundary and return with the normal player controller on Linux. Verify grounded movement in the camera trace.
+- [ ] Cross a generated load door in both directions and verify collisions, transforms, asset eviction and re-entry.
 - [ ] Capture a repeatable baseline for build time, import time, startup, CPU/GPU frame time, traversal hitches, RAM and VRAM. Use three matched samples on the reference Linux hardware.
 - [x] Pin the local SE/AE executable, plugin and archive bytes for comparison. Check master closure, build a dependency-ordered candidate from the official masters and Creation Club catalog, and inspect configured locale and archive indexes.
 - [ ] Qualify the local SE/AE release as an interoperability input. Verify runtime activation, archive precedence and localisation, and record official-content provenance. Extend tests to expansion and Creation Club inputs where their formats differ.
 - [x] Record baseline read, conversion, runtime and diagnostic coverage separately for each format in the compatibility matrix.
 - [ ] Qualify the remaining format and diagnostic cases in the matrix. Evaluate a separate Legendary Edition corpus when practical.
-- [ ] Produce reconciled conversion diagnostics for successful assets, unsupported types, missing dependencies, conflicts, script failures and manual repair. Verify that deliberate failures identify the source file and record.
+- [x] Verify success and partial-failure receipts on original inputs with a malformed texture, malformed script, missing master and unsupported interface format.
+- [x] Reconcile an original record override with an unavailable model across conversion, SQLite provenance, world inspection and repair preview. Document the manual-repair case.
 
-**Current blocker.** The local pinned workspace build stops at uncached `basis-universal` because crates.io DNS is unavailable. CPU Vulkan enumeration works. Target GPU and window measurements remain pending. [Known issues](KNOWN_ISSUES.md)
+The locked builds and original conversion run on GitHub Actions. The verified Linux build also runs the converter locally. The current sandbox cannot connect to the local desktop or access the target GPU. [Testing](TESTING.md) · [Known issues](KNOWN_ISSUES.md)
 
 ## M2 — Original quest and durable save
 
