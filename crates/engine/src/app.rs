@@ -47,7 +47,10 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
     render::view::screenshot::Screenshot,
     tasks::{IoTaskPool, TaskPoolBuilder},
-    window::{MonitorSelection, PresentMode, WindowLevel, WindowPlugin, WindowPosition},
+    window::{
+        MonitorSelection, PresentMode, WindowCloseRequested, WindowClosed, WindowLevel,
+        WindowPlugin, WindowPosition,
+    },
     winit::WinitSettings,
 };
 use color_eyre::Result;
@@ -327,7 +330,33 @@ fn open_world_catalogs_serial(
 }
 
 /// Prepare the selected world or fixture and run the engine with its available optional resources.
-pub fn run(mut config: EngineConfig) -> Result<()> {
+pub fn run(config: EngineConfig) -> Result<()> {
+    match run_inner(config) {
+        Ok(exit) => {
+            log_engine_exit(&exit.exit, &exit.reason);
+            finished(&exit.exit)
+        }
+        Err(EarlyRunFailure(error)) => {
+            eprintln!("engine exiting: startup failed: {error}");
+            Err(error)
+        }
+    }
+}
+
+struct CompletedRun {
+    exit: AppExit,
+    reason: String,
+}
+
+struct EarlyRunFailure(color_eyre::Report);
+
+impl<E: Into<color_eyre::Report>> From<E> for EarlyRunFailure {
+    fn from(error: E) -> Self {
+        Self(error.into())
+    }
+}
+
+fn run_inner(mut config: EngineConfig) -> std::result::Result<CompletedRun, EarlyRunFailure> {
     validate_fixture_selection(&config)?;
     // Before any asset or database file opens: macOS starts the engine with a soft limit of 256.
     crate::open_file_limit::raise_and_report();
@@ -589,7 +618,8 @@ pub fn run(mut config: EngineConfig) -> Result<()> {
                 {
                     return Err(color_eyre::eyre::eyre!(
                         "--visual-profile skyrim takes its sky and fog from a weather record: {error}"
-                    ));
+                    )
+                    .into());
                 }
                 Err(error) => {
                     eprintln!(
@@ -934,16 +964,98 @@ pub fn run(mut config: EngineConfig) -> Result<()> {
     }
     // `RenderPlugin` only `init_resource`s its default handler, so this one wins wherever it is
     // inserted.
-    app.insert_resource(RenderErrorHandler(handle_render_error));
+    app.init_resource::<ExitReason>()
+        .add_systems(Last, record_exit_reason.after(bevy::window::ExitSystems))
+        .insert_resource(RenderErrorHandler(handle_render_error));
     let missing_nif_alpha = app
         .world()
         .resource::<crate::nif_material::MissingNifAlphaData>()
         .clone();
     let exit = app.run();
+    let reason = app
+        .world()
+        .get_resource::<ExitReason>()
+        .and_then(|recorded| recorded.as_deref().map(str::to_owned))
+        .unwrap_or_else(|| default_exit_reason(&exit, shots_active, benchmark_active));
     drop(app);
     missing_nif_alpha.report();
     drop(streaming_fixture_dir);
-    finished(&exit)
+    Ok(CompletedRun { exit, reason })
+}
+
+/// Process exit code Bevy's `TerminalCtrlCHandlerPlugin` emits on Ctrl+C / SIGINT.
+const EXIT_SIGINT: u8 = 130;
+
+/// Recorded reason for an upcoming or completed [`AppExit`].
+#[derive(Resource, Default, Debug, Clone)]
+pub(crate) struct ExitReason(Option<String>);
+
+impl ExitReason {
+    pub(crate) fn set(&mut self, reason: impl Into<String>) {
+        if self.0.is_none() {
+            self.0 = Some(reason.into());
+        }
+    }
+
+    pub(crate) fn as_deref(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+fn record_exit_reason(
+    mut close_requests: MessageReader<WindowCloseRequested>,
+    mut closed: MessageReader<WindowClosed>,
+    exits: MessageReader<AppExit>,
+    mut reason: ResMut<ExitReason>,
+) {
+    let had_close_request = close_requests.read().next().is_some();
+    let had_window_closed = closed.read().next().is_some();
+    if exits.is_empty() {
+        return;
+    }
+    if had_close_request {
+        reason.set("window close requested");
+    } else if had_window_closed {
+        reason.set("all windows closed");
+    }
+}
+
+fn default_exit_reason(exit: &AppExit, shots_active: bool, benchmark_active: bool) -> String {
+    match exit {
+        AppExit::Success => {
+            if shots_active {
+                "shots run complete".to_owned()
+            } else if benchmark_active {
+                "benchmark complete".to_owned()
+            } else {
+                "application exit requested".to_owned()
+            }
+        }
+        AppExit::Error(code) if code.get() == EXIT_DEVICE_LOST => {
+            format!("GPU device lost (exit code {})", code.get())
+        }
+        AppExit::Error(code) if code.get() == EXIT_SIGINT => {
+            format!("interrupted by Ctrl+C / SIGINT (exit code {})", code.get())
+        }
+        AppExit::Error(code) => {
+            if shots_active {
+                format!("shots run failed (exit code {})", code.get())
+            } else if benchmark_active {
+                format!("benchmark failed (exit code {})", code.get())
+            } else {
+                format!("run failed (exit code {})", code.get())
+            }
+        }
+    }
+}
+
+fn log_engine_exit(exit: &AppExit, reason: &str) {
+    match exit {
+        AppExit::Success => info!(reason, "engine exiting: {reason}"),
+        AppExit::Error(code) => {
+            error!(exit_code = code.get(), reason, "engine exiting: {reason}")
+        }
+    }
 }
 
 /// Process exit code for a run that ended because the GPU device was lost.
@@ -991,13 +1103,18 @@ fn handle_render_error(
     main_world: &mut World,
     _render_world: &mut World,
 ) -> RenderErrorPolicy {
-    if matches!(error.ty, ErrorType::DeviceLost) {
+    let reason = if matches!(error.ty, ErrorType::DeviceLost) {
         error!(
             description = %error.description,
             "the GPU device was lost; quitting"
         );
+        format!("GPU device lost: {}", error.description)
     } else {
         error!("Quitting the application due to {:?} RenderError", error.ty);
+        format!("render error ({:?}): {}", error.ty, error.description)
+    };
+    if let Some(mut exit_reason) = main_world.get_resource_mut::<ExitReason>() {
+        exit_reason.set(reason);
     }
     main_world.write_message(exit_for_render_error(error));
     RenderErrorPolicy::StopRendering
@@ -3129,6 +3246,7 @@ fn capture_acceptance_screenshot(
     grass: Option<Res<crate::grass::GrassMetrics>>,
     grass_renderer: Option<Res<crate::grass_render::GrassRenderMetrics>>,
     mut exit: MessageWriter<AppExit>,
+    mut exit_reason: Option<ResMut<ExitReason>>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
 ) {
     let Some(path) = &config.acceptance_screenshot else {
@@ -3144,6 +3262,9 @@ fn capture_acceptance_screenshot(
         error!(
             "grass failed to prepare the requested acceptance screenshot; inspect grass diagnostics and upload/cache budgets"
         );
+        if let Some(reason) = exit_reason.as_deref_mut() {
+            reason.set("grass failed before acceptance screenshot");
+        }
         exit.write(AppExit::error());
         return;
     }
@@ -4113,6 +4234,78 @@ mod tests {
         assert!(error.to_string().contains("GPU device was lost"), "{error}");
         let other = finished(&AppExit::error()).expect_err("a failed run is an error");
         assert!(other.downcast_ref::<DeviceLost>().is_none());
+    }
+
+    #[test]
+    fn exit_reason_records_first_reason_and_defaults_cover_every_exit_code() {
+        let mut recorded = ExitReason::default();
+        assert_eq!(recorded.as_deref(), None);
+        recorded.set("window close requested");
+        recorded.set("later reason ignored");
+        assert_eq!(recorded.as_deref(), Some("window close requested"));
+
+        assert_eq!(
+            default_exit_reason(&AppExit::Success, false, false),
+            "application exit requested"
+        );
+        assert_eq!(
+            default_exit_reason(&AppExit::Success, true, false),
+            "shots run complete"
+        );
+        assert_eq!(
+            default_exit_reason(&AppExit::Success, false, true),
+            "benchmark complete"
+        );
+        assert!(
+            default_exit_reason(&AppExit::from_code(EXIT_DEVICE_LOST), false, false)
+                .contains("GPU device lost")
+        );
+        assert!(
+            default_exit_reason(&AppExit::from_code(EXIT_SIGINT), false, false)
+                .contains("Ctrl+C / SIGINT")
+        );
+        assert!(default_exit_reason(&AppExit::error(), true, false).contains("shots run failed"));
+        assert!(default_exit_reason(&AppExit::error(), false, true).contains("benchmark failed"));
+    }
+
+    #[test]
+    fn record_exit_reason_captures_window_close_requests() {
+        let mut app = App::new();
+        app.init_resource::<ExitReason>()
+            .add_message::<WindowCloseRequested>()
+            .add_message::<WindowClosed>()
+            .add_message::<AppExit>()
+            .add_systems(Last, record_exit_reason);
+
+        let window = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .write_message(WindowCloseRequested { window });
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<ExitReason>().as_deref(),
+            Some("window close requested")
+        );
+    }
+
+    #[test]
+    fn handle_render_error_records_exit_reason_on_main_world() {
+        let mut main_world = World::new();
+        main_world.init_resource::<Messages<AppExit>>();
+        main_world.init_resource::<ExitReason>();
+        let mut render_world = World::new();
+        let _ = handle_render_error(
+            &render_error(ErrorType::DeviceLost),
+            &mut main_world,
+            &mut render_world,
+        );
+        assert!(
+            main_world
+                .resource::<ExitReason>()
+                .as_deref()
+                .is_some_and(|reason| reason.contains("GPU device lost"))
+        );
     }
 
     /// The streaming fixture's own systems over its own fixture database, with no window, GPU or

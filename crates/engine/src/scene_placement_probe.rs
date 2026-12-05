@@ -185,6 +185,7 @@ fn inspect(
     {
         let result = serde_json::json!({"form_id":format!("{:08x}",state.id),"interior":state.interior,"policy_off":policy_off,"passed":false,"reason":reason});
         std::fs::write(&state.output, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        info!(target: "scene_placement_probe", reason, "scene placement probe timed out; exiting");
         exit.write(AppExit::Success);
         state.done = true;
         return;
@@ -302,6 +303,7 @@ fn inspect(
     }
     let result = serde_json::json!({"form_id":format!("{:08x}",state.id),"interior":state.interior,"resident_cells":metrics.resident_cells,"assets_ready":metrics.assets_ready,"asset_failures":metrics.asset_load_failures,"transform_max_error":transform_error,"matched_rays":matched,"mismatched_rays":misses,"rays_blocked_by_other_scene_colliders":blocked,"policy_off":policy_off,"ray_hits":ray_hits,"passed":transform_error<0.05&&(policy_off||matched>=4&&misses==0)&&metrics.asset_load_failures==0});
     std::fs::write(&state.output, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+    info!(target: "scene_placement_probe", "scene placement probe finished; exiting");
     exit.write(AppExit::Success);
     state.done = true;
 }

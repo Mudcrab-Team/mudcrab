@@ -82,6 +82,28 @@ fn an_unknown_option_exits_two_and_names_the_option() {
         "stderr was: {stderr}"
     );
     assert!(stderr.contains("--help"), "stderr was: {stderr}");
+    assert!(
+        stderr.contains("engine exiting: invalid command line"),
+        "stderr was: {stderr}"
+    );
+}
+
+#[test]
+fn missing_assets_logs_engine_exiting_reason() {
+    let directory = tempfile::tempdir().expect("a temp dir is created");
+    let missing = directory.path().join("no-such-assets");
+    let output = Command::new(ENGINE)
+        .arg("--assets")
+        .arg(&missing)
+        .arg("--headless")
+        .output()
+        .expect("the engine binary runs");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).expect("stderr is UTF-8");
+    assert!(
+        stderr.contains("engine exiting: startup failed:"),
+        "stderr was: {stderr}"
+    );
 }
 
 #[test]
