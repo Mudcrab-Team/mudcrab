@@ -84,19 +84,23 @@ impl NifDepthState {
         })
     }
 
-    /// The retail stage of a lit surface that does not blend (SPEC-1 sections 8.1, 9.2 and 9.3,
-    /// [near-lighting.md](../../../docs/specs/engine/near-lighting.md)): retail draws it in the
-    /// first stage, before the composite. A decal writes depth there; another surface keeps its
-    /// authored write. A blended surface and a surface without a depth test keep the sorted draw.
-    /// STAND-IN(#362): depth-writing cutouts and masked decals keep their cutout pass when
-    /// authored with blend factors. SPEC-2 §4.2 only selects a blend mode for sorted draws.
+    /// The retail stage of a lit surface (SPEC-1 sections 8.1, 9.2 and 9.3,
+    /// [near-lighting.md](../../../docs/specs/engine/near-lighting.md)):
+    /// - An unblended surface with a depth test draws in the first stage, before the composite; a
+    ///   decal writes depth there, and another surface keeps its authored write.
+    /// - A blended decal with a depth test also draws in the first stage (SPEC-1 section 9.3,
+    ///   group 4), with depth writes off and its retail blend factors.
+    /// - Non-decal blended surfaces and surfaces without a depth test keep the sorted draw.
     #[must_use]
     pub fn retail_first_stage(mut self, alpha_mode: AlphaMode) -> Self {
-        if self.depth_test
-            && (self.retail_blend_mode.is_none_or(|mode| mode == 0)
-                || (self.alpha_mask && (self.decal || self.depth_write)))
-            && matches!(alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_))
-        {
+        if !self.depth_test {
+            return self;
+        }
+        let blends = self.retail_blend_mode.is_some_and(|mode| mode != 0);
+        if self.decal && blends && matches!(alpha_mode, AlphaMode::Blend) {
+            self.first_stage = true;
+            self.depth_write = false;
+        } else if !blends && matches!(alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_)) {
             self.first_stage = true;
             self.depth_write |= self.decal;
         }
@@ -232,14 +236,21 @@ pub(super) fn specialize_nif_depth_descriptor(
         }
     }
     if let Some(fragment) = descriptor.fragment.as_mut() {
-        if let Some(mode) = state.retail_blend_mode
-            && !state.first_stage
-        {
-            if color_pass && mode != 0 {
-                fragment.shader_defs.push("SKYRIM_SORTED_ALPHA".into());
+        if let Some(mode) = state.retail_blend_mode {
+            if state.first_stage {
+                if color_pass && mode != 0 {
+                    fragment.shader_defs.push("SKYRIM_FIRST_STAGE".into());
+                    // Blended decals draw in stage 1 with retail blend state on target 0
+                    // (SPEC-1 section 9.3, [near-lighting.md](../../../docs/specs/engine/near-lighting.md)).
+                    apply_retail_colour_state(&mut fragment.targets, mode, 11, false);
+                }
+            } else {
+                if color_pass && mode != 0 {
+                    fragment.shader_defs.push("SKYRIM_SORTED_ALPHA".into());
+                }
+                // The sorted list uses mask 11 when auxiliary outputs are absent (SPEC-2 §4.3).
+                apply_retail_colour_state(&mut fragment.targets, mode, 11, false);
             }
-            // The sorted list uses mask 11 when auxiliary outputs are absent (SPEC-2 §4.3).
-            apply_retail_colour_state(&mut fragment.targets, mode, 11, false);
         } else if let Some([source, destination]) = state.blend_factors
             && let Some(color) = blend_component(source, destination)
         {
@@ -459,6 +470,65 @@ mod tests {
         assert!(state.first_stage && !state.depth_write);
         let material = depth_material(StandardMaterial::default(), state);
         assert_eq!(Material::alpha_mode(&material), AlphaMode::Mask(0.5));
+    }
+
+    #[test]
+    fn a_retail_blended_decal_draws_in_the_first_stage_without_depth_write_and_with_retail_blend() {
+        for (pair, expected_mode) in [([6, 7], 1), ([6, 0], 2), ([4, 7], 3), ([4, 1], 4)] {
+            for flags_2 in [0, DEPTH_WRITE] {
+                let state = NifDepthState::retail_from_material(
+                    DEPTH_TEST | DECAL,
+                    flags_2,
+                    AlphaMode::Blend,
+                    false,
+                    Some(pair),
+                )
+                .unwrap()
+                .retail_first_stage(AlphaMode::Blend);
+                assert!(state.first_stage && state.decal && !state.depth_write);
+                assert_eq!(state.retail_blend_mode, Some(expected_mode));
+
+                // Runs in AlphaMask3d (after Opaque3d, before RetailFogPass).
+                let material = depth_material(
+                    StandardMaterial {
+                        alpha_mode: AlphaMode::Blend,
+                        ..default()
+                    },
+                    state,
+                );
+                assert_eq!(Material::alpha_mode(&material), AlphaMode::Mask(0.5));
+
+                let mut color = descriptor(vec![color_target(), color_target()]);
+                specialize_nif_depth_descriptor(&mut color, state);
+                let fragment = color.fragment.unwrap();
+                let defines = |name| {
+                    fragment
+                        .shader_defs
+                        .iter()
+                        .any(|def| shader_def_name(def) == name)
+                };
+                assert!(defines("SKYRIM_FIRST_STAGE"));
+                assert!(!defines("SKYRIM_SORTED_ALPHA"));
+                let target0 = fragment.targets[0].as_ref().unwrap();
+                assert_eq!(target0.blend, retail_blend_state(expected_mode));
+                assert_eq!(target0.write_mask, ColorWrites::ALL);
+                let auxiliary = fragment.targets[1].as_ref().unwrap();
+                assert_eq!(auxiliary.blend, None);
+                assert_eq!(auxiliary.write_mask, ColorWrites::empty());
+                let depth = color.depth_stencil.unwrap();
+                assert_eq!(depth.depth_write_enabled, Some(false));
+                assert_eq!(depth.depth_compare, Some(CompareFunction::GreaterEqual));
+                assert_eq!(depth.bias.constant, DECAL_DEPTH_BIAS);
+
+                // Shadow pass stays untouched.
+                let mut shadow = descriptor(vec![None]);
+                let light_depth = shadow.depth_stencil.clone();
+                specialize_nif_depth_descriptor(&mut shadow, state);
+                let shadow_fragment = shadow.fragment.unwrap();
+                assert!(shadow_fragment.shader_defs.is_empty());
+                assert_eq!(shadow.depth_stencil, light_depth);
+            }
+        }
     }
 
     #[test]

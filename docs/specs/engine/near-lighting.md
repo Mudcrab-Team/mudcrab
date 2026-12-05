@@ -69,7 +69,7 @@ The camera exposure is exactly 1. The HDR chain has no input scale.
 | 9.2 | model-space normals, face, face tint, hair, landscape | `shaders/skyrim_skin.wgsl`, terrain shaders |
 | 9.2 | parallax technique: one step on the height map, also from a swapped texture set | `nif_material/retail.rs`, vendored `pbr_fragment.wgsl`, `object_materials.rs` |
 | 9.2 | environment technique: cube, mask, scale | `nif_material/retail.rs`, `nif_material/retail_environment.rs`, vendored `pbr_fragment.wgsl` and `pbr_retail.wgsl` |
-| 8.1, 9.2, 9.3 | the pass of a surface: unblended lit surfaces and decals before the composite, blended surfaces after it | `NifDepthState::retail_first_stage`, `nif_material/retail.rs`, vendored `extended_material.rs`; table `nif_material/pass_audit.rs` |
+| 8.1, 9.2, 9.3 | the pass of a surface: unblended lit surfaces and all lit decals (unblended and blended) before the composite, non-decal blended surfaces after it; blended surfaces with an alpha test keep both | `NifDepthState::retail_first_stage`, `nif_material/retail.rs`, vendored `extended_material.rs` and `pbr_retail.wgsl`; table `nif_material/pass_audit.rs` |
 | 10 | image space, adaptation, bloom, tonemap | `retail_hdr*.rs` and `shaders/retail_hdr*.wgsl` |
 | 11 | worked examples A to D | `retail_lighting_examples.rs` (CPU), `retail_lighting_gpu_tests.rs` (GPU) |
 
@@ -141,7 +141,6 @@ changes the picture is unverified.
 | Vertex fog is evaluated per pixel, with camera planes 15 and 10240 | STAND-IN(#891): vertex fog inputs |
 | The composite uses the nearer of copied prepass and colour-pass depth for surfaces such as merged terrain. The depth remap and sky cutoff use the active projection planes | STAND-IN(#362): prepass coverage and camera planes |
 | Shadow masks are Mudcrab's shadow maps; interiors have no sun shadow | STAND-IN(#362): shadow mask production |
-| Blended decals without alpha test draw after the composite with the second-stage tail ([Pass rules](#pass-rules)) | STAND-IN(#362): decal stage order |
 | Additive term `cb1[8]` is 0; the specular distance fade is 1 | STAND-IN(#362): open run-time inputs |
 | Ambient specular is not drawn | STAND-IN(#362): key bit 17 predicate |
 | A pack without [material values](#material-values) keeps specular strength and colour clamped to `[0, 1]`, and a surface with only flag 41 loses its strength | STAND-IN(#362): converter publishes clamped values |
@@ -166,8 +165,8 @@ changes the picture is unverified.
 ## Pass rules
 
 `nif_material/pass_audit.rs` holds the retail pass of a material as a table. A test compares it with
-the loader over every flag combination, and an ignored test compares it over a converted pack. The
-open rules of that table, then the rules it gives that the engine does not follow:
+the loader over every flag combination (zero gaps across all judged combinations), and an ignored
+test compares it over a converted pack. The open rules of that table:
 
 | Open rule |
 | --- |
@@ -182,8 +181,6 @@ open rules of that table, then the rules it gives that the engine does not follo
 | STAND-IN(#362): the two-sided flag does not change the pass |
 | STAND-IN(#362): a decal with property alpha below one and no blend is not specified |
 | STAND-IN(#362): a decal stays out of the depth prepass |
-| STAND-IN(#362): a blended decal draws after the composite and applies it in its shader |
-| STAND-IN(#362): a blended surface with an alpha test and depth write draws as a cutout |
 
 Water and effect shaders are outside SPEC-1. Water keeps its own program and its decoded record
 colours, so its sky reflection does not match the retail sky exactly (unverified how far).

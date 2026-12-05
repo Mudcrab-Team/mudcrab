@@ -90,9 +90,14 @@ fn retail_two_stages(
     return min(s * q2 + vec3<f32>(RETAIL_CLAMP_POST_SPEC), y) - t * s * q2;
 }
 
-// Sorted blended draws run with `(S, T) = (1, 1)`, every other draw with `(1, 0)` (section 4).
+// Sorted blended draws run with `(S, T) = (1, 1)`, every other draw (including first-stage blended
+// decals, SPEC-1 section 9.3) with `(1, 0)` (section 4).
 // The sorted pipeline can retain the base material's mask discard.
 fn retail_blend_selector(flags: u32) -> f32 {
+#ifdef SKYRIM_FIRST_STAGE
+    // mudcrab: SPEC-1 section 9.3 draws blended decals in stage 1 before the composite.
+    return 0.0;
+#else
 #ifdef SKYRIM_SORTED_ALPHA
     return 1.0;
 #else
@@ -103,6 +108,7 @@ fn retail_blend_selector(flags: u32) -> f32 {
         return 0.0;
     }
     return 1.0;
+#endif
 #endif
 }
 
