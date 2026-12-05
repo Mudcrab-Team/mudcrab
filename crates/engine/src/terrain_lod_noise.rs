@@ -7,7 +7,7 @@ use bevy::{
     },
     pbr::{ExtendedMaterial, MaterialExtension, MaterialPlugin},
     prelude::*,
-    render::render_resource::ShaderType,
+    render::{render_resource::ShaderType, storage::ShaderBuffer},
     shader::{ShaderRef, load_shader_library},
 };
 
@@ -17,17 +17,48 @@ pub(crate) type NoisyTerrainLodMaterial = ExtendedMaterial<StandardMaterial, Lan
 
 #[derive(ShaderType, Reflect, Debug, Default, Clone, Copy, PartialEq)]
 pub(crate) struct TerrainLodSettings {
-    /// `xy`: loaded-grid rectangle centre in render-origin Creation XY.
-    /// `zw`: half extents minus 15.0 (negative when no lowering rectangle is active).
-    pub overlap_rect: Vec4,
     /// `x`: 1.0 when land noise is enabled, else 0.0.
     /// `y`: base local Z drop (`230.0`, retail `fLODLandDropAmount`).
     /// `z`: chunk tier width scale in cells (`4.0`, `8.0`, or `16.0`).
     pub flags: Vec4,
 }
 
-impl TerrainLodSettings {
+/// The lowering rectangle: `xy` is the loaded-grid rectangle centre in render-origin Creation XY,
+/// and `zw` is the half extents minus 15.0, negative when nothing is lowered.
+///
+/// Every LOD land material binds this one buffer. The rectangle changes while near land fades in,
+/// and a copy in each material would prepare every material again on each change.
+#[derive(Resource, Clone)]
+pub(crate) struct LodOverlapBuffer(pub Handle<ShaderBuffer>);
+
+impl LodOverlapBuffer {
     pub const EMPTY_RECT: Vec4 = Vec4::new(0.0, 0.0, -1.0, -1.0);
+}
+
+/// Writes [`LodOverlapBuffer`]. A world without the renderer's buffer assets has nothing to write.
+#[derive(SystemParam)]
+pub(crate) struct LodOverlapUpload<'w> {
+    handle: Option<Res<'w, LodOverlapBuffer>>,
+    buffers: Option<ResMut<'w, Assets<ShaderBuffer>>>,
+}
+
+impl LodOverlapUpload<'_> {
+    /// Puts `rect` in the buffer. Returns false when there is no buffer yet.
+    pub fn write(&mut self, rect: Vec4) -> bool {
+        let (Some(handle), Some(buffers)) = (&self.handle, self.buffers.as_deref_mut()) else {
+            return false;
+        };
+        let Some(mut buffer) = buffers.get_mut(&handle.0) else {
+            return false;
+        };
+        buffer.set_data(rect);
+        true
+    }
+}
+
+fn create_overlap_buffer(mut commands: Commands, mut buffers: ResMut<Assets<ShaderBuffer>>) {
+    let buffer = ShaderBuffer::from(LodOverlapBuffer::EMPTY_RECT);
+    commands.insert_resource(LodOverlapBuffer(buffers.add(buffer)));
 }
 
 #[derive(Asset, TypePath, Clone, Default, bevy::render::render_resource::AsBindGroup)]
@@ -37,6 +68,9 @@ pub(crate) struct LandNoise {
     pub image: Option<Handle<Image>>,
     #[uniform(102)]
     pub settings: TerrainLodSettings,
+    /// [`LodOverlapBuffer`].
+    #[storage(103, read_only)]
+    pub overlap: Handle<ShaderBuffer>,
 }
 
 impl MaterialExtension for LandNoise {
@@ -72,6 +106,7 @@ impl LandNoiseImage {
 #[derive(SystemParam)]
 pub(crate) struct LandNoiseMaterials<'w> {
     image: Option<Res<'w, LandNoiseImage>>,
+    pub overlap: Option<Res<'w, LodOverlapBuffer>>,
     pub materials: Option<ResMut<'w, Assets<NoisyTerrainLodMaterial>>>,
 }
 
@@ -106,7 +141,7 @@ impl Plugin for TerrainLodNoisePlugin {
         embedded_asset!(app, "shaders/terrain_lod_noise.wgsl");
         embedded_asset!(app, "shaders/terrain_lod_prepass.wgsl");
         app.add_plugins(MaterialPlugin::<NoisyTerrainLodMaterial>::default())
-            .add_systems(Startup, load_land_noise)
+            .add_systems(Startup, (load_land_noise, create_overlap_buffer))
             .add_systems(Update, report_land_noise_load_failure);
     }
 }

@@ -2914,6 +2914,7 @@ fn streaming_benchmark_cpu_ready(
         && metrics.arming_queue_depth == 0
         && metrics.pending_lod_queries == 0
         && metrics.pending_lod_chunks == 0
+        && metrics.land_fades_pending() == 0
         && admission.active_jobs() == 0
         && admission.queued_jobs() == 0
         && raw_responses == 0
@@ -3207,6 +3208,7 @@ fn screenshot_assets_ready(
         && metrics.loading_cells == 0
         && metrics.pending_lod_queries == 0
         && metrics.pending_lod_chunks == 0
+        && metrics.land_fades_pending() == 0
         && metrics.failed_cells == 0
         && metrics.unrecovered_lod_queries == 0
         && metrics.unrecovered_lod_chunks == 0
@@ -3347,6 +3349,14 @@ mod tests {
         assert!(!ready(
             &StreamingMetrics {
                 pending_lod_queries: 1,
+                ..metrics.clone()
+            },
+            0,
+            0
+        ));
+        assert!(!ready(
+            &StreamingMetrics {
+                pending_land_fades: 1,
                 ..metrics.clone()
             },
             0,

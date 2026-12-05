@@ -21,6 +21,8 @@
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var land_noise: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(101) var land_noise_sampler: sampler;
 @group(#{MATERIAL_BIND_GROUP}) @binding(102) var<uniform> lod_settings: TerrainLodSettings;
+// The loaded-grid rectangle that all LOD land shares: centre XY, then half extents minus 15.
+@group(#{MATERIAL_BIND_GROUP}) @binding(103) var<storage, read> lod_overlap_rect: vec4<f32>;
 
 @vertex
 fn vertex(in: Vertex) -> VertexOutput {
@@ -34,7 +36,7 @@ fn vertex(in: Vertex) -> VertexOutput {
     let drop = lod_land_drop(
         vec2<f32>(out.world_position.x, -out.world_position.z),
         out.world_position.y,
-        lod_settings.overlap_rect,
+        lod_overlap_rect,
         lod_settings.flags.y,
         lod_settings.flags.z,
     );

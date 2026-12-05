@@ -316,6 +316,9 @@ pub struct StreamingWorld {
     /// it had no camera to plan from. The lifecycle check compares against it to tell a root the
     /// planner kept from one that only looks out of range because the camera moved since.
     planned_center: Option<IVec2>,
+    /// Exterior cells whose last committed payload holds a `LAND` record but no terrain
+    /// snapshot: the pack omitted their land (#1210).
+    omitted_land: HashSet<CellKey>,
     /// Responses for exterior cells with terrain that arrived while the merged terrain arrays were
     /// still loading, in arrival order. They are replayed, ahead of new responses, once the merged
     /// path is ready or refused; every other cell is committed without waiting.
@@ -339,17 +342,28 @@ impl StreamingWorld {
     /// Whether `key` is proven to hold no land that failed to load: it is resident, or its load
     /// failed only because the database has no `CELL` for it. A resident cell may still have
     /// terrain, which its terrain patches show. Every other failure, a load in flight and a cell
-    /// that was never requested leave the land unknown (#1208).
+    /// that was never requested leave the land unknown (#1208). So does a cell whose `LAND` the
+    /// pack omitted (#1210): it has land, and nothing draws it.
     pub(crate) fn has_no_unloaded_land(&self, key: CellKey) -> bool {
-        matches!(
-            self.cells.get(&key),
-            Some(
-                CellStatus::Resident { .. }
-                    | CellStatus::Failed {
-                        proven_no_land: true
-                    }
+        !self.omitted_land.contains(&key)
+            && matches!(
+                self.cells.get(&key),
+                Some(
+                    CellStatus::Resident { .. }
+                        | CellStatus::Failed {
+                            proven_no_land: true
+                        }
+                )
             )
-        )
+    }
+
+    /// Records whether the committed payload of `key` holds land that the pack omitted.
+    fn note_omitted_land(&mut self, key: CellKey, omitted: bool) {
+        if omitted {
+            self.omitted_land.insert(key);
+        } else {
+            self.omitted_land.remove(&key);
+        }
     }
 
     #[cfg(test)]
@@ -819,6 +833,9 @@ pub struct StreamingMetrics {
     pub unrecovered_lod_chunks: usize,
     pub resident_lod_chunks: usize,
     pub pending_lod_chunks: usize,
+    /// Cells whose land fade value is still below 1, so the LOD land lowering rectangle can still
+    /// move.
+    pub pending_land_fades: usize,
     pub ready_lod_terrain_patches: u64,
     pub visible_lod_terrain_patches: usize,
     pub total_lod_query_micros: u64,
@@ -843,6 +860,13 @@ pub struct StreamingMetrics {
     pub physics_fixture_validated: bool,
     pub physics_fixture_failures: u64,
     pub asset_failures: AssetFailureLog,
+}
+
+impl StreamingMetrics {
+    /// Cells whose land fade still runs, so the LOD land lowering rectangle can still move.
+    pub(crate) fn land_fades_pending(&self) -> usize {
+        self.pending_land_fades
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1698,6 +1722,15 @@ fn collect_cells(
                     }
                 }
                 let cell_id = payload.cell_id;
+                let omitted_land = payload.authors_land && terrain.is_none();
+                if omitted_land {
+                    warn!(
+                        cell = format_args!("{cell_id:08X}"),
+                        "cell has a LAND record but no terrain in the pack; LOD land is not lowered under it"
+                    );
+                    profiler.increment("terrain/cells_with_omitted_land", 1);
+                }
+                streaming.note_omitted_land(response.key, omitted_land);
                 let terrain_hide_flags = if let Some(terrain) = &terrain {
                     terrain.land_hide_flags & 0x0F
                 } else {
@@ -4448,7 +4481,6 @@ fn apply_land_shadow_policy(
 fn track_merged_surface_readiness(
     mut commands: Commands,
     pending: Query<Entity, With<PendingMergedTerrain>>,
-    mut lod_streaming: ResMut<lod::LodStreaming>,
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
 ) {
@@ -4459,7 +4491,6 @@ fn track_merged_surface_readiness(
             .entity(entity)
             .insert((Visibility::Inherited, TerrainSurfaceReady))
             .remove::<(ColliderDisabled, PendingMergedTerrain)>();
-        lod_streaming.visibility_dirty = true;
     }
 }
 
@@ -6465,6 +6496,7 @@ mod tests {
                         cell_id,
                         references: Vec::new(),
                         land_hide_flags: 0,
+                        authors_land: false,
                     },
                     Some(terrain),
                     None,
@@ -7852,6 +7884,7 @@ mod tests {
                             cell_id: 0x0001_A277,
                             references: Vec::new(),
                             land_hide_flags: flags,
+                            authors_land: false,
                         },
                         Some(terrain),
                         None,
@@ -10755,6 +10788,7 @@ mod tests {
                     emittance_day_parts: None,
                 }],
                 land_hide_flags: 0,
+                authors_land: false,
             },
             Some(terrain),
             None,
@@ -11863,6 +11897,7 @@ mod tests {
                     cell_id: 99,
                     references: queued.0.clone(),
                     land_hide_flags: 0,
+                    authors_land: false,
                 },
                 None,
                 None,

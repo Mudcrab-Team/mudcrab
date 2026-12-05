@@ -69,7 +69,9 @@ command-line options override every file wherever they appear
 |---|---|---|
 | `[General]` | `uGridsToLoad` | full-detail grid: `stream_radius = (uGridsToLoad - 1) / 2`; odd values only |
 | `[TerrainManager]` | `fSplitDistanceMult` | terrain split rule (below) |
-| `[TerrainManager]` | `fBlockMaximumDistance` | outer reach of tier 16, times `fSplitDistanceMult`, until a level-32 tier exists |
+| `[TerrainManager]` | `fBlockMaximumDistance` | object LOD outer cut; terrain view reach, times `fSplitDistanceMult` (stand-in below) |
+| `[Display]` | `bEnableLandFade` | land fade of the lowering rectangle (below); compiled default 1 |
+| `[LOD]` | `fFadeInTime` | seconds of that fade; compiled default 1.2 |
 | `[TerrainManager]` | `fBlockLevel0Distance` | object LOD split from level 8 to level 4 |
 | `[TerrainManager]` | `fBlockLevel1Distance` | object LOD split from level 16 to level 8 |
 
@@ -88,16 +90,19 @@ ends depends on where the camera is inside its block. For example, put the camer
 at the centre of the cell that starts an aligned block (origin 0 or -96). East of
 it, tier 4 covers cells 0 to 15 and tier 8 covers cells 16 to 31. West of it,
 tier 4 stops at cell -8 and tier 8 at cell -32. No level-32 tier is compiled, so tier 16 draws wherever retail
-would draw level 16 or 32, out to `fBlockMaximumDistance` x `fSplitDistanceMult`
-(375,000 units, 92 cells) as an engineering guard. Retail has no such cut for
-terrain. A coarser ready tier stands in until the wanted tier is ready.
+would draw level 16 or 32. Terrain draws out to `fBlockMaximumDistance` x
+`fSplitDistanceMult` (375,000 units, 92 cells), measured from the centre of the camera's cell. A
+coarser ready tier stands in until the wanted tier is ready.
+STAND-IN(#1232): retail terrain selection reads no maximum distance (SPEC-9 row RF-S9-A3-8, unreviewed transfer) and its projection limits the view.
 
 Near-to-LOD overlap uses retail's vertex-shader lowering rule: LOD land vertices stay in the
 drawn scene and drop inside the loaded near-terrain rectangle minus 15 units, while distant LOD
 beyond 70,000 units receives retail's clip-depth bias. Tier selection evaluates continuous
-planar camera coordinates (`update_terrain_lod_visibility`), refreshing only when camera motion
-exceeds the nearest active boundary slack or a 256-unit minimum step floor.
-STAND-IN(#1205): Mudcrab chose the 256-unit floor (`MIN_VISIBILITY_CAMERA_STEP_UNITS`) for cost.
+planar camera coordinates (`update_terrain_lod_visibility`). Each frame it repeats the split
+tests that decided the current selection. It refreshes when one of them has another answer, or
+when the camera enters another cell.
+So a tier changes in the frame that the camera crosses its split distance (#1205). Retail instead
+refreshes part of its tree on every update (RF-S9-A7-6, unreviewed transfer).
 
 Only LOD land gets the lowering and the clip-depth bias. Object LOD and tree LOD get neither, and
 the bias changes clip Z only, not clip W. Retail draws object and tree LOD before LOD land in the same
@@ -106,15 +111,30 @@ overlap (static, two independent reads; unverified in game). Water, near water i
 same clip-depth bias and no lowering (SPEC-9 row RF-S9-A2-4, unreviewed transfer). LOD water is not
 drawn yet.
 
+All LOD land materials bind one storage buffer that holds the rectangle. A change writes that
+buffer only. It does not modify a material, because Mudcrab would then prepare every LOD land
+material and specialize every entity that draws with one again.
+
 Two `PostUpdate` passes own the rectangle. The pass before the asset events removes lost cells and
 applies a render-origin rebase, so both reach the render world in their own frame. The pass after
 `CheckVisibility` adds cells. An added cell can reach the render world one frame later, which only
 delays the lowering.
 
-The rectangle grows over a cell only if its near terrain is ready, or if the cell is proven to have
-no near land: it is resident without terrain, or the database has no `CELL` record for its grid
-square. A cell whose load failed in any other way, and a cell that is not loaded yet, keep their LOD
-land up. The engine logs each failed load (#1208).
+The rectangle follows SPEC-9 rows RF-S9-A7-1 to RF-S9-A7-3 (unreviewed transfer). It is the whole
+loaded grid. On each edge, one probe reads the boundary cell on the centre row or column. When that
+cell has near land with a fade value below 1, the edge moves in by one cell. A missing cell, a cell
+without land and a cell whose land is wholly hidden leave their edge in place. With `bEnableLandFade`
+on, a value starts at 0 and each frame adds `min(frame time / fFadeInTime, 0.1)`. Mudcrab keeps one
+value per cell and does not blend the near land in.
+STAND-IN(#1224): the retail qualifying quadrant, the two direct-set conditions and the draw of a fading cell are not known (unverified).
+
+Mudcrab also limits the rectangle to cells that its streaming allows. A cell is
+allowed if its near terrain is ready, or if it is proven to have no near land: it is resident
+without terrain and without a `LAND` record, or the database has no `CELL` record for its grid
+square. A cell whose `LAND` record the pack omitted (#1210), a cell whose load failed in any other
+way, and a cell that is not loaded yet keep their LOD land up. The engine logs each of these loads
+(#1208, #1210).
+STAND-IN(#1223): the retail rule knows no cell that is still loading, so this limit is a Mudcrab choice.
 
 The query and keep radius of a tier is its parent's split distance plus the
 parent's cells: 17 / 33 / 92 cells at the defaults
@@ -262,7 +282,7 @@ Defaults are the Ultra preset's `[TerrainManager]` values from the game's `Ultra
 (#949): `fBlockLevel0Distance` 60000, `fBlockLevel1Distance` 90000, `fBlockMaximumDistance`
 250000, `fSplitDistanceMult` 1.5 and `fTreeLoadDistance` 75000. The High preset (35000, 70000,
 250000, 1.5) was the default before #949. `--ini` overrides each key. The retail terrain rule
-uses only `fSplitDistanceMult` and the outer reach; the two block distances drive object LOD.
+uses only `fSplitDistanceMult` (and the view reach stand-in); the two block distances drive object LOD.
 `[General] uLargeRefLODGridSize` sets the width of the large-reference grid: 11 by default (an odd
 number from 1 to 31; the compiled default 9 was the earlier fixed width). Other Ultra defaults
 with no consumer yet: `[LOD] fLODFadeOutMultObjects` 30, `fLODFadeOutMultActors` 15,
@@ -456,12 +476,13 @@ Capture invariants:
   assets match exactly. Record both raw identities and the comparison method;
   this comparison does not establish collision correctness or authored
   collision support in the runtime.
-- LOD-CV4: camera movement inside the refresh slack (at least the 256-unit
-  floor), with unchanged radius and LOD coverage/readiness, leaves selected LOD
-  patches and cached visibility metrics unchanged without rebuilding coverage
-  maps. Movement past the slack, LOD readiness changes, `XCLC` land-hide changes
-  and patch/component removal outside near terrain recompute selection with the existing fallback
-  and handoff rules. Near-terrain readiness moves only the lowering rectangle.
+- LOD-CV4: camera movement inside one cell that changes no recorded split test, with unchanged
+  radius and LOD coverage/readiness, leaves selected LOD patches and cached
+  visibility metrics unchanged without rebuilding coverage maps. A changed split
+  test, a camera cell change, LOD readiness changes, `XCLC` land-hide changes and patch/component
+  removal outside near terrain recompute selection with the existing fallback and
+  handoff rules. After every frame, the shown tiers match the selection at that
+  frame's camera. Near-terrain readiness moves only the lowering rectangle.
   Origin rebasing alone does not change absolute coverage.
 
 Capture bug history:
