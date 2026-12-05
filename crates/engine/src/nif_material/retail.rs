@@ -236,10 +236,10 @@ pub(super) fn apply(
     // The published cutoff is the threshold byte / 255.
     let reference = |cutoff: f32| alpha_reference((cutoff * 255.0).round(), alpha);
     // A blended surface keeps its alpha test (section 6.3).
-    let mut blended_reference = 0.0;
+    let mut blended_reference = None;
     if blends && converts {
         if let AlphaMode::Mask(cutoff) = material.alpha_mode {
-            blended_reference = reference(cutoff);
+            blended_reference = Some(reference(cutoff));
         }
         material.alpha_mode = AlphaMode::Blend;
     }
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(blended.alpha_mode, AlphaMode::Blend);
         assert_eq!(
             blended.retail_surface.unwrap().alpha_reference,
-            64.0 / 255.0
+            Some(64.0 / 255.0)
         );
         let json = document(0, SLSF2_SPECULAR_BIT_41 | SLSF2_BIT_32, "", 2.0);
         let source = json.materials().next().unwrap();
@@ -641,7 +641,8 @@ mod tests {
     }
 
     /// SPEC-1 section 6.3: a blended surface keeps the alpha test regardless of depth write or
-    /// decal flag; an unblended decal keeps `AlphaMode::Mask` and `alpha_reference == 0`.
+    /// decal flag (including a zero threshold); an unblended decal keeps `AlphaMode::Mask` and
+    /// `alpha_reference == None`.
     #[test]
     fn a_blended_surface_keeps_its_alpha_reference() {
         for flags_2 in [0, SLSF2_BIT_32] {
@@ -649,7 +650,7 @@ mod tests {
             assert_eq!(blended.alpha_mode, AlphaMode::Blend);
             assert_eq!(
                 blended.retail_surface.unwrap().alpha_reference,
-                64.0 / 255.0
+                Some(64.0 / 255.0)
             );
         }
         let blend_extra = r#","alphaProperty":{"blendEnabled":true,"sourceFactor":6,"destinationFactor":7,"testEnabled":true,"testFunction":4,"threshold":128}"#;
@@ -657,11 +658,41 @@ mod tests {
         assert_eq!(blended_decal.alpha_mode, AlphaMode::Blend);
         assert_eq!(
             blended_decal.retail_surface.unwrap().alpha_reference,
-            64.0 / 255.0
+            Some(64.0 / 255.0)
         );
         let unblended_decal = applied(SLSF1_ANY_DECAL, SLSF2_BIT_32, "");
         assert_eq!(unblended_decal.alpha_mode, AlphaMode::Mask(64.0 / 255.0));
-        assert_eq!(unblended_decal.retail_surface.unwrap().alpha_reference, 0.0);
+        assert_eq!(
+            unblended_decal.retail_surface.unwrap().alpha_reference,
+            None
+        );
+
+        // Zero threshold still sets `Some(0.0)` and `RETAIL_ALPHA_TEST` with cutoff 0.0.
+        let zero_extra = r#","alphaProperty":{"blendEnabled":true,"sourceFactor":6,"destinationFactor":7,"testEnabled":true,"testFunction":4,"threshold":0}"#;
+        let json = document(0, SLSF2_BIT_32, zero_extra, 1.0);
+        let source = json.materials().next().unwrap();
+        let zero_loaded = StandardMaterial {
+            base_color: Color::linear_rgba(1.0, 1.0, 1.0, 1.0),
+            alpha_mode: AlphaMode::Mask(0.0),
+            ..loaded()
+        };
+        let mut zero_material = zero_loaded.clone();
+        apply(&source, &zero_loaded, None, &[], &mut zero_material);
+        assert_eq!(zero_material.alpha_mode, AlphaMode::Blend);
+        assert_eq!(
+            zero_material.retail_surface.unwrap().alpha_reference,
+            Some(0.0)
+        );
+        let uniform: bevy::pbr::StandardMaterialUniform =
+            bevy::render::render_resource::AsBindGroupShaderType::as_bind_group_shader_type(
+                &zero_material,
+                &bevy::render::render_asset::RenderAssets::default(),
+            );
+        assert_ne!(
+            uniform.flags & bevy::pbr::StandardMaterialFlags::RETAIL_ALPHA_TEST.bits(),
+            0
+        );
+        assert_eq!(uniform.alpha_cutoff, 0.0);
     }
 
     /// SPEC-1 section 9.4: a snow surface adds no specular colour and keeps two stages. Tree
@@ -760,7 +791,7 @@ mod tests {
         assert_eq!(blended.alpha_mode, AlphaMode::Blend);
         assert_eq!(
             blended.retail_surface.unwrap().alpha_reference,
-            64.0 / 255.0
+            Some(64.0 / 255.0)
         );
     }
 

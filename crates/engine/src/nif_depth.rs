@@ -236,6 +236,15 @@ pub(super) fn specialize_nif_depth_descriptor(
         }
     }
     if let Some(fragment) = descriptor.fragment.as_mut() {
+        if state.first_stage && !state.alpha_mask {
+            // Phase-only `AlphaMode::Mask` (used to route stage-1 blended or no-depth-write draws
+            // into `AlphaMask3d`) is not a masked hair cutout and must not enable hair MSAA
+            // alpha-to-coverage.
+            descriptor.multisample.alpha_to_coverage_enabled = false;
+            fragment
+                .shader_defs
+                .retain(|def| shader_def_name(def) != "SKYRIM_HAIR_ALPHA_TO_COVERAGE");
+        }
         if let Some(mode) = state.retail_blend_mode {
             if state.first_stage {
                 if color_pass && mode != 0 {
@@ -529,6 +538,58 @@ mod tests {
                 assert_eq!(shadow.depth_stencil, light_depth);
             }
         }
+    }
+
+    #[test]
+    fn first_stage_blended_decal_strips_hair_alpha_to_coverage_while_masked_keeps_it() {
+        let with_hair_coverage = || {
+            let mut pipeline = descriptor(vec![color_target()]);
+            pipeline.multisample.count = 4;
+            pipeline.multisample.alpha_to_coverage_enabled = true;
+            pipeline
+                .fragment
+                .as_mut()
+                .unwrap()
+                .shader_defs
+                .push("SKYRIM_HAIR_ALPHA_TO_COVERAGE".into());
+            pipeline
+        };
+        let has_hair_coverage = |pipeline: &RenderPipelineDescriptor| {
+            pipeline.fragment.as_ref().is_some_and(|fragment| {
+                fragment
+                    .shader_defs
+                    .iter()
+                    .any(|def| shader_def_name(def) == "SKYRIM_HAIR_ALPHA_TO_COVERAGE")
+            })
+        };
+
+        let blended = NifDepthState::retail_from_material(
+            DEPTH_TEST | DECAL,
+            DEPTH_WRITE,
+            AlphaMode::Blend,
+            false,
+            Some([6, 7]),
+        )
+        .unwrap()
+        .retail_first_stage(AlphaMode::Blend);
+        let mut blended_pipeline = with_hair_coverage();
+        specialize_nif_depth_descriptor(&mut blended_pipeline, blended);
+        assert!(!blended_pipeline.multisample.alpha_to_coverage_enabled);
+        assert!(!has_hair_coverage(&blended_pipeline));
+
+        let masked = NifDepthState::retail_from_material(
+            DEPTH_TEST | DECAL,
+            DEPTH_WRITE,
+            AlphaMode::Mask(0.5),
+            false,
+            None,
+        )
+        .unwrap()
+        .retail_first_stage(AlphaMode::Mask(0.5));
+        let mut masked_pipeline = with_hair_coverage();
+        specialize_nif_depth_descriptor(&mut masked_pipeline, masked);
+        assert!(masked_pipeline.multisample.alpha_to_coverage_enabled);
+        assert!(has_hair_coverage(&masked_pipeline));
     }
 
     #[test]

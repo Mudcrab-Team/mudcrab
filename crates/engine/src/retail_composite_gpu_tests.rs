@@ -402,7 +402,7 @@ fn retail_pixel_spec2_blended_cutout_blends_above_cutoff_and_discards_below() {
                     alpha_mode: AlphaMode::Blend,
                     cull_mode: None,
                     retail_surface: Some(RetailSurface {
-                        alpha_reference: 0.25,
+                        alpha_reference: Some(0.25),
                         ..default()
                     }),
                     ..default()
