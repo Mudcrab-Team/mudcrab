@@ -2408,7 +2408,9 @@ fn spawn_cell(
                     ));
                 }
                 if let Some(speeds) = plan.movement {
-                    entity.insert(speeds);
+                    // RF-MOVE-001: the catalog's per-base speeds times this reference's placed
+                    // scale (`XSCL * race height * NAM6`), which `reference_placement` resolved.
+                    entity.insert(speeds.scaled(transform.scale.x));
                 }
                 if plan.uses_composed_body() {
                     entity.insert((
@@ -13500,6 +13502,10 @@ mod tests {
         for id in [0x13475_u32, 0x20001, 0x20002] {
             let mut r = lit_reference(id, None, None);
             r.base_form_id = id;
+            if id == 0x20001 {
+                // RF-MOVE-001: a placed scale other than 1 scales the record speeds.
+                r.scale = 2.0;
+            }
             refs.push(r);
         }
         let app = spawn_reference_cell_app_with_catalog(refs, false, catalog);
@@ -13524,7 +13530,23 @@ mod tests {
         let creature_speeds = creature_entity
             .get::<crate::movement_speeds::ActorMovementSpeeds>()
             .expect("custom-body actor receives record movement speeds");
-        assert_eq!((creature_speeds.walk, creature_speeds.run), (120.0, 450.0));
+        let creature_scale = creature_entity
+            .get::<Transform>()
+            .expect("spawned actor transform")
+            .scale
+            .x;
+        assert!(
+            (creature_scale - 2.0).abs() < 1e-5,
+            "placed scale {creature_scale}"
+        );
+        assert!(
+            (creature_speeds.walk - 120.0 * creature_scale).abs() < 1e-3,
+            "{creature_speeds:?}"
+        );
+        assert!(
+            (creature_speeds.run - 450.0 * creature_scale).abs() < 1e-3,
+            "{creature_speeds:?}"
+        );
 
         let unresolved_entity = app.world().entity(reference_entity(&app, 0x20002));
         assert!(

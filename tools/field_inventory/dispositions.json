@@ -47125,7 +47125,7 @@
         },
         {
           "path": "crates/engine/src/physics.rs",
-          "anchor": "self.unscaled_target_speed(strafe, slow, sprint) * self.speed_multiplier.factor()"
+          "anchor": "* self.speed_multiplier.factor()"
         },
         {
           "path": "crates/engine/src/streaming.rs",
