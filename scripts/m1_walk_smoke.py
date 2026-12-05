@@ -104,7 +104,7 @@ def main():
         "width": 640,
         "height": 480,
         "shots": [{"name": "start", "worldspace_id": 1,
-                   "position": [2048, 1144, 110] if args.doors else [4020, 2048, 110],
+                   "position": [2050, 1160, 190] if args.doors else [4020, 2048, 110],
                    "yaw": 180 if args.doors else 90, "pitch": 0, "hfov": 90}],
     }), encoding="utf-8")
     drivers = Path("/usr/share/vulkan/icd.d")

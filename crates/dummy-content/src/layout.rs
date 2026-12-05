@@ -364,7 +364,7 @@ pub fn generate_walkable_interior(root: &Path) -> Result<Vec<PathBuf>> {
         &esm::Plugin {
             author: GENERATED_AUTHOR,
             worldspace: GENERATED_WORLDSPACE,
-            cells: &[esm::PRESET_EXTERIOR_CELL],
+            cells: &ESM_CELLS,
             model_path: FLOOR_MODEL,
             diffuse: GENERATED_DIFFUSE_PATH,
             normal_texture: GENERATED_NORMAL_PATH,
