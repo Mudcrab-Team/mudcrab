@@ -153,7 +153,8 @@ def engine_deadline(timeout):
 
 def command(args, run, directory):
     mode = MODES[run["mode"]]
-    result = [str(args.engine), "--no-grass", "--assets", str(args.assets), "--worldspace", "0x3c",
+    result = [str(args.engine), "--adaptive-streaming" if mode["adaptive"] else "--fixed-streaming"]
+    result += ["--no-grass", "--assets", str(args.assets), "--worldspace", "0x3c",
               "--grid-x", "5", "--grid-y", "-12", "--stream-radius", "2",
               "--prioritize-streaming", "--max-scene-loads", str(mode["jobs"]),
               "--max-model-spawns-per-frame", str(mode["activations"]),
@@ -178,8 +179,6 @@ def command(args, run, directory):
               "--accept-p95-ms", "1000000", "--accept-max-memory-growth-gib", "1000"]
     if mode["backlog"] or mode["adaptive"]:
         result += ["--streaming-costs", str(args.costs)]
-    if mode["adaptive"]:
-        result += ["--adaptive-streaming"]
     return result
 
 
@@ -359,6 +358,7 @@ def new_experiment(args, hashes):
                   "input_hashes": hashes(), "target_frame_ms": 1000 / 60,
                   "cache_policy": "fresh process; OS caches preserved; input hashing warms metadata inputs",
                   "protocol": {"expected_startup": EXPECTED, "modes": MODES,
+                               "adaptive_by_default": True,
                                "build_profile": "quick",
                                "present_mode": "AutoVsync", "cpu_settlement_quiet_seconds": 5,
                                "route_height": "initial terrain center +6000 units; fixed elevated -Z view",

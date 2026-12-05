@@ -1239,13 +1239,9 @@ fn plan_cells(
     } else {
         usize::MAX
     };
-    let outstanding_limit = if controlled {
-        match config.streaming_backlog_limit() {
-            0 => 256,
-            limit => limit,
-        }
-    } else {
-        usize::MAX
+    let outstanding_limit = match config.max_streaming_backlog {
+        0 => usize::MAX,
+        limit => limit,
     };
     let mut submitted = 0;
     for key in &ordered {
@@ -11903,6 +11899,9 @@ mod tests {
         let path = directory.path().join("catalogue.db");
         write_empty_catalogue(&path);
         let config = EngineConfig {
+            // This fixture exercises immediate reference spawning without dispatching scene jobs.
+            adaptive_streaming: false,
+            prioritize_streaming: false,
             lights,
             ..default()
         };
@@ -14153,6 +14152,41 @@ mod tests {
             app.world().resource::<RenderAssetBytesPerFrame>().max_bytes,
             expected_upload
         );
+    }
+
+    #[test]
+    fn plan_cells_only_caps_outstanding_requests_when_configured() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        for (limit, expected) in [(0, 289), (256, 256)] {
+            let mut app = App::new();
+            let (database, _requests, _responses) = WorldDatabase::channel_fixture(289);
+            app.insert_resource(EngineConfig {
+                stream_radius: 8,
+                max_streaming_backlog: limit,
+                ..default()
+            })
+            .insert_resource(database)
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(ActiveSpace::default())
+            .init_resource::<StreamingWorld>()
+            .init_resource::<StreamingCommitBudget>()
+            .init_resource::<TerrainContinuity>()
+            .init_resource::<StreamingMetrics>()
+            .init_resource::<ProfilingState>()
+            .insert_resource(LoadingPhase::initial_startup());
+            app.world_mut()
+                .spawn((StreamingCamera, Transform::default()));
+
+            app.world_mut().run_system_once(plan_cells).unwrap();
+            assert_eq!(
+                app.world()
+                    .resource::<StreamingWorld>()
+                    .outstanding_cells
+                    .len(),
+                expected
+            );
+        }
     }
 
     #[test]

@@ -34,7 +34,8 @@ class CampaignTests(unittest.TestCase):
         self.expected = {"cells": 1, "models": 20, "lod_chunks": 1, "terrain": 1, "water": 1}
         self.hashes = {"engine": "same-engine", "skyrim_world.db": "same-db"}
         self.experiment = {"format_version": 1, "target_frame_ms": 1000 / 60, "input_hashes": self.hashes,
-                           "protocol": {"expected_startup": self.expected, "modes": MODES, "present_mode": "AutoVsync"}, "runs": []}
+                           "protocol": {"expected_startup": self.expected, "modes": MODES, "present_mode": "AutoVsync",
+                                        "adaptive_by_default": True}, "runs": []}
 
     def fixture(self, mode="fixed64", pair="01", scenario="normal"):
         run_id = pair + "-" + mode
@@ -47,6 +48,8 @@ class CampaignTests(unittest.TestCase):
             argv += [flag, str(settings[key])]
         if settings["adaptive"]:
             argv += ["--adaptive-streaming"]
+        else:
+            argv[1:1] = ["--fixed-streaming"]
         record = {"run_id": run_id, "pair_id": pair, "mode": mode, "scenario": scenario, "artifact_dir": str(directory),
                   "order": 1, "exit_code": 0, "status": "completed", "speed": 100, "route_secs": 0.08, "tail_secs": 0.09, "argv": argv}
         self.experiment["runs"].append(record)
