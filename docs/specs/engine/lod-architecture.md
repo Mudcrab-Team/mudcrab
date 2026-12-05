@@ -110,6 +110,10 @@ pass with no hardware depth bias, so the land bias alone puts land behind object
 overlap (static, two independent reads; unverified in game). LOD water is not drawn yet; its bias is
 tracked in #1196.
 
+All LOD land materials bind one storage buffer that holds the rectangle. A change writes that
+buffer only. It does not modify a material, because Mudcrab would then prepare every LOD land
+material and specialize every entity that draws with one again.
+
 Two `PostUpdate` passes own the rectangle. The pass before the asset events removes lost cells and
 applies a render-origin rebase, so both reach the render world in their own frame. The pass after
 `CheckVisibility` adds cells. An added cell can reach the render world one frame later, which only

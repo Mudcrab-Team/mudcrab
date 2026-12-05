@@ -46,9 +46,6 @@ fn terrain_atlas_uv(cell_uv: vec2<f32>, atlas: vec4<f32>) -> vec2<f32> {
 }
 
 struct TerrainLodSettings {
-    // xy = loaded-grid rectangle centre in render-origin Creation XY.
-    // zw = half extents minus 15.0 (negative when no lowering rectangle is active).
-    overlap_rect: vec4<f32>,
     // x > 0.5 when land noise is active; y = base local drop (230.0);
     // z = chunk tier width scale in cells (4.0, 8.0, or 16.0).
     flags: vec4<f32>,

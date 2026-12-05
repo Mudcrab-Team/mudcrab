@@ -905,7 +905,7 @@ fn a_merged_cell_activates_lowering_rect_once_drawn() {
     }
     assert_eq!(
         app.world().resource::<lod::LodStreaming>().overlap_rect,
-        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT
     );
     // Without SwapPrepared (still waiting GPU upload), SwapWaiting holds LOD un-lowered even when culled.
     let merged = app
@@ -920,7 +920,7 @@ fn a_merged_cell_activates_lowering_rect_once_drawn() {
     app.update();
     assert_eq!(
         app.world().resource::<lod::LodStreaming>().overlap_rect,
-        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT,
         "an unprepared merged cell keeps LOD un-lowered"
     );
     // Once SwapPrepared is present: while in view (`VisibleEntities` Mesh3d class), it STILL waits
@@ -934,28 +934,28 @@ fn a_merged_cell_activates_lowering_rect_once_drawn() {
     app.update();
     assert_eq!(
         app.world().resource::<lod::LodStreaming>().overlap_rect,
-        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT,
         "a visible merged cell still waiting for SwapDrawn keeps LOD un-lowered"
     );
     set_visible_meshes(&mut app, Vec::new());
     app.update();
     assert_ne!(
         app.world().resource::<lod::LodStreaming>().overlap_rect,
-        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT,
         "a culled GPU-prepared merged cell allows LOD lowering"
     );
     set_visible_meshes(&mut app, vec![merged]);
     app.update();
     assert_ne!(
         app.world().resource::<lod::LodStreaming>().overlap_rect,
-        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT,
         "an admitted merged cell entering view while still waiting keeps lowering latched"
     );
     app.world_mut().entity_mut(merged).remove::<SwapWaiting>();
     app.update();
     assert_ne!(
         app.world().resource::<lod::LodStreaming>().overlap_rect,
-        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT,
         "one drawn merged cell lowers LOD land across its cell"
     );
     for tile in &tiles {
@@ -969,7 +969,7 @@ fn a_merged_cell_activates_lowering_rect_once_drawn() {
     app.update();
     assert_eq!(
         app.world().resource::<lod::LodStreaming>().overlap_rect,
-        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT
     );
     for tile in &tiles {
         assert_eq!(
@@ -1436,7 +1436,7 @@ fn partial_hide_flags_on_merged_cell_suppress_hidden_lod_and_lower_drawn_rest() 
     }
     assert_ne!(
         app.world().resource::<lod::LodStreaming>().overlap_rect,
-        crate::terrain_lod_noise::TerrainLodSettings::EMPTY_RECT,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT,
         "drawn partial-hole merged cell must activate overlap lowering for active LOD quadrants"
     );
 }
