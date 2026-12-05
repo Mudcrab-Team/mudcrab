@@ -9,7 +9,7 @@ use crate::{
 };
 use color_eyre::{
     Result,
-    eyre::{WrapErr, ensure},
+    eyre::{WrapErr, bail, ensure},
 };
 use ddsfile::{Caps2, Dds};
 use image_dds::image::{
@@ -615,6 +615,7 @@ impl TerrainAtlas {
             LodTier::Tier4 => 0,
             LodTier::Tier8 => 1,
             LodTier::Tier16 => 2,
+            LodTier::Tier32 => bail!("self-built terrain has no level-32 tier"),
         };
         let interior = tile_side - 2 * GUTTER;
         for (cell_index, cell) in cells.iter().enumerate() {
@@ -790,7 +791,7 @@ fn encode_atlas(size: usize, rgba: Vec<u8>, encoding: TextureEncoding) -> Result
         TextureEncoding::DataLinear => linear_mip_chain(size, rgba),
         TextureEncoding::ColorSrgb => srgb_mip_chain(size, rgba),
         TextureEncoding::NormalLinear => {
-            color_eyre::eyre::bail!("terrain albedo atlas cannot encode normal data")
+            bail!("terrain albedo atlas cannot encode normal data")
         }
     };
     TextureConverter::encode_rgba_mips(side, side, &levels, encoding)
@@ -1579,7 +1580,7 @@ mod tests {
             .iter()
             .map(|weight| (weight.vertex, weight.opacity.to_bits()))
             .collect();
-        for (tier_index, tier) in LodTier::ALL.into_iter().enumerate() {
+        for (tier_index, tier) in LodTier::SELF_BUILT.into_iter().enumerate() {
             let blend = QuadrantBlend::new(&source, 0).unwrap();
             for (u, opacity) in [(0.0, 0.25), (0.5, 0.5), (1.0, 0.75)] {
                 let actual = blend
@@ -1617,7 +1618,7 @@ mod tests {
         source.layers[1].texture_form_id = 0x844;
         let textures = textures();
         assert!(!textures.textures.contains_key(&0x844));
-        for (tier_index, tier) in LodTier::ALL.into_iter().enumerate() {
+        for (tier_index, tier) in LodTier::SELF_BUILT.into_iter().enumerate() {
             let blend = QuadrantBlend::new(&source, 0).unwrap();
             let error = blend
                 .sample(&textures, tier_index, 0.0, 0.0, (0, 0))
@@ -1659,7 +1660,7 @@ mod tests {
         )
         .unwrap_or_else(|error| panic!("configured-origin zero overlay compiler: {error:#}"));
         assert_eq!(chunks.len(), 3);
-        for (chunk, tier) in chunks.iter().zip(LodTier::ALL) {
+        for (chunk, tier) in chunks.iter().zip(LodTier::SELF_BUILT) {
             assert_eq!(chunk.key.worldspace_id, 0x77);
             assert_eq!(chunk.key.tier, tier);
             assert_eq!(chunk.key.anchor, shared::lod::ChunkAnchor::new(0, 0));
