@@ -240,8 +240,23 @@ Terrain chunks cut from retail `.btr` blocks (see the
 same quadrant nodes and handoff. A quadrant mesh may have any vertex count and no vertex
 colours, and a source cell may have one to four quadrants (the retail mesh does not cover the
 edge of a worldspace). The material carries the colour map and a normal map applied against a
-constant reference frame. The lighting is the engine's ordinary material, not the retail
-equation (unverified).
+constant reference frame.
+
+Under the `skyrim` profile, LOD land is shaded by retail's LOD land rules (static reading,
+https://github.com/Mudcrab-Team/skyrim_decomp/pull/946 G02 to G05; SPEC-9 rows RF-S9-A1-1 to
+RF-S9-A1-9, transfer unreviewed; visual parity is unverified):
+
+- The block diffuse is multiplied by the noise factor `m = 0.37 + 0.833333 x lerp(noise, 0.37,
+  0.8 h)`. The noise is `textures/terrain/noise` at three times the block UV, with wrap, linear
+  filtering and mip 0.
+- The block diffuse and normal are read at mip 0 with clamp and linear filtering. The normal is
+  `2 rgb - 1` and is not normalized.
+- The vertex colour is white. There is no sun shadow mask and no specular. The sun, directional
+  ambient, fog and first output stage are those of the other retail `Lighting` surfaces.
+- No setting scales the noise or the LOD land colour.
+
+Which point lights reach LOD land in retail play is unverified. The map-overlay keys are not
+drawn.
 
 Defaults are the Ultra preset's `[TerrainManager]` values from the game's `Ultra.ini`
 (#949): `fBlockLevel0Distance` 60000, `fBlockLevel1Distance` 90000, `fBlockMaximumDistance`
