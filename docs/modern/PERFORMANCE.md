@@ -10,6 +10,7 @@ The reference machine runs Nobara with an AMD Ryzen 7 260, 16 logical CPUs and a
 | --- | --- | --- |
 | Hosted workspace binary build | Rust 1.98.1, locked `quick` profile | 20m 01s on Linux and 27m 34s on Windows. |
 | Local original conversion | Three samples with CPU texture and LOD encoders | Median 0.465 s cold, 0.164 s unchanged, 0.164 s after one DDS change, and 0.415 s for the original interior. |
+| Local converter memory | Three additional cold original exterior packs | Median peak RSS 85,648 KiB (83.6 MiB), sampled with `/usr/bin/time -v`. |
 | Hosted original exterior startup and relocation | Three `quick` binary samples on the same Xvfb and llvmpipe runner | Median initial world readiness 418.0 ms, adjacent-cell readiness 136.6 ms, 6.69 FPS and p95 203.5 ms. |
 
 The lockfile SHA-256 is `e1322497d032900f95acb73e2cba48f02270bb310075036954d0e9200ba60555`. The binary build commit is `4bfb8146bf550a591a7396777ffd1025c58ac919`. The exterior checks use streaming radius zero, disabled grass and a scripted relocation. The published JSON receipts retain full timing and available memory telemetry. Reference GPU frame time, VRAM and hardware traversal checks remain open. [Binary builds](https://github.com/TamsynnImogen/mudcrab/actions/runs/47568898046) · [Three-sample runtime and WALK evidence](https://github.com/TamsynnImogen/mudcrab/actions/runs/47572156521)
