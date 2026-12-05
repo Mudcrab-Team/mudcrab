@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/m1-linux-replay.yml'
       - 'scripts/m1_software_vulkan_smoke.sh'
+      - 'scripts/m1_walk_smoke.py'
   workflow_dispatch:
 
 permissions:
@@ -32,7 +33,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libasound2t64 libudev1 libwayland-client0 libxkbcommon-x11-0 \
-            libvulkan1 mesa-vulkan-drivers xauth xvfb
+            libvulkan1 mesa-vulkan-drivers xauth xdotool xvfb
       - uses: actions/download-artifact@v4
         with:
           name: m1-binaries-Linux
@@ -40,21 +41,30 @@ jobs:
           run-id: ${{ env.M1_BUILD_RUN }}
           github-token: ${{ github.token }}
       - name: Regenerate the original world
+        id: conversion
         run: |
           chmod +x "$RUNNER_TEMP/m1-binaries/"{engine,converter,dummy-content,world-inspect}
           python -B scripts/m1_conversion_smoke.py --bin-dir "$RUNNER_TEMP/m1-binaries" --output "$M1_EVIDENCE/conversion"
       - name: Measure exterior startup and relocation
+        run: |
+          for sample in 1 2 3; do
+            bash scripts/m1_software_vulkan_smoke.sh "$RUNNER_TEMP/m1-binaries/engine" \
+              "$M1_EVIDENCE/conversion/exterior-pack" "$M1_EVIDENCE/software-vulkan-$sample"
+          done
+      - name: Walk over an exterior cell boundary and return
+        if: ${{ !cancelled() && steps.conversion.conclusion == 'success' }}
         run: >-
-          bash scripts/m1_software_vulkan_smoke.sh
+          xvfb-run -a python -B scripts/m1_walk_smoke.py
           "$RUNNER_TEMP/m1-binaries/engine"
           "$M1_EVIDENCE/conversion/exterior-pack"
-          "$M1_EVIDENCE/software-vulkan"
+          "$M1_EVIDENCE/walk"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: m1-software-vulkan-evidence
           path: |
             ${{ env.M1_EVIDENCE }}/conversion/summary.json
-            ${{ env.M1_EVIDENCE }}/software-vulkan.*
+            ${{ env.M1_EVIDENCE }}/software-vulkan-*
+            ${{ env.M1_EVIDENCE }}/walk/*
           retention-days: 7
           if-no-files-found: ignore
