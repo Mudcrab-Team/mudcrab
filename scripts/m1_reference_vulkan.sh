@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-    printf 'Usage: %s ENGINE ORIGINAL_EXTERIOR_PACK\n' "$0" >&2
+if [[ $# -eq 0 ]]; then
+    set -- .mudcrab-local/m1/linux-4bfb8146-binaries/engine \
+        .mudcrab-local/m1/local-conversion-smoke/exterior-pack
+elif [[ $# -ne 2 ]]; then
+    printf 'Usage: %s [ENGINE ORIGINAL_EXTERIOR_PACK]\n' "$0" >&2
     exit 2
 fi
 engine=$1

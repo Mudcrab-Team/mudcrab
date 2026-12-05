@@ -17,8 +17,7 @@ The lockfile SHA-256 is `e1322497d032900f95acb73e2cba48f02270bb310075036954d0e92
 On the reference Nobara desktop, run the three-sample NVIDIA check with the verified Linux engine and generated exterior pack. It saves reports, per-frame times and device-wide NVIDIA memory samples under `.mudcrab-local/m1/`.
 
 ```bash
-bash scripts/m1_reference_vulkan.sh .mudcrab-local/m1/linux-4bfb8146-binaries/engine \
-  .mudcrab-local/m1/local-conversion-smoke/exterior-pack
+bash scripts/m1_reference_vulkan.sh
 ```
 
 ## Measurement protocol

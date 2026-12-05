@@ -9,6 +9,7 @@ on:
       - '.github/workflows/m1-workspace.yml'
       - 'scripts/m1_software_vulkan_smoke.sh'
       - 'scripts/m1_walk_smoke.py'
+      - 'scripts/m1_reference_vulkan.sh'
       - 'crates/dummy-content/src/**'
       - 'docs/**'
   workflow_dispatch:
