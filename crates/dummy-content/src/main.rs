@@ -23,6 +23,14 @@ fn main() -> Result<()> {
             Ok(())
         }
         Some("gen") => run_gen(&arguments[1..]),
+        Some("walkable-interior") => {
+            let [output] = &arguments[1..] else {
+                bail!("`walkable-interior` requires one output directory\n\n{}", usage());
+            };
+            let written = layout::generate_walkable_interior(Path::new(output))?;
+            println!("Generated {} fixture files in {}", written.len(), output);
+            Ok(())
+        }
         Some(command) => bail!("unknown command `{command}`\n\n{}", usage()),
     }
 }
@@ -179,9 +187,11 @@ fn usage() -> &'static str {
 USAGE:
     dummy-content gen <output-dir> [--seed <n>] [--formats <list>] [--force]
                       [--with-interior | --with-lights]
+    dummy-content walkable-interior <output-dir>
 
 COMMANDS:
-    gen    Generate a synthetic Data directory
+    gen                  Generate a synthetic Data directory
+    walkable-interior    Generate an original interior with a floor and two load doors
 
 OPTIONS:
     --seed <n>        Seed for generated texture content

@@ -347,6 +347,83 @@ pub fn write_plugin(root: &Path, bytes: &[u8]) -> Result<PathBuf> {
     write_file(root, PLUGIN_FILE_NAME, bytes)
 }
 
+/// Writes the original world with a floor collider and an eye-height return door
+/// for testing both directions through the interactive player controller.
+pub fn generate_walkable_interior(root: &Path) -> Result<Vec<PathBuf>> {
+    const FLOOR_MODEL: &str = "meshes/generated_floor.nif";
+    const DOOR_MODEL: &str = "meshes/generated_door.nif";
+    const FLOOR_HALF_SIZE: f32 = 320.0;
+    const FLOOR_HALF_THICKNESS: f32 = 6.0;
+    const HAVOK_SCALE: f32 = 70.0;
+
+    let mut interior = esm::PRESET_INTERIOR;
+    interior.inside.model_path = DOOR_MODEL;
+    // The arrival pose faces north, 144 units away from the return door.
+    interior.inside.position[1] = 400.0;
+    let plugin = esm::walkable_interior(
+        &esm::Plugin {
+            author: GENERATED_AUTHOR,
+            worldspace: GENERATED_WORLDSPACE,
+            cells: &[esm::PRESET_EXTERIOR_CELL],
+            model_path: FLOOR_MODEL,
+            diffuse: GENERATED_DIFFUSE_PATH,
+            normal_texture: GENERATED_NORMAL_PATH,
+        },
+        &interior,
+    )?;
+    let mut floor_body = nif::fixed_box_body("GeneratedFloorCollider");
+    floor_body.half_extents = [
+        FLOOR_HALF_SIZE / HAVOK_SCALE,
+        FLOOR_HALF_SIZE / HAVOK_SCALE,
+        FLOOR_HALF_THICKNESS / HAVOK_SCALE,
+    ];
+    floor_body.transform = Some((
+        [0.0, 0.0, -FLOOR_HALF_THICKNESS / HAVOK_SCALE],
+        [0.0, 0.0, 0.0, 1.0],
+    ));
+    let floor = nif::static_shape_with_bodies(
+        &nif::StaticShape {
+            name: "GeneratedFloor",
+            positions: &QUAD_POSITIONS.map(|vertex| vertex.map(|axis| axis * FLOOR_HALF_SIZE)),
+            normals: &QUAD_NORMALS,
+            uvs: &QUAD_UVS,
+            indices: &QUAD_INDICES,
+            diffuse: GENERATED_DIFFUSE_PATH,
+            normal_texture: GENERATED_NORMAL_PATH,
+        },
+        &[floor_body],
+    )?;
+    let door = nif::static_shape(&nif::StaticShape {
+        name: "GeneratedReturnDoor",
+        positions: &[
+            [-48.0, 0.0, 0.0],
+            [48.0, 0.0, 0.0],
+            [48.0, 0.0, 128.0],
+            [-48.0, 0.0, 128.0],
+        ],
+        normals: &[[0.0, -1.0, 0.0]; 4],
+        uvs: &QUAD_UVS,
+        indices: &QUAD_INDICES,
+        diffuse: GENERATED_DIFFUSE_PATH,
+        normal_texture: GENERATED_NORMAL_PATH,
+    })?;
+
+    prepare_directory(root, false)?;
+    let mut written = generate(
+        root,
+        DEFAULT_SEED,
+        Formats {
+            esm: false,
+            lodsettings: false,
+            ..Formats::all()
+        },
+    )?;
+    written.push(write_file(root, FLOOR_MODEL, &floor)?);
+    written.push(write_file(root, DOOR_MODEL, &door)?);
+    written.push(write_plugin(root, &plugin)?);
+    Ok(written)
+}
+
 fn generated_plugin() -> Result<Vec<u8>> {
     esm::plugin(&esm::Plugin {
         author: GENERATED_AUTHOR,

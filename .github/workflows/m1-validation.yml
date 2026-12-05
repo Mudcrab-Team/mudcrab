@@ -8,6 +8,7 @@ on:
       - '.github/workflows/m1-linux-replay.yml'
       - 'scripts/m1_software_vulkan_smoke.sh'
       - 'scripts/m1_walk_smoke.py'
+      - 'crates/dummy-content/src/**'
   workflow_dispatch:
 
 permissions:

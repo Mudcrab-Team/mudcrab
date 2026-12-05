@@ -7,6 +7,7 @@ on:
       - '.github/workflows/m1-linux-replay.yml'
       - 'scripts/m1_software_vulkan_smoke.sh'
       - 'scripts/m1_walk_smoke.py'
+      - 'crates/dummy-content/src/**'
   workflow_dispatch:
 
 permissions:
@@ -58,6 +59,27 @@ jobs:
           "$RUNNER_TEMP/m1-binaries/engine"
           "$M1_EVIDENCE/conversion/exterior-pack"
           "$M1_EVIDENCE/walk"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.98.1'
+      - name: Generate and convert an original walkable interior
+        id: doors
+        run: |
+          cargo test --locked -p dummy-content --bin dummy-content
+          cargo run --locked -p dummy-content --bin dummy-content -- walkable-interior "$M1_EVIDENCE/door-data"
+          "$RUNNER_TEMP/m1-binaries/converter" "$M1_EVIDENCE/door-data" "$M1_EVIDENCE/door-pack" \
+            --texture-encoder cpu --lod-encoder cpu --report-json "$M1_EVIDENCE/door-conversion.json"
+          "$RUNNER_TEMP/m1-binaries/converter" check "$M1_EVIDENCE/door-pack" --full
+          "$RUNNER_TEMP/m1-binaries/world-inspect" "$M1_EVIDENCE/door-pack" \
+            --cell 0x10000 --output "$M1_EVIDENCE/door-world.json"
+      - name: Enter on foot and activate the return load door
+        if: ${{ !cancelled() && steps.doors.conclusion == 'success' }}
+        run: |
+          xvfb-run -a python -B scripts/m1_walk_smoke.py --doors \
+            "$RUNNER_TEMP/m1-binaries/engine" "$M1_EVIDENCE/door-pack" "$M1_EVIDENCE/doors" || {
+              tail -n 65 "$M1_EVIDENCE/doors/engine.log"
+              exit 1
+            }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -66,5 +88,7 @@ jobs:
             ${{ env.M1_EVIDENCE }}/conversion/summary.json
             ${{ env.M1_EVIDENCE }}/software-vulkan-*
             ${{ env.M1_EVIDENCE }}/walk/*
+            ${{ env.M1_EVIDENCE }}/doors/*
+            ${{ env.M1_EVIDENCE }}/door-*.json
           retention-days: 7
           if-no-files-found: ignore

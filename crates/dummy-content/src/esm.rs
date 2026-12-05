@@ -72,6 +72,7 @@ const LIGHT_REF_OFFSET: u32 = 4;
 /// hand out.
 const INTERIOR_CELL_FORM_ID: u32 = 0x0001_0000;
 const INTERIOR_DOOR_REF_FORM_ID: u32 = INTERIOR_CELL_FORM_ID + 1;
+const INTERIOR_FLOOR_REF_FORM_ID: u32 = INTERIOR_CELL_FORM_ID + 2;
 const LAND_SIDE: usize = 33;
 const CELL_SIZE: f32 = 4096.0;
 const RECORD_VERSION: u16 = 44;
@@ -239,7 +240,7 @@ pub struct Plugin<'a> {
 
 /// Generates a minimal Skyrim SE plugin.
 pub fn plugin(spec: &Plugin<'_>) -> Result<Vec<u8>> {
-    write_plugin(spec, None, None)
+    write_plugin(spec, None, None, false)
 }
 
 /// Generates one standalone `TXST` record with caller-selected physical slots.
@@ -268,7 +269,13 @@ pub fn texture_set(form_id: u32, slots: [Option<&str>; 8]) -> Result<Vec<u8>> {
 /// interior moves is the world group's own size field, which grows by the
 /// reference of the door standing in the exterior cell.
 pub fn plugin_with_interior(spec: &Plugin<'_>, interior: &Interior<'_>) -> Result<Vec<u8>> {
-    write_plugin(spec, Some(interior), None)
+    write_plugin(spec, Some(interior), None, false)
+}
+
+/// Generates an interior with a floor reference beneath the path between both doors.
+/// `spec.model_path` must name the floor mesh and its fixed collision body.
+pub(crate) fn walkable_interior(spec: &Plugin<'_>, interior: &Interior<'_>) -> Result<Vec<u8>> {
+    write_plugin(spec, Some(interior), None, true)
 }
 
 /// Generates the same plugin as [`plugin`], with `light`'s `LIGH` base record
@@ -279,13 +286,14 @@ pub fn plugin_with_interior(spec: &Plugin<'_>, interior: &Interior<'_>) -> Resul
 /// the cell's own children group, so the exterior records the two share keep
 /// their order and only the world group's size field moves.
 pub fn plugin_with_lights(spec: &Plugin<'_>, light: &Light<'_>) -> Result<Vec<u8>> {
-    write_plugin(spec, None, Some(light))
+    write_plugin(spec, None, Some(light), false)
 }
 
 fn write_plugin(
     spec: &Plugin<'_>,
     interior: Option<&Interior<'_>>,
     light: Option<&Light<'_>>,
+    interior_has_floor: bool,
 ) -> Result<Vec<u8>> {
     validate(spec, interior, light)?;
 
@@ -334,7 +342,7 @@ fn write_plugin(
         let exterior_door_ref = cell_form_id(index)? + DOOR_REF_OFFSET;
         bytes.extend_from_slice(&door_record(EXTERIOR_DOOR_FORM_ID, &interior.outside)?);
         bytes.extend_from_slice(&door_record(INTERIOR_DOOR_FORM_ID, &interior.inside)?);
-        bytes.extend_from_slice(&interior_group(interior, exterior_door_ref)?);
+        bytes.extend_from_slice(&interior_group(interior, exterior_door_ref, interior_has_floor)?);
     }
     if let Some(light) = light {
         bytes.extend_from_slice(&light_record(LIGHT_FORM_ID, light)?);
@@ -671,12 +679,14 @@ fn land_record(form_id: u32) -> Result<Vec<u8>> {
 }
 
 fn reference_record(form_id: u32, cell: &Cell) -> Result<Vec<u8>> {
-    let mut data = Vec::with_capacity(24);
     let center_x = cell.grid_x as f32 * CELL_SIZE + CELL_SIZE * 0.5;
     let center_y = cell.grid_y as f32 * CELL_SIZE + CELL_SIZE * 0.5;
-    for value in [center_x, center_y, 0.0, 0.0, 0.0, 0.0] {
-        data.extend_from_slice(&value.to_le_bytes());
-    }
+    static_reference(form_id, [center_x, center_y, 0.0])
+}
+
+fn static_reference(form_id: u32, position: [f32; 3]) -> Result<Vec<u8>> {
+    let mut data = floats(&position);
+    data.extend_from_slice(&floats(&[0.0; 3]));
     record(
         *b"REFR",
         form_id,
@@ -758,7 +768,11 @@ fn light_reference_record(form_id: u32, light: &Light<'_>) -> Result<Vec<u8>> {
 /// reference. Both block labels are 0: they only sort interior cells into
 /// blocks for a reader that groups them, and the converter's group walk takes
 /// an owned cell from the type 6 label below, never from a block label.
-fn interior_group(interior: &Interior<'_>, exterior_door_ref_form_id: u32) -> Result<Vec<u8>> {
+fn interior_group(
+    interior: &Interior<'_>,
+    exterior_door_ref_form_id: u32,
+    has_floor: bool,
+) -> Result<Vec<u8>> {
     let mut cell_children = Vec::new();
     cell_children.extend_from_slice(&door_reference_record(
         INTERIOR_DOOR_REF_FORM_ID,
@@ -766,6 +780,12 @@ fn interior_group(interior: &Interior<'_>, exterior_door_ref_form_id: u32) -> Re
         &interior.inside,
         exterior_door_ref_form_id,
     )?);
+    if has_floor {
+        cell_children.extend_from_slice(&static_reference(
+            INTERIOR_FLOOR_REF_FORM_ID,
+            [128.0, 384.0, 0.0],
+        )?);
+    }
     let mut sub_block = interior_cell_record(interior)?;
     sub_block.extend_from_slice(&group(
         6,
@@ -1178,7 +1198,8 @@ mod tests {
     /// which is why this is the only caller of the combination.
     #[test]
     fn an_interior_and_a_light_in_one_cell_get_distinct_form_ids() {
-        let bytes = write_plugin(&spec(), Some(&PRESET_INTERIOR), Some(&PRESET_LIGHT)).unwrap();
+        let bytes = write_plugin(&spec(), Some(&PRESET_INTERIOR), Some(&PRESET_LIGHT), false)
+            .unwrap();
         assert_eq!(count(&bytes, b"DOOR"), 2);
         assert_eq!(count(&bytes, b"LIGH"), 1);
         assert_eq!(count(&bytes, b"XTEL"), 2);
