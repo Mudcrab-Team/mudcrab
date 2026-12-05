@@ -144,7 +144,11 @@ class CorpusManifestTests(unittest.TestCase):
                     "--output", str(output),
                 ])
             self.assertEqual(status, 2)
-            self.assertIn("invalid corpus evidence JSON", stderr.getvalue())
+            # The decoder may reject the nesting itself or return a non-object root.
+            self.assertRegex(
+                stderr.getvalue(),
+                r"corpus manifest failed: (invalid corpus evidence JSON|corpus evidence must be a JSON object)",
+            )
             self.assertFalse(output.exists())
 
     def test_verified_binary_read_preserves_all_bytes(self):

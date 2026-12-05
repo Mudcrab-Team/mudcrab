@@ -1,0 +1,40 @@
+name: Native quest rules
+
+on:
+  pull_request:
+    paths:
+      - 'crates/quests-rules/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/native-quests.yml'
+  push:
+    branches: [modern-foundation]
+    paths:
+      - 'crates/quests-rules/**'
+      - 'rust-toolchain.toml'
+      - '.github/workflows/native-quests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quest-rules:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run original quest fixture
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $testDir = Join-Path $env:RUNNER_TEMP 'mudcrab-quests'
+          New-Item -ItemType Directory -Path $testDir
+          $library = Join-Path $testDir 'libquests_rules.rlib'
+          $testBinary = Join-Path $testDir 'quest-tests.exe'
+          rustc --edition 2024 -D warnings --crate-name quests_rules --crate-type lib crates/quests-rules/src/lib.rs -o $library
+          rustc --edition 2024 -D warnings --test crates/quests-rules/tests/original_quest.rs --extern "quests_rules=$library" -o $testBinary
+          & $testBinary

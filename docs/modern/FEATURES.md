@@ -1,0 +1,22 @@
+# Feature registry
+
+| Area | Status | Next evidence |
+| --- | --- | --- |
+| BSA/VFS, ESM/ESP/ESL, cache and repair | Implemented in source | Full original-fixture conversion and one-file incremental rerun. |
+| NIF, DDS, texture pipeline and spatial cache | Implemented in source | Original model conversion, cache open and streamed terrain. |
+| Localisation and stable source FormKeys | Implemented in source | Mixed native and legacy dependency graph with multiple locales. |
+| Rendering, interiors, terrain, LOD, streaming | Implemented in source | Original scene launch and traversal benchmark. |
+| Walking, physics and load doors | Implemented in source | Player collision and round-trip door crossing. |
+| Actor looks, animation and equipment | Partial | Full animation state and an actor interaction. |
+| Legacy Papyrus host | Partial and opt-in | Original fixture for every added native binding and event. |
+| Native quest rules | Five headless tests pass | A Bevy interaction and a durable save/reload. |
+| Inventory actions, dialogue, combat, magic and saves | Data or partial scaffolding | A playable original quest that uses each required action. |
+| Native package admission and plugin-limit independence | Planned | Large dependency-locked profile and native save round-trip. |
+| Launcher, console, MO2 and settings | Implemented or partial | Profile validation, failure cases and an asset import. |
+| NPC schedules, regional economy, law, warfare and ecology | Planned | Persistent simulation at several levels of detail. |
+| Progression, professions, magic, factions and companions | Planned | Original packages with independent exit tests. |
+| Character morph authoring, modern UI and accessibility | Planned or partial upstream foundations | Original actor and scene authoring plus input and UI validation. |
+| Regions, expansions, archaeological progression and museums | Planned | Authoring tools, package manifests and durable progression. |
+| HDR, hardware upscaling, ray tracing, VR and co-op | Unqualified | Optional features with separate platform and fallback evidence. |
+
+[Source audit and test limits](DEVELOPMENT_REPORT.md)

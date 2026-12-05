@@ -1,0 +1,115 @@
+name: M1 original world validation
+
+on:
+  push:
+    branches: [m1-validation]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: target
+  M1_EVIDENCE: .mudcrab-local/m1/ci
+
+jobs:
+  original-world:
+    name: Original world on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.98.1'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install Linux build and software Vulkan dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev \
+            mesa-vulkan-drivers pkg-config xauth xvfb
+      - name: Set up the Linux linker
+        if: runner.os == 'Linux'
+        uses: rui314/setup-mold@v1
+      - name: Build the locked workspace binaries
+        id: build
+        run: cargo build --workspace --bins --profile quick --locked
+      - name: Check the smoke runner
+        run: python -I -B -m unittest discover -s scripts/tests -p test_m1_conversion_smoke.py -v
+      - name: Convert and inspect the original fixtures
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -B scripts/m1_conversion_smoke.py --bin-dir "$env:CARGO_TARGET_DIR/quick" --output "$env:M1_EVIDENCE/conversion"
+      - name: Launch the original exterior on software Vulkan
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#drivers[@]}" -gt 0
+          export VK_DRIVER_FILES="${drivers[0]}"
+          export WGPU_BACKEND=vulkan
+          export WGPU_FORCE_FALLBACK_ADAPTER=1
+          timeout 90s xvfb-run -a "$CARGO_TARGET_DIR/quick/engine" \
+            --assets "$M1_EVIDENCE/conversion/exterior-pack" --worldspace 1 --grid-x 0 --grid-y 0 \
+            --stream-radius 0 --no-grass --benchmark-duration 15 --benchmark-warmup-frames 0 \
+            --benchmark-jump 1,0 --benchmark-output "$M1_EVIDENCE/software-vulkan.json" \
+            --accept-min-fps 0 --accept-p95-ms 100000 --accept-max-memory-growth-gib 1000 \
+            2>&1 | tee "$M1_EVIDENCE/software-vulkan.log"
+          python - "$M1_EVIDENCE/software-vulkan.json" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          if not (
+              report["passed"]
+              and report["world_ready_reached"]
+              and report["jump_issued"]
+              and report["time_to_world_ready_after_jump_ms"] is not None
+          ):
+              raise SystemExit("The software Vulkan run did not finish both load checks")
+          PY
+      - name: Run the converter fixture regression tests
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+        run: >-
+          cargo test --locked --profile quick -p converter
+          --test fixture_round_trip --test fixture_interior_pipeline
+          --test fixture_doors --test repair_fixture
+      - name: Upload original fixture and software smoke reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m1-evidence-${{ runner.os }}
+          path: |
+            ${{ env.M1_EVIDENCE }}/conversion/*.json
+            ${{ env.M1_EVIDENCE }}/conversion/*.log
+            ${{ env.M1_EVIDENCE }}/software-vulkan.*
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Upload built smoke binaries
+        if: ${{ !cancelled() && steps.build.conclusion == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: m1-binaries-${{ runner.os }}
+          path: |
+            ${{ env.CARGO_TARGET_DIR }}/quick/dummy-content${{ runner.os == 'Windows' && '.exe' || '' }}
+            ${{ env.CARGO_TARGET_DIR }}/quick/converter${{ runner.os == 'Windows' && '.exe' || '' }}
+            ${{ env.CARGO_TARGET_DIR }}/quick/world-inspect${{ runner.os == 'Windows' && '.exe' || '' }}
+            ${{ env.CARGO_TARGET_DIR }}/quick/engine${{ runner.os == 'Windows' && '.exe' || '' }}
+          if-no-files-found: error
+          retention-days: 7
