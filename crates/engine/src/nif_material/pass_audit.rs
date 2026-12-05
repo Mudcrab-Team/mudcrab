@@ -84,55 +84,6 @@ impl Open {
     }
 }
 
-/// A rule the specification gives and the engine does not follow. Each is a stand-in row, and the
-/// pack audit counts its materials as mismatches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Gap {
-    SortedDecal,
-    CutoutWithBlend,
-}
-
-impl Gap {
-    const fn label(self) -> &'static str {
-        match self {
-            Self::SortedDecal => {
-                "STAND-IN(#362): a blended decal draws after the composite and applies it in its shader"
-            }
-            Self::CutoutWithBlend => {
-                "STAND-IN(#362): a blended surface with an alpha test and depth write draws as a cutout"
-            }
-        }
-    }
-}
-
-/// What the engine draws where it does not follow `retail`.
-fn known_gap(authored: &Authored, retail: &Pass) -> Option<(Gap, Pass)> {
-    if retail.shade != Shade::Blend {
-        return None;
-    }
-    let decal = authored.flags_1 & (DECAL | DYNAMIC_DECAL) != 0;
-    let zwrite = authored.flags_2 & DEPTH_WRITE != 0;
-    if retail.alpha_test && (decal || zwrite) {
-        // SPEC-2 §4.2 selects blend state only after the cutout has been routed.
-        let pass = Pass {
-            stage: Stage::First,
-            shade: Shade::Cutout,
-            alpha_test: true,
-            depth_write: true,
-            blend: None,
-        };
-        return Some((Gap::CutoutWithBlend, pass));
-    }
-    decal.then(|| {
-        let pass = Pass {
-            stage: Stage::Sorted,
-            depth_write: zwrite,
-            ..retail.clone()
-        };
-        (Gap::SortedDecal, pass)
-    })
-}
-
 /// Before the composite (the first stage) or in the sorted draws after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Stage {
@@ -454,16 +405,12 @@ fn the_loader_draws_every_flag_combination_in_the_specified_pass() {
     let handler = skyrim();
     let mut judged = 0_usize;
     let mut opened = BTreeSet::new();
-    let mut gapped = BTreeSet::new();
     for sample in combinations().into_iter().chain(random_samples(20_000)) {
         let (expected, open) = rule(&sample);
         opened.extend(open);
         let Some(expected) = expected else {
             continue;
         };
-        let gap = known_gap(&sample, &expected);
-        gapped.extend(gap.as_ref().map(|(gap, _)| *gap));
-        let expected = gap.map_or(expected, |(_, pass)| pass);
         let document = parsed(&published(&sample));
         let source = document.materials().next().unwrap();
         assert_eq!(drawn(&handler, &source), expected, "{sample:?}");
@@ -495,15 +442,11 @@ fn the_loader_draws_every_flag_combination_in_the_specified_pass() {
             open.label()
         );
     }
-    for gap in [Gap::SortedDecal, Gap::CutoutWithBlend] {
-        assert!(gapped.contains(&gap), "{gap:?} is never reached");
-        assert!(document.contains(gap.label()), "{}", gap.label());
-    }
 }
 
-/// Why [`Gap::SortedDecal`] changes no pixel of a plain alpha blend: the composite over a
+/// Algebraic identity for a plain source-alpha blend: the composite over a first-stage alpha
 /// blend equals the blend of the composite over the receiver with the sorted output of the decal,
-/// at one fog factor.
+/// at one fog factor (whereas additive and multiplicative blends differ).
 #[test]
 fn a_sorted_alpha_blend_equals_a_first_stage_blend_under_the_composite() {
     let k = crate::retail_lighting::OUTPUT_SCALE;
@@ -601,7 +544,6 @@ fn pack_pass_audit() {
     let (mut judged, mut matched, mut unreadable, mut unpublished) = (0, 0, 0, 0);
     let mut mismatches = BTreeMap::<String, Class>::new();
     let mut opens = BTreeMap::<Open, Class>::new();
-    let mut gaps = BTreeMap::<Gap, Class>::new();
     let mut unexplained = 0;
     let mut emittance = BTreeMap::<&str, Class>::new();
     for file in &files {
@@ -637,12 +579,7 @@ fn pack_pass_audit() {
             if found == expected {
                 matched += 1;
             } else {
-                match known_gap(&authored, &expected) {
-                    Some((gap, pass)) if pass == found => {
-                        gaps.entry(gap).or_default().add(&name);
-                    }
-                    _ => unexplained += 1,
-                }
+                unexplained += 1;
                 let family = if authored.lighting {
                     "lighting"
                 } else {
@@ -665,16 +602,12 @@ fn pack_pass_audit() {
     let mut text = format!(
         "# Pass audit\n\nPack: `{}`. Meshes: {}. Unreadable meshes: {unreadable}. Materials without \
          published shader flags: {unpublished}.\n\nMaterials judged by a rule: {judged}. Matching: \
-         {matched}. Mismatching: {}. Mismatching outside the known gaps: {unexplained}.\n\n\
-         ## Known gaps (stand-ins)\n\n| Stand-in | Materials | Examples |\n| --- | --- | --- |\n",
+         {matched}. Mismatching: {}.\n\n",
         pack.display(),
         files.len(),
         judged - matched,
     );
-    for (gap, class) in &gaps {
-        text += &class.row(gap.label());
-    }
-    text += "\n## Mismatch classes\n\n| Class | Materials | Examples |\n| --- | --- | --- |\n";
+    text += "## Mismatch classes\n\n| Class | Materials | Examples |\n| --- | --- | --- |\n";
     for (name, class) in &mismatches {
         text += &class.row(name);
     }

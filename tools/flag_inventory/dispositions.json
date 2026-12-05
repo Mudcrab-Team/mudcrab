@@ -14005,17 +14005,17 @@
           "path": "crates/converter/src/material.rs"
         },
         {
-          "anchor": "let blends = flags_1 & SLSF1_ANY_DECAL == 0",
+          "anchor": "let blends = super::authored_blend_factors(source).is_some()",
           "path": "crates/engine/src/nif_material/retail.rs"
         },
         {
-          "anchor": "Self::CutoutWithBlend => {",
+          "anchor": "fn the_loader_draws_every_flag_combination_in_the_specified_pass() {",
           "path": "crates/engine/src/nif_material/pass_audit.rs"
         }
       ],
       "issue": "",
       "owner": "Mudcrab maintainers",
-      "reason": "Alpha Blend works when alpha_test is unset or ZBuffer_Write is unset under skyrim profile, but when combined with alpha_test and ZBuffer_Write converter emits AlphaMode::Mask and drops blending (Gap::CutoutWithBlend)."
+      "reason": "Alpha Blend works on lighting surfaces (including decals and combined with alpha_test + ZBuffer_Write) under the skyrim profile; effect decals/cutouts and the mudcrab profile keep their existing pass rules."
     },
     "NIF.AlphaFlags.alpha_test": {
       "disposition": "partial",
@@ -14029,7 +14029,7 @@
           "path": "crates/converter/src/material.rs"
         },
         {
-          "anchor": "AlphaMode::Mask(_) => flags_2 & SLSF2_BIT_32 == 0,",
+          "anchor": "let converts = matches!(material.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_));",
           "path": "crates/engine/src/nif_material/retail.rs"
         },
         {
@@ -14039,7 +14039,7 @@
       ],
       "issue": "",
       "owner": "Mudcrab maintainers",
-      "reason": "Alpha Test maps to AlphaMode::Mask with retail threshold * alpha rounding, and a blended retail surface keeps the cut in its shader. A blended surface with an alpha test and depth write still draws as a hard cut-out (Gap::CutoutWithBlend)."
+      "reason": "Alpha Test maps to AlphaMode::Mask with retail threshold * alpha rounding, and every blended retail lighting surface (including decals and depth-writing surfaces) keeps the cut via RETAIL_ALPHA_TEST in color and shadow passes; non-default test_function modes and effect alpha-test remain partial."
     },
     "NIF.AlphaFlags.clone_unique": {
       "disposition": "not-applicable",
@@ -18970,17 +18970,17 @@
           "path": "crates/engine/src/nif_depth.rs"
         },
         {
-          "anchor": "let blends = flags_1 & SLSF1_ANY_DECAL == 0",
-          "path": "crates/engine/src/nif_material/retail.rs"
+          "anchor": "if self.decal && blends && matches!(alpha_mode, AlphaMode::Blend) {",
+          "path": "crates/engine/src/nif_depth.rs"
         },
         {
-          "anchor": "Self::SortedDecal => {",
+          "anchor": "fn the_loader_draws_every_flag_combination_in_the_specified_pass() {",
           "path": "crates/engine/src/nif_material/pass_audit.rs"
         }
       ],
       "issue": "",
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1 bit 26 (Decal) applies decal depth bias and first-stage rules for opaque/cutout decals, but blended decals hit Gap::SortedDecal (draw after composite) and dynamic decal projection is unimplemented."
+      "reason": "SLSF1 bit 26 (Decal) applies decal depth bias and first-stage rules for opaque, cutout, and blended decals before the composite, while dynamic decal projection is unimplemented."
     },
     "NIF.SLSF1.bit27": {
       "disposition": "partial",
@@ -18998,17 +18998,17 @@
           "path": "crates/engine/src/nif_depth.rs"
         },
         {
-          "anchor": "let blends = flags_1 & SLSF1_ANY_DECAL == 0",
-          "path": "crates/engine/src/nif_material/retail.rs"
+          "anchor": "if self.decal && blends && matches!(alpha_mode, AlphaMode::Blend) {",
+          "path": "crates/engine/src/nif_depth.rs"
         },
         {
-          "anchor": "Self::SortedDecal => {",
+          "anchor": "fn the_loader_draws_every_flag_combination_in_the_specified_pass() {",
           "path": "crates/engine/src/nif_material/pass_audit.rs"
         }
       ],
       "issue": "",
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1 bit 27 (Dynamic_Decal) applies decal depth bias and first-stage rules for opaque/cutout decals, but blended decals hit Gap::SortedDecal (draw after composite) and dynamic decal projection is unimplemented."
+      "reason": "SLSF1 bit 27 (Dynamic_Decal) applies decal depth bias and first-stage rules for opaque, cutout, and blended decals before the composite, while dynamic decal projection is unimplemented."
     },
     "NIF.SLSF1.bit28": {
       "disposition": "system-not-implemented",
@@ -19226,12 +19226,12 @@
           "path": "crates/engine/src/nif_depth.rs"
         },
         {
-          "anchor": "AlphaMode::Mask(_) => flags_2 & SLSF2_BIT_32 == 0,",
+          "anchor": "let hair = flags_1 & SLSF1_HAIR_BIT_18 != 0 && flags_2 & SLSF2_BIT_32 != 0;",
           "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF2_ZBuffer_Write (bit 0) controls depth_write_enabled on unblended draws and retail cutout-vs-blend disambiguation."
+      "reason": "SLSF2_ZBuffer_Write (bit 0) controls depth_write_enabled on unblended draws and selects the retail hair-decal cut rule."
     },
     "NIF.SLSF2.bit1": {
       "disposition": "partial",

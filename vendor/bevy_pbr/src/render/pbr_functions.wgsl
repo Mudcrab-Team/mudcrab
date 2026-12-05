@@ -114,9 +114,11 @@ fn alpha_discard(material: pbr_types::StandardMaterial, output_color: vec4<f32>)
     let alpha_mode = material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
     if alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_OPAQUE {
 #ifndef SKYRIM_SORTED_ALPHA
-        // mudcrab: SPEC-2 §4.2 can enable blending from fractional property alpha.
+#ifndef SKYRIM_FIRST_STAGE
+        // mudcrab: SPEC-2 §4.2 and SPEC-1 §9.3 can enable blending on opaque/first-stage draws.
         // NOTE: If rendering as opaque, alpha should be ignored so set to 1.0
         color.a = 1.0;
+#endif
 #endif
     }
 
@@ -128,8 +130,10 @@ fn alpha_discard(material: pbr_types::StandardMaterial, output_color: vec4<f32>)
             alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ALPHA_TO_COVERAGE {
         if color.a >= material.alpha_cutoff {
 #ifndef SKYRIM_SORTED_ALPHA
-            // mudcrab: Keep the Skyrim sorted blend's alpha when the sample passes the test.
+#ifndef SKYRIM_FIRST_STAGE
+            // mudcrab: Keep the Skyrim blend's alpha when the sample passes the test.
             color.a = 1.0;
+#endif
 #endif
         } else {
             // NOTE: output_color.a < in.material.alpha_cutoff should not be rendered

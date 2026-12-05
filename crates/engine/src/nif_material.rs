@@ -1892,36 +1892,73 @@ mod tests {
     }
 
     #[test]
-    fn skyrim_blended_lighting_cutouts_keep_stock_prepass_or_first_stage_decal() {
+    fn skyrim_blended_lighting_cutouts_blend_with_alpha_test_while_unblended_keep_stock_prepass() {
         let skyrim = NativeMaterialHandler {
             raw_colour_texels: true,
             ..default()
         };
-        for (gltf_mode, mode, alpha, flags, flags_1, flags_2) in [
-            ("OPAQUE", AlphaMode::Opaque, 0.5, 0, DEPTH_TEST, DEPTH_WRITE),
+        let blend_and_test = 1 | (6 << 1) | (7 << 5) | (1 << 9);
+        let test_only = 1 << 9;
+        for (gltf_mode, stock_mode, alpha, flags, flags_1, flags_2, expect_first, expect_blend) in [
             (
-                "MASK",
-                AlphaMode::Mask(0.5),
-                1.0,
-                1 | (6 << 1) | (7 << 5) | (1 << 9),
+                "OPAQUE",
+                AlphaMode::Opaque,
+                0.5,
+                0,
                 DEPTH_TEST,
                 DEPTH_WRITE,
+                false,
+                true,
             ),
             (
                 "MASK",
                 AlphaMode::Mask(0.5),
                 1.0,
-                1 | (6 << 1) | (7 << 5) | (1 << 9),
+                blend_and_test,
+                DEPTH_TEST,
+                DEPTH_WRITE,
+                false,
+                true,
+            ),
+            (
+                "MASK",
+                AlphaMode::Mask(0.5),
+                1.0,
+                blend_and_test,
                 DEPTH_TEST | CAST_SHADOWS,
                 DEPTH_WRITE,
+                false,
+                true,
             ),
             (
                 "MASK",
                 AlphaMode::Mask(0.5),
                 1.0,
-                1 | (6 << 1) | (7 << 5) | (1 << 9),
+                blend_and_test,
                 DEPTH_TEST | DECAL,
                 0,
+                true,
+                true,
+            ),
+            (
+                "MASK",
+                AlphaMode::Mask(0.5),
+                1.0,
+                test_only,
+                DEPTH_TEST,
+                DEPTH_WRITE,
+                true,
+                false,
+            ),
+            (
+                "MASK",
+                AlphaMode::Mask(0.5),
+                1.0,
+                test_only,
+                DEPTH_TEST | DECAL,
+                0,
+                true,
+                false,
             ),
         ] {
             let doc = first_material(serde_json::json!({
@@ -1935,21 +1972,35 @@ mod tests {
                 }}
             }));
             let material = doc.materials().next().unwrap();
-            let state = skyrim.depth_state(&material, mode);
-            let cutout = matches!(mode, AlphaMode::Mask(_));
-            if cutout && flags_2 == DEPTH_WRITE {
-                // No depth extension means the standard alpha-mask prepass is enabled.
-                assert_eq!(state, native_depth_state(&material, mode));
+            let stock = StandardMaterial {
+                alpha_mode: stock_mode,
+                base_color: Color::linear_rgba(1.0, 1.0, 1.0, alpha),
+                ..default()
+            };
+            let mut loaded = stock.clone();
+            retail::apply(&material, &stock, None, &[], &mut loaded);
+            let state = skyrim.depth_state(&material, loaded.alpha_mode);
+            if !expect_blend && flags_2 == DEPTH_WRITE {
+                // Unblended depth-writing cutout keeps the stock alpha-mask prepass.
+                assert_eq!(state, native_depth_state(&material, loaded.alpha_mode));
                 assert!(state.is_none());
+                assert!(matches!(loaded.alpha_mode, AlphaMode::Mask(_)));
                 continue;
             }
             let state = state.unwrap();
-            assert_eq!(state.retail_blend_mode, Some(1));
-            assert_eq!(state.first_stage, cutout);
-            assert_eq!(state.depth_write, cutout);
-            assert_eq!(state.alpha_mask, cutout);
-            if cutout {
-                assert_eq!(state.blend_factors, None);
+            assert_eq!(state.first_stage, expect_first);
+            if expect_blend {
+                assert_eq!(loaded.alpha_mode, AlphaMode::Blend);
+                assert_eq!(state.retail_blend_mode, Some(1));
+                assert!(!state.depth_write);
+                if matches!(stock_mode, AlphaMode::Mask(_)) {
+                    assert!(loaded.retail_surface.unwrap().alpha_reference > 0.0);
+                }
+            } else {
+                // Unblended decal draws in stage 1 and writes depth.
+                assert_eq!(state.retail_blend_mode, Some(0));
+                assert!(state.depth_write);
+                assert!(state.alpha_mask);
             }
         }
     }
