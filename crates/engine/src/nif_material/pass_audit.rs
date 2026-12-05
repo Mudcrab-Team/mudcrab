@@ -254,7 +254,7 @@ fn drawn(handler: &NativeMaterialHandler, source: &Material<'_>) -> Pass {
         alpha_test: shade == Shade::Cutout
             || material
                 .retail_surface
-                .is_some_and(|surface| surface.alpha_reference > 0.0),
+                .is_some_and(|surface| surface.alpha_reference.is_some()),
         depth_write: state.map_or(shade != Shade::Blend, |state| state.depth_write),
         blend: (shade == Shade::Blend).then(|| {
             state
@@ -297,7 +297,7 @@ fn published(authored: &Authored) -> serde_json::Value {
         Some(alpha) if alpha.blend_enabled => "BLEND",
         _ => "OPAQUE",
     };
-    serde_json::json!({
+    let mut material = serde_json::json!({
         "alphaMode": alpha_mode,
         "doubleSided": authored.flags_2 & TWO_SIDED != 0,
         "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, authored.property_alpha]},
@@ -307,7 +307,11 @@ fn published(authored: &Authored) -> serde_json::Value {
             "shaderFlags2": authored.flags_2,
             "alphaProperty": authored.alpha,
         }},
-    })
+    });
+    if let Some(alpha) = authored.alpha.filter(|alpha| alpha.test_enabled) {
+        material["alphaCutoff"] = serde_json::json!(f32::from(alpha.threshold) / 255.0);
+    }
+    material
 }
 
 fn parsed(material: &serde_json::Value) -> ::gltf::Gltf {
@@ -441,6 +445,40 @@ fn the_loader_draws_every_flag_combination_in_the_specified_pass() {
             "near-lighting.md lacks the row {}",
             open.label()
         );
+    }
+}
+
+/// A blended lighting surface with `test_enabled` and threshold `0` still reports `alpha_test: true`
+/// in both [`rule`] and [`drawn`].
+#[test]
+fn blended_zero_threshold_cutout_matches_rule() {
+    let handler = skyrim();
+    for (flags_1, flags_2) in [
+        (DEPTH_TEST, DEPTH_WRITE),
+        (DEPTH_TEST | DECAL, 0),
+        (DEPTH_TEST | DECAL, DEPTH_WRITE),
+    ] {
+        let sample = Authored {
+            lighting: true,
+            effect: false,
+            flags_1,
+            flags_2,
+            alpha: Some(NifAlphaProperty {
+                blend_enabled: true,
+                source_factor: 6,
+                destination_factor: 7,
+                test_enabled: true,
+                test_function: 4,
+                threshold: 0,
+            }),
+            property_alpha: 1.0,
+        };
+        let (expected, _) = rule(&sample);
+        let expected = expected.expect("judged sample");
+        assert!(expected.alpha_test);
+        let document = parsed(&published(&sample));
+        let source = document.materials().next().unwrap();
+        assert_eq!(drawn(&handler, &source), expected, "{sample:?}");
     }
 }
 

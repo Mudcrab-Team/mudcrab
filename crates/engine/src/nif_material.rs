@@ -1994,7 +1994,7 @@ mod tests {
                 assert_eq!(state.retail_blend_mode, Some(1));
                 assert!(!state.depth_write);
                 if matches!(stock_mode, AlphaMode::Mask(_)) {
-                    assert!(loaded.retail_surface.unwrap().alpha_reference > 0.0);
+                    assert!(loaded.retail_surface.unwrap().alpha_reference.is_some());
                 }
             } else {
                 // Unblended decal draws in stage 1 and writes depth.
