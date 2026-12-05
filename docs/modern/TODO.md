@@ -30,7 +30,8 @@ Check an item when its result is reproducible and the relevant [feature](FEATURE
 - [x] Cross a generated load door in both directions. Verify grounded landings and re-entry in the running engine, and use the streaming regressions to verify transforms, collider retention and cell eviction.
 - [x] Capture build and import timings and three reference-hardware samples for startup, CPU/GPU frame time, relocation hitches, RAM and device VRAM.
 - [x] Pin the local SE/AE executable, plugin and archive bytes for comparison. Check master closure, build a dependency-ordered candidate from the official masters and Creation Club catalog, and inspect configured locale and archive indexes.
-- [ ] Qualify the local SE/AE release as an interoperability input. Verify runtime activation, archive precedence and localisation, and record official-content provenance. Extend tests to expansion and Creation Club inputs where their formats differ.
+- [x] Check the installed official SE/AE plugin set and slot order against original runtime save metadata.
+- [ ] Qualify runtime archive precedence and localisation for the local SE/AE release. Complete official-content provenance and extend tests where expansion or Creation Club formats differ.
 - [x] Record baseline read, conversion, runtime and diagnostic coverage separately for each format in the compatibility matrix.
 - [ ] Qualify the remaining format and diagnostic cases in the matrix. Evaluate a separate Legendary Edition corpus when practical.
 - [x] Verify success and partial-failure receipts on original inputs with a malformed texture, malformed script, missing master and unsupported interface format.
