@@ -120,6 +120,15 @@ overlap (static, two independent reads; unverified in game). Water, near water i
 same clip-depth bias and no lowering (SPEC-9 row RF-S9-A2-4, unreviewed transfer). LOD water is not
 drawn yet.
 
+The level-32 land mesh of a block leaves out deep submerged terrain that the level-16 meshes keep.
+On the Tamriel pack, every level-16 triangle outside the level-32 coverage of the checked blocks
+lies below the sea plane, except a flat patch of about 540 triangles in one block (probably a lake
+bed, unverified). The whole-block level-32 tier counts as available for every quadrant of its
+block, so the level-16 sea floor under it stays hidden, as the finer tiers do under any block that
+draws. Until LOD water is drawn (#1236), such areas show the background. This is a missing feature
+and not a stand-in: nothing is drawn in place of the water. The water shapes of the same blocks
+are the retail cover for these areas (#1236, unreviewed transfer).
+
 All LOD land materials bind one storage buffer that holds the rectangle. A change writes that
 buffer only. It does not modify a material, because Mudcrab would then prepare every LOD land
 material and specialize every entity that draws with one again.
