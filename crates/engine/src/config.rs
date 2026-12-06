@@ -226,6 +226,11 @@ impl TerrainBlock {
         }
     }
 
+    /// Blocks from the worldspace LOD origin on each axis.
+    pub(crate) fn index(self) -> IVec2 {
+        self.index
+    }
+
     /// The cell side of the block.
     pub(crate) fn level(self) -> i32 {
         self.level
