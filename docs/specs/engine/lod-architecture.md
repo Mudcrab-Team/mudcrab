@@ -97,8 +97,12 @@ such as a pack converted before this tier existed, draws tier 16 wherever level 
 STAND-IN(#1231): retail also reads a cell visibility bitset (SPEC-9 row RF-S9-A3-6, unreviewed transfer); Mudcrab permits every block.
 
 Terrain blocks replace each other as whole blocks (SPEC-9 row RF-S9-A3-9, unreviewed transfer).
-A drawn parent block stays until every child chunk that the pack lists for it is ready. Child
-chunks stay until their parent is ready. The retail time between attach and removal is not known.
+A drawn parent block stays until every child chunk that the pack lists for it is ready, and
+while the query for its child tier is in flight, because that query has not said which children
+exist. A parent block that was not drawing is not held: the finer tiers that are ready draw.
+Child chunks stay until their parent is ready. The retail time between attach and removal is not
+known. A whole level-32 block counts as an available tier only while it draws. A block that has
+split gives up its availability, so the finer tiers answer for their own quadrants.
 
 Terrain draws out to `fBlockMaximumDistance` x
 `fSplitDistanceMult` (375,000 units, 92 cells), measured from the centre of the camera's cell.

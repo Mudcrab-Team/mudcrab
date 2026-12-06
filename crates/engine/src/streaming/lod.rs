@@ -311,9 +311,11 @@ impl LodStreaming {
         }
     }
 
-    /// The blocks that stay whole although their split test is true: the block's own chunk is
-    /// drawn and a child chunk that the pack lists is not ready yet. A parent block and its
-    /// children replace each other as whole blocks (RF-S9-A3-9, unreviewed transfer).
+    /// The blocks whose children may not all be ready: a child chunk that the pack lists is not
+    /// ready yet, or the query for the child tier is still in flight, so the children that exist
+    /// are not all known. A block stays whole although its split test is true when it was
+    /// drawing before ([`block_was_drawn`]): a parent block and its children replace each other as
+    /// whole blocks (RF-S9-A3-9, unreviewed transfer).
     fn blocks_waiting_for_children(&self) -> HashSet<TerrainBlock> {
         let queued = self
             .pending_chunks
@@ -321,7 +323,8 @@ impl LodStreaming {
             .filter(|(generation, _, _)| *generation == self.generation)
             .map(|(_, metadata, _)| metadata.key)
             .filter(|key| !self.chunks.contains_key(key));
-        self.chunks
+        let listed = self
+            .chunks
             .iter()
             .filter(|(_, status)| !matches!(status, LodChunkStatus::Ready { .. }))
             .map(|(key, _)| *key)
@@ -333,8 +336,23 @@ impl LodStreaming {
                 let parent = ChunkKey::new(child.worldspace_id, tier, anchor);
                 matches!(self.chunks.get(&parent), Some(LodChunkStatus::Ready { .. }))
                     .then(|| TerrainBlock::of_chunk(tier, IVec2::new(anchor.x, anchor.y)))
+            });
+        // A query in flight has not said which children exist, so a ready parent cannot yet be
+        // released.
+        let unknown = self
+            .chunks
+            .iter()
+            .filter(|(key, status)| {
+                matches!(status, LodChunkStatus::Ready { .. })
+                    && key
+                        .tier
+                        .finer()
+                        .is_some_and(|child| self.pending_queries.contains(&child))
             })
-            .collect()
+            .map(|(key, _)| {
+                TerrainBlock::of_chunk(key.tier, IVec2::new(key.anchor.x, key.anchor.y))
+            });
+        listed.chain(unknown).collect()
     }
 
     fn has_queued_chunks(&self) -> bool {
@@ -611,6 +629,19 @@ pub(super) fn pending_fixture(metadata: LodChunkMetadata) -> PendingLodChunk {
     }
 }
 
+/// Whether the distances in force changed since `previous`, which then holds them. The effective
+/// distances count: the live full-detail radius forces splits and so decides which tiers a query
+/// must reach (RF-S9-A3-5, unreviewed transfer).
+fn take_distance_change(
+    previous: &mut Option<crate::config::TerrainLodDistances>,
+    config: &EngineConfig,
+) -> bool {
+    let current = config.lod_distances();
+    let changed = previous.as_ref() != Some(&current);
+    *previous = Some(current);
+    changed
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan_lod_chunks(
     mut commands: Commands,
@@ -658,8 +689,7 @@ pub(super) fn plan_lod_chunks(
     };
 
     let center = streaming_center(config.acceptance_screenshot.is_some(), origin.0, camera);
-    let distances_changed = previous_distances.as_ref() != Some(&config.terrain_lod);
-    *previous_distances = Some(config.terrain_lod);
+    let distances_changed = take_distance_change(&mut previous_distances, &config);
     if distances_changed {
         // Resident patches keep their chunks when a distance changes, so no load or removal event
         // would otherwise re-select their tier while the camera stands still.
@@ -1692,6 +1722,47 @@ impl TerrainLodIndex {
 
 type LodPatchFilter = (With<TerrainCoverage>, Without<super::TerrainPatch>);
 
+/// The blocks that waited for children at one selection revision, and the part of them that was
+/// drawing and so is held.
+type HeldCache = Option<(HashSet<TerrainBlock>, u64, HashSet<TerrainBlock>)>;
+
+/// Whether the last selection drew `block`'s own tier: a whole level-32 block is visible, or a
+/// quadrant under a finer block selected its tier. A block that no selection drew has nothing to
+/// hold (RF-S9-A3-9, unreviewed transfer).
+fn block_was_drawn(
+    index: &TerrainLodIndex,
+    block: TerrainBlock,
+    origin: IVec2,
+    block_visibility: &Query<
+        &mut Visibility,
+        (With<TerrainBlockCoverage>, Without<TerrainCoverage>),
+    >,
+) -> bool {
+    let Some(tier) = LodTier::from_side_cells(block.level()) else {
+        return false;
+    };
+    if tier == LodTier::Tier32 {
+        return index.blocks.iter().any(|(&entity, coverage)| {
+            coverage.min == block.min_cell(origin)
+                && block_visibility
+                    .get(entity)
+                    .is_ok_and(|visibility| *visibility != Visibility::Hidden)
+        });
+    }
+    let min = block.min_cell(origin);
+    (0..block.level()).any(|dy| {
+        (0..block.level()).any(|dx| {
+            let cell = min + IVec2::new(dx, dy);
+            (0..4u8).any(|quadrant| {
+                index
+                    .quadrants
+                    .get(&(cell, quadrant))
+                    .is_some_and(|patches| patches.selected == Some(tier))
+            })
+        })
+    })
+}
+
 /// Picks the tier a quadrant draws and, when that changed (or `apply` asks), writes the patches'
 /// visibility. Returns false once the quadrant holds no patches and can be dropped.
 #[allow(clippy::too_many_arguments)]
@@ -1795,6 +1866,7 @@ pub(super) fn update_terrain_lod_visibility(
         (With<TerrainBlockCoverage>, Without<TerrainCoverage>),
     >,
     mut index: Local<TerrainLodIndex>,
+    mut held_cache: Local<HeldCache>,
     mut batches: terrain_batching::LodBatchVisibility,
     mut budget: Option<ResMut<StreamingCommitBudget>>,
     mut metrics: ResMut<StreamingMetrics>,
@@ -1816,6 +1888,14 @@ pub(super) fn update_terrain_lod_visibility(
     {
         if index.remove_block(entity) {
             real_removals = true;
+            // A block that stays alive without readiness no longer draws: the finer tiers get
+            // its quadrants back, so the block must not draw over them. A despawned node has no
+            // visibility to write.
+            if let Ok(mut visibility) = block_visibility.get_mut(entity)
+                && *visibility != Visibility::Hidden
+            {
+                *visibility = Visibility::Hidden;
+            }
         }
         let expected = replaced_sources.contains(&entity);
         if !expected && !removals.near_patches.contains(entity) && !removed_near.contains(&entity) {
@@ -1860,7 +1940,26 @@ pub(super) fn update_terrain_lod_visibility(
     let distances = streaming.p0().terrain_distances(config.lod_distances());
     let grid_origin = streaming.p0().grid_origin;
     let split_started = Instant::now();
-    let held = streaming.p0().blocks_waiting_for_children();
+    let candidates = streaming.p0().blocks_waiting_for_children();
+    let revision = streaming.p0().visibility_revision;
+    // Only a block that was drawing is held. The scan of a block's quadrants repeats only when
+    // the candidates or the last selection changed.
+    let held = match &*held_cache {
+        Some((cached_candidates, cached_revision, cached_held))
+            if *cached_revision == revision && *cached_candidates == candidates =>
+        {
+            cached_held.clone()
+        }
+        _ => {
+            let held: HashSet<TerrainBlock> = candidates
+                .iter()
+                .copied()
+                .filter(|block| block_was_drawn(&index, *block, grid_origin, &block_visibility))
+                .collect();
+            *held_cache = Some((candidates, revision, held.clone()));
+            held
+        }
+    };
     let held_changed = held != streaming.p0().held_blocks;
     let (force_apply, split_changed, radius_changed) = {
         let state = streaming.p0();
@@ -1931,15 +2030,12 @@ pub(super) fn update_terrain_lod_visibility(
                 (*cell - grid_origin).div_euclid(IVec2::splat(LodTier::Tier32.side_cells()))
             })
             .collect();
-        let blocks = BlockAvailability {
-            origin: grid_origin,
-            ready: index
-                .blocks
-                .values()
-                .map(|coverage| coverage.anchor)
-                .filter(|anchor| !blocked_blocks.contains(anchor))
-                .collect(),
-        };
+        let ready_blocks_unblocked: HashSet<IVec2> = index
+            .blocks
+            .values()
+            .map(|coverage| coverage.anchor)
+            .filter(|anchor| !blocked_blocks.contains(anchor))
+            .collect();
         index.batch_quadrants = batch_available.len();
         let changed = std::mem::take(&mut index.changed);
         let mut visible_patches = index.visible_lod_patches;
@@ -1957,6 +2053,26 @@ pub(super) fn update_terrain_lod_visibility(
             *cell_tiers
                 .entry(cell)
                 .or_insert_with(|| split_tests.tier(&distances, camera_pos, cell, &held))
+        };
+        // A ready block is an available tier only where it draws: it draws when it is the wanted
+        // tier at its nearest cell. A block splits as a whole, so every cell of it wants the same
+        // tier. The decision is made before the quadrants select, so a block that has split gives
+        // up its availability bit and the finer tiers answer for their quadrants
+        // (RF-S9-A3-9, unreviewed transfer).
+        let camera_in_cells = camera_cell(camera_pos);
+        let blocks = BlockAvailability {
+            origin: grid_origin,
+            ready: index
+                .blocks
+                .values()
+                .filter(|coverage| {
+                    let nearest = camera_in_cells
+                        .clamp(coverage.min, coverage.min + IVec2::splat(coverage.side - 1));
+                    ready_blocks_unblocked.contains(&coverage.anchor)
+                        && wanted_for_cell(nearest) == Some(LodTier::Tier32)
+                })
+                .map(|coverage| coverage.anchor)
+                .collect(),
         };
         // A move recomputes every quadrant's selection but writes only the quadrants whose
         // selection changed, matching the index's external-mutation contract; an explicit
@@ -2002,15 +2118,10 @@ pub(super) fn update_terrain_lod_visibility(
         }
         index.visible_lod_patches = visible_patches;
 
-        // A whole block draws when it is the wanted tier at its nearest cell. A block splits as a
-        // whole, so every cell of it wants the same tier (RF-S9-A3-9, unreviewed transfer).
-        let camera_in_cells = camera_cell(camera_pos);
+        // A whole block draws exactly where it is an available tier.
         let mut visible_blocks = 0usize;
         for (&entity, &coverage) in &index.blocks {
-            let nearest =
-                camera_in_cells.clamp(coverage.min, coverage.min + IVec2::splat(coverage.side - 1));
-            let draws = blocks.ready.contains(&coverage.anchor)
-                && wanted_for_cell(nearest) == Some(LodTier::Tier32);
+            let draws = blocks.ready.contains(&coverage.anchor);
             // Few blocks exist, so each is compared with its actual visibility.
             if let Ok(mut visibility) = block_visibility.get_mut(entity) {
                 let next = if draws {
@@ -3224,6 +3335,72 @@ mod tests {
         ]);
         assert_eq!(lod_data_worldspace(201, Some(&broken)), None);
         assert_eq!(lod_data_worldspace(202, Some(&broken)), None);
+    }
+
+    #[test]
+    fn a_change_of_the_live_full_detail_radius_counts_as_a_change_of_the_lod_distances() {
+        let mut config = EngineConfig::default();
+        let mut previous = None;
+        assert!(take_distance_change(&mut previous, &config), "first frame");
+        assert!(!take_distance_change(&mut previous, &config), "no change");
+        config.stream_radius += 1;
+        assert!(
+            take_distance_change(&mut previous, &config),
+            "the forced split follows the loaded grid, so queries must follow it too"
+        );
+        config.terrain_lod.split_distance_mult += 0.5;
+        assert!(take_distance_change(&mut previous, &config));
+        assert!(!take_distance_change(&mut previous, &config));
+    }
+
+    #[test]
+    fn near_terrain_overlay_follows_the_forced_split_of_the_loaded_grid() {
+        use bevy::ecs::system::SystemState;
+
+        let mut world = World::new();
+        let mut images = Assets::<Image>::default();
+        let fine_atlas = images.add(Image::default());
+        let coarse_atlas = images.add(Image::default());
+        let fine_root = world.spawn(TerrainLodOverlay(fine_atlas)).id();
+        let coarse_root = world.spawn(TerrainLodOverlay(coarse_atlas)).id();
+        let origin = LodOrigin::new(0, 0);
+        let worldspace = 1;
+        // The level-8 block that starts at cell 8 touches the 5x5 loaded grid of a camera at
+        // cell 6, so it splits whatever the split distance says (RF-S9-A3-5).
+        let cell = IVec2::new(8, 0);
+        let camera = DVec2::new(6.5, 0.5) * f64::from(CELL_SIZE);
+        let mut streaming = LodStreaming::default();
+        for (tier, root) in [(LodTier::Tier4, fine_root), (LodTier::Tier8, coarse_root)] {
+            let anchor = origin.chunk_for_cell(tier, cell.x, cell.y);
+            streaming.chunks.insert(
+                ChunkKey::new(worldspace, tier, anchor),
+                LodChunkStatus::Ready { root, origin },
+            );
+        }
+        let mut state = SystemState::<Query<&TerrainLodOverlay>>::new(&mut world);
+        let overlays = state.get(&world).expect("the overlay query is valid");
+        let short = TerrainLodDistances {
+            split_distance_mult: 0.25,
+            ..TerrainLodDistances::default()
+        };
+        let with_grid = TerrainLodDistances {
+            near_grid_radius: Some(2),
+            ..short
+        };
+        assert_eq!(
+            streaming
+                .near_terrain_overlay(&overlays, worldspace, None, camera, cell, &with_grid)
+                .map(|(_, _, width)| width),
+            Some(4.0),
+            "the loaded grid forces the split, as the visibility selection does"
+        );
+        assert_eq!(
+            streaming
+                .near_terrain_overlay(&overlays, worldspace, None, camera, cell, &short)
+                .map(|(_, _, width)| width),
+            Some(8.0),
+            "without the grid the block stays whole"
+        );
     }
 
     /// A quadrant mesh the way the `.btr` importer writes it: any vertex count, a reference
@@ -4959,7 +5136,8 @@ mod tests {
             let metadata = LodChunkMetadata {
                 key: ChunkKey::new(0x3c, tier, shared::lod::ChunkAnchor::new(1, -1)),
                 origin: LodOrigin::new(0, 0),
-                source_cells: vec![[32, -32]],
+                // The lowest cell of the chunk, so that validation reaches the tier check.
+                source_cells: vec![[tier.side_cells(), -tier.side_cells()]],
                 ..retry_test_metadata()
             };
             let mut pending = pending_fixture(metadata.clone());
@@ -5037,6 +5215,79 @@ mod tests {
                     world.get::<TerrainSurfaceReady>(block).is_none(),
                     "a refused chunk gives no surface"
                 );
+                assert_eq!(
+                    world.resource::<StreamingMetrics>().failed_lod_chunks,
+                    1,
+                    "{tier:?} with quadrant node {with_quadrant}: the chunk fails once"
+                );
+            }
+        }
+    }
+
+    /// The reason a whole-block node is refused names the cause: a level-16 chunk with a source
+    /// cell inside its block reaches the tier check, and a level-32 chunk with a quadrant node
+    /// beside the block does not pass.
+    #[test]
+    fn a_whole_block_node_is_refused_with_the_tier_as_the_reason() {
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mesh = meshes.add(
+            Mesh::new(PrimitiveTopology::TriangleList, default())
+                .with_inserted_attribute(
+                    Mesh::ATTRIBUTE_POSITION,
+                    vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+                )
+                .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3])
+                .with_inserted_attribute(
+                    Mesh::ATTRIBUTE_UV_0,
+                    vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                )
+                .with_inserted_indices(Indices::U32(vec![0, 1, 2])),
+        );
+        world.insert_resource(meshes);
+        for (tier, expected) in [
+            (LodTier::Tier16, Err("which only level 32 uses")),
+            (LodTier::Tier32, Ok(())),
+        ] {
+            let metadata = LodChunkMetadata {
+                key: ChunkKey::new(0x3c, tier, shared::lod::ChunkAnchor::new(1, -1)),
+                origin: LodOrigin::new(0, 0),
+                source_cells: vec![[tier.side_cells(), -tier.side_cells()]],
+                ..retry_test_metadata()
+            };
+            let root = world.spawn_empty().id();
+            let block = world
+                .spawn((Name::new(nodes::terrain_block()), ChildOf(root)))
+                .id();
+            world.spawn((Mesh3d(mesh.clone()), ChildOf(block)));
+            let outcome = world
+                .run_system_once(
+                    move |children: Query<&Children>,
+                          names: Query<&Name>,
+                          mesh_handles: Query<&Mesh3d>,
+                          meshes: Res<Assets<Mesh>>| {
+                        validate_lod_scene(
+                            root,
+                            &metadata,
+                            &children,
+                            &names,
+                            &mesh_handles,
+                            &meshes,
+                        )
+                        .map(|scene| scene.block.is_some())
+                    },
+                )
+                .unwrap();
+            match expected {
+                Ok(()) => assert_eq!(outcome, Ok(true), "{tier:?}"),
+                Err(reason) => {
+                    let error = outcome.expect_err("a block node on another tier is refused");
+                    assert!(error.contains(reason), "{tier:?}: {error}");
+                    assert!(
+                        !error.contains("outside its chunk"),
+                        "the source cell is inside the block: {error}"
+                    );
+                }
             }
         }
     }
@@ -5163,19 +5414,210 @@ mod tests {
 
     #[test]
     fn a_whole_block_that_is_removed_or_loses_readiness_gives_its_quadrants_back() {
-        let (mut world, _, block, finer) = whole_block_world(80.0);
-        world
-            .run_system_once(update_terrain_lod_visibility)
-            .unwrap();
-        assert_eq!(*world.get::<Visibility>(finer).unwrap(), Visibility::Hidden);
-        world.entity_mut(block).remove::<TerrainSurfaceReady>();
-        world
-            .run_system_once(update_terrain_lod_visibility)
-            .unwrap();
+        let (mut app, _, block, finer) = held_block_app(80.0);
+        app.update();
+        assert_eq!(visibility_of(&app, finer), Visibility::Hidden);
+        assert_eq!(visibility_of(&app, block), Visibility::Inherited);
+        app.world_mut()
+            .entity_mut(block)
+            .remove::<TerrainSurfaceReady>();
+        app.update();
         assert_eq!(
-            *world.get::<Visibility>(finer).unwrap(),
+            visibility_of(&app, finer),
             Visibility::Inherited,
             "without the block, the level-16 quadrant is the best ready tier"
+        );
+        assert_eq!(
+            visibility_of(&app, block),
+            Visibility::Hidden,
+            "the block that stays alive without readiness stops drawing over the finer tier"
+        );
+    }
+
+    /// An app that runs the visibility selection over `whole_block_world`'s block and level-16
+    /// quadrant, with the block's chunk ready and the camera `cells_east` cells east of its west
+    /// edge. Returns the app, the camera, the block node and the quadrant.
+    fn held_block_app(cells_east: f32) -> (App, Entity, Entity, Entity) {
+        let mut app = App::new();
+        app.insert_resource(EngineConfig::default())
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(StreamingMetrics::default())
+            .insert_resource(ProfilingState::default())
+            .insert_resource(LodStreaming {
+                level32_present: true,
+                ..default()
+            })
+            .add_systems(Update, update_terrain_lod_visibility);
+        let world = app.world_mut();
+        let camera = world
+            .spawn((
+                StreamingCamera,
+                Transform::from_xyz(CELL_SIZE * (cells_east + 0.5), 0.0, -CELL_SIZE * 0.5),
+            ))
+            .id();
+        let block = world
+            .spawn((
+                TerrainBlockCoverage {
+                    anchor: IVec2::ZERO,
+                    min: IVec2::ZERO,
+                    side: 32,
+                },
+                TerrainSurfaceReady,
+                Visibility::Hidden,
+            ))
+            .id();
+        let finer = world
+            .spawn((
+                TerrainCoverage {
+                    grid: IVec2::new(1, 1),
+                    quadrant: 0,
+                    tier: Some(LodTier::Tier16),
+                },
+                TerrainSurfaceReady,
+                Visibility::Hidden,
+            ))
+            .id();
+        let parent = ChunkKey::new(0x3c, LodTier::Tier32, ChunkAnchor::new(0, 0));
+        world.resource_mut::<LodStreaming>().chunks.insert(
+            parent,
+            LodChunkStatus::Ready {
+                root: block,
+                origin: LodOrigin::new(0, 0),
+            },
+        );
+        (app, camera, block, finer)
+    }
+
+    fn move_camera_east(app: &mut App, camera: Entity, cells_east: f32) {
+        app.world_mut()
+            .get_mut::<Transform>(camera)
+            .unwrap()
+            .translation
+            .x = CELL_SIZE * (cells_east + 0.5);
+    }
+
+    fn visibility_of(app: &App, entity: Entity) -> Visibility {
+        *app.world().get::<Visibility>(entity).unwrap()
+    }
+
+    #[test]
+    fn a_drawn_block_stays_whole_while_a_listed_child_loads() {
+        let (mut app, camera, block, finer) = held_block_app(80.0);
+        app.update();
+        assert_eq!(visibility_of(&app, block), Visibility::Inherited);
+        let child = ChunkKey::new(0x3c, LodTier::Tier16, ChunkAnchor::new(0, 0));
+        app.world_mut()
+            .resource_mut::<LodStreaming>()
+            .chunks
+            .insert(
+                child,
+                LodChunkStatus::Loading {
+                    root: finer,
+                    generation: 0,
+                    origin: LodOrigin::new(0, 0),
+                },
+            );
+        move_camera_east(&mut app, camera, 5.0);
+        app.update();
+        assert_eq!(
+            visibility_of(&app, block),
+            Visibility::Inherited,
+            "the block that was drawing waits for its child"
+        );
+        assert_eq!(visibility_of(&app, finer), Visibility::Hidden);
+        app.world_mut()
+            .resource_mut::<LodStreaming>()
+            .chunks
+            .insert(
+                child,
+                LodChunkStatus::Ready {
+                    root: finer,
+                    origin: LodOrigin::new(0, 0),
+                },
+            );
+        app.update();
+        assert_eq!(visibility_of(&app, block), Visibility::Hidden);
+        assert_eq!(visibility_of(&app, finer), Visibility::Inherited);
+    }
+
+    #[test]
+    fn a_block_that_was_not_drawing_is_not_held_for_a_loading_child() {
+        // The camera starts inside the block: the finer tier draws and the block never did.
+        let (mut app, _, block, finer) = held_block_app(5.0);
+        let child = ChunkKey::new(0x3c, LodTier::Tier16, ChunkAnchor::new(1, 0));
+        let other = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<LodStreaming>()
+            .chunks
+            .insert(
+                child,
+                LodChunkStatus::Loading {
+                    root: other,
+                    generation: 0,
+                    origin: LodOrigin::new(0, 0),
+                },
+            );
+        app.update();
+        assert_eq!(
+            visibility_of(&app, block),
+            Visibility::Hidden,
+            "a block that was not drawing is not held"
+        );
+        assert_eq!(visibility_of(&app, finer), Visibility::Inherited);
+    }
+
+    #[test]
+    fn a_drawn_block_stays_whole_while_the_query_for_its_children_is_in_flight() {
+        let (mut app, camera, block, finer) = held_block_app(80.0);
+        app.update();
+        assert_eq!(visibility_of(&app, block), Visibility::Inherited);
+        // No child is listed yet: the query that would list them has not answered.
+        app.world_mut()
+            .resource_mut::<LodStreaming>()
+            .pending_queries
+            .insert(LodTier::Tier16);
+        move_camera_east(&mut app, camera, 5.0);
+        app.update();
+        assert_eq!(
+            visibility_of(&app, block),
+            Visibility::Inherited,
+            "the block waits until the query says which children exist"
+        );
+        assert_eq!(visibility_of(&app, finer), Visibility::Hidden);
+        app.world_mut()
+            .resource_mut::<LodStreaming>()
+            .pending_queries
+            .remove(&LodTier::Tier16);
+        app.update();
+        assert_eq!(
+            visibility_of(&app, block),
+            Visibility::Hidden,
+            "an answered query that lists no child releases the block"
+        );
+        assert_eq!(visibility_of(&app, finer), Visibility::Inherited);
+    }
+
+    #[test]
+    fn a_split_block_does_not_hide_the_finer_tier_for_a_quadrant_it_cannot_cover() {
+        // The camera is 40 cells east: the level-32 block has split (its box is 8 cells away) and
+        // the level-16 block under it has not (24 cells away), so the quadrant wants level 16. Only
+        // a level-8 patch is ready there, and no child chunk is known, so nothing holds the block.
+        // The block's availability bit must go with its drawing: the finer patch draws.
+        let (mut app, _, block, finer) = held_block_app(40.0);
+        app.world_mut()
+            .get_mut::<TerrainCoverage>(finer)
+            .unwrap()
+            .tier = Some(LodTier::Tier8);
+        app.update();
+        assert_eq!(
+            visibility_of(&app, block),
+            Visibility::Hidden,
+            "the split block does not draw"
+        );
+        assert_eq!(
+            visibility_of(&app, finer),
+            Visibility::Inherited,
+            "the ready finer patch stands in instead of a block that does not draw"
         );
     }
 

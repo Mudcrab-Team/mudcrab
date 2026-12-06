@@ -226,6 +226,16 @@ impl TerrainBlock {
         }
     }
 
+    /// The cell side of the block.
+    pub(crate) fn level(self) -> i32 {
+        self.level
+    }
+
+    /// The lowest cell of the block, for a LOD grid that starts at `origin`.
+    pub(crate) fn min_cell(self, origin: IVec2) -> IVec2 {
+        origin + self.index * self.level
+    }
+
     /// The planar distance in Creation units from `camera` to this block's box; zero inside it.
     fn distance(self, camera: DVec2, origin: IVec2) -> f32 {
         let cell_size = f64::from(CELL_SIZE);
@@ -473,6 +483,10 @@ impl TerrainLodDistances {
         match tier {
             LodTier::Tier4 => below(8),
             LodTier::Tier8 => below(16),
+            // Level 16 is needed only below a level-32 block that splits. This holds where every
+            // level-16 chunk has a level-32 parent. Every world space of the test pack that
+            // holds a level-32 chunk has one for each of its level-16 chunks (checked with a
+            // database query); a world space with no level-32 chunk uses level 16 as widest tier.
             LodTier::Tier16 if self.widest_terrain_tier == LodTier::Tier32 => below(32).min(view),
             LodTier::Tier16 | LodTier::Tier32 => view,
         }

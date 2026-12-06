@@ -203,7 +203,7 @@ pub(super) fn update_near_terrain_blend(
                     environment.as_deref(),
                     camera,
                     grid,
-                    &world.config.terrain_lod,
+                    &world.config.lod_distances(),
                 );
                 record_missing_blend_bindings(&mut metrics, noise.is_none(), overlay.is_none());
                 let (image, base, width) = overlay?;
