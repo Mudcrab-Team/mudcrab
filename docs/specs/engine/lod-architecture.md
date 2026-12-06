@@ -110,11 +110,13 @@ known, so the rule below is Mudcrab's own and stays simple. It has three parts, 
    so the parent stays. A query that failed for good keeps the parent as well: the children are
    never learned, and the whole block is better than a gap.
 2. **Resolve the chain in one pass.** A block that stays whole is called held. A candidate is held
-   when it drew in the last selection, or when it succeeds a drawn block: every ancestor between
+   when it drew whole in the last selection (it was the wanted block and it drew), or when it
+   succeeds such a block: every ancestor between
    them splits and is not held itself. The walk goes from the widest block down and decides each
    block once, so a chain 32, 16, 8 settles in one pass and the next pass finds the same answer.
-   A parent that became ready over finer terrain that already draws is not held. "Drew" reads the
-   last applied selection, which includes quadrants drawn by a finalized batch and the quadrants
+   A parent that became ready over finer terrain that already draws is not held, and neither is a
+   parent that only stands in over a sibling that is still loading (a partial fallback). "Drew"
+   reads the last applied selection, which includes quadrants drawn by a finalized batch and the quadrants
    of a level-32 chunk in the quadrant layout.
 3. **Unload only what no longer draws.** A resident chunk stays while it is inside its tier's
    unload radius or the last selection draws it, so a replacement is attached before the old
@@ -123,8 +125,11 @@ known, so the rule below is Mudcrab's own and stays simple. It has three parts, 
    keeps chunks out to the full view reach, even where level 32 is the widest tier: a cell whose
    level-32 block cannot draw has no other surface, so its fallback must be in range.
 
-A quadrant that the children omit stays empty after the handoff, as the retail whole-block
-replacement does (unverified: no retail pack with an omitted quadrant was compared).
+A quadrant that the children omit is filled by the ready coarser patch of the same cell, as the
+per-quadrant selection does everywhere: it takes the finest ready tier at least as coarse as the
+wanted tier, and the later passes with the same inputs give the same answer. A whole level-32 block
+cannot fill one quadrant, so after it splits, a quadrant that its children omit stays empty. Whether
+retail fills such a quadrant is unverified (#1248).
 STAND-IN(#1248): the handoff rule is not the retail rule. Narrowing the level-16 reach to the
 cells where a level-32 block draws is a possible saving; it is not done because it needs a
 per-block query.
