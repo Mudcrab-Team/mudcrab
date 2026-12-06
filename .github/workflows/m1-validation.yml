@@ -7,6 +7,7 @@ on:
       - '.github/workflows/m1-validation.yml'
       - '.github/workflows/m1-linux-replay.yml'
       - '.github/workflows/m1-workspace.yml'
+      - '.github/workflows/m1-windows-portability.yml'
       - 'scripts/m1_software_vulkan_smoke.sh'
       - 'scripts/m1_walk_smoke.py'
       - 'scripts/m1_reference_vulkan.sh'
@@ -76,15 +77,6 @@ jobs:
           cargo test --locked --profile quick -p converter
           --test fixture_round_trip --test fixture_interior_pipeline
           --test fixture_doors --test repair_fixture
-      - name: Check the Windows catalog and physics regressions
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo test --locked --profile quick -p engine --lib `
-            app::tests::parallel_world_catalog_open_matches_serial_open_and_preserves_errors -- --exact
-          cargo test --locked --profile quick -p engine --lib `
-            physics::walk_support_tests::all_rapier_body_position_propagations_refresh_broad_phase -- --exact
       - name: Upload original fixture and software smoke reports
         if: always()
         uses: actions/upload-artifact@v4

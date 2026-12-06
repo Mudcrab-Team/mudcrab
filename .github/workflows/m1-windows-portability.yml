@@ -1,0 +1,35 @@
+name: M1 Windows portability tests
+
+on:
+  push:
+    branches: [m1-validation]
+    paths:
+      - '.github/workflows/m1-windows-portability.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.98.1'
+      - name: Verify the catalog test releases both cache mappings
+        run: >-
+          cargo test --locked --profile quick -p engine --lib
+          app::tests::parallel_world_catalog_open_matches_serial_open_and_preserves_errors -- --exact
+      - name: Verify the Rapier source and broad-phase regression
+        run: >-
+          cargo test --locked --profile quick -p engine --lib
+          physics::walk_support_tests::all_rapier_body_position_propagations_refresh_broad_phase -- --exact
