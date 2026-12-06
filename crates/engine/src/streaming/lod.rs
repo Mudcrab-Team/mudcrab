@@ -2047,9 +2047,11 @@ pub(super) fn update_terrain_lod_visibility(
     let distances = streaming.p0().terrain_distances(config.lod_distances());
     let grid_origin = streaming.p0().grid_origin;
     let split_started = Instant::now();
-    // A whole block cannot hide one quadrant, so a level-32 block over a land-hide quadrant is
-    // not an available tier. It cannot draw whole, so it holds nothing: the finer tiers answer
-    // for its cells in the same pass.
+    // A whole block cannot hide one quadrant, so a whole level-32 block over a land-hide quadrant
+    // is not an available tier. It cannot draw whole, so it holds nothing: the finer tiers answer
+    // for its cells in the same pass. A level-32 chunk in the quadrant layout has no block node
+    // and hides one quadrant on its own, so it is never blocked.
+    let whole_blocks: HashSet<IVec2> = index.blocks.values().map(|block| block.anchor).collect();
     let blocked_blocks: HashSet<IVec2> = hidden_terrain
         .quadrants
         .iter()
@@ -2059,7 +2061,9 @@ pub(super) fn update_terrain_lod_visibility(
         })
         .collect();
     let is_blocked = |block: TerrainBlock| {
-        block.level() == LodTier::Tier32.side_cells() && blocked_blocks.contains(&block.index())
+        block.level() == LodTier::Tier32.side_cells()
+            && blocked_blocks.contains(&block.index())
+            && whole_blocks.contains(&block.index())
     };
     let candidates: HashSet<TerrainBlock> = streaming
         .p0()
@@ -2082,21 +2086,23 @@ pub(super) fn update_terrain_lod_visibility(
         resolve_holds(
             &candidates,
             |block| {
-                *drew_cache.entry(block).or_insert_with(|| {
-                    !is_blocked(block)
-                        && state.split_tests.decided.contains(&block)
-                        && block_was_drawn(
-                            &state.applied_selection,
-                            &index.blocks,
-                            block,
-                            grid_origin,
-                            |entity| {
-                                block_visibility
-                                    .get(entity)
-                                    .is_ok_and(|visibility| *visibility != Visibility::Hidden)
-                            },
-                        )
-                })
+                // The block can become blocked in a pass that keeps the revision, so the cached
+                // answer is never read for a blocked block.
+                !is_blocked(block)
+                    && *drew_cache.entry(block).or_insert_with(|| {
+                        state.split_tests.decided.contains(&block)
+                            && block_was_drawn(
+                                &state.applied_selection,
+                                &index.blocks,
+                                block,
+                                grid_origin,
+                                |entity| {
+                                    block_visibility
+                                        .get(entity)
+                                        .is_ok_and(|visibility| *visibility != Visibility::Hidden)
+                                },
+                            )
+                    })
             },
             |block| distances.terrain_block_splits(camera_pos, grid_origin, block),
         )
@@ -6486,6 +6492,141 @@ mod tests {
             Visibility::Inherited,
             "the drawn block waits for its loading child"
         );
+        app.world_mut().spawn(HiddenTerrainQuadrants {
+            grid: IVec2::new(5, 5),
+            mask: 0b0001,
+        });
+        app.update();
+        assert_eq!(visibility_of(&app, block), Visibility::Hidden);
+        assert_eq!(
+            visibility_of(&app, near),
+            Visibility::Inherited,
+            "the ready level-4 patch draws in the first pass"
+        );
+        assert_eq!(visibility_of(&app, middle), Visibility::Hidden);
+    }
+
+    #[test]
+    fn a_legacy_level_32_chunk_keeps_its_hold_over_a_land_hide_quadrant() {
+        // A level-32 chunk in the quadrant layout hides one quadrant on its own, so a land-hide
+        // quadrant does not stop it from drawing or from holding its cells.
+        let (mut app, camera, block, finer) = held_block_app(80.0);
+        app.world_mut().despawn(block);
+        let legacy = app
+            .world_mut()
+            .spawn((
+                TerrainCoverage {
+                    grid: IVec2::new(1, 1),
+                    quadrant: 0,
+                    tier: Some(LodTier::Tier32),
+                },
+                TerrainSurfaceReady,
+                Visibility::Hidden,
+            ))
+            .id();
+        let origin = LodOrigin::new(0, 0);
+        let mut streaming = app.world_mut().resource_mut::<LodStreaming>();
+        streaming.chunks.insert(
+            ChunkKey::new(0x3c, LodTier::Tier32, ChunkAnchor::new(0, 0)),
+            LodChunkStatus::Ready {
+                root: legacy,
+                origin,
+            },
+        );
+        app.update();
+        assert_eq!(visibility_of(&app, legacy), Visibility::Inherited);
+        let other = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<LodStreaming>()
+            .chunks
+            .insert(
+                ChunkKey::new(0x3c, LodTier::Tier16, ChunkAnchor::new(0, 0)),
+                LodChunkStatus::Loading {
+                    root: other,
+                    generation: 0,
+                    origin,
+                },
+            );
+        move_camera_east(&mut app, camera, 5.0);
+        app.world_mut().spawn(HiddenTerrainQuadrants {
+            grid: IVec2::new(5, 5),
+            mask: 0b0001,
+        });
+        app.update();
+        assert_eq!(
+            visibility_of(&app, legacy),
+            Visibility::Inherited,
+            "the legacy parent keeps drawing while its child loads"
+        );
+        assert_eq!(visibility_of(&app, finer), Visibility::Hidden);
+    }
+
+    #[test]
+    fn a_land_hide_arrival_does_not_hold_a_successor_from_a_cached_draw_answer() {
+        // Level 32 draws whole and is held while one level-16 child loads. A ready level-16 block
+        // under it waits for its own level-8 child. Passes with no change warm the draw answer of
+        // the level-32 block. A land-hide quadrant then lands under it as the camera moves in: the
+        // block cannot draw whole, so the cached answer must not hold the level-16 block.
+        let (mut app, camera, block, _) = held_block_app(80.0);
+        let origin = LodOrigin::new(0, 0);
+        let (ready, loading_16, loading_8) = {
+            let world = app.world_mut();
+            (
+                world.spawn_empty().id(),
+                world.spawn_empty().id(),
+                world.spawn_empty().id(),
+            )
+        };
+        let loading = |root| LodChunkStatus::Loading {
+            root,
+            generation: 0,
+            origin,
+        };
+        {
+            let mut streaming = app.world_mut().resource_mut::<LodStreaming>();
+            streaming.chunks.insert(
+                ChunkKey::new(0x3c, LodTier::Tier16, ChunkAnchor::new(0, 0)),
+                LodChunkStatus::Ready {
+                    root: ready,
+                    origin,
+                },
+            );
+            streaming.chunks.insert(
+                ChunkKey::new(0x3c, LodTier::Tier16, ChunkAnchor::new(1, 0)),
+                loading(loading_16),
+            );
+            streaming.chunks.insert(
+                ChunkKey::new(0x3c, LodTier::Tier8, ChunkAnchor::new(0, 0)),
+                loading(loading_8),
+            );
+        }
+        let patch = |world: &mut World, tier: LodTier| {
+            world
+                .spawn((
+                    TerrainCoverage {
+                        grid: IVec2::new(5, 5),
+                        // Quadrant 0 is the land-hide quadrant below, which no tier draws.
+                        quadrant: 1,
+                        tier: Some(tier),
+                    },
+                    TerrainSurfaceReady,
+                    Visibility::Hidden,
+                ))
+                .id()
+        };
+        let (near, middle) = (
+            patch(app.world_mut(), LodTier::Tier4),
+            patch(app.world_mut(), LodTier::Tier16),
+        );
+        for _ in 0..4 {
+            app.update();
+        }
+        assert_eq!(
+            visibility_of(&app, block),
+            Visibility::Inherited,
+            "the block draws and is held while a level-16 child loads"
+        );
+        move_camera_east(&mut app, camera, 5.0);
         app.world_mut().spawn(HiddenTerrainQuadrants {
             grid: IVec2::new(5, 5),
             mask: 0b0001,
