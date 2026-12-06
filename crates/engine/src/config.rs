@@ -231,6 +231,12 @@ impl TerrainBlock {
         self.level
     }
 
+    /// The block of the next wider tier that holds this block, or `None` for the widest block.
+    pub(crate) fn parent(self) -> Option<Self> {
+        let tier = LodTier::from_side_cells(self.level)?.coarser()?;
+        Some(Self::of_chunk(tier, self.index.div_euclid(IVec2::splat(2))))
+    }
+
     /// The lowest cell of the block, for a LOD grid that starts at `origin`.
     pub(crate) fn min_cell(self, origin: IVec2) -> IVec2 {
         origin + self.index * self.level
@@ -483,11 +489,9 @@ impl TerrainLodDistances {
         match tier {
             LodTier::Tier4 => below(8),
             LodTier::Tier8 => below(16),
-            // Level 16 is needed only below a level-32 block that splits. This holds where every
-            // level-16 chunk has a level-32 parent. Every world space of the test pack that
-            // holds a level-32 chunk has one for each of its level-16 chunks (checked with a
-            // database query); a world space with no level-32 chunk uses level 16 as widest tier.
-            LodTier::Tier16 if self.widest_terrain_tier == LodTier::Tier32 => below(32).min(view),
+            // Level 16 reaches the view even where level 32 is the widest tier. A cell whose
+            // level-32 block cannot draw (missing, failed or not ready) has no other surface, so
+            // its level-16 chunk must be queried and kept there. That also keeps the reach of main.
             LodTier::Tier16 | LodTier::Tier32 => view,
         }
     }

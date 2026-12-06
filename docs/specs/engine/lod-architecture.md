@@ -53,7 +53,7 @@ so fast travel cannot strand half-loaded chunks. Unload uses hysteresis:
 drop a tier only when the camera leaves tier range plus a margin ring, so
 boundary oscillation does not thrash loads.
 Each tier queries, admits, retains and unloads at its own reach plus two
-cells. With the default reach of 17/33/66/92 cells that is 19/35/68/94 cells for
+cells. With the default reach of 17/33/92/92 cells that is 19/35/94/94 cells for
 tiers 4/8/16/32. Coarse tiers retain inner coverage for fallback while finer data is
 pending or unavailable.
 
@@ -97,11 +97,39 @@ such as a pack converted before this tier existed, draws tier 16 wherever level 
 STAND-IN(#1231): retail also reads a cell visibility bitset (SPEC-9 row RF-S9-A3-6, unreviewed transfer); Mudcrab permits every block.
 
 Terrain blocks replace each other as whole blocks (SPEC-9 row RF-S9-A3-9, unreviewed transfer).
-A drawn parent block stays until every child chunk that the pack lists for it is ready, and
-while the query for its child tier is in flight, because that query has not said which children
-exist. A parent block that was not drawing is not held: the finer tiers that are ready draw.
-Child chunks stay until their parent is ready. The retail time between attach and removal is not
-known. A whole level-32 block counts as an available tier only while it draws. A block that has
+The retail time between the attach of a replacement and the removal of the old block is not
+known, so the rule below is Mudcrab's own and stays simple. It has three parts, all in
+`update_terrain_lod_visibility` and `plan_lod_chunks`, and one property test
+(`the_handoff_rule_keeps_its_invariant`) covers the first two.
+
+1. **Replace whole, only when every child is ready.** A block that was drawing is replaced by its
+   children only in a pass where every child chunk that the pack lists is ready and the query for
+   the child tier has answered. A tier counts as answered only after a query of the current
+   generation returned. A query that is in flight, failed and waits for a retry, was never
+   submitted (requests paused, queue refused), or was cleared by a camera move has not answered,
+   so the parent stays. A query that failed for good keeps the parent as well: the children are
+   never learned, and the whole block is better than a gap.
+2. **Resolve the chain in one pass.** A block that stays whole is called held. A candidate is held
+   when it drew in the last selection, or when it succeeds a drawn block: every ancestor between
+   them splits and is not held itself. The walk goes from the widest block down and decides each
+   block once, so a chain 32, 16, 8 settles in one pass and the next pass finds the same answer.
+   A parent that became ready over finer terrain that already draws is not held. "Drew" reads the
+   last applied selection, which includes quadrants drawn by a finalized batch and the quadrants
+   of a level-32 chunk in the quadrant layout.
+3. **Unload only what no longer draws.** A resident chunk stays while it is inside its tier's
+   unload radius or the last selection draws it, so a replacement is attached before the old
+   chunk goes, and a quadrant that a ready parent omits keeps its finer chunk. A chunk that
+   failed and draws nothing is dropped beyond its radius and is not retried. Level 16 queries and
+   keeps chunks out to the full view reach, even where level 32 is the widest tier: a cell whose
+   level-32 block cannot draw has no other surface, so its fallback must be in range.
+
+A quadrant that the children omit stays empty after the handoff, as the retail whole-block
+replacement does (unverified: no retail pack with an omitted quadrant was compared).
+STAND-IN(#1248): the handoff rule is not the retail rule. Narrowing the level-16 reach to the
+cells where a level-32 block draws is a possible saving; it is not done because it needs a
+per-block query.
+
+A whole level-32 block counts as an available tier only while it draws. A block that has
 split gives up its availability, so the finer tiers answer for their own quadrants.
 
 Terrain draws out to `fBlockMaximumDistance` x
@@ -160,7 +188,7 @@ STAND-IN(#1223): the retail rule knows no cell that is still loading, so this li
 
 The query and keep radius of a tier is its parent's split distance plus the
 parent's cells, or the reach of the `uGridsToLoad` forced split when that is
-larger. The widest tier reaches the view reach: 17 / 33 / 66 / 92 cells at the
+larger. The widest tier and level 16 reach the view reach: 17 / 33 / 92 / 92 cells at the
 defaults, and 17 / 33 / 92 cells without level-32 chunks
 (`TerrainLodDistances::reach_cells`).
 
