@@ -1,7 +1,7 @@
 use super::{
     ActiveSpace, HiddenTerrainQuadrants, MergedTerrainCoverage, RenderOrigin,
-    StreamingCommitBudget, StreamingMetrics, StreamingWorld, TerrainCoverage, TerrainSurfaceReady,
-    requests,
+    StreamingCommitBudget, StreamingMetrics, StreamingWorld, TerrainBlockCoverage, TerrainCoverage,
+    TerrainSurfaceReady, requests,
 };
 use crate::{
     config::{
@@ -1149,7 +1149,7 @@ pub(super) fn track_lod_readiness(
             continue;
         }
 
-        let patches = match validate_lod_scene(
+        let ValidatedScene { patches, block } = match validate_lod_scene(
             entity,
             &pending.metadata,
             &children,
@@ -1157,7 +1157,7 @@ pub(super) fn track_lod_readiness(
             &mesh_handles,
             &meshes,
         ) {
-            Ok(patches) => patches,
+            Ok(scene) => scene,
             Err(reason) => {
                 fail_chunk(
                     (entity, root),
@@ -1186,8 +1186,15 @@ pub(super) fn track_lod_readiness(
                 pending.metadata.payload_path
             );
         }
+        // Every node that carries a terrain mesh: a quadrant of the cut layout, or the block of a
+        // whole-block chunk.
+        let surfaces: Vec<Entity> = patches
+            .iter()
+            .map(|(node, _)| *node)
+            .chain(block.iter().map(|(node, _)| *node))
+            .collect();
         if !profile.decodes_colour_srgb() {
-            mark_retail_lod_materials(&patches, &children, &materials, &mut material_assets);
+            mark_retail_lod_materials(&surfaces, &children, &materials, &mut material_assets);
         }
         let mut chunk_materials = HashMap::new();
         let mut overlay = None;
@@ -1195,7 +1202,7 @@ pub(super) fn track_lod_readiness(
         // Retail subtracts (230 + transformedZ / 1e9) before multiplying by block width (4, 8, or
         // 16); Mudcrab converter pre-scales chunk positions into world units (`Transform::IDENTITY`).
         let width_scale = root.key.tier.side_cells() as f32;
-        for (patch, coverage) in &patches {
+        for patch in &surfaces {
             if let (Some(noisy_materials), Some(overlap), Ok(primitives)) = (
                 noise.materials.as_deref_mut(),
                 noise.overlap.as_deref(),
@@ -1245,10 +1252,17 @@ pub(super) fn track_lod_readiness(
                     }
                 }
             }
+            unshadow_lod_primitives(*patch, &children, &mesh_handles, &mut commands);
+        }
+        for (patch, coverage) in &patches {
             commands
                 .entity(*patch)
                 .insert((*coverage, TerrainSurfaceReady, Visibility::Hidden));
-            unshadow_lod_primitives(*patch, &children, &mesh_handles, &mut commands);
+        }
+        if let Some((node, coverage)) = &block {
+            commands
+                .entity(*node)
+                .insert((*coverage, TerrainSurfaceReady, Visibility::Hidden));
         }
         if let Some(overlay) = overlay {
             commands.entity(entity).insert(overlay);
@@ -1274,17 +1288,20 @@ pub(super) fn track_lod_readiness(
         metrics.lod_chunks_ready = metrics.lod_chunks_ready.saturating_add(1);
         metrics.ready_lod_terrain_patches = metrics
             .ready_lod_terrain_patches
-            .saturating_add(patches.len() as u64);
+            .saturating_add(surfaces.len() as u64);
         profiler.increment("lod/chunks_ready", 1);
-        profiler.increment("lod/terrain_patches_ready", patches.len() as u64);
+        profiler.increment("lod/terrain_patches_ready", surfaces.len() as u64);
         profiler.record_completed_latency_elapsed("lod/chunk_ready", pending.started);
         profiler.event(format!("{:?}", root.key), "ready", None);
-        commands
-            .entity(entity)
-            .insert(terrain_batching::PendingLodTerrainBatching {
-                source: asset,
-                patches,
-            });
+        // A whole block is one mesh and one draw: there is nothing to merge.
+        if !patches.is_empty() {
+            commands
+                .entity(entity)
+                .insert(terrain_batching::PendingLodTerrainBatching {
+                    source: asset,
+                    patches,
+                });
+        }
     }
     update_counts(&streaming, &mut metrics, &mut profiler);
     profiler.record_elapsed("lod/readiness", started);
@@ -1583,9 +1600,50 @@ pub(super) struct TerrainLodIndex {
     batch_quadrants: usize,
     ready_lod_patches: usize,
     visible_lod_patches: usize,
+    /// Level-32 chunks drawn whole, by their block node.
+    blocks: HashMap<Entity, TerrainBlockCoverage>,
+    /// A block came or went since the last refresh: the quadrants it stands for must be selected
+    /// again.
+    blocks_changed: bool,
+}
+
+/// The ready level-32 blocks, as the quadrant selection sees them: a ready block counts as an
+/// available level-32 tier for every quadrant it covers (RF-S9-A3-9, unreviewed transfer).
+struct BlockAvailability {
+    origin: IVec2,
+    ready: HashSet<IVec2>,
+}
+
+impl BlockAvailability {
+    /// The availability bit of the level-32 tier at `cell`, or 0.
+    fn bits(&self, cell: IVec2) -> u8 {
+        if self.ready.is_empty() {
+            return 0;
+        }
+        let anchor = (cell - self.origin).div_euclid(IVec2::splat(LodTier::Tier32.side_cells()));
+        if self.ready.contains(&anchor) {
+            LodTier::Tier32 as u8
+        } else {
+            0
+        }
+    }
 }
 
 impl TerrainLodIndex {
+    /// Records a ready whole-block node.
+    fn insert_block(&mut self, entity: Entity, coverage: TerrainBlockCoverage) {
+        if self.blocks.insert(entity, coverage) != Some(coverage) {
+            self.blocks_changed = true;
+        }
+    }
+
+    /// Forgets a whole-block node that is gone or no longer ready. Returns whether it was indexed.
+    fn remove_block(&mut self, entity: Entity) -> bool {
+        let removed = self.blocks.remove(&entity).is_some();
+        self.blocks_changed |= removed;
+        removed
+    }
+
     /// Records a ready LOD patch, moving it when the entity was already indexed under another key.
     fn insert(&mut self, entity: Entity, patch: IndexedPatch) {
         if let Some(known) = self.patches.get(&entity) {
@@ -1643,16 +1701,19 @@ fn apply_quadrant_selection(
     wanted: Option<LodTier>,
     apply: bool,
     batch_available: &HashMap<(IVec2, u8), u8, bevy::platform::hash::FixedHasher>,
+    blocks: &BlockAvailability,
     hidden_quadrants: &HashSet<(IVec2, u8)>,
     patch_visibility: &mut Query<&mut Visibility, LodPatchFilter>,
     visible_total: &mut usize,
 ) -> bool {
-    // The index's ready tiers and any retained batch's member tiers share one availability byte.
+    // The index's ready tiers, any retained batch's member tiers and a ready whole block share
+    // one availability byte.
     let available = quadrant
         .lod
         .iter()
         .fold(0u8, |bits, (tier, _)| bits | *tier as u8)
         | batch_available.get(&key).copied().unwrap_or(0);
+    let available = available | blocks.bits(key.0);
     let selected = if hidden_quadrants.contains(&key) {
         None
     } else {
@@ -1690,6 +1751,7 @@ pub(super) struct LodVisibilityRemovals<'w, 's> {
     /// With `near_patches`, tells which of those removals were near terrain.
     removed_near_patches: RemovedComponents<'w, 's, super::TerrainPatch>,
     near_patches: Query<'w, 's, (), With<super::TerrainPatch>>,
+    blocks: RemovedComponents<'w, 's, TerrainBlockCoverage>,
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -1726,7 +1788,12 @@ pub(super) fn update_terrain_lod_visibility(
     mut hidden_terrain: HiddenTerrainState,
     mut streaming: ParamSet<(Res<LodStreaming>, ResMut<LodStreaming>)>,
     ready_patches: Query<(Entity, &TerrainCoverage), AddedLodSurfaceFilter>,
+    ready_blocks: Query<(Entity, &TerrainBlockCoverage), AddedLodSurfaceFilter>,
     mut patch_visibility: Query<&mut Visibility, LodPatchFilter>,
+    mut block_visibility: Query<
+        &mut Visibility,
+        (With<TerrainBlockCoverage>, Without<TerrainCoverage>),
+    >,
     mut index: Local<TerrainLodIndex>,
     mut batches: terrain_batching::LodBatchVisibility,
     mut budget: Option<ResMut<StreamingCommitBudget>>,
@@ -1741,7 +1808,15 @@ pub(super) fn update_terrain_lod_visibility(
     // terrain readiness moves only the lowering rectangle (LOD-CV4).
     let removed_near: HashSet<Entity> = removals.removed_near_patches.read().collect();
     let mut real_removals = false;
-    for entity in removals.coverage.read().chain(removals.readiness.read()) {
+    for entity in removals
+        .coverage
+        .read()
+        .chain(removals.readiness.read())
+        .chain(removals.blocks.read())
+    {
+        if index.remove_block(entity) {
+            real_removals = true;
+        }
         let expected = replaced_sources.contains(&entity);
         if !expected && !removals.near_patches.contains(entity) && !removed_near.contains(&entity) {
             real_removals = true;
@@ -1767,6 +1842,9 @@ pub(super) fn update_terrain_lod_visibility(
                 tier,
             },
         );
+    }
+    for (entity, coverage) in &ready_blocks {
+        index.insert_block(entity, *coverage);
     }
     let batches_removed = batches.removed();
     let hidden_changed =
@@ -1800,7 +1878,8 @@ pub(super) fn update_terrain_lod_visibility(
         || held_changed
         || radius_changed
         || batches_removed
-        || hidden_changed;
+        || hidden_changed
+        || index.blocks_changed;
     // The index's own change set joins the semantic event flags: a patch that just became ready
     // or departed is exactly what a refresh exists to apply.
     let refresh = full_refresh || real_removals || !index.changed.is_empty();
@@ -1842,6 +1921,25 @@ pub(super) fn update_terrain_lod_visibility(
             })
             .collect();
         let index = &mut *index;
+        index.blocks_changed = false;
+        // A whole block cannot hide one quadrant. A block that holds a land-hide quadrant is not
+        // an available tier: the finer tiers stand in, as they do for a block not yet ready. The
+        // forced split of the loaded grid keeps such a block from being the wanted tier.
+        let blocked_blocks: HashSet<IVec2> = hidden_quadrants
+            .iter()
+            .map(|(cell, _)| {
+                (*cell - grid_origin).div_euclid(IVec2::splat(LodTier::Tier32.side_cells()))
+            })
+            .collect();
+        let blocks = BlockAvailability {
+            origin: grid_origin,
+            ready: index
+                .blocks
+                .values()
+                .map(|coverage| coverage.anchor)
+                .filter(|anchor| !blocked_blocks.contains(anchor))
+                .collect(),
+        };
         index.batch_quadrants = batch_available.len();
         let changed = std::mem::take(&mut index.changed);
         let mut visible_patches = index.visible_lod_patches;
@@ -1875,6 +1973,7 @@ pub(super) fn update_terrain_lod_visibility(
                     wanted,
                     apply_all || changed.contains(key),
                     &batch_available,
+                    &blocks,
                     &hidden_quadrants,
                     &mut patch_visibility,
                     &mut visible_patches,
@@ -1892,6 +1991,7 @@ pub(super) fn update_terrain_lod_visibility(
                     wanted,
                     true,
                     &batch_available,
+                    &blocks,
                     &hidden_quadrants,
                     &mut patch_visibility,
                     &mut visible_patches,
@@ -1901,6 +2001,29 @@ pub(super) fn update_terrain_lod_visibility(
             }
         }
         index.visible_lod_patches = visible_patches;
+
+        // A whole block draws when it is the wanted tier at its nearest cell. A block splits as a
+        // whole, so every cell of it wants the same tier (RF-S9-A3-9, unreviewed transfer).
+        let camera_in_cells = camera_cell(camera_pos);
+        let mut visible_blocks = 0usize;
+        for (&entity, &coverage) in &index.blocks {
+            let nearest =
+                camera_in_cells.clamp(coverage.min, coverage.min + IVec2::splat(coverage.side - 1));
+            let draws = blocks.ready.contains(&coverage.anchor)
+                && wanted_for_cell(nearest) == Some(LodTier::Tier32);
+            // Few blocks exist, so each is compared with its actual visibility.
+            if let Ok(mut visibility) = block_visibility.get_mut(entity) {
+                let next = if draws {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                };
+                if *visibility != next {
+                    *visibility = next;
+                }
+            }
+            visible_blocks += usize::from(draws);
+        }
 
         // The batch selector takes the index's answer for every quadrant it still holds, plus a
         // fresh selection from retained member tiers alone for batch-only quadrants whose
@@ -1922,7 +2045,7 @@ pub(super) fn update_terrain_lod_visibility(
                     return None;
                 }
                 let wanted = wanted_for_cell(key.0);
-                select_tier_for_wanted(wanted, available)
+                select_tier_for_wanted(wanted, available | blocks.bits(key.0))
             });
         }
 
@@ -1934,8 +2057,8 @@ pub(super) fn update_terrain_lod_visibility(
             state.visibility_stream_radius = Some(config.stream_radius);
             state.visibility_revision = state.visibility_revision.wrapping_add(1);
         }
-        let visible_total = visible_patches + batched_quadrants;
-        let ready_lod_patches = index.ready_lod_patches + batch_ready_patches;
+        let visible_total = visible_patches + batched_quadrants + visible_blocks;
+        let ready_lod_patches = index.ready_lod_patches + batch_ready_patches + index.blocks.len();
         profiler.increment("lod/terrain_batches_updated", changed_batches as u64);
         profiler.increment("lod/selection_refreshes", 1);
         metrics.visible_lod_terrain_patches = visible_total;
@@ -2050,13 +2173,13 @@ fn fail_chunk(
 /// STAND-IN(#946): the specification excludes the LOD techniques. Distant land takes the plain
 /// near sum with no specular.
 fn mark_retail_lod_materials(
-    patches: &[(Entity, TerrainCoverage)],
+    surfaces: &[Entity],
     children: &Query<&Children>,
     materials: &Query<&MeshMaterial3d<StandardMaterial>>,
     material_assets: &mut Assets<StandardMaterial>,
 ) {
-    for (patch, _) in patches {
-        let Ok(primitives) = children.get(*patch) else {
+    for surface in surfaces {
+        let Ok(primitives) = children.get(*surface) else {
             continue;
         };
         for primitive in primitives.iter() {
@@ -2111,7 +2234,7 @@ fn validate_lod_scene(
     names: &Query<&Name>,
     mesh_handles: &Query<&Mesh3d>,
     meshes: &Assets<Mesh>,
-) -> Result<Vec<(Entity, TerrainCoverage)>, String> {
+) -> Result<ValidatedScene, String> {
     let key = metadata.key;
     let source_cells: HashSet<_> = metadata
         .source_cells
@@ -2123,9 +2246,10 @@ fn validate_lod_scene(
             "{key:?} has empty or duplicate source-cell metadata"
         ));
     }
+    let origin = metadata.origin;
     if source_cells
         .iter()
-        .any(|cell| !chunk_contains_cell(key, metadata.origin, *cell))
+        .any(|cell| !chunk_contains_cell(key, origin, *cell))
     {
         return Err(format!(
             "{key:?} source-cell metadata lies outside its chunk"
@@ -2135,6 +2259,7 @@ fn validate_lod_scene(
     let mut stack = vec![(root, None)];
     let mut seen = HashSet::new();
     let mut patches = Vec::with_capacity(source_cells.len() * 4);
+    let mut block = None;
     while let Some((entity, inherited_grid)) = stack.pop() {
         let name = names.get(entity).ok().map(Name::as_str);
         let source_grid = match name.filter(|name| name.starts_with("cell_")) {
@@ -2150,6 +2275,46 @@ fn validate_lod_scene(
             }
             None => inherited_grid,
         };
+        if name == Some(nodes::terrain_block()) {
+            if key.tier != LodTier::Tier32 {
+                return Err(format!(
+                    "{key:?} has a whole-block terrain node, which only level 32 uses"
+                ));
+            }
+            if block.is_some() {
+                return Err(format!(
+                    "{key:?} has more than one whole-block terrain node"
+                ));
+            }
+            let primitive_children = mesh_primitives(entity, children, mesh_handles);
+            let [primitive] = primitive_children.as_slice() else {
+                return Err(format!(
+                    "{key:?} whole-block node has {} mesh primitives, expected 1",
+                    primitive_children.len()
+                ));
+            };
+            let mesh_handle = mesh_handles
+                .get(*primitive)
+                .map_err(|_| format!("{key:?} whole-block node has no mesh"))?;
+            let mesh = meshes
+                .get(&mesh_handle.0)
+                .ok_or_else(|| format!("{key:?} whole-block node mesh is missing"))?;
+            validate_lod_quadrant_mesh(mesh)
+                .map_err(|reason| format!("{key:?} whole block: {reason}"))?;
+            let min = chunk_min_grid(key, origin);
+            let min = IVec2::new(
+                i32::try_from(min.0).map_err(|_| format!("{key:?} block start is out of range"))?,
+                i32::try_from(min.1).map_err(|_| format!("{key:?} block start is out of range"))?,
+            );
+            block = Some((
+                entity,
+                TerrainBlockCoverage {
+                    anchor: IVec2::new(key.anchor.x, key.anchor.y),
+                    min,
+                    side: key.tier.side_cells(),
+                },
+            ));
+        }
         if let Some(name) = name.filter(|name| name.starts_with("terrain_quadrant_")) {
             let quadrant = quadrant_from_node_name(name)
                 .ok_or_else(|| format!("{key:?} has unknown terrain quadrant node {name:?}"))?;
@@ -2158,15 +2323,7 @@ fn validate_lod_scene(
             // Bevy's glTF loader spawns each mesh primitive as a child of the
             // glTF node entity, not on the node itself: the quadrant node
             // carries the name, its single primitive child carries the Mesh3d.
-            let primitive_children: Vec<Entity> = children
-                .get(entity)
-                .map(|direct| {
-                    direct
-                        .iter()
-                        .filter(|child| mesh_handles.contains(*child))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let primitive_children = mesh_primitives(entity, children, mesh_handles);
             let [primitive] = primitive_children.as_slice() else {
                 return Err(format!(
                     "{key:?} quadrant node {name:?} has {} mesh primitives, expected 1",
@@ -2200,6 +2357,15 @@ fn validate_lod_scene(
         }
     }
 
+    if block.is_some() {
+        // A whole block has no per-cell parts: its one mesh stands for every source cell.
+        if !patches.is_empty() {
+            return Err(format!(
+                "{key:?} mixes a whole-block terrain node with quadrant nodes"
+            ));
+        }
+        return Ok(ValidatedScene { patches, block });
+    }
     // The self-built chunk has four quadrants per source cell. A chunk cut from a `.btr` block has
     // one to four: the retail mesh does not reach every quadrant at the edge of a worldspace. Every
     // source cell still needs at least one, and none may be missing.
@@ -2212,7 +2378,31 @@ fn validate_lod_scene(
             source_cells.len()
         ));
     }
-    Ok(patches)
+    Ok(ValidatedScene { patches, block })
+}
+
+/// The children of `node` that carry a mesh.
+fn mesh_primitives(
+    node: Entity,
+    children: &Query<&Children>,
+    mesh_handles: &Query<&Mesh3d>,
+) -> Vec<Entity> {
+    children
+        .get(node)
+        .map(|direct| {
+            direct
+                .iter()
+                .filter(|child| mesh_handles.contains(*child))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// What a validated LOD chunk scene holds: the quadrant nodes of the cut layout, or the one block
+/// node of a level-32 whole-block chunk. Never both.
+struct ValidatedScene {
+    patches: Vec<(Entity, TerrainCoverage)>,
+    block: Option<(Entity, TerrainBlockCoverage)>,
 }
 
 /// Checks one terrain quadrant mesh. Two chunk kinds reach this: the converter's self-built
@@ -4715,6 +4905,142 @@ mod tests {
         }
     }
 
+    /// A level-32 chunk that holds one `terrain_block` node is one drawn surface: the node gets the
+    /// block coverage, the primitive gets the wrapped land material, and the chunk is never queued
+    /// for batching. A block node on any other tier, or beside quadrant nodes, is refused.
+    #[test]
+    fn a_whole_block_chunk_is_ready_as_one_surface_and_is_never_batched() {
+        use bevy::asset::AssetPlugin;
+
+        for (tier, with_quadrant, expect_ready) in [
+            (LodTier::Tier32, false, true),
+            (LodTier::Tier16, false, false),
+            (LodTier::Tier32, true, false),
+        ] {
+            let mut app = App::new();
+            app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+                .init_asset::<WorldAsset>()
+                .init_asset::<Mesh>()
+                .init_asset::<Image>()
+                .init_asset::<StandardMaterial>()
+                .init_asset::<NoisyTerrainLodMaterial>()
+                .init_asset::<ShaderBuffer>()
+                .insert_resource(VisualProfile::default())
+                .insert_resource(LodStreaming::default())
+                .insert_resource(StreamingMetrics::default())
+                .insert_resource(ProfilingState::default())
+                .add_systems(Update, track_lod_readiness);
+            let overlap = app
+                .world_mut()
+                .resource_mut::<Assets<ShaderBuffer>>()
+                .add(ShaderBuffer::from(LodOverlapBuffer::EMPTY_RECT));
+            app.insert_resource(LodOverlapBuffer(overlap));
+            let asset = app
+                .world()
+                .resource::<AssetServer>()
+                .add(WorldAsset::new(World::new()));
+            let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(
+                Mesh::new(PrimitiveTopology::TriangleList, default())
+                    .with_inserted_attribute(
+                        Mesh::ATTRIBUTE_POSITION,
+                        vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+                    )
+                    .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3])
+                    .with_inserted_attribute(
+                        Mesh::ATTRIBUTE_UV_0,
+                        vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                    )
+                    .with_inserted_indices(Indices::U32(vec![0, 1, 2])),
+            );
+            let material = app
+                .world_mut()
+                .resource_mut::<Assets<StandardMaterial>>()
+                .add(StandardMaterial::default());
+            let metadata = LodChunkMetadata {
+                key: ChunkKey::new(0x3c, tier, shared::lod::ChunkAnchor::new(1, -1)),
+                origin: LodOrigin::new(0, 0),
+                source_cells: vec![[32, -32]],
+                ..retry_test_metadata()
+            };
+            let mut pending = pending_fixture(metadata.clone());
+            pending.asset = Some(asset);
+            pending.scene_spawned = true;
+            pending.hash_verified = true;
+            let world = app.world_mut();
+            let root = world
+                .spawn((
+                    LodChunkRoot {
+                        key: metadata.key,
+                        generation: 0,
+                        origin: metadata.origin,
+                        retry_count: 0,
+                    },
+                    pending,
+                ))
+                .id();
+            let block = world
+                .spawn((Name::new(nodes::terrain_block()), ChildOf(root)))
+                .id();
+            let primitive = world
+                .spawn((
+                    Mesh3d(mesh.clone()),
+                    MeshMaterial3d(material.clone()),
+                    ChildOf(block),
+                ))
+                .id();
+            if with_quadrant {
+                let cell = world.spawn((Name::new("cell_32_-32"), ChildOf(root))).id();
+                let quadrant = world
+                    .spawn((Name::new("terrain_quadrant_sw"), ChildOf(cell)))
+                    .id();
+                world.spawn((Mesh3d(mesh), MeshMaterial3d(material), ChildOf(quadrant)));
+            }
+            app.update();
+            app.update();
+
+            let world = app.world();
+            if expect_ready {
+                assert_eq!(
+                    world.get::<TerrainBlockCoverage>(block),
+                    Some(&TerrainBlockCoverage {
+                        anchor: IVec2::new(1, -1),
+                        min: IVec2::new(32, -32),
+                        side: 32,
+                    })
+                );
+                assert!(world.get::<TerrainSurfaceReady>(block).is_some());
+                assert_eq!(world.get::<Visibility>(block), Some(&Visibility::Hidden));
+                assert!(
+                    world
+                        .get::<terrain_batching::PendingLodTerrainBatching>(root)
+                        .is_none(),
+                    "a whole block is one draw and is not batched"
+                );
+                let wrapped = world
+                    .get::<MeshMaterial3d<NoisyTerrainLodMaterial>>(primitive)
+                    .expect("the block primitive takes the LOD land material");
+                let width = world
+                    .resource::<Assets<NoisyTerrainLodMaterial>>()
+                    .get(&wrapped.0)
+                    .unwrap()
+                    .extension
+                    .settings
+                    .flags
+                    .z;
+                assert_eq!(width, 32.0);
+            } else {
+                assert!(
+                    world.get::<TerrainBlockCoverage>(block).is_none(),
+                    "{tier:?} with quadrant node {with_quadrant}: the chunk must be refused"
+                );
+                assert!(
+                    world.get::<TerrainSurfaceReady>(block).is_none(),
+                    "a refused chunk gives no surface"
+                );
+            }
+        }
+    }
+
     #[test]
     fn terrain_overlap_excludes_unready_diagonal_corner_cells() {
         let bounds = streamed_cell_bounds(
@@ -4747,6 +5073,132 @@ mod tests {
         assert!(!chunk_contains_cell(key, origin, IVec2::new(8, 3)));
         assert!(chunk_within_radius(key, origin, (3, 1), 1));
         assert!(!chunk_within_radius(key, origin, (10, 1), 1));
+    }
+
+    /// A world with a ready whole level-32 block over cells 0..31 on each axis, one ready level-16
+    /// quadrant inside it, and a camera `cells_east` cells east of the block's west edge. Returns
+    /// the world, the camera, the block node and the level-16 quadrant.
+    fn whole_block_world(cells_east: f32) -> (World, Entity, Entity, Entity) {
+        let mut world = World::new();
+        world.insert_resource(EngineConfig::default());
+        world.insert_resource(RenderOrigin(IVec2::ZERO));
+        world.insert_resource(StreamingMetrics::default());
+        world.insert_resource(ProfilingState::default());
+        world.insert_resource(LodStreaming {
+            level32_present: true,
+            ..default()
+        });
+        let camera = world
+            .spawn((
+                StreamingCamera,
+                Transform::from_xyz(CELL_SIZE * (cells_east + 0.5), 0.0, -CELL_SIZE * 0.5),
+            ))
+            .id();
+        let block = world
+            .spawn((
+                TerrainBlockCoverage {
+                    anchor: IVec2::ZERO,
+                    min: IVec2::ZERO,
+                    side: 32,
+                },
+                TerrainSurfaceReady,
+                Visibility::Hidden,
+            ))
+            .id();
+        let finer = world
+            .spawn((
+                TerrainCoverage {
+                    grid: IVec2::new(1, 1),
+                    quadrant: 0,
+                    tier: Some(LodTier::Tier16),
+                },
+                TerrainSurfaceReady,
+                Visibility::Hidden,
+            ))
+            .id();
+        (world, camera, block, finer)
+    }
+
+    #[test]
+    fn a_whole_level_32_block_draws_as_one_unit_and_hides_the_finer_tier_under_it() {
+        // 80 cells east: 49 cells past the block's last cell, beyond its split distance (about 34
+        // cells) and inside the view reach (91 cells).
+        let (mut world, camera, block, finer) = whole_block_world(80.0);
+        world
+            .run_system_once(update_terrain_lod_visibility)
+            .unwrap();
+        assert_eq!(
+            *world.get::<Visibility>(block).unwrap(),
+            Visibility::Inherited,
+            "the far block draws whole"
+        );
+        assert_eq!(
+            *world.get::<Visibility>(finer).unwrap(),
+            Visibility::Hidden,
+            "the ready block stands for every quadrant under it, so the level-16 quadrant hides"
+        );
+
+        // Inside the block the block splits, and its children replace it as a whole.
+        world.get_mut::<Transform>(camera).unwrap().translation.x = CELL_SIZE * 20.5;
+        world
+            .run_system_once(update_terrain_lod_visibility)
+            .unwrap();
+        assert_eq!(
+            *world.get::<Visibility>(block).unwrap(),
+            Visibility::Hidden,
+            "a split block does not draw"
+        );
+        assert_eq!(
+            *world.get::<Visibility>(finer).unwrap(),
+            Visibility::Inherited
+        );
+
+        // Beyond the view reach nothing draws.
+        world.get_mut::<Transform>(camera).unwrap().translation.x = CELL_SIZE * 400.5;
+        world
+            .run_system_once(update_terrain_lod_visibility)
+            .unwrap();
+        assert_eq!(*world.get::<Visibility>(block).unwrap(), Visibility::Hidden);
+    }
+
+    #[test]
+    fn a_whole_block_that_is_removed_or_loses_readiness_gives_its_quadrants_back() {
+        let (mut world, _, block, finer) = whole_block_world(80.0);
+        world
+            .run_system_once(update_terrain_lod_visibility)
+            .unwrap();
+        assert_eq!(*world.get::<Visibility>(finer).unwrap(), Visibility::Hidden);
+        world.entity_mut(block).remove::<TerrainSurfaceReady>();
+        world
+            .run_system_once(update_terrain_lod_visibility)
+            .unwrap();
+        assert_eq!(
+            *world.get::<Visibility>(finer).unwrap(),
+            Visibility::Inherited,
+            "without the block, the level-16 quadrant is the best ready tier"
+        );
+    }
+
+    #[test]
+    fn a_whole_block_with_a_land_hide_quadrant_is_not_an_available_tier() {
+        let (mut world, _, block, finer) = whole_block_world(80.0);
+        world.spawn(HiddenTerrainQuadrants {
+            grid: IVec2::new(5, 5),
+            mask: 0b0001,
+        });
+        world
+            .run_system_once(update_terrain_lod_visibility)
+            .unwrap();
+        assert_eq!(
+            *world.get::<Visibility>(block).unwrap(),
+            Visibility::Hidden,
+            "a whole block cannot leave one quadrant out"
+        );
+        assert_eq!(
+            *world.get::<Visibility>(finer).unwrap(),
+            Visibility::Inherited,
+            "the finer tier stands in"
+        );
     }
 
     #[test]

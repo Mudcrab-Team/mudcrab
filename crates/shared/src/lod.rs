@@ -201,6 +201,13 @@ pub mod nodes {
         "terrain"
     }
 
+    /// The single node of a level-32 terrain chunk. Level-32 blocks are drawn whole, so the
+    /// chunk holds one mesh for the block and no source-cell or quadrant nodes (RF-S9-A3-9,
+    /// unreviewed transfer).
+    pub const fn terrain_block() -> &'static str {
+        "terrain_block"
+    }
+
     /// Group beneath a source-cell node holding that cell's object batches.
     /// Hidden only when the matching full cell's objects (or a nearer tier's)
     /// are drawable.

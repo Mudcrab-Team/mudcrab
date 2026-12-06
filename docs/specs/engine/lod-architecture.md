@@ -273,6 +273,17 @@ colours, and a source cell may have one to four quadrants (the retail mesh does 
 edge of a worldspace). The material carries the colour map and a normal map applied against a
 constant reference frame.
 
+A level-32 chunk is the exception: it holds one `terrain_block` node with one mesh, the retail
+triangles uncut, and no source-cell, group or quadrant nodes. A level-32 block is drawn whole or
+not at all, so it has no part to hide or to hand off. The engine marks the node with
+`TerrainBlockCoverage`, never batches it, and draws it while its block is the wanted tier at the
+cell of the block nearest the camera. A ready block counts as the level-32 tier for every quadrant
+under it, so a finer quadrant under a drawn block hides. A block that holds a land-hide quadrant is
+not an available tier: the finer tiers stand in. The forced split of the loaded-grid square keeps
+such a block from being the wanted tier. A pack made before the whole-block layout may hold
+level-32 chunks of the quadrant layout, and the engine still reads them. The cut layout cost
+128,644 mesh primitives for Tamriel alone; the whole-block layout has 36 (#1239).
+
 Under the `skyrim` profile, LOD land is shaded by retail's LOD land rules (static reading,
 https://github.com/Mudcrab-Team/skyrim_decomp/pull/946 G02 to G05; SPEC-9 rows RF-S9-A1-1 to
 RF-S9-A1-9, transfer unreviewed; visual parity is unverified):

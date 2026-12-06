@@ -43,7 +43,7 @@ use std::collections::{BTreeMap, HashMap};
 /// `asset.generator` of a chunk written by this module. The terrain GLB validator dispatches on it.
 pub const GENERATOR: &str = "Mudcrab retail terrain LOD import";
 /// Revision of this importer's output. It goes into the LOD manifest.
-pub const IMPORT_VERSION: u32 = 2;
+pub const IMPORT_VERSION: u32 = 3;
 
 /// Exterior cells of 4096 Creation units.
 const CELL_SIZE: f64 = 4096.0;
@@ -148,6 +148,101 @@ fn clip_half(polygon: &[Point], axis: usize, bound: f64, upper: bool) -> Vec<Poi
     out
 }
 
+/// The land shape's vertices in chunk-local Creation units: the stored positions times the stored
+/// scale (which must equal `level`), with the UV. Refuses a transform it does not understand.
+#[allow(clippy::float_cmp, reason = "the stored scale is compared exactly")]
+fn land_corners(land: &TerrainLodShape, level: u32) -> Result<Vec<Point>> {
+    if let Some(ancestor) = land.transformed_ancestor {
+        bail!("land shape ancestor block {ancestor} has a non-identity transform");
+    }
+    ensure!(
+        land.scale == level as f32,
+        "land shape scale {} is not the block level {level}",
+        land.scale
+    );
+    ensure!(
+        land.translation == [0.0; 3] && land.is_axis_aligned_identity_rotation(),
+        "land shape has a transform; only the identity is understood"
+    );
+    let scale = f64::from(land.scale);
+    land.vertices
+        .iter()
+        .map(|vertex| {
+            let uv = vertex.uv.ok_or_else(|| eyre!("a land vertex has no UV"))?;
+            Ok([
+                f64::from(vertex.position[0]) * scale,
+                f64::from(vertex.position[1]) * scale,
+                f64::from(vertex.position[2]) * scale,
+                f64::from(uv[0]),
+                f64::from(uv[1]),
+            ])
+        })
+        .collect()
+}
+
+/// Whether the three stored positions are exactly collinear in 3D, so the triangle has no surface.
+/// Retail BTR land includes vertical faces (Mudcrab #948), so the test is in 3D.
+#[allow(
+    clippy::float_cmp,
+    reason = "exact collinearity of the stored positions"
+)]
+fn is_degenerate(positions: &[[f32; 3]; 3]) -> bool {
+    let [a, b, c] = positions.map(|p| p.map(f64::from));
+    let ab = std::array::from_fn::<_, 3, _>(|i| b[i] - a[i]);
+    let ac = std::array::from_fn::<_, 3, _>(|i| c[i] - a[i]);
+    (0..3).all(|i| {
+        let j = (i + 1) % 3;
+        let k = (i + 2) % 3;
+        ab[j] * ac[k] == ab[k] * ac[j]
+    })
+}
+
+/// The retail `land` shape of a block as one uncut mesh: the same triangles, positions and UVs
+/// that [`cut_land`] cuts, with no cut at the quadrant boundaries. A vertex shared by two retail
+/// triangles stays one vertex. The second return value counts collapsed triangles dropped, by the
+/// test [`cut_land`] uses.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    reason = "geometry is kept in f64 and stored as f32 on purpose; vertex counts fit u32"
+)]
+pub fn whole_land(land: &TerrainLodShape, level: u32) -> Result<(QuadrantPatch, usize)> {
+    let corners = land_corners(land, level)?;
+    let mut mesh = QuadrantPatch::default();
+    let mut seen: HashMap<[u32; 5], u32> = HashMap::new();
+    let mut collapsed = 0;
+    for triangle in &land.triangles {
+        let points = triangle.map(|i| corners[usize::from(i)]);
+        let positions = points.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]);
+        if is_degenerate(&positions) {
+            collapsed += 1;
+            continue;
+        }
+        for (p, position) in points.into_iter().zip(positions) {
+            let uv = [p[3].clamp(0.0, 1.0) as f32, p[4].clamp(0.0, 1.0) as f32];
+            let bits = [
+                position[0].to_bits(),
+                position[1].to_bits(),
+                position[2].to_bits(),
+                uv[0].to_bits(),
+                uv[1].to_bits(),
+            ];
+            let index = *seen.entry(bits).or_insert_with(|| {
+                mesh.positions.push(position);
+                mesh.uvs.push(uv);
+                (mesh.positions.len() - 1) as u32
+            });
+            mesh.indices.push(index);
+        }
+    }
+    ensure!(
+        !mesh.indices.is_empty(),
+        "the block has no terrain ({collapsed} collapsed triangles)"
+    );
+    Ok((mesh, collapsed))
+}
+
 /// Cuts the retail `land` shape of a block of `level` cells into quadrant patches.
 ///
 /// Positions are the stored positions times the stored scale (which must equal `level`). A
@@ -162,38 +257,8 @@ fn clip_half(polygon: &[Point], axis: usize, bound: f64, upper: bool) -> Vec<Poi
     reason = "geometry is cut in f64 and stored as f32 on purpose; quadrant indices are bounded by the block level; the stored scale is compared exactly"
 )]
 pub fn cut_land(land: &TerrainLodShape, level: u32) -> Result<(BlockPatches, usize)> {
-    if let Some(ancestor) = land.transformed_ancestor {
-        bail!("land shape ancestor block {ancestor} has a non-identity transform");
-    }
-    ensure!(
-        land.transformed_ancestor.is_none(),
-        "land shape has a non-identity ancestor transform"
-    );
-    ensure!(
-        land.scale == level as f32,
-        "land shape scale {} is not the block level {level}",
-        land.scale
-    );
-    ensure!(
-        land.translation == [0.0; 3] && land.is_axis_aligned_identity_rotation(),
-        "land shape has a transform; only the identity is understood"
-    );
     let quadrants_per_side = i64::from(level) * 2;
-    let scale = f64::from(land.scale);
-    let corners: Vec<Point> = land
-        .vertices
-        .iter()
-        .map(|vertex| {
-            let uv = vertex.uv.ok_or_else(|| eyre!("a land vertex has no UV"))?;
-            Ok([
-                f64::from(vertex.position[0]) * scale,
-                f64::from(vertex.position[1]) * scale,
-                f64::from(vertex.position[2]) * scale,
-                f64::from(uv[0]),
-                f64::from(uv[1]),
-            ])
-        })
-        .collect::<Result<_>>()?;
+    let corners = land_corners(land, level)?;
 
     let mut pieces: BTreeMap<(i64, i64), Vec<Vec<Point>>> = BTreeMap::new();
     for triangle in &land.triangles {
@@ -256,16 +321,7 @@ pub fn cut_land(land: &TerrainLodShape, level: u32) -> Result<(BlockPatches, usi
                     for fan in 1..polygon.len() - 1 {
                         let points = [polygon[0], polygon[fan], polygon[fan + 1]];
                         let positions = points.map(|p| [p[0] as f32, p[1] as f32, p[2] as f32]);
-                        let [a, b, c] = positions.map(|p| p.map(f64::from));
-                        let ab = std::array::from_fn::<_, 3, _>(|i| b[i] - a[i]);
-                        let ac = std::array::from_fn::<_, 3, _>(|i| c[i] - a[i]);
-                        // Retail BTR land includes vertical faces (Mudcrab #948).
-                        // Test the stored triangle in 3D, including faces on a block boundary.
-                        if (0..3).all(|i| {
-                            let j = (i + 1) % 3;
-                            let k = (i + 2) % 3;
-                            ab[j] * ac[k] == ab[k] * ac[j]
-                        }) {
+                        if is_degenerate(&positions) {
                             collapsed_triangles += 1;
                             continue;
                         }
@@ -442,9 +498,23 @@ pub fn compile_block(block: &RetailBlock<'_>) -> Result<(TerrainChunk, BlockStat
             (0..4u8).any(|q| !patches.contains_key(&(column, row, q)))
         })
         .count();
-    let glb = emit_glb(key, block.cell, &cells, &patches, &colour, &normal)?;
+    // A level-32 block is drawn whole, so its chunk is one uncut mesh; the cut above only tells
+    // which cells have terrain.
+    let whole = if tier == LodTier::Tier32 {
+        Some(whole_land(block.land, block.level)?)
+    } else {
+        None
+    };
+    let glb = match &whole {
+        Some((mesh, _)) => emit_block_glb(key, mesh, &colour, &normal)?,
+        None => emit_glb(key, block.cell, &cells, &patches, &colour, &normal)?,
+    };
     let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for patch in patches.values() {
+    let drawn: Vec<&QuadrantPatch> = match &whole {
+        Some((mesh, _)) => vec![mesh],
+        None => patches.values().collect(),
+    };
+    for patch in &drawn {
         for position in &patch.positions {
             for axis in 0..3 {
                 min[axis] = min[axis].min(position[axis]);
@@ -469,9 +539,9 @@ pub fn compile_block(block: &RetailBlock<'_>) -> Result<(TerrainChunk, BlockStat
         cells: cells.len(),
         empty_cells: (side * side) as usize - cells.len(),
         partial_cells,
-        vertices: patches.values().map(|patch| patch.positions.len()).sum(),
-        triangles: patches.values().map(|patch| patch.indices.len() / 3).sum(),
-        collapsed_triangles,
+        vertices: drawn.iter().map(|patch| patch.positions.len()).sum(),
+        triangles: drawn.iter().map(|patch| patch.indices.len() / 3).sum(),
+        collapsed_triangles: whole.as_ref().map_or(collapsed_triangles, |(_, n)| *n),
         bytes: glb.len(),
     };
     Ok((
@@ -537,35 +607,7 @@ fn emit_glb(
             max,
         ));
     }
-    let vertex_total = positions.len() / 3;
-    // The reference frame of the normal map: up, and east with a positive handedness.
-    let normals: Vec<f32> = (0..vertex_total).flat_map(|_| [0.0, 0.0, 1.0]).collect();
-    let tangents: Vec<f32> = (0..vertex_total)
-        .flat_map(|_| [1.0, 0.0, 0.0, 1.0])
-        .collect();
-
-    let mut binary: Vec<u8> = Vec::new();
-    let mut views = Vec::new();
-    let mut add_view = |binary: &mut Vec<u8>, bytes: &[u8], target: Option<u32>| {
-        pad_to_4(binary);
-        let offset = binary.len();
-        binary.extend_from_slice(bytes);
-        let mut view =
-            serde_json::json!({ "buffer": 0, "byteOffset": offset, "byteLength": bytes.len() });
-        if let Some(target) = target {
-            view["target"] = target.into();
-        }
-        views.push(view);
-    };
-    add_view(&mut binary, f32_slice_bytes(&positions), Some(34962));
-    add_view(&mut binary, f32_slice_bytes(&normals), Some(34962));
-    add_view(&mut binary, f32_slice_bytes(&uvs), Some(34962));
-    add_view(&mut binary, f32_slice_bytes(&tangents), Some(34962));
-    let index_bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-    add_view(&mut binary, &index_bytes, Some(34963));
-    add_view(&mut binary, colour, None);
-    add_view(&mut binary, normal, None);
-    pad_to_4(&mut binary);
+    let (binary, views) = pack_buffers(&positions, &uvs, &indices, colour, normal);
 
     let patch_order: HashMap<(u32, u32, u8), usize> = patches
         .keys()
@@ -639,6 +681,60 @@ fn emit_glb(
         "chunk {key:?} left patches without a cell"
     );
     node_list[0]["children"] = serde_json::json!(cell_nodes);
+    finish_glb(&chunk_name, node_list, meshes, accessors, views, binary)
+}
+
+/// Packs the seven buffer views every chunk has: 0 positions, 1 normals, 2 UVs, 3 tangents,
+/// 4 indices, 5 colour KTX2, 6 normal KTX2. The normals and tangents are the constant reference
+/// frame of the module documentation.
+fn pack_buffers(
+    positions: &[f32],
+    uvs: &[f32],
+    indices: &[u32],
+    colour: &[u8],
+    normal: &[u8],
+) -> (Vec<u8>, Vec<serde_json::Value>) {
+    let vertex_total = positions.len() / 3;
+    // The reference frame of the normal map: up, and east with a positive handedness.
+    let normals: Vec<f32> = (0..vertex_total).flat_map(|_| [0.0, 0.0, 1.0]).collect();
+    let tangents: Vec<f32> = (0..vertex_total)
+        .flat_map(|_| [1.0, 0.0, 0.0, 1.0])
+        .collect();
+    let mut binary: Vec<u8> = Vec::new();
+    let mut views = Vec::new();
+    let mut add_view = |binary: &mut Vec<u8>, bytes: &[u8], target: Option<u32>| {
+        pad_to_4(binary);
+        let offset = binary.len();
+        binary.extend_from_slice(bytes);
+        let mut view =
+            serde_json::json!({ "buffer": 0, "byteOffset": offset, "byteLength": bytes.len() });
+        if let Some(target) = target {
+            view["target"] = target.into();
+        }
+        views.push(view);
+    };
+    add_view(&mut binary, f32_slice_bytes(positions), Some(34962));
+    add_view(&mut binary, f32_slice_bytes(&normals), Some(34962));
+    add_view(&mut binary, f32_slice_bytes(uvs), Some(34962));
+    add_view(&mut binary, f32_slice_bytes(&tangents), Some(34962));
+    let index_bytes: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+    add_view(&mut binary, &index_bytes, Some(34963));
+    add_view(&mut binary, colour, None);
+    add_view(&mut binary, normal, None);
+    pad_to_4(&mut binary);
+    (binary, views)
+}
+
+/// Writes the glTF JSON and the GLB container around nodes, meshes and accessors already built.
+#[allow(clippy::cast_possible_truncation, reason = "a GLB is far below 4 GiB")]
+fn finish_glb(
+    chunk_name: &str,
+    node_list: Vec<serde_json::Value>,
+    meshes: Vec<serde_json::Value>,
+    accessors: Vec<serde_json::Value>,
+    views: Vec<serde_json::Value>,
+    binary: Vec<u8>,
+) -> Result<Vec<u8>> {
     let json = serde_json::json!({
         "asset": { "version": "2.0", "generator": GENERATOR },
         "extensionsUsed": ["KHR_texture_basisu"],
@@ -681,6 +777,55 @@ fn emit_glb(
     glb.extend_from_slice(b"BIN\0");
     glb.extend_from_slice(&binary);
     Ok(glb)
+}
+
+/// Writes the GLB of a block that is drawn whole: node 0 is the scene root with the
+/// Creation-to-glTF axis rotation, and its only child is the `terrain_block` node with one mesh of
+/// one primitive. There are no source-cell, group or quadrant nodes (RF-S9-A3-9, unreviewed
+/// transfer): the runtime never hides part of such a block.
+fn emit_block_glb(
+    key: ChunkKey,
+    mesh: &QuadrantPatch,
+    colour: &[u8],
+    normal: &[u8],
+) -> Result<Vec<u8>> {
+    let side = key.tier.side_cells();
+    let positions: Vec<f32> = mesh.positions.iter().flatten().copied().collect();
+    let uvs: Vec<f32> = mesh.uvs.iter().flatten().copied().collect();
+    let (binary, views) = pack_buffers(&positions, &uvs, &mesh.indices, colour, normal);
+    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for position in &mesh.positions {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(position[axis]);
+            max[axis] = max[axis].max(position[axis]);
+        }
+    }
+    let count = mesh.positions.len();
+    let chunk_name = format!("chunk_{}_{}_{}", side, key.anchor.x, key.anchor.y);
+    let node_list = vec![
+        serde_json::json!({
+            "name": chunk_name,
+            "matrix": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            "children": [1],
+        }),
+        serde_json::json!({ "name": nodes::terrain_block(), "mesh": 0 }),
+    ];
+    let accessors = vec![
+        serde_json::json!({ "bufferView": 0, "byteOffset": 0, "componentType": 5126, "count": count, "type": "VEC3", "min": min, "max": max }),
+        serde_json::json!({ "bufferView": 1, "byteOffset": 0, "componentType": 5126, "count": count, "type": "VEC3" }),
+        serde_json::json!({ "bufferView": 2, "byteOffset": 0, "componentType": 5126, "count": count, "type": "VEC2" }),
+        serde_json::json!({ "bufferView": 3, "byteOffset": 0, "componentType": 5126, "count": count, "type": "VEC4" }),
+        serde_json::json!({ "bufferView": 4, "byteOffset": 0, "componentType": 5125, "count": mesh.indices.len(), "type": "SCALAR" }),
+    ];
+    let meshes = vec![serde_json::json!({
+        "name": format!("terrain_block_{}_{}_{}", side, key.anchor.x, key.anchor.y),
+        "primitives": [{
+            "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TANGENT": 3 },
+            "indices": 4,
+            "material": 0,
+        }],
+    })];
+    finish_glb(&chunk_name, node_list, meshes, accessors, views, binary)
 }
 
 /// Checks a chunk written by [`compile_block`]: the container, every accessor and view range, every
@@ -901,47 +1046,63 @@ pub(crate) fn validate_glb(json: &serde_json::Value, binary: &[u8]) -> Result<()
             })
             .collect()
     };
-    let mut seen_cells = std::collections::BTreeSet::new();
-    let mut used_meshes = vec![false; meshes.len()];
-    for cell in child_list(node_list.first().ok_or_else(|| eyre!("no nodes"))?)? {
-        // silent-ok: a missing node name fails the next parse, which names the node
-        let name = node_list[cell]["name"].as_str().unwrap_or_default();
-        let grid = nodes::parse_source_cell(name)
-            .ok_or_else(|| eyre!("node {cell} is not a source cell"))?;
-        ensure!(seen_cells.insert(grid), "cell {grid:?} appears twice");
-        let groups = child_list(&node_list[cell])?;
+    let root_children = child_list(node_list.first().ok_or_else(|| eyre!("no nodes"))?)?;
+    // A block drawn whole: the root has one child, the `terrain_block` node, with the only mesh.
+    if let [only] = root_children.as_slice()
+        && node_list[*only]["name"] == nodes::terrain_block()
+    {
         ensure!(
-            groups.len() == 1 && node_list[groups[0]]["name"] == nodes::terrain_group(),
-            "cell {grid:?} must have exactly one terrain group"
+            node_list.len() == 2 && meshes.len() == 1,
+            "a whole-block chunk must have exactly one node under the root and one mesh"
         );
-        let quadrants = child_list(&node_list[groups[0]])?;
         ensure!(
-            (1..=4).contains(&quadrants.len()),
-            "cell {grid:?} must have one to four quadrants"
+            number(&node_list[*only]["mesh"], "mesh")? == 0
+                && node_list[*only].get("children").is_none(),
+            "the terrain_block node must carry mesh 0 and no children"
         );
-        let mut shorts = std::collections::BTreeSet::new();
-        for quadrant in quadrants {
-            let node = &node_list[quadrant];
-            let short = node["name"]
-                .as_str()
-                .and_then(|n| n.strip_prefix("terrain_quadrant_"))
-                // silent-ok: a missing quadrant name fails the next check, which names the cell
-                .unwrap_or_default();
+    } else {
+        let mut seen_cells = std::collections::BTreeSet::new();
+        let mut used_meshes = vec![false; meshes.len()];
+        for cell in root_children {
+            // silent-ok: a missing node name fails the next parse, which names the node
+            let name = node_list[cell]["name"].as_str().unwrap_or_default();
+            let grid = nodes::parse_source_cell(name)
+                .ok_or_else(|| eyre!("node {cell} is not a source cell"))?;
+            ensure!(seen_cells.insert(grid), "cell {grid:?} appears twice");
+            let groups = child_list(&node_list[cell])?;
             ensure!(
-                QUADRANTS.iter().any(|q| q.0 == short) && shorts.insert(short),
-                "cell {grid:?} has a bad or repeated quadrant {short:?}"
+                groups.len() == 1 && node_list[groups[0]]["name"] == nodes::terrain_group(),
+                "cell {grid:?} must have exactly one terrain group"
             );
-            let mesh = number(&node["mesh"], "mesh")?;
+            let quadrants = child_list(&node_list[groups[0]])?;
             ensure!(
-                mesh < meshes.len() && !std::mem::replace(&mut used_meshes[mesh], true),
-                "mesh {mesh} is out of range or used twice"
+                (1..=4).contains(&quadrants.len()),
+                "cell {grid:?} must have one to four quadrants"
             );
+            let mut shorts = std::collections::BTreeSet::new();
+            for quadrant in quadrants {
+                let node = &node_list[quadrant];
+                let short = node["name"]
+                    .as_str()
+                    .and_then(|n| n.strip_prefix("terrain_quadrant_"))
+                    // silent-ok: a missing quadrant name fails the next check, which names the cell
+                    .unwrap_or_default();
+                ensure!(
+                    QUADRANTS.iter().any(|q| q.0 == short) && shorts.insert(short),
+                    "cell {grid:?} has a bad or repeated quadrant {short:?}"
+                );
+                let mesh = number(&node["mesh"], "mesh")?;
+                ensure!(
+                    mesh < meshes.len() && !std::mem::replace(&mut used_meshes[mesh], true),
+                    "mesh {mesh} is out of range or used twice"
+                );
+            }
         }
+        ensure!(
+            !seen_cells.is_empty() && used_meshes.iter().all(|used| *used),
+            "a mesh is not reachable from a cell"
+        );
     }
-    ensure!(
-        !seen_cells.is_empty() && used_meshes.iter().all(|used| *used),
-        "a mesh is not reachable from a cell"
-    );
     let materials = array("materials")?;
     let material = materials
         .first()
@@ -1306,6 +1467,82 @@ mod tests {
         assert!((chunk.bounds_min[0] - (-72.0 * 4096.0)).abs() < 1.0);
         assert!((chunk.bounds_max[0] - (-72.0 * 4096.0 + 16384.0)).abs() < 1.0);
         crate::lod::terrain::validate_terrain_glb(&chunk.glb).unwrap();
+    }
+
+    #[test]
+    fn a_level_32_block_is_one_uncut_mesh_and_the_other_levels_stay_cut() {
+        let dds = bgra_dds([128, 250, 120, 255]);
+        let compile = |level: u32, grid: u32| {
+            let shape = land(level, grid, |x, y| 10.0 + x * 0.01 + y * 0.02, 0.0);
+            let triangles = shape.triangles.len();
+            let side = i32::try_from(level).unwrap();
+            let (chunk, stats) = compile_block(&RetailBlock {
+                world: 60,
+                origin: LodOrigin::new(0, 0),
+                level,
+                cell: (side, side),
+                land: &shape,
+                colour_dds: &dds,
+                normal_dds: &dds,
+            })
+            .unwrap();
+            crate::lod::terrain::validate_terrain_glb(&chunk.glb).unwrap();
+            let glb = gltf::binary::Glb::from_slice(&chunk.glb).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&glb.json).unwrap();
+            (chunk, stats, json, triangles)
+        };
+        let (chunk, stats, json, triangles) = compile(32, 8);
+        assert_eq!(chunk.key.tier, LodTier::Tier32);
+        assert_eq!(chunk.cells.len(), 32 * 32, "every cell has terrain");
+        assert_eq!(json["nodes"].as_array().unwrap().len(), 2);
+        assert_eq!(json["meshes"].as_array().unwrap().len(), 1);
+        assert_eq!(json["nodes"][1]["name"], nodes::terrain_block());
+        // Nothing is cut: the mesh keeps the retail triangles and shares every grid vertex.
+        assert_eq!(stats.triangles, triangles);
+        assert_eq!(stats.vertices, 9 * 9);
+        // The same shape at level 16 is cut into quadrants.
+        let (_, cut_stats, cut_json, _) = compile(16, 8);
+        assert!(cut_stats.triangles > triangles, "a cut adds triangles");
+        assert!(cut_json["meshes"].as_array().unwrap().len() > 1);
+    }
+
+    #[test]
+    fn a_whole_block_chunk_with_a_second_mesh_or_a_child_is_refused() {
+        let shape = land(32, 4, |_, _| 0.0, 0.0);
+        let dds = bgra_dds([128, 250, 120, 255]);
+        let (chunk, _) = compile_block(&RetailBlock {
+            world: 60,
+            origin: LodOrigin::new(0, 0),
+            level: 32,
+            cell: (0, 0),
+            land: &shape,
+            colour_dds: &dds,
+            normal_dds: &dds,
+        })
+        .unwrap();
+        let glb = gltf::binary::Glb::from_slice(&chunk.glb).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&glb.json).unwrap();
+        let mut with_child = json.clone();
+        with_child["nodes"][1]["children"] = serde_json::json!([0]);
+        let mut with_second_node = json;
+        with_second_node["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({ "name": "extra" }));
+        for (invalid, expected) in [
+            (with_child, "no children"),
+            (with_second_node, "exactly one node"),
+        ] {
+            let damaged = gltf::binary::Glb {
+                json: serde_json::to_vec(&invalid).unwrap().into(),
+                bin: glb.bin.clone(),
+                header: glb.header,
+            }
+            .to_vec()
+            .unwrap();
+            let error = crate::lod::terrain::validate_terrain_glb(&damaged).unwrap_err();
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+        }
     }
 
     #[test]
