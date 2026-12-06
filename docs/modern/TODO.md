@@ -17,7 +17,8 @@ Check an item when its result is reproducible and the relevant [feature](FEATURE
 - [ ] Deepen the initial shallow history when GitHub transport is available for ongoing upstream sync.
 - [x] Build the locked workspace binaries on Linux and Windows with the pinned toolchain. Record the build and conversion results.
 - [x] Run the full locked workspace test suite on Linux.
-- [ ] Run the full locked workspace test suite on Windows. Add a macOS smoke build where practical.
+- [x] Run the full locked workspace test suite on Windows and record its portability failures.
+- [ ] Recheck the two Windows test fixes. Add a macOS smoke build where practical.
 - [x] Verify the exact upstream Linux CI revision built and passed the original full-conversion, interior, door projection and incremental archive-repair cases.
 - [x] Generate and hash original schema probes. Run the offline evidence suite on the local Python version.
 - [x] Add a repeatable original-content conversion smoke runner with report and cache checks. Test its orchestration and rejection paths without the Rust binaries.
