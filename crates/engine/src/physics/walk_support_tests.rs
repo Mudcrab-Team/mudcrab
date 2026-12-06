@@ -1079,8 +1079,8 @@ fn fuzz_walk_descent_slopes_stairs_walls_and_long_frame_times() {
 fn all_rapier_body_position_propagations_refresh_broad_phase() {
     use bevy::ecs::system::RunSystemOnce;
 
-    let engine_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut stack = vec![engine_src];
+    let engine_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut stack = vec![engine_dir.join("src")];
     let mut callers = Vec::new();
     let method_needle = concat!(".propagate_modified_body_", "positions_to_colliders(");
     let ufcs_needle = concat!("::propagate_modified_body_", "positions_to_colliders(");
@@ -1097,12 +1097,8 @@ fn all_rapier_body_position_propagations_refresh_broad_phase() {
                         continue;
                     }
                     if line.contains(method_needle) || line.contains(ufcs_needle) {
-                        let rel = path
-                            .strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")))
-                            .unwrap_or(&path)
-                            .display()
-                            .to_string();
-                        callers.push(format!("{rel}:{}", index + 1));
+                        let relative = path.strip_prefix(engine_dir).unwrap_or(&path);
+                        callers.push((relative.to_owned(), index + 1));
                     }
                 }
             }
@@ -1113,8 +1109,9 @@ fn all_rapier_body_position_propagations_refresh_broad_phase() {
         1,
         "expected propagate_modified_body_positions_to_colliders only inside physics::rebase_rapier_bodies, found: {callers:?}"
     );
-    assert!(
-        callers[0].starts_with("src/physics.rs:"),
+    assert_eq!(
+        callers[0].0,
+        Path::new("src").join("physics.rs"),
         "unexpected caller: {callers:?}"
     );
 

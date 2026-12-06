@@ -5880,16 +5880,20 @@ mod tests {
         let parallel =
             open_world_catalogs_parallel(&config, &database_path, features, true, true).unwrap();
 
-        let serial_cells = serial.cell_cache.unwrap();
-        let parallel_cells = parallel.cell_cache.unwrap();
-        assert_eq!(parallel_cells.cell_ids(), serial_cells.cell_ids());
-        for id in serial_cells.cell_ids() {
-            assert_eq!(parallel_cells.terrain(id), serial_cells.terrain(id));
+        {
+            let serial_cells = serial.cell_cache.unwrap();
+            let parallel_cells = parallel.cell_cache.unwrap();
+            assert_eq!(parallel_cells.cell_ids(), serial_cells.cell_ids());
+            for id in serial_cells.cell_ids() {
+                assert_eq!(parallel_cells.terrain(id), serial_cells.terrain(id));
+            }
         }
 
-        let serial_grass = serial.grass_cache.unwrap().unwrap();
-        let parallel_grass = parallel.grass_cache.unwrap().unwrap();
-        parallel_grass.assert_equivalent(&serial_grass);
+        {
+            let serial_grass = serial.grass_cache.unwrap().unwrap();
+            let parallel_grass = parallel.grass_cache.unwrap().unwrap();
+            parallel_grass.assert_equivalent(&serial_grass);
+        }
 
         assert_eq!(parallel.actor_catalog, serial.actor_catalog);
         assert_eq!(parallel.environment.unwrap(), serial.environment.unwrap());
@@ -5911,6 +5915,7 @@ mod tests {
         );
         assert!(parallel.database.is_ok() && serial.database.is_ok());
 
+        // Both cache mappings have been dropped. Windows disallows truncating a mapped file.
         // Corrupt cell_cache.rkyv is still rejected with the exact same error message.
         std::fs::write(&cell_cache_path, [0_u8; 7]).unwrap();
         let serial_err = open_world_catalogs_serial(&config, &database_path, features, true, false)
