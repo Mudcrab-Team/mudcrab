@@ -6,6 +6,8 @@ The supplied ZIP identifies upstream commit `bfb403bf0887d8adf5846b4566f8b73e20e
 
 The audit covered the seven explicitly listed upstream workspace packages, runtime entry points, converter families and cache contracts, phase plans, architecture manifest, representative tests and targeted issues. The 610 first-party Rust files were inventoried, with findings traced to representative code and tests.
 
+A desktop fetch expanded the shallow checkout to the full history. Git verified connectivity, and all 2,111 commits through the audited source revision are available. The fetched upstream branch also contains its later commits, leaving the audited revision as the foundation for this validation.
+
 ## Source findings
 
 | Component | Findings and evidence |

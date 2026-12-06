@@ -14,7 +14,7 @@ Check an item when its result is reproducible and the relevant [feature](FEATURE
 ## M1 — Reproducible build and original world
 
 - [x] Recover the exact signed source revision, replay the local work on the tracking branch and verify its tree against the ZIP-based branch before switching.
-- [ ] Deepen the initial shallow history when GitHub transport is available for ongoing upstream sync.
+- [x] Fetch the full upstream history and verify that the working branch descends from the audited revision.
 - [x] Build the locked workspace binaries on Linux and Windows with the pinned toolchain. Record the build and conversion results.
 - [x] Run the full locked workspace test suite on Linux.
 - [x] Run the full locked workspace test suite on Windows and record its portability failures.
