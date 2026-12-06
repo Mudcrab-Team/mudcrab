@@ -30,8 +30,9 @@ then SSR with probes and the planar camera disabled, each with its own gates.
 
 ## Tier model
 
-Fixed spatial tiers past the full-detail grid: 4-, 8-, and 16-cell blocks
-(`side_cells` 4/8/16, DynDOLOD GEOM-01). Block size, mesh source, distance
+Fixed spatial tiers past the full-detail grid: 4-, 8-, 16- and 32-cell blocks
+(`side_cells` 4/8/16/32, DynDOLOD GEOM-01). Only terrain imported from the retail files has the
+32-cell tier. Self-built terrain, object LOD and tree LOD stop earlier. Block size, mesh source, distance
 policy, and variant stay separate dimensions (ARCH-03). Per-worldspace LOD
 origins anchor chunks; floor division rounds toward negative infinity so a
 position just west of zero lands in cell -1 (GEOM-02). `worldspaces` needs
@@ -52,8 +53,8 @@ so fast travel cannot strand half-loaded chunks. Unload uses hysteresis:
 drop a tier only when the camera leaves tier range plus a margin ring, so
 boundary oscillation does not thrash loads.
 Each tier queries, admits, retains and unloads at its own reach plus two
-cells. With the default reach of 17/33/92 cells that is 19/35/94 cells for
-tiers 4/8/16. Coarse tiers retain inner coverage for fallback while finer data is
+cells. With the default reach of 17/33/92/92 cells that is 19/35/94/94 cells for
+tiers 4/8/16/32. Coarse tiers retain inner coverage for fallback while finer data is
 pending or unavailable.
 
 ## Distance configuration (Skyrim INI parity)
@@ -83,16 +84,61 @@ block of `level` cells is replaced by its four children while the planar
 distance from the camera to the block's box is under `fSplitDistanceMult` x
 `level` x 2,048 x sqrt(2) units: 34,756 / 69,512 / 139,023 units at levels 8 /
 16 / 32 with the default 1.5. The blocks are the aligned `level`-cell blocks
-that start at the worldspace LOD origin. A level-16 block that is not split
-draws tier 16, a level-8 block that is not split draws tier 8, and otherwise
-tier 4 draws. The edges are block-aligned steps, not circles, so where a tier
+that start at the worldspace LOD origin. Wider nodes always split. A level-32,
+level-16 or level-8 block that is not split draws its own tier, and otherwise
+tier 4 draws (SPEC-9 rows RF-S9-A3-2 and RF-S9-A3-3, unreviewed transfer). A block
+that touches the whole `uGridsToLoad` square around the camera's cell always
+splits (row RF-S9-A3-5, unreviewed transfer). The edges are block-aligned steps, not circles, so where a tier
 ends depends on where the camera is inside its block. For example, put the camera
 at the centre of the cell that starts an aligned block (origin 0 or -96). East of
 it, tier 4 covers cells 0 to 15 and tier 8 covers cells 16 to 31. West of it,
-tier 4 stops at cell -8 and tier 8 at cell -32. No level-32 tier is compiled, so tier 16 draws wherever retail
-would draw level 16 or 32. Terrain draws out to `fBlockMaximumDistance` x
-`fSplitDistanceMult` (375,000 units, 92 cells), measured from the centre of the camera's cell. A
-coarser ready tier stands in until the wanted tier is ready.
+tier 4 stops at cell -8 and tier 8 at cell -32. A pack that holds no level-32 chunk near the camera,
+such as a pack converted before this tier existed, draws tier 16 wherever level 32 would draw.
+STAND-IN(#1231): retail also reads a cell visibility bitset (SPEC-9 row RF-S9-A3-6, unreviewed transfer); Mudcrab permits every block.
+
+Terrain blocks replace each other as whole blocks (SPEC-9 row RF-S9-A3-9, unreviewed transfer).
+The retail time between the attach of a replacement and the removal of the old block is not
+known, so the rule below is Mudcrab's own and stays simple. It has three parts, all in
+`update_terrain_lod_visibility` and `plan_lod_chunks`, and one property test
+(`the_handoff_rule_keeps_its_invariant`) covers the first two.
+
+1. **Replace whole, only when every child is ready.** A block that was drawing is replaced by its
+   children only in a pass where every child chunk that the pack lists is ready and the query for
+   the child tier has answered. A tier counts as answered only after a query of the current
+   generation returned. A query that is in flight, failed and waits for a retry, was never
+   submitted (requests paused, queue refused), or was cleared by a camera move has not answered,
+   so the parent stays. A query that failed for good keeps the parent as well: the children are
+   never learned, and the whole block is better than a gap.
+2. **Resolve the chain in one pass.** A block that stays whole is called held. A candidate is held
+   when it drew whole in the last selection (it was the wanted block and it drew), or when it
+   succeeds such a block: every ancestor between
+   them splits and is not held itself. The walk goes from the widest block down and decides each
+   block once, so a chain 32, 16, 8 settles in one pass and the next pass finds the same answer.
+   A parent that became ready over finer terrain that already draws is not held, and neither is a
+   parent that only stands in over a sibling that is still loading (a partial fallback). "Drew"
+   reads the last applied selection, which includes quadrants drawn by a finalized batch and the quadrants
+   of a level-32 chunk in the quadrant layout.
+3. **Unload only what no longer draws.** A resident chunk stays while it is inside its tier's
+   unload radius or the last selection draws it, so a replacement is attached before the old
+   chunk goes, and a quadrant that a ready parent omits keeps its finer chunk. A chunk that
+   failed and draws nothing is dropped beyond its radius and is not retried. Level 16 queries and
+   keeps chunks out to the full view reach, even where level 32 is the widest tier: a cell whose
+   level-32 block cannot draw has no other surface, so its fallback must be in range.
+
+A quadrant that the children omit is filled by the ready coarser patch of the same cell, as the
+per-quadrant selection does everywhere: it takes the finest ready tier at least as coarse as the
+wanted tier, and the later passes with the same inputs give the same answer. A whole level-32 block
+cannot fill one quadrant, so after it splits, a quadrant that its children omit stays empty. Whether
+retail fills such a quadrant is unverified (#1248).
+STAND-IN(#1248): the handoff rule is not the retail rule. Narrowing the level-16 reach to the
+cells where a level-32 block draws is a possible saving; it is not done because it needs a
+per-block query.
+
+A whole level-32 block counts as an available tier only while it draws. A block that has
+split gives up its availability, so the finer tiers answer for their own quadrants.
+
+Terrain draws out to `fBlockMaximumDistance` x
+`fSplitDistanceMult` (375,000 units, 92 cells), measured from the centre of the camera's cell.
 STAND-IN(#1232): retail terrain selection reads no maximum distance (SPEC-9 row RF-S9-A3-8, unreviewed transfer) and its projection limits the view.
 
 Near-to-LOD overlap uses retail's vertex-shader lowering rule: LOD land vertices stay in the
@@ -110,6 +156,15 @@ pass with no hardware depth bias, so the land bias alone puts land behind object
 overlap (static, two independent reads; unverified in game). Water, near water included, gets the
 same clip-depth bias and no lowering (SPEC-9 row RF-S9-A2-4, unreviewed transfer). LOD water is not
 drawn yet.
+
+The level-32 land mesh of a block leaves out deep submerged terrain that the level-16 meshes keep.
+On the Tamriel pack, every level-16 triangle outside the level-32 coverage of the checked blocks
+lies below the sea plane, except a flat patch of about 540 triangles in one block (probably a lake
+bed, unverified). The whole-block level-32 tier counts as available for every quadrant of its
+block, so the level-16 sea floor under it stays hidden, as the finer tiers do under any block that
+draws. Until LOD water is drawn (#1236), such areas show the background. This is a missing feature
+and not a stand-in: nothing is drawn in place of the water. The water shapes of the same blocks
+are the retail cover for these areas (#1236, unreviewed transfer).
 
 All LOD land materials bind one storage buffer that holds the rectangle. A change writes that
 buffer only. It does not modify a material, because Mudcrab would then prepare every LOD land
@@ -137,7 +192,9 @@ way, and a cell that is not loaded yet keep their LOD land up. The engine logs e
 STAND-IN(#1223): the retail rule knows no cell that is still loading, so this limit is a Mudcrab choice.
 
 The query and keep radius of a tier is its parent's split distance plus the
-parent's cells: 17 / 33 / 92 cells at the defaults
+parent's cells, or the reach of the `uGridsToLoad` forced split when that is
+larger. The widest tier and level 16 reach the view reach: 17 / 33 / 92 / 92 cells at the
+defaults, and 17 / 33 / 92 cells without level-32 chunks
 (`TerrainLodDistances::reach_cells`).
 
 Child worldspaces whose `WRLD PNAM` bit `0x02` (`Use LOD Data`) is set inherit
@@ -262,6 +319,17 @@ colours, and a source cell may have one to four quadrants (the retail mesh does 
 edge of a worldspace). The material carries the colour map and a normal map applied against a
 constant reference frame.
 
+A level-32 chunk is the exception: it holds one `terrain_block` node with one mesh, the retail
+triangles uncut, and no source-cell, group or quadrant nodes. A level-32 block is drawn whole or
+not at all, so it has no part to hide or to hand off. The engine marks the node with
+`TerrainBlockCoverage`, never batches it, and draws it while its block is the wanted tier at the
+cell of the block nearest the camera. A ready block counts as the level-32 tier for every quadrant
+under it, so a finer quadrant under a drawn block hides. A block that holds a land-hide quadrant is
+not an available tier: the finer tiers stand in. The forced split of the loaded-grid square keeps
+such a block from being the wanted tier. A pack made before the whole-block layout may hold
+level-32 chunks of the quadrant layout, and the engine still reads them. The cut layout cost
+128,644 mesh primitives for Tamriel alone; the whole-block layout has 36 (#1239).
+
 Under the `skyrim` profile, LOD land is shaded by retail's LOD land rules (static reading,
 https://github.com/Mudcrab-Team/skyrim_decomp/pull/946 G02 to G05; SPEC-9 rows RF-S9-A1-1 to
 RF-S9-A1-9, transfer unreviewed; visual parity is unverified):
@@ -300,9 +368,8 @@ Terrain selection does not read the large-reference grid flag 0x8000 of object L
 tests the `uGridsToLoad` overlap flag instead, and RF-LOD-006 is wrong for terrain (SPEC-9 rows
 RF-S9-A6-1 and RF-S9-A6-2, unreviewed transfer).
 
-Not yet honoured: level-32 terrain (no compiled tier), the forced split of the `uGridsToLoad` square,
-`fTreeLoadDistance` (Phase 3), the `[LOD]` fade-out multipliers, the mesh LOD fade distances, and the
-Skyrim quality presets themselves. The engine does not search for the user's
+Not yet honoured: `fTreeLoadDistance` (Phase 3), the `[LOD]` fade-out multipliers, the mesh LOD
+fade distances, and the Skyrim quality presets themselves. The engine does not search for the user's
 `My Games` INI files; a launcher or script passes them explicitly.
 
 Handoff: each GLB chunk has a stable source-cell node with separately

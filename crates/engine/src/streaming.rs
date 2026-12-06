@@ -114,6 +114,21 @@ pub(crate) struct TerrainCoverage {
     tier: Option<LodTier>,
 }
 
+/// The terrain of a level-32 chunk, drawn whole: the chunk holds one mesh for the block, with no
+/// per-cell or per-quadrant parts to hide. The LOD selection shows it while its block is the
+/// wanted tier, and a block and its children replace each other as whole blocks (RF-S9-A3-9,
+/// unreviewed transfer). A chunk of the older quadrant layout carries [`TerrainCoverage`]
+/// instead.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TerrainBlockCoverage {
+    /// The block's anchor on its tier grid, relative to the worldspace LOD origin.
+    anchor: IVec2,
+    /// The block's south-west cell.
+    min: IVec2,
+    /// The block's width in cells.
+    side: i32,
+}
+
 #[derive(Component)]
 struct TerrainSurfaceReady;
 
