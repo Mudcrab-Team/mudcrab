@@ -337,17 +337,20 @@ impl LodStreaming {
                 matches!(self.chunks.get(&parent), Some(LodChunkStatus::Ready { .. }))
                     .then(|| TerrainBlock::of_chunk(tier, IVec2::new(anchor.x, anchor.y)))
             });
-        // A query in flight has not said which children exist, so a ready parent cannot yet be
-        // released.
+        // A query in flight, or one that failed and waits for its retry, has not said which
+        // children exist, so a ready parent cannot yet be released. A successful answer removes
+        // the retry record, and an empty answer then releases the parent. A query that failed for
+        // good keeps the parent: the children are never learned, and the whole block is better
+        // than a gap.
         let unknown = self
             .chunks
             .iter()
             .filter(|(key, status)| {
                 matches!(status, LodChunkStatus::Ready { .. })
-                    && key
-                        .tier
-                        .finer()
-                        .is_some_and(|child| self.pending_queries.contains(&child))
+                    && key.tier.finer().is_some_and(|child| {
+                        self.pending_queries.contains(&child)
+                            || self.query_retries.contains_key(&child)
+                    })
             })
             .map(|(key, _)| {
                 TerrainBlock::of_chunk(key.tier, IVec2::new(key.anchor.x, key.anchor.y))
@@ -612,6 +615,37 @@ fn keep_resident_chunk(
         )
 }
 
+/// Whether a resident chunk beyond its own tier's radius stays because its parent chunk is not
+/// ready yet. A tier draws where its parent block splits, so it can lie beyond its own reach only
+/// when the camera moved away; then it keeps standing in for the parent until the parent is
+/// ready, because retail attaches the replacement before it unloads the old block
+/// (RF-S9-A3-9, unreviewed transfer). The chunk stays within the parent tier's reach at most.
+fn keep_until_parent_ready(
+    key: ChunkKey,
+    origin: LodOrigin,
+    worldspace_id: u32,
+    center: (i64, i64),
+    distances: &TerrainLodDistances,
+    ready: &HashSet<ChunkKey>,
+) -> bool {
+    let Some(parent_tier) = key.tier.coarser() else {
+        return false;
+    };
+    let parent = ChunkKey::new(
+        key.worldspace_id,
+        parent_tier,
+        ChunkAnchor::new(key.anchor.x.div_euclid(2), key.anchor.y.div_euclid(2)),
+    );
+    key.worldspace_id == worldspace_id
+        && !ready.contains(&parent)
+        && chunk_within_radius(
+            key,
+            origin,
+            center,
+            query_unload_radius(distances.reach_cells(parent_tier)),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn scene_pending(world: &World, entity: Entity) -> bool {
     world.get::<PendingLodChunk>(entity).is_some()
@@ -738,8 +772,22 @@ pub(super) fn plan_lod_chunks(
     metrics.pending_lod_queries = streaming.pending_queries.len();
 
     let center64 = (i64::from(center.x), i64::from(center.y));
+    let ready_chunks: HashSet<ChunkKey> = streaming
+        .chunks
+        .iter()
+        .filter(|(_, status)| matches!(status, LodChunkStatus::Ready { .. }))
+        .map(|(key, _)| *key)
+        .collect();
     streaming.chunks.retain(|key, status| {
-        let keep = keep_resident_chunk(*key, status.origin(), worldspace_id, center64, &terrain);
+        let keep = keep_resident_chunk(*key, status.origin(), worldspace_id, center64, &terrain)
+            || keep_until_parent_ready(
+                *key,
+                status.origin(),
+                worldspace_id,
+                center64,
+                &terrain,
+                &ready_chunks,
+            );
         if !keep {
             if let Some(root) = status.root() {
                 commands.entity(root).try_despawn();
@@ -1635,6 +1683,10 @@ pub(super) struct TerrainLodIndex {
     /// A block came or went since the last refresh: the quadrants it stands for must be selected
     /// again.
     blocks_changed: bool,
+    /// The selection of the last refresh for every quadrant it decided, including quadrants that
+    /// only a finalized batch still draws. A finalized batch removes its source patches from
+    /// `quadrants`, so this is the record of what drew.
+    applied_selection: HashMap<(IVec2, u8), Option<LodTier>, bevy::platform::hash::FixedHasher>,
 }
 
 /// The ready level-32 blocks, as the quadrant selection sees them: a ready block counts as an
@@ -1727,38 +1779,33 @@ type LodPatchFilter = (With<TerrainCoverage>, Without<super::TerrainPatch>);
 type HeldCache = Option<(HashSet<TerrainBlock>, u64, HashSet<TerrainBlock>)>;
 
 /// Whether the last selection drew `block`'s own tier: a whole level-32 block is visible, or a
-/// quadrant under a finer block selected its tier. A block that no selection drew has nothing to
-/// hold (RF-S9-A3-9, unreviewed transfer).
+/// quadrant of the block selected its tier. The selection record includes quadrants that a
+/// finalized batch draws, and the quadrants of a level-32 chunk in the older quadrant layout, which
+/// has no block node. A block that no selection drew has nothing to hold (RF-S9-A3-9, unreviewed
+/// transfer).
 fn block_was_drawn(
     index: &TerrainLodIndex,
     block: TerrainBlock,
     origin: IVec2,
-    block_visibility: &Query<
-        &mut Visibility,
-        (With<TerrainBlockCoverage>, Without<TerrainCoverage>),
-    >,
+    block_visible: impl Fn(Entity) -> bool,
 ) -> bool {
     let Some(tier) = LodTier::from_side_cells(block.level()) else {
         return false;
     };
-    if tier == LodTier::Tier32 {
-        return index.blocks.iter().any(|(&entity, coverage)| {
-            coverage.min == block.min_cell(origin)
-                && block_visibility
-                    .get(entity)
-                    .is_ok_and(|visibility| *visibility != Visibility::Hidden)
-        });
-    }
     let min = block.min_cell(origin);
+    if tier == LodTier::Tier32
+        && index
+            .blocks
+            .iter()
+            .any(|(&entity, coverage)| coverage.min == min && block_visible(entity))
+    {
+        return true;
+    }
     (0..block.level()).any(|dy| {
         (0..block.level()).any(|dx| {
             let cell = min + IVec2::new(dx, dy);
-            (0..4u8).any(|quadrant| {
-                index
-                    .quadrants
-                    .get(&(cell, quadrant))
-                    .is_some_and(|patches| patches.selected == Some(tier))
-            })
+            (0..4u8)
+                .any(|quadrant| index.applied_selection.get(&(cell, quadrant)) == Some(&Some(tier)))
         })
     })
 }
@@ -1954,7 +2001,13 @@ pub(super) fn update_terrain_lod_visibility(
             let held: HashSet<TerrainBlock> = candidates
                 .iter()
                 .copied()
-                .filter(|block| block_was_drawn(&index, *block, grid_origin, &block_visibility))
+                .filter(|block| {
+                    block_was_drawn(&index, *block, grid_origin, |entity| {
+                        block_visibility
+                            .get(entity)
+                            .is_ok_and(|visibility| *visibility != Visibility::Hidden)
+                    })
+                })
                 .collect();
             *held_cache = Some((candidates, revision, held.clone()));
             held
@@ -2161,6 +2214,7 @@ pub(super) fn update_terrain_lod_visibility(
         }
 
         let (batched_quadrants, _, changed_batches) = batches.update(&selected);
+        index.applied_selection = selected;
         {
             let mut state = streaming.p1();
             state.split_tests = split_tests;
@@ -5595,6 +5649,159 @@ mod tests {
             "an answered query that lists no child releases the block"
         );
         assert_eq!(visibility_of(&app, finer), Visibility::Inherited);
+    }
+
+    #[test]
+    fn a_failed_child_query_keeps_the_drawn_block_through_its_retry() {
+        let (mut app, camera, block, finer) = held_block_app(80.0);
+        app.update();
+        assert_eq!(visibility_of(&app, block), Visibility::Inherited);
+        app.world_mut()
+            .resource_mut::<LodStreaming>()
+            .query_submitted(LodTier::Tier16);
+        move_camera_east(&mut app, camera, 5.0);
+        app.update();
+        assert_eq!(visibility_of(&app, block), Visibility::Inherited);
+        // The query fails and waits for its retry: the children are still not known.
+        app.world_mut().resource_mut::<LodStreaming>().query_failed(
+            LodTier::Tier16,
+            LodChunkFailureClass::Transient,
+            Instant::now(),
+        );
+        app.update();
+        assert_eq!(
+            visibility_of(&app, block),
+            Visibility::Inherited,
+            "a failed query has not said which children exist, so the block stays"
+        );
+        assert_eq!(visibility_of(&app, finer), Visibility::Hidden);
+        // The retry answers with no child: now the block is released.
+        {
+            let mut streaming = app.world_mut().resource_mut::<LodStreaming>();
+            streaming.query_submitted(LodTier::Tier16);
+            streaming.pending_queries.remove(&LodTier::Tier16);
+            streaming.query_retries.remove(&LodTier::Tier16);
+        }
+        app.update();
+        assert_eq!(visibility_of(&app, block), Visibility::Hidden);
+        assert_eq!(visibility_of(&app, finer), Visibility::Inherited);
+    }
+
+    #[test]
+    fn a_drawn_legacy_level_32_chunk_stays_whole_while_a_listed_child_loads() {
+        // A level-32 chunk in the quadrant layout has no block node: its patches select tier 32.
+        let (mut app, camera, block, finer) = held_block_app(80.0);
+        app.world_mut().despawn(block);
+        let legacy = app
+            .world_mut()
+            .spawn((
+                TerrainCoverage {
+                    grid: IVec2::new(1, 1),
+                    quadrant: 0,
+                    tier: Some(LodTier::Tier32),
+                },
+                TerrainSurfaceReady,
+                Visibility::Hidden,
+            ))
+            .id();
+        let parent = ChunkKey::new(0x3c, LodTier::Tier32, ChunkAnchor::new(0, 0));
+        app.world_mut()
+            .resource_mut::<LodStreaming>()
+            .chunks
+            .insert(
+                parent,
+                LodChunkStatus::Ready {
+                    root: legacy,
+                    origin: LodOrigin::new(0, 0),
+                },
+            );
+        app.update();
+        assert_eq!(visibility_of(&app, legacy), Visibility::Inherited);
+        let other = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<LodStreaming>()
+            .chunks
+            .insert(
+                ChunkKey::new(0x3c, LodTier::Tier16, ChunkAnchor::new(0, 0)),
+                LodChunkStatus::Loading {
+                    root: other,
+                    generation: 0,
+                    origin: LodOrigin::new(0, 0),
+                },
+            );
+        move_camera_east(&mut app, camera, 5.0);
+        app.update();
+        assert_eq!(
+            visibility_of(&app, legacy),
+            Visibility::Inherited,
+            "the legacy parent that was drawing waits for its child"
+        );
+        assert_eq!(visibility_of(&app, finer), Visibility::Hidden);
+    }
+
+    #[test]
+    fn a_block_drawn_only_by_a_batch_counts_as_drawn() {
+        // A finalized batch removes its source patches, so the index holds no quadrant of the
+        // block. The last applied selection still records what drew.
+        let mut index = TerrainLodIndex::default();
+        let block = TerrainBlock::of_chunk(LodTier::Tier16, IVec2::new(1, 0));
+        let cell = block.min_cell(IVec2::ZERO);
+        assert!(index.quadrants.is_empty());
+        assert!(!block_was_drawn(&index, block, IVec2::ZERO, |_| false));
+        index
+            .applied_selection
+            .insert((cell, 2), Some(LodTier::Tier16));
+        assert!(block_was_drawn(&index, block, IVec2::ZERO, |_| false));
+        // A selection of another tier, or of nothing, is not a draw of this block's tier.
+        index.applied_selection.clear();
+        index
+            .applied_selection
+            .insert((cell, 2), Some(LodTier::Tier8));
+        index.applied_selection.insert((cell, 3), None);
+        assert!(!block_was_drawn(&index, block, IVec2::ZERO, |_| false));
+    }
+
+    #[test]
+    fn a_level_16_chunk_beyond_its_reach_stays_until_its_level_32_parent_is_ready() {
+        let distances = TerrainLodDistances::default();
+        assert!(distances.reach_cells(LodTier::Tier16) < distances.reach_cells(LodTier::Tier32));
+        let origin = LodOrigin::new(0, 0);
+        // A level-16 chunk between the two reaches, east of a camera at cell 0.
+        let anchor_x = distances.reach_cells(LodTier::Tier16) / 16 + 1;
+        let key = ChunkKey::new(0x3c, LodTier::Tier16, ChunkAnchor::new(anchor_x, 0));
+        assert!(!keep_resident_chunk(key, origin, 0x3c, (0, 0), &distances));
+        let parent = ChunkKey::new(
+            0x3c,
+            LodTier::Tier32,
+            ChunkAnchor::new(anchor_x.div_euclid(2), 0),
+        );
+        let keep = |ready: &HashSet<ChunkKey>| {
+            keep_until_parent_ready(key, origin, 0x3c, (0, 0), &distances, ready)
+        };
+        assert!(keep(&HashSet::new()), "the parent is not ready: stay");
+        assert!(
+            !keep(&HashSet::from([parent])),
+            "the ready parent takes over: go"
+        );
+        // Beyond the parent's reach nothing stays, and the widest tier has no parent.
+        let far = ChunkKey::new(0x3c, LodTier::Tier16, ChunkAnchor::new(1000, 0));
+        assert!(!keep_until_parent_ready(
+            far,
+            origin,
+            0x3c,
+            (0, 0),
+            &distances,
+            &HashSet::new()
+        ));
+        let widest = ChunkKey::new(0x3c, LodTier::Tier32, ChunkAnchor::new(1000, 0));
+        assert!(!keep_until_parent_ready(
+            widest,
+            origin,
+            0x3c,
+            (0, 0),
+            &distances,
+            &HashSet::new()
+        ));
     }
 
     #[test]
