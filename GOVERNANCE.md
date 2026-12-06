@@ -34,7 +34,7 @@ Until step 4, use direct collaborator grants for every change below. Removing a 
 
 ## How review and merge work
 
-- `main` is protected by the `main_protection` ruleset: one approving review from a code owner, passing `tests_pass` and `CodeRabbit` checks, and every review thread resolved. New pushes dismiss earlier approvals. The details are in [docs/contributing/workflow.md](docs/contributing/workflow.md).
+- `main` is protected by the `main_protection` ruleset: one approving review from a code owner, passing `tests_pass` and `CodeRabbit` checks, and every review thread resolved. New pushes dismiss earlier approvals. Because `require_extra_approval_for_unattributed_changes` is on, a pull request whose changes are not attributed to a person, such as a Copilot pull request opened without a person's attribution, needs a second approval. The details are in [docs/contributing/workflow.md](docs/contributing/workflow.md).
 - Only a code owner's approval satisfies the ruleset. After step 3 of the plan, code owners are exactly the Core members. A Maintainer's approval is still welcome and useful feedback, but it is advisory.
 - Anyone with Write access (Maintainer or Core) can merge a pull request once the ruleset is satisfied. The author may merge their own pull request. There is no merge queue, auto-merge is off, and the branch does not have to be up to date with `main`.
 - A Core member who pushes to someone else's pull request can then approve it, because `require_last_push_approval` is off. So one Core member can push to an open pull request and approve it alone, for example after resolving a conflict. The cost is less independent review of that push. GitHub never lets the author of a pull request approve it, so this does not apply to the author's own pull request. If Core does not want this, an Owner turns `require_last_push_approval` back on and this paragraph is removed.
@@ -59,9 +59,10 @@ Other Core members have two days to object for Triage, and one week for Maintain
 **Checklist for adding a person (an Owner does this):**
 
 1. Invite the person to the `Mudcrab-Team` organization as a member, not as an owner.
-2. Give repository access at the agreed level. Until teams exist, add a direct collaborator grant on `Mudcrab-Team/mudcrab` with the role Triage or Write. After teams exist, add the person to the team instead.
-3. Only for Core: in the same change, open a pull request that adds the handle to every line of [CODEOWNERS](.github/CODEOWNERS), and link it from the proposal. The grant and that pull request belong together. A code owner without Write access is ignored by GitHub, and Write access without a CODEOWNERS entry makes no binding approval.
-4. Comment on the proposal with what was granted and the date, then close it.
+2. Check [CODEOWNERS](.github/CODEOWNERS) on `main` for the handle. If it is there and the person is not joining as Core, merge a pull request that removes the stale entry before the grant. Once the person has Write, GitHub no longer ignores that entry, and their approval becomes binding.
+3. Give repository access at the agreed level. Until teams exist, add a direct collaborator grant on `Mudcrab-Team/mudcrab` with the role Triage or Write. After teams exist, add the person to the team instead.
+4. Until teams exist, and only for Core: in the same change, open a pull request that adds the handle to every line of [CODEOWNERS](.github/CODEOWNERS), and link it from the proposal. The grant and that pull request belong together. A code owner without Write access is ignored by GitHub, and Write access without a CODEOWNERS entry makes no binding approval. After teams exist, skip this step: CODEOWNERS names `@Mudcrab-Team/core`, so do not add a personal handle next to it.
+5. Comment on the proposal with what was granted and the date, then close it.
 
 ## Moving between ranks
 
@@ -83,7 +84,7 @@ A promotion uses the same checklist as adding a person: change the grant, and fo
 **Checklist for removing access (an Owner does this):**
 
 1. For alumni and removals, remove the repository grant completely (direct collaborator role, or team membership after teams exist) and remove them from the organization. Remove the organization owner role if they held the Owner hat. Lower a grant instead of removing it only for a rank change that Core agreed, for example Core to Maintainer.
-2. In the same change, open a pull request that removes their handle from every line of [CODEOWNERS](.github/CODEOWNERS), if it is there.
+2. In the same change, open a pull request that removes their handle from every line of [CODEOWNERS](.github/CODEOWNERS), if it is there. For a Core-to-Maintainer move, the person keeps Write and GitHub reads CODEOWNERS from `main`, so their approval stays binding while that pull request is only open. Merge it before recording the change in step 4.
 3. Unassign them from open issues, and label work they left behind `help wanted` so others can pick it up.
 4. Comment on the issue that records the change with what was removed and the date.
 
