@@ -2720,7 +2720,7 @@ mod tests {
         ("workspace.py", "--open"),
         ("workspace.py", "--timings"),
         // The retail-claim checker owns its diff range, repository path and the
-        // stand-in audit modes. It never launches the engine.
+        // stand-in audit modes, and passes Git's diff options. It never launches the engine.
         ("check_retail_claims.py", "--base"),
         ("check_retail_claims.py", "--head"),
         ("check_retail_claims.py", "--repo"),
@@ -2728,6 +2728,12 @@ mod tests {
         ("check_retail_claims.py", "--baseline"),
         ("check_retail_claims.py", "--write-baseline"),
         ("check_retail_claims.py", "--check-issues"),
+        ("check_retail_claims.py", "--numstat"),
+        ("check_retail_claims.py", "--no-relative"),
+        ("check_retail_claims.py", "--diff-filter"),
+        ("check_retail_claims.py", "--verify"), // git rev-parse
+        ("check_retail_claims.py", "--cached"),
+        ("check_retail_claims.py", "--name-only"),
         // sync_branch.py merges origin/main and drives git and the inventory tool. It never
         // launches the engine, so these options belong to its own CLI and its Git commands.
         ("sync_branch.py", "--base"),

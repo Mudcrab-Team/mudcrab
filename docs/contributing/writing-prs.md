@@ -20,7 +20,7 @@ The accepted reason words are `because`, `since`, `so that`, `to avoid`, `to kee
 
 The check also reads added rows of the retail-facts registry. A row may carry `kind: rule`, `kind: quirk` or `kind: defect`, and a row without the field is a rule. A row with another kind value fails. A row that says quirk or defect in its text without a `kind:` field also fails. See [ADR-0015](../adr/0015-retail-rule-quirk-defect.md).
 
-Run it locally with `python3 scripts/check_retail_claims.py --base origin/main`. CI runs it in the `scripts` job and prints the file and line for each finding. The gate is required: a finding fails the `scripts` job.
+Run it locally with `python3 scripts/check_retail_claims.py --base origin/main`. CI runs it in the `scripts` job and prints the file and line for each finding. The gate is required: a finding fails the `scripts` job. The check reads committed lines only. When `--head` is the checked-out commit, staged or unstaged added lines in tracked in-scope files stop it with exit 2. Commit first, then run it; commit any correction and rerun before pushing. Do not run it from a pre-commit hook, where staged lines stop it. Untracked files are not read.
 
 ## Stand-ins for retail data
 
