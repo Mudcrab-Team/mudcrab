@@ -492,6 +492,83 @@ mod tests {
     }
 
     #[test]
+    fn switching_from_complete_to_incomplete_weather_switches_tree_lod_to_near_stand_in() {
+        use crate::sun::SunTiming;
+
+        let timing = SunTiming([33, 60, 96, 123]);
+        let mut complete = day_weather();
+        for time in TimeOfDay::ALL {
+            for name in ["sky_upper", "sky_lower", "horizon", "fog_near", "fog_far"] {
+                complete
+                    .colors
+                    .insert((name.to_owned(), time), [90, 100, 110]);
+            }
+        }
+        let mut incomplete = complete.clone();
+        incomplete
+            .colors
+            .remove(&("sunlight".to_owned(), TimeOfDay::Night));
+
+        let mut app = tree_lighting_app(EngineConfig {
+            visual_profile: VisualProfile::Skyrim,
+            ..default()
+        });
+        app.insert_resource(
+            EnvironmentCatalog::with_sun_for_tests(WORLD, 1, timing, [Some(400.0); 5])
+                .with_weather_for_tests(DEFAULT_WEATHER_FORM_ID, complete, Vec::new()),
+        );
+        let tree_handle = insert_tree_material(&mut app);
+
+        // First frame: tree LOD reflects the complete weather (255, 51, 0).
+        app.update();
+        let tree_complete = app
+            .world()
+            .resource::<Assets<TreeMaterial>>()
+            .get(&tree_handle)
+            .unwrap()
+            .extension
+            .lighting;
+        assert_near(tree_complete.sun_diffuse, [1.0, 51.0 / 255.0, 0.0, 0.0]);
+
+        // Switch to an incomplete weather lacking a lighting colour: tree LOD switches to the same
+        // STAND-IN(#1007) light written to near objects by `drive_exterior_lighting`.
+        app.insert_resource(
+            EnvironmentCatalog::with_sun_for_tests(WORLD, 1, timing, [Some(400.0); 5])
+                .with_weather_for_tests(DEFAULT_WEATHER_FORM_ID, incomplete, Vec::new()),
+        );
+        app.update();
+
+        let (fallback_sun, fallback_ambient) = WeatherLighting::default().retail_flat_colours();
+        let tree_fallback = app
+            .world()
+            .resource::<Assets<TreeMaterial>>()
+            .get(&tree_handle)
+            .unwrap()
+            .extension
+            .lighting;
+        let fallback_sun_lin = fallback_sun.to_linear();
+        let fallback_amb_lin = fallback_ambient.to_linear();
+        assert_near(
+            tree_fallback.sun_diffuse,
+            [
+                fallback_sun_lin.red,
+                fallback_sun_lin.green,
+                fallback_sun_lin.blue,
+                0.0,
+            ],
+        );
+        assert_near(
+            tree_fallback.ambient,
+            [
+                fallback_amb_lin.red,
+                fallback_amb_lin.green,
+                fallback_amb_lin.blue,
+                0.0,
+            ],
+        );
+    }
+
+    #[test]
     fn each_missing_weather_value_is_reported_once_per_world() {
         let night = ("ambient", TimeOfDay::Night);
         let day = ("ambient", TimeOfDay::Day);
