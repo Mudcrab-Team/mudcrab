@@ -2370,7 +2370,7 @@ mod tests {
             "INSERT INTO cell_environment(cell_id) VALUES (1);
             INSERT INTO reference_details(reference_id) VALUES (2);
             INSERT INTO door_links(ref_id,destination_ref_id,pos_x,pos_y,pos_z,rot_x,rot_y,rot_z,destination_cell_id) VALUES (2,3,1,2,3,0,0,0,4);
-            INSERT INTO perks(id) VALUES (5);
+            INSERT INTO perks(id, conditions_complete) VALUES (5, 1);
             INSERT INTO perk_effects(perk_id,effect_index,effect_type,rank,priority) VALUES (5,0,2,0,0);
             INSERT INTO perk_entry_points(perk_id,effect_index,entry_point,function,condition_tab_count) VALUES (5,0,0,3,0);
             INSERT INTO record_conditions(owner_id,owner_kind,parent_index,position,operator,flags,function_index,param1_raw,param2_raw,run_on,param3) VALUES (5,'PERK',0,0,0,0,0,0,0,0,0);
