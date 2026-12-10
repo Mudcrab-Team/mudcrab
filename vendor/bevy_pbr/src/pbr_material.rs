@@ -3,7 +3,7 @@ use bevy_color::{Alpha, ColorToComponents};
 use bevy_material::OpaqueRendererMethod;
 use bevy_math::{Affine2, Affine3, Mat2, Mat3, Vec2, Vec3, Vec4};
 use bevy_mesh::{MeshVertexBufferLayoutRef, UvChannel};
-use bevy_reflect::{std_traits::ReflectDefault, Reflect};
+use bevy_reflect::{Reflect, std_traits::ReflectDefault};
 use bevy_render::{render_asset::RenderAssets, render_resource::*, texture::GpuImage};
 use bitflags::bitflags;
 
@@ -1241,9 +1241,11 @@ impl AsBindGroupShaderType<StandardMaterialUniform> for StandardMaterial {
             }
             retail_specular = surface.specular_color.extend(surface.glossiness);
             // mudcrab: the cut of a blended surface travels in the unused mask cutoff.
-            if surface.alpha_reference > 0.0 && !matches!(self.alpha_mode, AlphaMode::Mask(_)) {
+            if let Some(reference) = surface.alpha_reference
+                && !matches!(self.alpha_mode, AlphaMode::Mask(_))
+            {
                 flags |= StandardMaterialFlags::RETAIL_ALPHA_TEST;
-                alpha_cutoff = surface.alpha_reference;
+                alpha_cutoff = reference;
             }
         }
 

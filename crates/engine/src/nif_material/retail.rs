@@ -28,10 +28,9 @@
 //! - **Snow:** a surface of the object snow rule adds no specular colour (section 9.4).
 //!   STAND-IN(#435): the snow rim and the composite's snow term are not drawn.
 //! - **Refraction:** a surface with a refraction flag draws no `Lighting` pass (section 9.2).
-//! - **Blending:** a surface that is not a decal blends with its blend bit or a property alpha
-//!   below one (section 9.2). The converter publishes `MASK` for a material with the test bit, so
-//!   such a surface blends here only when it writes no depth.
-//!   STAND-IN(#362): a blended surface with an alpha test loses one of the two (see `pass_audit.rs`).
+//! - **Blending:** a surface blends with its blend bit (including decals, section 9.3), or when it
+//!   is not a decal and its property alpha is below one (section 9.2). A blended surface with an
+//!   alpha test keeps both (section 6.3) via `RetailSurface::alpha_reference`.
 
 use super::{
     SLSF1_EXTERNAL_EMITTANCE, native_depth_flags, native_tag,
@@ -226,22 +225,21 @@ pub(super) fn apply(
     };
     material.emissive = LinearRgba::new(emission.x, emission.y, emission.z, published.alpha);
 
-    // A sorted draw takes the fog and `k` in its shader only when the material blends.
+    // SPEC-1 sections 9.2 and 9.3: a surface blends with its blend bit (including decals), or
+    // when it is not a decal and its property alpha is below one. A blended surface with an alpha
+    // test keeps both (section 6.3) via `RetailSurface::alpha_reference`, regardless of depth
+    // write.
     let alpha = loaded.base_color.to_linear().alpha;
-    let blends = flags_1 & SLSF1_ANY_DECAL == 0
-        && (super::authored_blend_factors(source).is_some() || alpha < 1.0);
-    let converts = match material.alpha_mode {
-        AlphaMode::Opaque => true,
-        AlphaMode::Mask(_) => flags_2 & SLSF2_BIT_32 == 0,
-        _ => false,
-    };
+    let blends = super::authored_blend_factors(source).is_some()
+        || (flags_1 & SLSF1_ANY_DECAL == 0 && alpha < 1.0);
+    let converts = matches!(material.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_));
     // The published cutoff is the threshold byte / 255.
     let reference = |cutoff: f32| alpha_reference((cutoff * 255.0).round(), alpha);
     // A blended surface keeps its alpha test (section 6.3).
-    let mut blended_reference = 0.0;
+    let mut blended_reference = None;
     if blends && converts {
         if let AlphaMode::Mask(cutoff) = material.alpha_mode {
-            blended_reference = reference(cutoff);
+            blended_reference = Some(reference(cutoff));
         }
         material.alpha_mode = AlphaMode::Blend;
     }
@@ -480,8 +478,23 @@ mod tests {
             SLSF2_SPECULAR_BIT_41 | SLSF2_BIT_32,
             ""
         )));
-        // A surface that is not a decal keeps its test.
-        assert!(cut(applied(0, SLSF2_SPECULAR_BIT_41 | SLSF2_BIT_32, "")));
+        // A surface that is not a decal keeps its test (in `alpha_reference` when blending from
+        // property alpha < 1, or in `AlphaMode::Mask` at full alpha).
+        let blended = applied(0, SLSF2_SPECULAR_BIT_41 | SLSF2_BIT_32, "");
+        assert_eq!(blended.alpha_mode, AlphaMode::Blend);
+        assert_eq!(
+            blended.retail_surface.unwrap().alpha_reference,
+            Some(64.0 / 255.0)
+        );
+        let json = document(0, SLSF2_SPECULAR_BIT_41 | SLSF2_BIT_32, "", 2.0);
+        let source = json.materials().next().unwrap();
+        let opaque_alpha = StandardMaterial {
+            base_color: Color::linear_rgba(1.0, 1.0, 1.0, 1.0),
+            ..loaded()
+        };
+        let mut full = opaque_alpha.clone();
+        apply(&source, &opaque_alpha, None, &[], &mut full);
+        assert!(cut(full));
     }
 
     /// SPEC-1 section 9.2: only the parallax technique (flag 11 without flag 28) reads a height
@@ -627,18 +640,59 @@ mod tests {
         assert_eq!(applied(0, 0, "").emissive, LinearRgba::rgb(0.0, 0.0, 0.0));
     }
 
-    /// SPEC-1 section 6.3: a blended surface keeps the alpha test; the fixture's property alpha
-    /// is 0.5, so a surface that is not a decal blends.
+    /// SPEC-1 section 6.3: a blended surface keeps the alpha test regardless of depth write or
+    /// decal flag (including a zero threshold); an unblended decal keeps `AlphaMode::Mask` and
+    /// `alpha_reference == None`.
     #[test]
     fn a_blended_surface_keeps_its_alpha_reference() {
-        let blended = applied(0, 0, "");
-        assert_eq!(blended.alpha_mode, AlphaMode::Blend);
+        for flags_2 in [0, SLSF2_BIT_32] {
+            let blended = applied(0, flags_2, "");
+            assert_eq!(blended.alpha_mode, AlphaMode::Blend);
+            assert_eq!(
+                blended.retail_surface.unwrap().alpha_reference,
+                Some(64.0 / 255.0)
+            );
+        }
+        let blend_extra = r#","alphaProperty":{"blendEnabled":true,"sourceFactor":6,"destinationFactor":7,"testEnabled":true,"testFunction":4,"threshold":128}"#;
+        let blended_decal = applied(SLSF1_ANY_DECAL, SLSF2_BIT_32, blend_extra);
+        assert_eq!(blended_decal.alpha_mode, AlphaMode::Blend);
         assert_eq!(
-            blended.retail_surface.unwrap().alpha_reference,
-            64.0 / 255.0
+            blended_decal.retail_surface.unwrap().alpha_reference,
+            Some(64.0 / 255.0)
         );
-        let cutout = applied(0, SLSF2_BIT_32, "");
-        assert_eq!(cutout.retail_surface.unwrap().alpha_reference, 0.0);
+        let unblended_decal = applied(SLSF1_ANY_DECAL, SLSF2_BIT_32, "");
+        assert_eq!(unblended_decal.alpha_mode, AlphaMode::Mask(64.0 / 255.0));
+        assert_eq!(
+            unblended_decal.retail_surface.unwrap().alpha_reference,
+            None
+        );
+
+        // Zero threshold still sets `Some(0.0)` and `RETAIL_ALPHA_TEST` with cutoff 0.0.
+        let zero_extra = r#","alphaProperty":{"blendEnabled":true,"sourceFactor":6,"destinationFactor":7,"testEnabled":true,"testFunction":4,"threshold":0}"#;
+        let json = document(0, SLSF2_BIT_32, zero_extra, 1.0);
+        let source = json.materials().next().unwrap();
+        let zero_loaded = StandardMaterial {
+            base_color: Color::linear_rgba(1.0, 1.0, 1.0, 1.0),
+            alpha_mode: AlphaMode::Mask(0.0),
+            ..loaded()
+        };
+        let mut zero_material = zero_loaded.clone();
+        apply(&source, &zero_loaded, None, &[], &mut zero_material);
+        assert_eq!(zero_material.alpha_mode, AlphaMode::Blend);
+        assert_eq!(
+            zero_material.retail_surface.unwrap().alpha_reference,
+            Some(0.0)
+        );
+        let uniform: bevy::pbr::StandardMaterialUniform =
+            bevy::render::render_resource::AsBindGroupShaderType::as_bind_group_shader_type(
+                &zero_material,
+                &bevy::render::render_asset::RenderAssets::default(),
+            );
+        assert_ne!(
+            uniform.flags & bevy::pbr::StandardMaterialFlags::RETAIL_ALPHA_TEST.bits(),
+            0
+        );
+        assert_eq!(uniform.alpha_cutoff, 0.0);
     }
 
     /// SPEC-1 section 9.4: a snow surface adds no specular colour and keeps two stages. Tree
@@ -731,8 +785,14 @@ mod tests {
 
     #[test]
     fn the_alpha_reference_is_the_truncated_threshold_times_the_property_alpha() {
-        let material = applied(0, SLSF2_BIT_32, "");
-        assert_eq!(material.alpha_mode, AlphaMode::Mask(64.0 / 255.0));
+        let unblended = applied(SLSF1_ANY_DECAL, SLSF2_BIT_32, "");
+        assert_eq!(unblended.alpha_mode, AlphaMode::Mask(64.0 / 255.0));
+        let blended = applied(0, SLSF2_BIT_32, "");
+        assert_eq!(blended.alpha_mode, AlphaMode::Blend);
+        assert_eq!(
+            blended.retail_surface.unwrap().alpha_reference,
+            Some(64.0 / 255.0)
+        );
     }
 
     /// Nothing is added to the product, so a product below an integer truncates down. Only the
@@ -761,10 +821,12 @@ mod tests {
         }
     }
 
-    /// The fixture's property alpha is 0.5, so a surface that is not a decal blends (section 9.2).
+    /// The fixture's property alpha is 0.5, so a surface that is not a decal blends (section 9.2),
+    /// even when depth write is authored, while an unblended decal stays masked.
     #[test]
-    fn a_surface_below_full_alpha_without_depth_write_blends_unless_it_is_a_decal() {
+    fn a_surface_below_full_alpha_blends_unless_it_is_a_decal() {
         assert_eq!(applied(0, 0, "").alpha_mode, AlphaMode::Blend);
+        assert_eq!(applied(0, SLSF2_BIT_32, "").alpha_mode, AlphaMode::Blend);
         let decal = applied(SLSF1_ANY_DECAL, 0, "");
         assert_eq!(decal.alpha_mode, AlphaMode::Mask(64.0 / 255.0));
     }
