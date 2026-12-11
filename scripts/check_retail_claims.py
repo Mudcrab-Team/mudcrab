@@ -44,8 +44,14 @@ count rises, so existing stand-ins need no marker until someone labels them.
 ``--check-issues`` reports markers whose issue is closed; it runs on a
 schedule, not on pull requests.
 
+The diff check reads committed lines only.  When ``--head`` is the checked-out
+commit and a tracked file in scope has staged or unstaged added lines, or is
+unmerged, it stops with exit 2 and names the files.  Run it after committing,
+not from a pre-commit hook.  Untracked files are not read and do not stop it.
+
 Exit 0 means no findings, 1 means findings, and 2 means the diff, a file or the
-baseline could not be read, or ``gh`` failed.  Standard library only.
+baseline could not be read, the working tree holds unread lines, or ``gh``
+failed.  Standard library only.
 """
 
 import argparse
@@ -528,8 +534,80 @@ def registry_kind_problem(text):
     return ""
 
 
+def added_paths(numstat):
+    """Return the paths with added lines in ``git diff --numstat -z -M`` output.
+
+    A record is ``added<TAB>deleted<TAB>path``.  A rename has an empty path
+    there and is followed by the old and the new path, each NUL-terminated.
+    A binary file counts ``-`` for both columns and is skipped.  Only a file
+    with added lines counts, so a deletion, a pure rename or a mode change
+    reports nothing.
+    """
+    fields = numstat.split("\0")
+    paths = set()
+    index = 0
+    while index < len(fields) and fields[index]:
+        added, _, rest = fields[index].partition("\t")
+        _, _, path = rest.partition("\t")
+        if path:
+            index += 1
+        else:
+            if index + 2 >= len(fields):
+                raise CheckError("unreadable git numstat output")
+            path = fields[index + 2]
+            index += 3
+        if added.isdigit() and int(added) > 0:
+            paths.add(path)
+    return paths
+
+
+def unread_worktree_paths(repo, head):
+    """Return in-scope tracked paths with staged or unstaged added lines.
+
+    Those lines go unread, because the check reads committed lines only.  An
+    unmerged path counts too: a conflict leaves no diff to count.
+    Only applies when ``head`` is the checked-out commit; for another commit
+    nothing is reported.  Untracked files are left out until staged.
+    """
+    checked = git(repo, "rev-parse", "--verify", f"{head}^{{commit}}").strip()
+    current = git(repo, "rev-parse", "--verify", "HEAD^{commit}").strip()
+    if checked != current:
+        return []
+    # Diff the index and the working tree separately: a single HEAD-to-worktree
+    # diff misses a line that is staged and then restored in the working copy,
+    # while the index diff still shows it.
+    paths = set()
+    for extra in (("--cached",), ()):
+        paths.update(added_paths(git(
+            repo, "diff", *extra, "--numstat", "-z", "-M", "--no-relative",
+        )))
+    unmerged = git(
+        repo, "diff", "--name-only", "-z", "--diff-filter=U", "--no-relative",
+    )
+    paths.update(path for path in unmerged.split("\0") if path)
+    return sorted(path for path in paths if language_for(path) is not None)
+
+
 def check(repo, base, head):
-    """Return (checked, claims, stand-in lines, findings) for one revision range."""
+    """Return (checked, claims, stand-in lines, findings) for one revision range.
+
+    Raise ``CheckError`` when a tracked in-scope file has uncommitted added
+    lines that this run would not read.
+    """
+    # Probe the working tree first: a dirty tree fails before the costly diff.
+    unread = unread_worktree_paths(repo, head)
+    if unread:
+        # Quote a name with a newline or tab so it cannot split the message.
+        shown = ", ".join(
+            path if path.isprintable() else repr(path) for path in unread[:10]
+        )
+        if len(unread) > 10:
+            shown += f" and {len(unread) - 10} more"
+        raise CheckError(
+            f"{len(unread)} tracked file(s) in scope have uncommitted "
+            f"changes, and the check reads committed lines only: {shown}. "
+            "Commit them, then run the check again."
+        )
     # A second -C is the expensive copy search: it finds a copy whose source
     # file did not change in the same diff.
     diff = git(repo, "-c", "color.ui=false", "diff", "-U0", "-M", "-C", "-C",
@@ -902,7 +980,11 @@ def parse_args(argv):
         default=os.environ.get("RETAIL_CLAIM_BASE", "origin/main"),
         help="base revision; the diff uses its merge base (default: origin/main)",
     )
-    parser.add_argument("--head", default="HEAD", help="changed revision (default: HEAD)")
+    parser.add_argument(
+        "--head", default="HEAD",
+        help="changed revision (default: HEAD); uncommitted in-scope changes "
+             "stop the check when this is the checked-out commit",
+    )
     parser.add_argument(
         "--audit",
         action="store_true",
