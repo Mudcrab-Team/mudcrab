@@ -25,6 +25,9 @@
 //! | `[Display]` | `fLightLODRange` | length added to the start fade for the end distance (retail compiled default 500; 0 or more) |
 //! | `[General]` | `fFlickeringLightDistance` | distance from the player within which flickering and pulsing lights update (retail compiled default 1024; above 0) |
 //! | `[Display]` | `bDrawLandShadows` | 1 makes terrain cast sun shadows; the default 0 matches [Skyrim](https://github.com/Mudcrab-Team/skyrim_decomp/blob/main/findings/sun-shadows-retail-facts.md#4-object-and-terrain-lod). In retail it affects near land only; here it also affects LOD land until a later change limits it |
+//! | `[Water]` | `bUseWater` | `1` (compiled default) draws LOD water; `0` disables it (RF-S9-A4-4) |
+//! | `[Water]` | `bUseWaterReflections` | `1` (compiled default) enables planar reflections on LOD water (RF-S9-A4-2) |
+//! | `[Water]` | `bUseCubeMapReflections` | `1` (compiled default) enables sky/cube-map reflections on LOD water (RF-S9-A4-2) |
 //! | `[TerrainManager]` | `fSplitDistanceMult` | terrain LOD split rule: a block of `level` cells splits into its four children under `fSplitDistanceMult` x `level` x 2,048 x sqrt(2) units (34,756 / 69,512 at levels 8 / 16 with 1.5) |
 //! | `[TerrainManager]` | `fBlockMaximumDistance` | object LOD drops beyond it. For terrain it drops resident patches via [`crate::config::TerrainLodDistances::terrain_within_view_reach`] and bounds the chunk queries of tier 16, times `fSplitDistanceMult` (not a retail terrain cut) |
 //! | `[TerrainManager]` | `fBlockLevel0Distance` | object LOD rule: level 8 hands over to level 4 (default 60,000, `Ultra.ini`); does not affect terrain |
@@ -593,6 +596,22 @@ impl SkyrimIni {
             match parse_flag(raw) {
                 Some(value) => config.land_shadows = value,
                 None => eprintln!("warning: ignoring bDrawLandShadows={raw:?}; expected 0 or 1"),
+            }
+        }
+        for (key, setting) in [
+            ("bUseWater", &mut config.use_water),
+            ("bUseWaterReflections", &mut config.use_water_reflections),
+            (
+                "bUseCubeMapReflections",
+                &mut config.use_cube_map_reflections,
+            ),
+        ] {
+            let Some(raw) = self.get("Water", key) else {
+                continue;
+            };
+            match parse_flag(raw) {
+                Some(value) => *setting = value,
+                None => eprintln!("warning: ignoring {key}={raw:?}; expected 0 or 1"),
             }
         }
         for (index, key) in crate::sun::SUN_KEYS.into_iter().enumerate() {
@@ -1522,5 +1541,22 @@ Display bUseMultipleLuminanceReferences 1 - -
                 "{key}={bad}"
             );
         }
+    }
+
+    #[test]
+    fn water_ini_flags_parse_zero_and_one_and_ignore_invalid_values() {
+        let off = apply("[Water]\nbUseWater=0\nbUseWaterReflections=0\nbUseCubeMapReflections=0\n");
+        assert!(!off.use_water);
+        assert!(!off.use_water_reflections);
+        assert!(!off.use_cube_map_reflections);
+
+        let bad = apply("[Water]\nbUseWater=2\nbUseWaterReflections=nope\n");
+        let defaults = EngineConfig::default();
+        assert_eq!(bad.use_water, defaults.use_water);
+        assert_eq!(bad.use_water_reflections, defaults.use_water_reflections);
+        assert_eq!(
+            bad.use_cube_map_reflections,
+            defaults.use_cube_map_reflections
+        );
     }
 }

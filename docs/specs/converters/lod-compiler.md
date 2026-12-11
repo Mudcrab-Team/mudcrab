@@ -53,7 +53,10 @@ the cut would turn one block into 4,096 primitives). Source:
   `invalid_chunk`, `ambiguous`) and reported as LOD warnings. Level 32 blocks are counted as
   `no_runtime_tier`. A world with no retail files gets no terrain LOD and a warning. Nothing is
   generated in its place.
-- Water planes in the `.btr` files are not imported.
+- Water planes under `.btr` `WATER` nodes are imported into the same chunk GLB using material
+  `lod_water_retail`: width-4 segmented `BSSubIndexTriShape` slots emit per-cell
+  `water_cell_<x>_<y>` nodes (`i = 4 * dx + dy`), and wider or unsegmented shapes emit a whole
+  `water_block` node (#1236).
 - `lod-manifest.json` records `terrain_lod_source`, `retail_terrain_import_version` and
   `retail_terrain_inputs` (a hash over each chunk's three input files and the importer revision).
   Retail chunks are recompiled on every conversion; there is no reuse proof for them yet.

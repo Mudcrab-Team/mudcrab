@@ -202,6 +202,27 @@ their `parent_world` terrain and object LOD chunks and grid origin via
 `EnvironmentCatalog::worldspace_lod` (`lod_data_worldspace`). A missing parent
 or inheritance cycle logs once and disables LOD for that worldspace.
 
+### LOD water at run time
+
+Retail `.btr` `WATER` shapes compiled into terrain chunks (`water_cell_<x>_<y>` for segmented
+width-4 water, `water_block` for wider blocks) are tagged with `LodWaterSurface` and swapped to
+`WaterMaterial` (`WaterExtension::for_lod`) on `WATER_LAYER` without shadows or depth prepass.
+
+- `[Water]` INI flags (all default `1`, RF-S9-A4-2, RF-S9-A4-4): `bUseWater` gates LOD water
+  drawing, `bUseWaterReflections` gates planar reflections, and `bUseCubeMapReflections` gates sky
+  dome reflections.
+- **Vertex & fragment (RF-S9-A4-7, RF-S9-A4-8):** `water.wgsl` applies `lod_clip_z_bias` with no
+  land lowering drop and skips `bed_depth` and `refracted_scene`.
+- **Segment filter (RF-S9-A4-12, RF-S9-A4-13, Rule 11):** On width-4 water inside the `uGridsToLoad`
+  square, a cell segment is hidden when full-detail water (`FlatWaterBody`) is attached for that
+  cell; missing cells and cells outside `uGridsToLoad` keep their segment. Wider blocks are culled
+  only as whole shapes by block tier selection. `uLargeRefLODGridSize` is never consulted.
+
+STAND-IN(#1236): LOD water renders opaque without blending (`AlphaMode::Opaque`,
+`specular_transmission: 0.0`) until RF-S9-A4-11 (unverified transfer) is captured, uses near-water
+default colours and normal factors until LOD water constants are captured, and maps retail cell
+attach states 6/7 (RF-S9-A4-12, unverified transfer) to resident `FlatWaterBody`.
+
 ### Object LOD at run time
 
 The converter publishes object chunks (retail `.bto` imports) as separate files listed in the

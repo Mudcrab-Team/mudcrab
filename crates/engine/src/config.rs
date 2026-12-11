@@ -765,6 +765,13 @@ pub struct EngineConfig {
     /// placed `LIGH` reference and no INI key turns them off (#955, `RF-LIGHT-GPU-007`).
     /// `--no-lights` turns them off, for example for profiling; `--lights` is the explicit default.
     pub lights: bool,
+    /// `[Water] bUseWater`: compiled default 1 (RF-S9-A4-4, unreviewed transfer).
+    /// `false` skips LOD water drawing.
+    pub use_water: bool,
+    /// `[Water] bUseWaterReflections`: compiled default 1 (RF-S9-A4-2, unreviewed transfer).
+    pub use_water_reflections: bool,
+    /// `[Water] bUseCubeMapReflections`: compiled default 1 (RF-S9-A4-2, unreviewed transfer).
+    pub use_cube_map_reflections: bool,
     /// The horizontal field of view of every camera that is not the first-person camera, in
     /// degrees: `[Display] fDefaultWorldFOV` (#904, #949). Retail default
     /// [`RETAIL_DEFAULT_WORLD_FOV_DEGREES`]; source:
@@ -1034,6 +1041,9 @@ impl Default for EngineConfig {
             renderer_fixture: false,
             streaming_fixture: false,
             lights: true,
+            use_water: true,
+            use_water_reflections: true,
+            use_cube_map_reflections: true,
             world_fov_degrees: RETAIL_DEFAULT_WORLD_FOV_DEGREES,
             first_person_fov_degrees: RETAIL_DEFAULT_FIRST_PERSON_FOV_DEGREES,
             near_distance: RETAIL_NEAR_DISTANCE,

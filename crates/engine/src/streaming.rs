@@ -276,6 +276,7 @@ impl Plugin for StreamingPlugin {
                             lod::track_lod_readiness,
                             lod::batch_ready_lod_chunks,
                             lod::update_terrain_lod_visibility,
+                            lod::update_lod_water_visibility,
                             near_terrain_blend::update_near_terrain_blend,
                         )
                             .chain(),
