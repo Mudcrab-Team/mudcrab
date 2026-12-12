@@ -203,6 +203,32 @@ fn mix_colours(colours: [[u8; 3]; 4], weights: SlotWeights) -> Color {
     Color::srgb(channel(0), channel(1), channel(2))
 }
 
+fn mix_slot_lighting(
+    slots: &[SlotLighting; 4],
+    timing: SunTiming,
+    hour: f64,
+) -> WeatherLighting {
+    let weights = slot_weights(hour, timing);
+    let mix = |pick: &dyn Fn(&SlotLighting) -> [u8; 3]| {
+        mix_colours(slots.map(|slot| pick(&slot)), weights)
+    };
+    WeatherLighting {
+        sunlight: mix(&|slot| slot.sunlight),
+        ambient_cube: [0, 1, 2, 3, 4, 5].map(|face| mix(&|slot| slot.ambient_cube[face])),
+    }
+}
+
+/// The sun colour and ambient cube of `weather` at a game hour, passed through the same gate as
+/// [`WeatherSky::lighting_at`]: all four `NAM0` Sunlight colours and all four `DALC` blocks must
+/// be present, or the error names every missing value.
+pub fn weather_lighting_at(
+    weather: &Weather,
+    timing: SunTiming,
+    hour: f64,
+) -> Result<WeatherLighting, Vec<LightingGap>> {
+    slot_lighting(weather).map(|slots| mix_slot_lighting(&slots, timing, hour))
+}
+
 /// The two colours the `DistantTree` billboards read, mixed at one hour.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DistantTreeLight {
@@ -416,14 +442,7 @@ impl WeatherSky {
     /// makes a dark sun and ambient when the caller multiplies by the scene's light scale.
     pub fn lighting_at(&self, hour: f64) -> Option<WeatherLighting> {
         let slots = self.lighting.as_ref()?;
-        let weights = slot_weights(hour, self.timing);
-        let mix = |pick: &dyn Fn(&SlotLighting) -> [u8; 3]| {
-            mix_colours(slots.map(|slot| pick(&slot)), weights)
-        };
-        Some(WeatherLighting {
-            sunlight: mix(&|slot| slot.sunlight),
-            ambient_cube: [0, 1, 2, 3, 4, 5].map(|face| mix(&|slot| slot.ambient_cube[face])),
-        })
+        Some(mix_slot_lighting(slots, self.timing, hour))
     }
 
     /// The weather's palette at a game hour: the five colours mixed by [`slot_weights`], and the

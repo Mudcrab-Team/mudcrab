@@ -2,7 +2,7 @@
 //! named here are RF-S9-B3 in `docs/research/lod-brightness-spec9.md`.
 
 use super::lod_object_material::{
-    missing_lighting_reason, resolved_sun_direction, world_editor_id,
+    missing_lighting_reason, resolved_sun_direction, unreported_gaps, world_editor_id,
 };
 use crate::{
     config::EngineConfig,
@@ -242,18 +242,6 @@ fn warn_unlit(config: &EngineConfig, unlit: &mut HashSet<u32>, world: u32, reaso
             "tree LOD is black under the skyrim profile: {reason}"
         );
     }
-}
-
-/// The weather values of `world` that are not yet logged. Each one is returned once.
-fn unreported_gaps(
-    reported: &mut HashSet<(u32, LightingGap)>,
-    world: u32,
-    gaps: &[LightingGap],
-) -> Vec<LightingGap> {
-    gaps.iter()
-        .copied()
-        .filter(|gap| reported.insert((world, *gap)))
-        .collect()
 }
 
 /// Retail DistantTree light: the raw `WTHR.NAM0` sunlight and ambient colours, bytes over 255,
