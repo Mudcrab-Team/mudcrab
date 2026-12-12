@@ -66,3 +66,58 @@ fn zstd_supercompressed_bc3_loads_as_bc3() {
         bevy::image::ktx2_buffer_to_image(&plain, CompressedImageFormats::all(), true).unwrap();
     assert_eq!(image.data, plain_image.data);
 }
+
+fn uastc_8x8_ktx2(level_bytes_len: usize) -> Vec<u8> {
+    let dfd_words: [u32; 11] = [
+        4 + 40,                     // dfdTotalSize
+        0,                          // vendorId 0 | descriptorType 0
+        2 | (40 << 16),             // versionNumber 2 | blockSize
+        166 | (1 << 8) | (1 << 16), // UASTC | BT709 | linear
+        3 | (3 << 8),               // 4x4 texel block
+        16,                         // bytesPlane0
+        0,                          // bytesPlane4..7
+        (127 << 16) | (3 << 24),    // RGBA UASTC channel, 128-bit sample
+        0,
+        0,
+        u32::MAX,
+    ];
+    let dfd: Vec<u8> = dfd_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let header_len = 80usize;
+    let level_index_len = 24usize;
+    let dfd_offset = header_len + level_index_len;
+    let data_offset = (dfd_offset + dfd.len() + 15) & !15;
+    let mut out = vec![0u8; data_offset + level_bytes_len];
+    out[..12].copy_from_slice(b"\xABKTX 20\xBB\r\n\x1A\n");
+    out[16..20].copy_from_slice(&1u32.to_le_bytes()); // typeSize
+    out[20..24].copy_from_slice(&8u32.to_le_bytes()); // width
+    out[24..28].copy_from_slice(&8u32.to_le_bytes()); // height
+    out[36..40].copy_from_slice(&1u32.to_le_bytes()); // faceCount
+    out[40..44].copy_from_slice(&1u32.to_le_bytes()); // levelCount
+    out[48..52].copy_from_slice(&(dfd_offset as u32).to_le_bytes());
+    out[52..56].copy_from_slice(&(dfd.len() as u32).to_le_bytes());
+    out[header_len..header_len + 8].copy_from_slice(&(data_offset as u64).to_le_bytes());
+    out[header_len + 8..header_len + 16].copy_from_slice(&(level_bytes_len as u64).to_le_bytes());
+    out[header_len + 16..header_len + 24].copy_from_slice(&(level_bytes_len as u64).to_le_bytes());
+    out[dfd_offset..dfd_offset + dfd.len()].copy_from_slice(&dfd);
+    out
+}
+
+#[test]
+fn uastc_without_compressed_formats_returns_error_instead_of_panicking() {
+    let ktx = uastc_8x8_ktx2(64);
+    let result = bevy::image::ktx2_buffer_to_image(&ktx, CompressedImageFormats::NONE, false);
+    assert!(matches!(
+        result,
+        Err(bevy::image::TextureError::FormatRequiresTranscodingError(_))
+    ));
+}
+
+#[test]
+fn uastc_truncated_level_returns_error_instead_of_panicking() {
+    let ktx = uastc_8x8_ktx2(16);
+    let result = bevy::image::ktx2_buffer_to_image(&ktx, CompressedImageFormats::BC, false);
+    assert!(matches!(
+        result,
+        Err(bevy::image::TextureError::SuperDecompressionError(_))
+    ));
+}

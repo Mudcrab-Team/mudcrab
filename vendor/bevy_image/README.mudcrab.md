@@ -5,7 +5,7 @@ SHA-256 `37bc41f69a0c6ade2e7961602517545b39ab8e42bc8c4a729bd24ffee3bcd904`. Upst
 kept in `.cargo_vcs_info.json` (Bevy commit `c6f634ca9f406d68ba5109d921247b654cb42c10`,
 `crates/bevy_image`), and the unmodified published manifest is `Cargo.toml.orig`.
 
-All upstream Rust source and both license files are unchanged and remain `MIT OR Apache-2.0`;
+All upstream Rust source and both license files are unchanged and remain `MIT OR Apache-2.0` except `src/ktx2.rs` (marked with `// mudcrab:` comments for upstream [bevy#26295](https://github.com/bevyengine/bevy/issues/26295) / [bevy#26777](https://github.com/bevyengine/bevy/issues/26777));
 see `LICENSE-MIT` and `LICENSE-APACHE`. The normalized `Cargo.toml` differs from the published
 crate only by a comment naming the advisories and by the optional `zstd` requirement, `0.13.3` to
 `0.14.3`. The crate's own lockfile is omitted so Mudcrab's root `Cargo.lock` controls resolution.

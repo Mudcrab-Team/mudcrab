@@ -148,7 +148,7 @@ pub fn ktx2_buffer_to_image(
                     for (level, level_data) in levels.iter().enumerate() {
                         let n_pixels = (width as usize >> level).max(1) * (height as usize >> level).max(1);
 
-                        let mut offset = 0;
+                        let mut offset = 0usize;
                         for _layer in 0..layer_count {
                             for _face in 0..face_count {
                                 for i in 0..n_pixels {
@@ -172,13 +172,16 @@ pub fn ktx2_buffer_to_image(
                 TranscodeFormat::Uastc(data_format) => {
                     let (transcode_block_format, texture_format) =
                         get_transcoded_formats(supported_compressed_formats, data_format, is_srgb);
-                    let texture_format_info = texture_format;
-                    let (block_width_pixels, block_height_pixels) = (
-                        texture_format_info.block_dimensions().0,
-                        texture_format_info.block_dimensions().1,
-                    );
-                    // Texture is not a depth or stencil format, it is possible to pass `None` and unwrap
-                    let block_bytes = texture_format_info.block_copy_size(None).unwrap();
+                    // mudcrab: UASTC transcoding to RGBA32 (no compressed GPU format) either
+                    // overreads the UASTC source slice or aborts in basis-universal 0.3.1
+                    // (upstream bevy#26295); return an error instead of panicking or aborting.
+                    if matches!(transcode_block_format, TranscoderBlockFormat::RGBA32) {
+                        return Err(error);
+                    }
+                    // mudcrab: UASTC source blocks are always 4x4 (16 bytes), even when the target
+                    // compressed format uses a smaller block size such as BC4 (upstream bevy#26295).
+                    let (block_width_pixels, block_height_pixels, block_bytes) =
+                        (4u32, 4u32, 16usize);
 
                     let transcoder = LowLevelUastcTranscoder::new();
                     for (level, level_data) in levels.iter().enumerate() {
@@ -187,14 +190,33 @@ pub fn ktx2_buffer_to_image(
                             (height >> level as u32).max(1),
                         );
                         let (num_blocks_x, num_blocks_y) = (
-                            level_width.div_ceil(block_width_pixels) .max(1),
-                            level_height.div_ceil(block_height_pixels) .max(1),
+                            level_width.div_ceil(block_width_pixels).max(1),
+                            level_height.div_ceil(block_height_pixels).max(1),
                         );
-                        let level_bytes = (num_blocks_x * num_blocks_y * block_bytes) as usize;
+                        let level_bytes = (num_blocks_x as usize)
+                            .checked_mul(num_blocks_y as usize)
+                            .and_then(|blocks| blocks.checked_mul(block_bytes))
+                            .ok_or_else(|| {
+                                TextureError::SuperDecompressionError(format!(
+                                    "UASTC mip level {level} size overflows"
+                                ))
+                            })?;
 
-                        let mut offset = 0;
+                        let mut offset = 0usize;
                         for _layer in 0..layer_count {
                             for _face in 0..face_count {
+                                // mudcrab: bounds-check the decoded level slice before indexing
+                                // (upstream bevy#26777).
+                                let Some(slice_data) = offset
+                                    .checked_add(level_bytes)
+                                    .and_then(|end| level_data.get(offset..end))
+                                else {
+                                    return Err(TextureError::SuperDecompressionError(format!(
+                                        "UASTC mip level {level} has {} bytes, expected at least {}",
+                                        level_data.len(),
+                                        offset.saturating_add(level_bytes),
+                                    )));
+                                };
                                 // NOTE: SliceParametersUastc does not implement Clone nor Copy so
                                 // it has to be created per use
                                 let slice_parameters = SliceParametersUastc {
@@ -206,7 +228,7 @@ pub fn ktx2_buffer_to_image(
                                 };
                                 transcoder
                                     .transcode_slice(
-                                        &level_data[offset..(offset + level_bytes)],
+                                        slice_data,
                                         slice_parameters,
                                         DecodeFlags::HIGH_QUALITY,
                                         transcode_block_format,
