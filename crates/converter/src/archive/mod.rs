@@ -488,7 +488,7 @@ impl IngestionSelection {
     }
 
     /// Accept coverage from current filtered recipes or an all-files inventory.
-    fn accepts_recipe(self, recipe: &str) -> bool {
+    pub(super) fn accepts_recipe(self, recipe: &str) -> bool {
         let proven = match recipe {
             "" | "all-v1" | "all-v2" => Self::All,
             "converter-inputs-v4" => Self::ConverterInputsV1,
