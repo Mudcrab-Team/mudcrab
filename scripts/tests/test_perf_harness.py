@@ -863,6 +863,11 @@ class ScenarioFileTest(unittest.TestCase):
             self.assertEqual(args[args.index("--grid-x") + 1], defaults[f"{prefix}GridX"], scenario)
             self.assertEqual(args[args.index("--grid-y") + 1], defaults[f"{prefix}GridY"], scenario)
 
+    def test_phase2_acceptance_passes_screenshot_flag_to_every_run(self):
+        script = (REPO / "scripts" / "phase2-acceptance.ps1").read_text(encoding="utf-8")
+        self.assertIn('"--acceptance-screenshot"', script)
+        self.assertNotRegex(script, r'if\s*\(\s*\$run\s*-eq\s*1\s*\)\s*\{[^}]*--acceptance-screenshot')
+
     def test_route_scenarios_point_at_route_files_and_get_long_enough_windows(self):
         for name in ("travel", "check"):
             scenario = self.scenarios[name]

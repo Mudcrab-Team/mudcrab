@@ -312,7 +312,9 @@ else {
                         "--accept-max-memory-growth-gib", "$MaximumMemoryGrowthGiB"
                     )
                     if ($dirty) { $arguments += "--profile-dirty-worktree" }
-                    if ($run -eq 1) { $arguments += @("--acceptance-screenshot", $screenshot) }
+                    # Pass --acceptance-screenshot on every repetition so shadow range and streaming settings match across runs.
+                    $runScreenshot = if ($run -eq 1) { $screenshot } else { Join-Path $runDirectory "acceptance.png" }
+                    $arguments += @("--acceptance-screenshot", $runScreenshot)
                     $execution = Invoke-RecordedCommand "$($scenario.name)-run-$run" $engine $arguments $directories.logs
                     $runtimeLogLines = if (Test-Path -LiteralPath $execution.log) { @(Get-Content -LiteralPath $execution.log) } else { @() }
                     $relevantLogLines = @($runtimeLogLines | Where-Object {
