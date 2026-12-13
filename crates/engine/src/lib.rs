@@ -21,6 +21,7 @@ mod console_selection;
 pub mod door_crossing;
 pub mod doors;
 pub mod emittance;
+pub mod exit_reason;
 pub mod extensions;
 pub mod fingerprint;
 mod focus_pause;
