@@ -1188,11 +1188,11 @@ fn cell_in_active_space(key: CellKey, space: &ActiveSpace, configured_worldspace
 /// for another frame. Entries still loading are dropped, so their responses turn stale.
 pub(crate) fn unload_all_cells_now(world: &mut World) -> usize {
     let started = Instant::now();
-    let cells: Vec<(CellKey, CellStatus)> = world
-        .resource_mut::<StreamingWorld>()
-        .cells
-        .drain()
-        .collect();
+    let cells: Vec<(CellKey, CellStatus)> = {
+        let mut streaming = world.resource_mut::<StreamingWorld>();
+        streaming.omitted_land.clear();
+        streaming.cells.drain().collect()
+    };
     let mut entities = 0usize;
     let mut unloaded = 0u64;
     for (key, status) in &cells {
@@ -1441,6 +1441,7 @@ fn despawn_cells(world: &mut World) {
         let mut streaming = world.resource_mut::<StreamingWorld>();
         for (key, _) in retiring.iter().take(budget) {
             streaming.cells.remove(key);
+            streaming.omitted_land.remove(key);
         }
     }
     for (key, _) in retiring.iter().take(budget) {

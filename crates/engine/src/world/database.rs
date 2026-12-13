@@ -2952,9 +2952,16 @@ fn load_cell(
         0
     };
     let authors_land = match (key, query.land_presence_sql) {
-        (CellKey::Exterior { .. }, Some(sql)) => connection
+        (
+            CellKey::Exterior {
+                worldspace_id,
+                grid_x,
+                grid_y,
+            },
+            Some(sql),
+        ) => connection
             .prepare_cached(sql)?
-            .query_row([cell_id], |row| row.get(0))?,
+            .query_row(params![worldspace_id, grid_x, grid_y], |row| row.get(0))?,
         _ => false,
     };
     let references = resolve_reference_rows(connection, query, rows, &named_room_targets)?;
@@ -2986,8 +2993,15 @@ fn land_presence_sql(connection: &Connection) -> Result<Option<&'static str>> {
         return Ok(None);
     }
     Ok(Some(
-        "SELECT EXISTS(SELECT 1 FROM land WHERE cell_id=?1)
-             OR EXISTS(SELECT 1 FROM records WHERE cell_id=?1 AND +record_type='LAND')",
+        "SELECT EXISTS(
+             SELECT 1 FROM cells c
+             JOIN land l ON l.cell_id=c.id
+             WHERE c.worldspace_id=?1 AND c.grid_x=?2 AND c.grid_y=?3
+         ) OR EXISTS(
+             SELECT 1 FROM cells c
+             JOIN records r ON r.cell_id=c.id
+             WHERE c.worldspace_id=?1 AND c.grid_x=?2 AND c.grid_y=?3 AND +r.record_type='LAND'
+         )",
     ))
 }
 
@@ -3375,6 +3389,27 @@ pub(crate) mod tests {
             .unwrap();
         assert!(authors_land(key), "a land row counts");
         assert!(!authors_land(CellKey::Interior(10)));
+    }
+
+    #[test]
+    fn omitted_land_on_another_cell_row_at_same_grid_still_counts() {
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        connection
+            .execute_batch(
+                "CREATE TABLE records(form_id INTEGER PRIMARY KEY,record_type TEXT NOT NULL,cell_id INTEGER);
+                 INSERT INTO cells VALUES(20,60,2,-3);
+                 INSERT INTO records VALUES(501,'LAND',10);",
+            )
+            .unwrap();
+        let key = CellKey::Exterior {
+            worldspace_id: 60,
+            grid_x: 2,
+            grid_y: -3,
+        };
+        let payload = load_cell(&connection, 1, key).unwrap();
+        assert_eq!(payload.cell_id, 20);
+        assert!(payload.authors_land);
     }
 
     fn enable_columns(connection: &Connection) {
