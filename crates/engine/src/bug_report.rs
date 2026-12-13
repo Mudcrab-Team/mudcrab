@@ -412,6 +412,8 @@ fn start_packaging(world: &mut World, service: &mut BugReportService, active: &m
                 check()?;
                 snapshot["content"] = snapshot::content_metadata(&assets);
                 check()?;
+                snapshot::enrich_location(&mut snapshot, &assets);
+                check()?;
                 let mut warnings = Vec::new();
                 for (pointer, warning) in [
                     ("/build/git_commit", "Build commit is unavailable"),
@@ -1148,5 +1150,75 @@ mod tests {
         uhd_4k.texture_descriptor.size.height = 1;
         uhd_4k.data = Some(Vec::new());
         assert!(check_readback_bounds(&uhd_4k).is_err());
+    }
+
+    #[test]
+    fn exterior_noclip_report_does_not_emit_active_space_unavailable_warning() {
+        let directory = tempfile::tempdir().unwrap();
+        let assets = tempfile::tempdir().unwrap();
+        let connection = rusqlite::Connection::open(assets.path().join("skyrim_world.db")).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE worldspaces(id INTEGER PRIMARY KEY, editor_id TEXT, full_name TEXT);
+                 CREATE TABLE cells(id INTEGER PRIMARY KEY, worldspace_id INTEGER, grid_x INTEGER, grid_y INTEGER, interior_name TEXT);
+                 INSERT INTO worldspaces VALUES(60, 'Tamriel', 'Skyrim');
+                 INSERT INTO cells VALUES(777, 60, 5, -2, 'WhiterunOutskirts');",
+            )
+            .unwrap();
+        drop(connection);
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::input::InputPlugin))
+            .insert_resource(EngineConfig {
+                assets_dir: assets.path().into(),
+                bug_report_dir: Some(directory.path().into()),
+                worldspace_id: 60,
+                headless: true,
+                ..default()
+            })
+            .insert_resource(crate::streaming::ActiveSpace::default())
+            .insert_resource(crate::physics::MoveMode::Noclip)
+            .insert_resource(crate::streaming::RenderOrigin(IVec2::new(5, -2)))
+            .add_plugins((ConsolePlugin, BugReportPlugin));
+        app.world_mut().spawn((
+            Camera3d::default(),
+            crate::world::components::StreamingCamera,
+            Transform::from_xyz(128.0, 200.0, -256.0),
+        ));
+
+        request_report(app.world_mut(), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            app.update();
+            if !app.world().resource::<BugReportService>().is_busy() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "bug report did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let Some(ReportResult::Saved { directory, .. }) =
+            &app.world().resource::<BugReportService>().last_result
+        else {
+            panic!("expected saved bug report");
+        };
+        let report: Value =
+            serde_json::from_slice(&std::fs::read(directory.join("report.json")).unwrap()).unwrap();
+        let warnings = report["collection_warnings"].as_array().unwrap();
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning == "Current active-space identity is unavailable"),
+            "unexpected active-space warning: {warnings:?}"
+        );
+        assert_eq!(report["session"]["active_space"]["editor_id"], "Tamriel");
+        assert_eq!(report["session"]["cell_identity"]["cell_id"], 777);
+        assert_eq!(report["session"]["cell_identity"]["grid"], json!([5, -2]));
+        assert_eq!(
+            report["pose"]["camera"]["exterior_absolute_creation"],
+            json!([5.0 * 4096.0 + 128.0, -2.0 * 4096.0 + 256.0, 200.0])
+        );
+        let draft = std::fs::read_to_string(directory.join("report.md")).unwrap();
+        assert!(draft.contains("Scene: Skyrim (Tamriel, 0x0000003C)"));
     }
 }
