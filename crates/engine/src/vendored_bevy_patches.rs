@@ -8,10 +8,11 @@
 //! - bevyengine/bevy#26504: the morph descriptor is pending until its mesh is ready;
 //! - bevyengine/bevy#26095: stale GPU bin-unpacking jobs and bind groups are cleared every frame;
 //! - bevyengine/bevy#26588: the GPU clustering staging-buffer leak;
+//! - bevyengine/bevy#26151: asynchronous Metal pipeline compilation on macOS;
 //! - Mudcrab's retail point-light falloff (`RetailPointFalloff`, #955), `1 - saturate(d / r)^2`;
 //! - Mudcrab's retail Lighting path (`RetailSurface`, `pbr_retail.wgsl`, #1010);
-//! - Mudcrab's `bevy_transform` fix: a despawned entity does not hide a new subtree that reuses
-//!   its index. This one also has behaviour tests.
+//! - bevyengine/bevy#25419: an orphaned entity ID does not hide a new subtree that reuses its
+//!   index. This one also has behaviour tests.
 //!
 //! Code checks run on source with whole-line `//` comments removed and whitespace collapsed, so
 //! code turned into a comment, or re-wrapped by `rustfmt`, is judged by what it really does. Marker
@@ -27,10 +28,13 @@ const PBR_PREPROCESS: &str = "src/render/gpu_preprocess.rs";
 const PBR_CLUSTER: &str = "src/cluster/gpu.rs";
 const PBR_LIGHT: &str = "src/render/light.rs";
 const RENDER_PREPROCESSING: &str = "src/batching/gpu_preprocessing.rs";
+const RENDER_PIPELINE_CACHE: &str = "src/render_resource/pipeline_cache.rs";
+const RENDER_LIB: &str = "src/lib.rs";
 
 const MARKER_26504: &str = "mudcrab: bevyengine/bevy#26504";
 const MARKER_26095: &str = "mudcrab: bevyengine/bevy#26095";
 const MARKER_26588: &str = "mudcrab: bevyengine/bevy#26588";
+const MARKER_26151: &str = "mudcrab: bevyengine/bevy#26151";
 const MARKER_POWER_RAMP: &str = "mudcrab: ";
 
 /// The links of the per-material alpha mode of a material extension: the file and the code it must
@@ -50,7 +54,52 @@ const EXTENSION_ALPHA_LINKS: [(&str, &str); 2] = [
 /// The links of the retail Lighting path (`RetailSurface`): the file and the code it must hold.
 /// Every link has to hold. A lost link draws the surface with Bevy's light model, whose picture
 /// looks plausible, so only this check fails.
-const RETAIL_SURFACE_LINKS: [(&str, &str); 22] = [
+const RETAIL_SURFACE_LINKS: [(&str, &str); 34] = [
+    (
+        "src/pbr_material.rs",
+        "#[texture(31, dimension = \"cube\")] #[dependency] pub retail_environment_cube: Option<Handle<Image>>,",
+    ),
+    (
+        "src/pbr_material.rs",
+        "flags |= StandardMaterialFlags::RETAIL_ENVIRONMENT;",
+    ),
+    (
+        "src/pbr_material.rs",
+        "retail_environment.x = surface.environment_scale;",
+    ),
+    (
+        "src/render/pbr_bindings.wgsl",
+        "@binding(31) var retail_environment_cube_texture: texture_cube<f32>;",
+    ),
+    (
+        "src/render/pbr_types.wgsl",
+        "const STANDARD_MATERIAL_FLAGS_RETAIL_ENVIRONMENT_BIT: u32 = 1u << 23u;",
+    ),
+    (
+        "src/render/pbr_fragment.wgsl",
+        "pbr_input.retail_environment = cube * environment_mask * environment_scale;",
+    ),
+    (
+        "src/render/pbr_fragment.wgsl",
+        "uv += model_view.xy * (0.08 * height - 0.04);",
+    ),
+    (
+        "src/render/pbr_fragment.wgsl",
+        "&& (flags & pbr_types::STANDARD_MATERIAL_FLAGS_RETAIL_LIGHTING_BIT) == 0u) { let V = pbr_input.V;",
+    ),
+    (
+        "src/render/pbr_fragment.wgsl",
+        "vec3<f32>(reflected.x, -reflected.z, reflected.y),",
+    ),
+    ("src/pbr_material.rs", "const RETAIL_ALPHA_TEST = 1 << 22;"),
+    (
+        "src/render/pbr_types.wgsl",
+        "const STANDARD_MATERIAL_FLAGS_RETAIL_ALPHA_TEST_BIT: u32 = 1u << 22u;",
+    ),
+    (
+        "src/render/pbr_retail.wgsl",
+        "STANDARD_MATERIAL_FLAGS_RETAIL_ALPHA_TEST_BIT) != 0u && in.material.base_color.a < in.material.alpha_cutoff { discard;",
+    ),
     ("src/retail_surface.rs", "pub struct RetailSurface {"),
     ("src/lib.rs", "mod retail_surface;"),
     ("src/lib.rs", "pub use retail_surface::RetailSurface;"),
@@ -115,7 +164,7 @@ const RETAIL_SURFACE_LINKS: [(&str, &str); 22] = [
     ),
     (
         "src/render/pbr_retail.wgsl",
-        "let sum = diffuse + ambient + in.material.emissive.rgb; let lit = in.material.base_color.rgb * sum;",
+        "let sum = diffuse + ambient + in.material.emissive.rgb; let lit = in.material.base_color.rgb * sum + in.retail_environment * sum;",
     ),
     (
         "src/render/pbr_retail.wgsl",
@@ -289,6 +338,35 @@ fn check_patches(pbr: &Path, render: &Path) {
         "{PBR_CLUSTER} has the write-only metadata_staging_pending_buffers list again \
          (bevy#26588): GPU clustering leaks a buffer handle per view per frame"
     );
+
+    // bevyengine/bevy#26151: macOS Metal compiles pipelines asynchronously when requested=false.
+    let render_lib = required_source(render, RENDER_LIB);
+    assert!(
+        render_lib.contains(MARKER_26151),
+        "{RENDER_LIB} lost its `{MARKER_26151}` marker"
+    );
+    let pipeline_cache = required_source(render, RENDER_PIPELINE_CACHE);
+    assert!(
+        pipeline_cache.contains(MARKER_26151),
+        "{RENDER_PIPELINE_CACHE} lost its `{MARKER_26151}` marker"
+    );
+    let pipeline_code = code(&pipeline_cache);
+    assert!(
+        !pipeline_code.contains("not(target_os = \"macos\")"),
+        "{RENDER_PIPELINE_CACHE} still excludes macOS from create_pipeline_task (bevy#26151)"
+    );
+    for needed in [
+        "Self::effective_pipeline_sync( synchronous_pipeline_compilation, cfg!(target_os = \"macos\"), render_adapter.get_info().backend, )",
+        "pub fn effective_pipeline_sync(requested: bool, macos: bool, backend: wgpu::Backend) -> bool { requested || (macos && backend != wgpu::Backend::Metal) }",
+        "#[cfg(all(not(target_arch = \"wasm32\"), feature = \"multi_threaded\"))] fn create_pipeline_task(",
+        "#[cfg(any(target_arch = \"wasm32\", not(feature = \"multi_threaded\")))] fn create_pipeline_task(",
+    ] {
+        assert!(
+            pipeline_code.contains(needed),
+            "{RENDER_PIPELINE_CACHE} lost `{needed}` (bevy#26151): macOS Metal falls back to \
+             synchronous pipeline compilation"
+        );
+    }
 
     // Mudcrab's own fog falloff, not a Bevy change (#891): the weather's exterior fog is drawn by
     // `FogFalloff::PowerRamp`. Without it the engine's fog would not build, or would draw nothing.
@@ -574,10 +652,13 @@ fn vendored_copy_with_endings(
         ("bevy_pbr", "src/retail_surface.rs"),
         ("bevy_pbr", "src/extended_material.rs"),
         ("bevy_pbr", "src/pbr_material.rs"),
+        ("bevy_pbr", "src/render/pbr_bindings.wgsl"),
         ("bevy_pbr", "src/render/pbr_types.wgsl"),
         ("bevy_pbr", "src/render/pbr_fragment.wgsl"),
         ("bevy_pbr", "src/render/pbr_retail.wgsl"),
         ("bevy_render", RENDER_PREPROCESSING),
+        ("bevy_render", RENDER_PIPELINE_CACHE),
+        ("bevy_render", RENDER_LIB),
     ] {
         let destination = copy.path().join(crate_name).join(relative);
         std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
@@ -889,6 +970,64 @@ fn commenting_out_a_pending_record_fails() {
     }));
 }
 
+#[test]
+fn macos_metal_pipeline_sync_selection_runs_in_ci() {
+    use bevy::render::render_resource::PipelineCache;
+
+    assert!(!PipelineCache::effective_pipeline_sync(
+        false,
+        true,
+        wgpu::Backend::Metal,
+    ));
+    assert!(PipelineCache::effective_pipeline_sync(
+        true,
+        true,
+        wgpu::Backend::Metal,
+    ));
+    assert!(PipelineCache::effective_pipeline_sync(
+        false,
+        true,
+        wgpu::Backend::Vulkan,
+    ));
+    assert!(PipelineCache::effective_pipeline_sync(
+        false,
+        true,
+        wgpu::Backend::Gl,
+    ));
+    assert!(!PipelineCache::effective_pipeline_sync(
+        false,
+        false,
+        wgpu::Backend::Vulkan,
+    ));
+    assert!(PipelineCache::effective_pipeline_sync(
+        true,
+        false,
+        wgpu::Backend::Vulkan,
+    ));
+}
+
+#[test]
+#[should_panic(expected = "still excludes macOS from create_pipeline_task")]
+fn restoring_macos_sync_pipeline_exclusion_fails() {
+    check_copy(&vendored_copy(RENDER_PIPELINE_CACHE, |text| {
+        text.replace(
+            "#[cfg(all(not(target_arch = \"wasm32\"), feature = \"multi_threaded\"))]",
+            "#[cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"macos\"), feature = \"multi_threaded\"))]",
+        )
+    }));
+}
+
+#[test]
+#[should_panic(expected = "lost `pub fn effective_pipeline_sync")]
+fn dropping_effective_pipeline_sync_gate_fails() {
+    check_copy(&vendored_copy(RENDER_PIPELINE_CACHE, |text| {
+        text.replace(
+            "backend != wgpu::Backend::Metal",
+            "backend != wgpu::Backend::Vulkan",
+        )
+    }));
+}
+
 /// The message of the panic that `run` raises, or `None` when it does not panic.
 fn panic_message(run: impl FnOnce()) -> Option<String> {
     let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).err()?;
@@ -972,12 +1111,14 @@ fn the_vendored_transform_fix_is_present() {
     );
     let systems = required_source(&vendor("bevy_transform"), "src/systems.rs");
     assert!(
-        systems.contains("// mudcrab: skip a despawned entity."),
+        systems.contains("// mudcrab: bevy#25419 sends orphaned IDs only to the consumer."),
         "src/systems.rs lost its `mudcrab:` marker comment"
     );
     assert!(
-        code(&systems).contains("if !live.contains_spawned(entity) { continue; }"),
-        "mark_dirty_trees no longer skips a despawned entity: re-port the vendored patch"
+        code(&systems).contains(
+            "for entity in orphaned.read() { let _ = consumer_tx.send_blocking(entity); }"
+        ),
+        "mark_dirty_trees must send orphaned IDs only to the consumer: re-port bevy#25419"
     );
 }
 

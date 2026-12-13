@@ -31,9 +31,9 @@
 
 use super::{
     ActiveSpace, CellStatus, PendingAssetProfile, PendingModel, RenderOrigin,
-    StreamingCommitBudget, StreamingWorld,
+    StreamingCommitBudget, StreamingMetrics, StreamingWorld,
     large_references::LargeReferences,
-    lod::{LodChunkGridOrigin, chunk_min_grid, lod_worldspace},
+    lod::{LodChunkGridOrigin, chunk_min_grid, lod_data_worldspace, lod_worldspace},
     runtime::StreamingRuntime,
 };
 use crate::{
@@ -44,11 +44,13 @@ use crate::{
             CellKey, LodChunkMetadata, LodObjectAtlas, WorldDatabase, verify_lod_object_atlas,
             verify_lod_object_payloads,
         },
+        environment::EnvironmentCatalog,
     },
 };
 use bevy::{
     asset::{LoadState, RecursiveDependencyLoadState},
     gltf::GltfAssetLabel,
+    light::{NotShadowCaster, NotShadowReceiver},
     math::DVec2,
     prelude::*,
     tasks::{IoTaskPool, Task, block_on},
@@ -56,16 +58,15 @@ use bevy::{
 };
 use shared::lod::{ChunkKey, LodTier};
 use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-/// The worldspace multiplier for object LOD (RF-LOD-005): the WRLD `NAMA` value, 1.0 unless the
-/// worldspace says otherwise. The pack does not carry `NAMA` yet, so every worldspace uses 1.0,
-/// which is the retail value for Tamriel and most others. The four city worldspaces (0.25) need
-/// the `NAMA` column, which waits for the converter-output freeze.
-pub const OBJECT_LOD_NAMA: f32 = 1.0;
+/// Default worldspace multiplier for object LOD (`RF-LOD-005`): the `TESWorldSpace` constructor
+/// default (`1.0`) used when `EnvironmentCatalog` or the worldspace's `WRLD NAMA` column is absent.
+pub const DEFAULT_OBJECT_LOD_NAMA: f32 = 1.0;
 
 /// Marks the root of one object LOD chunk.
 #[derive(Component)]
@@ -86,6 +87,42 @@ pub(super) fn mark_object_scene_ready(
     }
 }
 
+/// Suppress shadows on spawned object LOD chunk meshes.
+///
+/// Base-game object LOD lighting properties clear both shadow bits (`RF-SHADER-013`,
+/// `RF-SHADER-014`). However, 36 checked Creation Club object LOD properties set both cast and
+/// receive shadow bits (2026-11-23 NEEDS 14 static finding; object LOD pixel shaders still never
+/// sample the shadow mask, while CC casting is unverified). Because `.bto` lighting property
+/// shadow flags are not exported to converted object LOD GLBs yet, every object chunk mesh gets
+/// both exclusion markers for now.
+// STAND-IN(#1177): blanket object LOD shadow suppression until per-object BTO flags export
+pub(super) fn unshadow_object_chunk(
+    ready: On<WorldInstanceReady>,
+    roots: Query<(), With<LodObjectRoot>>,
+    children: Query<&Children>,
+    meshes: Query<(), With<Mesh3d>>,
+    mut commands: Commands,
+) {
+    if roots.contains(ready.entity) {
+        unshadow_chunk_meshes(ready.entity, &children, &meshes, &mut commands);
+    }
+}
+
+fn unshadow_chunk_meshes(
+    root: Entity,
+    children: &Query<&Children>,
+    meshes: &Query<(), With<Mesh3d>>,
+    commands: &mut Commands,
+) {
+    for descendant in children.iter_descendants(root) {
+        if meshes.contains(descendant) {
+            commands
+                .entity(descendant)
+                .insert((NotShadowCaster, NotShadowReceiver));
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct ObjectRoot {
     entity: Entity,
@@ -100,6 +137,10 @@ struct RetiringRoot {
 
 /// An engineering limit for a scene that never attaches or a stalled commit budget.
 const HANDOVER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum concurrent object LOD verification tasks while foreground cells or models load.
+const MAX_FOREGROUND_CHECK_WORKERS: usize = 1;
+/// Maximum concurrent object LOD verification tasks when foreground loading is idle.
+const MAX_IDLE_CHECK_WORKERS: usize = 4;
 
 /// All tiers share a worldspace origin and tile each coarser chunk exactly.
 fn overlaps(first: ChunkKey, second: ChunkKey) -> bool {
@@ -114,18 +155,99 @@ fn overlaps(first: ChunkKey, second: ChunkKey) -> bool {
         && fine.anchor.y.div_euclid(ratio) == coarse.anchor.y
 }
 
-/// One payload check in flight.
-type Check = (LodChunkMetadata, Task<Result<(), String>>);
+struct PendingObjectChecks {
+    queue: VecDeque<LodChunkMetadata>,
+    cancelled: bool,
+}
+
+fn lock_pending(
+    pending: &Mutex<PendingObjectChecks>,
+) -> std::sync::MutexGuard<'_, PendingObjectChecks> {
+    match pending.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            error!("object LOD check queue mutex poisoned; recovering queue state");
+            poisoned.into_inner()
+        }
+    }
+}
+
+/// Orders object LOD chunks so wanted chunks come first, then nearest chunks to `camera`.
+fn prioritize_object_chunks(
+    chunks: &mut [LodChunkMetadata],
+    camera: Option<DVec2>,
+    distances: &TerrainLodDistances,
+    nama: f32,
+    large_ref_grid_size: Option<i32>,
+) {
+    let Some(camera) = camera.filter(|pos| pos.is_finite()) else {
+        chunks.sort_by_key(|chunk| chunk.key);
+        return;
+    };
+    let cell_size = f64::from(CELL_SIZE);
+    chunks.sort_by(|a, b| {
+        let rank = |chunk: &LodChunkMetadata| {
+            let (x, y) = chunk_min_grid(chunk.key, chunk.origin);
+            let cell = DVec2::new(x as f64, y as f64);
+            let origin = IVec2::new(chunk.origin.grid_x, chunk.origin.grid_y);
+            let not_wanted = distances.object_tier(camera, cell, origin, nama, large_ref_grid_size)
+                != Some(chunk.key.tier);
+            let min = cell * cell_size;
+            let max = min + DVec2::splat(f64::from(chunk.key.tier.side_cells()) * cell_size);
+            let dist_sq = (min - camera)
+                .max(camera - max)
+                .max(DVec2::ZERO)
+                .length_squared();
+            (not_wanted, dist_sq, chunk.key)
+        };
+        let ra = rank(a);
+        let rb = rank(b);
+        ra.0.cmp(&rb.0)
+            .then_with(|| ra.1.total_cmp(&rb.1))
+            .then_with(|| ra.2.cmp(&rb.2))
+    });
+}
+
+fn spawn_check_worker(
+    assets: PathBuf,
+    pending: Arc<Mutex<PendingObjectChecks>>,
+) -> Task<Result<Vec<LodChunkMetadata>, String>> {
+    IoTaskPool::get().spawn(async move {
+        let mut verified = Vec::new();
+        loop {
+            let next = {
+                let mut guard = lock_pending(&pending);
+                if guard.cancelled {
+                    return Ok(verified);
+                }
+                guard.queue.pop_front()
+            };
+            let Some(chunk) = next else {
+                return Ok(verified);
+            };
+            if let Err(error) = verify_lod_object_payloads(&assets, std::slice::from_ref(&chunk)) {
+                let mut guard = lock_pending(&pending);
+                guard.cancelled = true;
+                return Err(format!("{error:#}"));
+            }
+            verified.push(chunk);
+            bevy::tasks::futures_lite::future::yield_now().await;
+        }
+    })
+}
 
 /// Where the object chunks of the streamed worldspace stand.
 #[derive(Resource, Default)]
 pub struct LodObjects {
     worldspace_id: Option<u32>,
+    active_worldspace_id: Option<u32>,
     generation: u64,
     requested: bool,
     rows_received: bool,
-    /// One payload check per listed chunk, on the IO pool. Dropping the tasks cancels them.
-    checking: Vec<Check>,
+    /// Shared queue of chunks waiting to be verified by bounded workers.
+    pending_checks: Option<Arc<Mutex<PendingObjectChecks>>>,
+    /// Bounded payload check workers on the IO pool. Dropping the tasks cancels them.
+    checking: Vec<Task<Result<Vec<LodChunkMetadata>, String>>>,
     /// Chunks whose check has passed while the others are still running.
     checked: Vec<LodChunkMetadata>,
     /// Every listed chunk, after all checks passed. Object LOD draws only from this.
@@ -143,9 +265,12 @@ pub struct LodObjects {
     atlas_handle: Option<Handle<Image>>,
     /// The pack (assets folder) the state above belongs to.
     pack: Option<PathBuf>,
-    /// The camera position and distances used for the current selection.
+    /// The camera position, distances, NAMA multiplier and effective large-reference grid width
+    /// used for the current selection.
     last_camera: Option<DVec2>,
     last_distances: Option<TerrainLodDistances>,
+    last_nama: Option<f32>,
+    last_large_ref_grid_size: Option<Option<i32>>,
     failure: Option<String>,
 }
 
@@ -157,7 +282,22 @@ pub(super) enum LargeReferenceLod {
     Coarse,
 }
 
+impl Drop for LodObjects {
+    fn drop(&mut self) {
+        self.cancel_checks();
+    }
+}
+
 impl LodObjects {
+    fn cancel_checks(&mut self) {
+        if let Some(pending) = self.pending_checks.take() {
+            let mut guard = lock_pending(&pending);
+            guard.cancelled = true;
+            guard.queue.clear();
+        }
+        self.checking.clear();
+    }
+
     /// The visible or requested substitute for a large-reference bucket.
     pub(super) fn large_reference_lod(
         &self,
@@ -172,8 +312,10 @@ impl LodObjects {
         else {
             return LargeReferenceLod::Absent;
         };
+        let matches_world = self.active_worldspace_id == Some(worldspace_id)
+            || self.worldspace_id == Some(worldspace_id);
         let Some(origin) = self.chunks.first().map(|chunk| chunk.origin) else {
-            return if self.worldspace_id == Some(worldspace_id)
+            return if matches_world
                 && self.failure.is_none()
                 && (!self.rows_received || !self.checking.is_empty() || self.atlas_check.is_some())
             {
@@ -185,7 +327,9 @@ impl LodObjects {
         let covers = |key: ChunkKey| {
             let (x, y) = chunk_min_grid(key, origin);
             let side = i64::from(key.tier.side_cells());
-            key.worldspace_id == worldspace_id
+            (key.worldspace_id == worldspace_id
+                || (self.active_worldspace_id == Some(worldspace_id)
+                    && self.worldspace_id == Some(key.worldspace_id)))
                 && (x..x + side).contains(&i64::from(grid_x))
                 && (y..y + side).contains(&i64::from(grid_y))
         };
@@ -360,10 +504,11 @@ impl LodObjects {
     fn reset(&mut self, commands: &mut Commands, worldspace_id: Option<u32>) {
         self.suspend(commands);
         self.worldspace_id = worldspace_id;
+        self.active_worldspace_id = None;
         self.generation = self.generation.wrapping_add(1);
         self.requested = false;
         self.rows_received = false;
-        self.checking.clear();
+        self.cancel_checks();
         self.checked.clear();
         self.chunks.clear();
         self.atlas = None;
@@ -393,6 +538,8 @@ impl LodObjects {
         self.failed_scenes.clear();
         self.last_camera = None;
         self.last_distances = None;
+        self.last_nama = None;
+        self.last_large_ref_grid_size = None;
     }
 
     /// Submits the one-time row request. `requested` is set only after the worker accepted it, so
@@ -408,23 +555,44 @@ impl LodObjects {
         }
     }
 
-    /// Recompute when the camera position or distance settings change.
-    fn selection_changed(&mut self, camera: DVec2, distances: &TerrainLodDistances) -> bool {
-        if self.last_camera == Some(camera) && self.last_distances.as_ref() == Some(distances) {
+    /// Recompute when the camera position, distance settings, `WRLD NAMA` multiplier or
+    /// large-ref grid width change.
+    fn selection_changed(
+        &mut self,
+        camera: DVec2,
+        distances: &TerrainLodDistances,
+        nama: f32,
+        large_ref_grid_size: Option<i32>,
+    ) -> bool {
+        if self.last_camera == Some(camera)
+            && self.last_distances.as_ref() == Some(distances)
+            && self.last_nama == Some(nama)
+            && self.last_large_ref_grid_size == Some(large_ref_grid_size)
+        {
             return false;
         }
         self.last_camera = Some(camera);
         self.last_distances = Some(*distances);
+        self.last_nama = Some(nama);
+        self.last_large_ref_grid_size = Some(large_ref_grid_size);
         true
     }
 
-    /// Starts one payload check per row of every tier, and one for the shared atlas file.
+    /// Prioritizes wanted/near chunks and verifies every chunk through a bounded worker pool, plus
+    /// one check for the shared atlas file.
+    #[allow(clippy::too_many_arguments)]
     fn start_checks(
         &mut self,
-        chunks: Vec<LodChunkMetadata>,
+        mut chunks: Vec<LodChunkMetadata>,
         atlas: Option<LodObjectAtlas>,
-        assets: &std::path::Path,
+        assets: &Path,
+        camera: Option<DVec2>,
+        distances: &TerrainLodDistances,
+        nama: f32,
+        large_ref_grid_size: Option<i32>,
+        max_workers: usize,
     ) {
+        self.cancel_checks();
         self.checked.clear();
         self.atlas_ready = atlas.is_none();
         self.atlas_check = atlas.clone().map(|atlas| {
@@ -434,23 +602,25 @@ impl LodObjects {
             })
         });
         self.atlas = atlas;
-        self.checking = chunks
-            .into_iter()
-            .map(|chunk| {
-                let assets = assets.to_owned();
-                let listed = chunk.clone();
-                let task = IoTaskPool::get().spawn(async move {
-                    verify_lod_object_payloads(&assets, std::slice::from_ref(&listed))
-                        .map_err(|error| format!("{error:#}"))
-                });
-                (chunk, task)
-            })
+        if chunks.is_empty() {
+            return;
+        }
+        prioritize_object_chunks(&mut chunks, camera, distances, nama, large_ref_grid_size);
+        let worker_count = max_workers.clamp(1, chunks.len());
+        let pending = Arc::new(Mutex::new(PendingObjectChecks {
+            queue: VecDeque::from(chunks),
+            cancelled: false,
+        }));
+        self.checking = (0..worker_count)
+            .map(|_| spawn_check_worker(assets.to_owned(), Arc::clone(&pending)))
             .collect();
+        self.pending_checks = Some(pending);
     }
 
-    /// Collects finished checks. The first failure turns object LOD off for the pack and cancels
-    /// the rest; when every check passed, the chunks become drawable.
-    fn poll_checks(&mut self) {
+    /// Collects finished checks and scales active workers up to `max_workers`. The first failure
+    /// turns object LOD off for the pack and cancels the rest; when every check passed, the chunks
+    /// become drawable.
+    fn poll_checks(&mut self, assets: &Path, max_workers: usize) {
         if self.failure.is_some() {
             return;
         }
@@ -467,20 +637,38 @@ impl LodObjects {
                 self.atlas_check = Some(task);
             }
         }
-        for (chunk, task) in std::mem::take(&mut self.checking) {
+        for task in std::mem::take(&mut self.checking) {
             if !task.is_finished() {
-                self.checking.push((chunk, task));
+                self.checking.push(task);
                 continue;
             }
             match block_on(task) {
-                Ok(()) => self.checked.push(chunk),
+                Ok(verified) => self.checked.extend(verified),
                 Err(reason) => {
                     self.fail(format!("object LOD is off for this pack: {reason}"));
                     return;
                 }
             }
         }
-        if self.checking.is_empty() && self.atlas_ready && !self.checked.is_empty() {
+        if let Some(pending) = self.pending_checks.as_ref() {
+            let remaining = lock_pending(pending).queue.len();
+            let to_spawn = max_workers
+                .max(1)
+                .saturating_sub(self.checking.len())
+                .min(remaining);
+            for _ in 0..to_spawn {
+                self.checking
+                    .push(spawn_check_worker(assets.to_owned(), Arc::clone(pending)));
+            }
+            if remaining == 0 && self.checking.is_empty() {
+                self.pending_checks = None;
+            }
+        }
+        if self.pending_checks.is_none()
+            && self.checking.is_empty()
+            && self.atlas_ready
+            && !self.checked.is_empty()
+        {
             let mut chunks = std::mem::take(&mut self.checked);
             chunks.sort_by_key(|chunk| chunk.key);
             self.chunks = chunks;
@@ -491,7 +679,7 @@ impl LodObjects {
     fn fail(&mut self, reason: String) {
         error!("{reason}");
         self.failure = Some(reason);
-        self.checking.clear();
+        self.cancel_checks();
         self.checked.clear();
         self.atlas_check = None;
     }
@@ -534,6 +722,7 @@ pub fn wanted_object_chunks(
     camera: DVec2,
     distances: &TerrainLodDistances,
     nama: f32,
+    large_ref_grid_size: Option<i32>,
 ) -> Vec<ChunkKey> {
     chunks
         .iter()
@@ -541,7 +730,8 @@ pub fn wanted_object_chunks(
             let (x, y) = chunk_min_grid(chunk.key, chunk.origin);
             let cell = DVec2::new(x as f64, y as f64);
             let origin = IVec2::new(chunk.origin.grid_x, chunk.origin.grid_y);
-            distances.object_tier(camera, cell, origin, nama) == Some(chunk.key.tier)
+            distances.object_tier(camera, cell, origin, nama, large_ref_grid_size)
+                == Some(chunk.key.tier)
         })
         .map(|chunk| chunk.key)
         .collect()
@@ -552,11 +742,14 @@ pub(super) fn update_lod_objects(
     mut commands: Commands,
     config: Res<EngineConfig>,
     space: Option<Res<ActiveSpace>>,
+    environment: Option<Res<EnvironmentCatalog>>,
     database: Res<WorldDatabase>,
     origin: Res<RenderOrigin>,
     camera: Query<&Transform, With<StreamingCamera>>,
     asset_server: Res<AssetServer>,
     runtime: Option<Res<StreamingRuntime>>,
+    streaming: Option<Res<StreamingWorld>>,
+    metrics: Option<Res<StreamingMetrics>>,
     mut budget: ResMut<StreamingCommitBudget>,
     mut objects: ResMut<LodObjects>,
 ) {
@@ -569,23 +762,59 @@ pub(super) fn update_lod_objects(
     // `--no-object-lod`: nothing is requested, hashed, loaded or drawn for object LOD.
     if config.no_object_lod {
         objects.suspend(&mut commands);
+        objects.active_worldspace_id = None;
         return;
     }
-    let worldspace = lod_worldspace(config.stream_radius, space.as_deref(), config.worldspace_id);
-    let Some(worldspace_id) = worldspace else {
+    let Some(active_world) =
+        lod_worldspace(config.stream_radius, space.as_deref(), config.worldspace_id)
+    else {
         // An interior, or LOD off: keep the verified rows, drop what is drawn.
         objects.suspend(&mut commands);
+        objects.active_worldspace_id = None;
         return;
     };
+    let Some(worldspace_id) = lod_data_worldspace(active_world, environment.as_deref()) else {
+        objects.suspend(&mut commands);
+        objects.active_worldspace_id = None;
+        return;
+    };
+    let nama = environment
+        .as_deref()
+        .and_then(|env| env.worldspace_lod_multiplier(active_world))
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        // retail-default: RF-LOD-005 (TESWorldSpace constructor sets NAMA distantLodMultiplier to 1.0 when absent)
+        .unwrap_or(DEFAULT_OBJECT_LOD_NAMA);
     if objects.worldspace_id != Some(worldspace_id) {
         objects.reset(&mut commands, Some(worldspace_id));
     }
+    objects.active_worldspace_id = Some(active_world);
     // A failure keeps object LOD off for the whole pack, whatever the worldspace.
     if objects.failure.is_some() {
         return;
     }
     objects.submit_request(&database, worldspace_id);
 
+    let camera = origin.0.as_dvec2() * f64::from(CELL_SIZE)
+        + DVec2::new(
+            f64::from(camera.translation.x),
+            -f64::from(camera.translation.z),
+        );
+    let foreground_loading = streaming
+        .as_deref()
+        .is_some_and(StreamingWorld::has_loading_cells)
+        || metrics.as_deref().is_some_and(|metrics| {
+            metrics.loading_cells > 0
+                || metrics.active_requests > 0
+                || metrics.arming_queue_depth > 0
+                || metrics.pending_asset_instances > 0
+        });
+    let max_check_workers = if foreground_loading {
+        MAX_FOREGROUND_CHECK_WORKERS
+    } else {
+        MAX_IDLE_CHECK_WORKERS
+    };
+
+    let large_ref_grid_size = config.effective_large_ref_grid_size();
     // Rows arrive from the database worker; a failure turns object LOD off for this pack. A
     // response of an older generation belongs to a worldspace that is no longer streamed.
     while let Some(response) = database.try_lod_object_response() {
@@ -603,7 +832,16 @@ pub(super) fn update_lod_objects(
                 error!("{reason}");
                 objects.failure = Some(reason);
             }
-            (Ok(chunks), Ok(atlas)) => objects.start_checks(chunks, atlas, &config.assets_dir),
+            (Ok(chunks), Ok(atlas)) => objects.start_checks(
+                chunks,
+                atlas,
+                &config.assets_dir,
+                Some(camera),
+                &config.terrain_lod,
+                nama,
+                large_ref_grid_size,
+                max_check_workers,
+            ),
             (Err(failure), _) => {
                 let reason = format!("object LOD chunk rows are invalid: {}", failure.reason);
                 error!("{reason}");
@@ -611,7 +849,7 @@ pub(super) fn update_lod_objects(
             }
         }
     }
-    objects.poll_checks();
+    objects.poll_checks(&config.assets_dir, max_check_workers);
     if objects.failure.is_some() || objects.chunks.is_empty() {
         return;
     }
@@ -622,18 +860,14 @@ pub(super) fn update_lod_objects(
     {
         objects.atlas_handle = Some(asset_server.load(atlas.payload_path.clone()));
     }
-    let camera = origin.0.as_dvec2() * f64::from(CELL_SIZE)
-        + DVec2::new(
-            f64::from(camera.translation.x),
-            -f64::from(camera.translation.z),
-        );
     let now = Instant::now();
-    if objects.selection_changed(camera, &config.terrain_lod) {
+    if objects.selection_changed(camera, &config.terrain_lod, nama, large_ref_grid_size) {
         let wanted = wanted_object_chunks(
             &objects.chunks,
             camera,
             &config.terrain_lod,
-            OBJECT_LOD_NAMA,
+            nama,
+            large_ref_grid_size,
         )
         .into_iter()
         .collect();
@@ -744,6 +978,17 @@ pub fn object_cell_of_name(name: &str) -> Option<IVec2> {
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LodObjectCell(pub(super) CellKey);
 
+#[cfg(test)]
+impl LodObjectCell {
+    pub fn test_cell() -> Self {
+        Self(CellKey::Exterior {
+            worldspace_id: 60,
+            grid_x: 0,
+            grid_y: 0,
+        })
+    }
+}
+
 #[derive(Component)]
 pub(super) struct LargeReferencePiece {
     key: ChunkKey,
@@ -790,43 +1035,381 @@ pub(super) fn tag_object_cells(
     }
 }
 
-/// Use actual cell roots and their model readiness. Retiring roots still draw until despawn.
-#[allow(clippy::type_complexity)]
-pub(super) fn hide_loaded_object_cells(
-    streaming: Res<StreamingWorld>,
-    children: Query<&Children>,
-    pending: Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
-    large: Option<Res<LargeReferences>>,
-    mut pieces: Query<(&LodObjectCell, Has<LargeReferencePiece>, &mut Visibility)>,
-    mut ready: Local<HashMap<CellKey, bool>>,
-) {
-    ready.clear();
-    for (cell, marked, mut visibility) in &mut pieces {
-        let loaded = *ready.entry(cell.0).or_insert_with(|| {
-            let Some(CellStatus::Resident { root } | CellStatus::Retiring { root }) =
-                streaming.cells.get(&cell.0)
-            else {
-                return false;
-            };
-            !std::iter::once(*root)
-                .chain(children.iter_descendants(*root))
-                .any(|entity| pending.contains(entity))
-        });
-        // The tier-4 tag proves node overlap when its cell is inside the active square.
-        let managed = if marked {
-            large
-                .as_ref()
-                .and_then(|large| large.marked_visibility(cell.0))
-        } else {
-            None
+/// Tracks loaded-cell readiness and `LargeReferences` ownership so `hide_loaded_object_cells`
+/// only updates object-LOD pieces in cells whose state changed.
+#[derive(Default)]
+pub(super) struct ObjectCellReadinessState {
+    active_world: Option<u32>,
+    cell_roots: HashMap<CellKey, Entity>,
+    root_to_cell: HashMap<Entity, CellKey>,
+    pending_by_cell: HashMap<CellKey, HashSet<Entity>>,
+    pending_owner: HashMap<Entity, CellKey>,
+    loaded_cells: HashMap<CellKey, bool>,
+    managed_visibility: HashMap<CellKey, Visibility>,
+    dirty_cells: HashSet<CellKey>,
+    pieces_by_cell: HashMap<CellKey, Vec<Entity>>,
+    piece_cell: HashMap<Entity, CellKey>,
+    #[cfg(test)]
+    pub(super) subtree_scans: usize,
+}
+
+fn piece_lookup_key(key: CellKey, active_world: Option<u32>) -> CellKey {
+    match (key, active_world) {
+        (CellKey::Exterior { grid_x, grid_y, .. }, Some(worldspace_id)) => CellKey::Exterior {
+            worldspace_id,
+            grid_x,
+            grid_y,
+        },
+        _ => key,
+    }
+}
+
+impl ObjectCellReadinessState {
+    fn clear_cell_pending(&mut self, key: CellKey) {
+        if let Some(entities) = self.pending_by_cell.remove(&key) {
+            for entity in entities {
+                self.pending_owner.remove(&entity);
+            }
+        }
+    }
+
+    fn detach_pending_entity(&mut self, entity: Entity) {
+        let Some(key) = self.pending_owner.remove(&entity) else {
+            return;
         };
-        let wanted = managed.unwrap_or(if loaded {
+        if let Some(set) = self.pending_by_cell.get_mut(&key) {
+            set.remove(&entity);
+            if set.is_empty() {
+                self.pending_by_cell.remove(&key);
+                if self.cell_roots.contains_key(&key)
+                    && self.loaded_cells.insert(key, true) != Some(true)
+                {
+                    self.dirty_cells.insert(key);
+                }
+            }
+        }
+    }
+
+    fn attach_pending_entity(&mut self, entity: Entity, key: CellKey) {
+        self.pending_owner.insert(entity, key);
+        self.pending_by_cell.entry(key).or_default().insert(entity);
+        if self.loaded_cells.insert(key, false) != Some(false) {
+            self.dirty_cells.insert(key);
+        }
+    }
+
+    fn desired_visibility(&self, key: CellKey, marked: bool) -> Visibility {
+        if marked && let Some(visibility) = self.managed_visibility.get(&key) {
+            return *visibility;
+        }
+        if matches!(self.loaded_cells.get(&key), Some(true)) {
             Visibility::Hidden
         } else {
             Visibility::Inherited
+        }
+    }
+}
+
+/// Use actual cell roots and their model readiness. Retiring roots still draw until despawn.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn hide_loaded_object_cells(
+    streaming: Res<StreamingWorld>,
+    space: Option<Res<ActiveSpace>>,
+    config: Option<Res<EngineConfig>>,
+    children: Query<&Children>,
+    parents: Query<&ChildOf>,
+    pending: Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
+    added_or_reparented_pending: Query<
+        Entity,
+        (
+            Or<(With<PendingModel>, With<PendingAssetProfile>)>,
+            Or<(
+                Added<PendingModel>,
+                Added<PendingAssetProfile>,
+                Changed<ChildOf>,
+            )>,
+        ),
+    >,
+    removed_pending_model: RemovedComponents<PendingModel>,
+    removed_pending_profile: RemovedComponents<PendingAssetProfile>,
+    removed_parent: RemovedComponents<ChildOf>,
+    large: Option<Res<LargeReferences>>,
+    removed_pieces: RemovedComponents<LodObjectCell>,
+    removed_large_pieces: RemovedComponents<LargeReferencePiece>,
+    changed_pieces: Query<
+        (Entity, &LodObjectCell),
+        Or<(
+            Added<LodObjectCell>,
+            Changed<LodObjectCell>,
+            Added<LargeReferencePiece>,
+        )>,
+    >,
+    pieces: Query<(&LodObjectCell, Has<LargeReferencePiece>, &mut Visibility)>,
+    mut state: Local<ObjectCellReadinessState>,
+) {
+    let active_world = config.as_deref().map(|config| {
+        space.as_deref().map_or(config.worldspace_id, |s| {
+            s.exterior_worldspace(config.worldspace_id)
+        })
+    });
+    reconcile_loaded_object_cells(
+        &streaming,
+        active_world,
+        &children,
+        &parents,
+        &pending,
+        &added_or_reparented_pending,
+        removed_pending_model,
+        removed_pending_profile,
+        removed_parent,
+        large.as_deref(),
+        removed_pieces,
+        removed_large_pieces,
+        &changed_pieces,
+        pieces,
+        &mut state,
+    );
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn reconcile_loaded_object_cells(
+    streaming: &StreamingWorld,
+    active_world: Option<u32>,
+    children: &Query<&Children>,
+    parents: &Query<&ChildOf>,
+    pending: &Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
+    added_or_reparented_pending: &Query<
+        Entity,
+        (
+            Or<(With<PendingModel>, With<PendingAssetProfile>)>,
+            Or<(
+                Added<PendingModel>,
+                Added<PendingAssetProfile>,
+                Changed<ChildOf>,
+            )>,
+        ),
+    >,
+    mut removed_pending_model: RemovedComponents<PendingModel>,
+    mut removed_pending_profile: RemovedComponents<PendingAssetProfile>,
+    mut removed_parent: RemovedComponents<ChildOf>,
+    large: Option<&LargeReferences>,
+    mut removed_pieces: RemovedComponents<LodObjectCell>,
+    mut removed_large_pieces: RemovedComponents<LargeReferencePiece>,
+    changed_pieces: &Query<
+        (Entity, &LodObjectCell),
+        Or<(
+            Added<LodObjectCell>,
+            Changed<LodObjectCell>,
+            Added<LargeReferencePiece>,
+        )>,
+    >,
+    mut pieces: Query<(&LodObjectCell, Has<LargeReferencePiece>, &mut Visibility)>,
+    state: &mut ObjectCellReadinessState,
+) {
+    // 1. Reconcile resident/retiring cell roots with `streaming.cells` (one subtree scan only when
+    //    a cell enters Resident/Retiring or replaces its root).
+    let stale_cells: Vec<CellKey> = state
+        .cell_roots
+        .keys()
+        .copied()
+        .filter(|key| {
+            !matches!(
+                streaming.cells.get(key),
+                Some(CellStatus::Resident { .. } | CellStatus::Retiring { .. })
+            )
+        })
+        .collect();
+    for key in stale_cells {
+        if let Some(old_root) = state.cell_roots.remove(&key) {
+            state.root_to_cell.remove(&old_root);
+        }
+        state.clear_cell_pending(key);
+        if state.loaded_cells.remove(&key) == Some(true) {
+            state.dirty_cells.insert(key);
+        }
+    }
+
+    for (&key, status) in &streaming.cells {
+        let (CellStatus::Resident { root } | CellStatus::Retiring { root }) = *status else {
+            continue;
+        };
+        if state.cell_roots.get(&key) == Some(&root) {
+            continue;
+        }
+        if let Some(old_root) = state.cell_roots.insert(key, root) {
+            state.root_to_cell.remove(&old_root);
+        }
+        state.root_to_cell.insert(root, key);
+        state.clear_cell_pending(key);
+        #[cfg(test)]
+        {
+            state.subtree_scans += 1;
+        }
+        let mut pending_entities = HashSet::new();
+        for entity in std::iter::once(root).chain(children.iter_descendants(root)) {
+            if pending.contains(entity) {
+                pending_entities.insert(entity);
+                state.pending_owner.insert(entity, key);
+            }
+        }
+        let loaded = pending_entities.is_empty();
+        if !pending_entities.is_empty() {
+            state.pending_by_cell.insert(key, pending_entities);
+        }
+        if state.loaded_cells.insert(key, loaded) != Some(loaded) {
+            state.dirty_cells.insert(key);
+        }
+    }
+
+    // 2. Process pending-entity removals and despawns in O(1) per event.
+    for entity in removed_pending_model
+        .read()
+        .chain(removed_pending_profile.read())
+    {
+        if !pending.contains(entity) {
+            state.detach_pending_entity(entity);
+        }
+    }
+    for entity in removed_parent.read() {
+        if state.pending_owner.contains_key(&entity) && parents.get(entity).is_err() {
+            state.detach_pending_entity(entity);
+        }
+    }
+
+    // 3. Process newly added or reparented pending entities by walking ancestors up to the root.
+    for entity in added_or_reparented_pending {
+        let new_key = std::iter::once(entity)
+            .chain(parents.iter_ancestors(entity))
+            .find_map(|ancestor| state.root_to_cell.get(&ancestor).copied());
+        let old_key = state.pending_owner.get(&entity).copied();
+        if old_key != new_key {
+            if old_key.is_some() {
+                state.detach_pending_entity(entity);
+            }
+            if let Some(key) = new_key {
+                state.attach_pending_entity(entity, key);
+            }
+        }
+    }
+
+    // 4. Diff `LargeReferences::marked_visibility` (only active cells in the large-ref window).
+    match large {
+        Some(large) => {
+            let stale_managed: Vec<CellKey> = state
+                .managed_visibility
+                .keys()
+                .copied()
+                .filter(|&key| {
+                    let current = large.marked_visibility(key);
+                    current != state.managed_visibility.get(&key).copied()
+                })
+                .collect();
+            for key in stale_managed {
+                match large.marked_visibility(key) {
+                    Some(visibility) => {
+                        state.managed_visibility.insert(key, visibility);
+                    }
+                    None => {
+                        state.managed_visibility.remove(&key);
+                    }
+                }
+                state.dirty_cells.insert(key);
+            }
+            for &key in large.owner_keys() {
+                if let Some(visibility) = large.marked_visibility(key)
+                    && state.managed_visibility.get(&key).copied() != Some(visibility)
+                {
+                    state.managed_visibility.insert(key, visibility);
+                    state.dirty_cells.insert(key);
+                }
+            }
+        }
+        None => {
+            if !state.managed_visibility.is_empty() {
+                let keys: Vec<_> = state.managed_visibility.keys().copied().collect();
+                state.managed_visibility.clear();
+                state.dirty_cells.extend(keys);
+            }
+        }
+    }
+
+    // 5. Maintain the cell -> piece index and update newly added/changed pieces.
+    if state.active_world != active_world {
+        state.active_world = active_world;
+        let previous = std::mem::take(&mut state.pieces_by_cell);
+        for (old_key, list) in previous {
+            let new_key = piece_lookup_key(old_key, active_world);
+            for &entity in &list {
+                state.piece_cell.insert(entity, new_key);
+            }
+            state
+                .pieces_by_cell
+                .entry(new_key)
+                .or_default()
+                .extend(list);
+            state.dirty_cells.insert(new_key);
+        }
+    }
+    for entity in removed_pieces.read() {
+        if let Some(key) = state.piece_cell.remove(&entity)
+            && let Some(list) = state.pieces_by_cell.get_mut(&key)
+        {
+            list.retain(|&candidate| candidate != entity);
+            if list.is_empty() {
+                state.pieces_by_cell.remove(&key);
+            }
+        }
+    }
+    for entity in removed_large_pieces.read() {
+        if let Some(&key) = state.piece_cell.get(&entity) {
+            state.dirty_cells.insert(key);
+        }
+    }
+    for (entity, cell) in changed_pieces {
+        let key = piece_lookup_key(cell.0, active_world);
+        if let Some(old_key) = state.piece_cell.insert(entity, key)
+            && old_key != key
+            && let Some(list) = state.pieces_by_cell.get_mut(&old_key)
+        {
+            list.retain(|&candidate| candidate != entity);
+            if list.is_empty() {
+                state.pieces_by_cell.remove(&old_key);
+            }
+        }
+        let list = state.pieces_by_cell.entry(key).or_default();
+        if !list.contains(&entity) {
+            list.push(entity);
+        }
+        if let Ok((_, marked, mut visibility)) = pieces.get_mut(entity) {
+            let wanted = state.desired_visibility(key, marked);
+            if *visibility != wanted {
+                *visibility = wanted;
+            }
+        }
+    }
+
+    // 6. Update only pieces belonging to dirty cells.
+    if state.dirty_cells.is_empty() {
+        return;
+    }
+    let dirty_cells: Vec<CellKey> = state.dirty_cells.drain().collect();
+    for key in dirty_cells {
+        let Some(mut list) = state.pieces_by_cell.remove(&key) else {
+            continue;
+        };
+        list.retain(|&entity| {
+            let Ok((_, marked, mut visibility)) = pieces.get_mut(entity) else {
+                state.piece_cell.remove(&entity);
+                return false;
+            };
+            let wanted = state.desired_visibility(key, marked);
+            if *visibility != wanted {
+                *visibility = wanted;
+            }
+            true
         });
-        if *visibility != wanted {
-            *visibility = wanted;
+        if !list.is_empty() {
+            state.pieces_by_cell.insert(key, list);
         }
     }
 }
@@ -863,7 +1446,8 @@ mod tests {
             .into_iter()
             .map(|(x, y)| chunk(x, y))
             .collect();
-        let wanted = wanted_object_chunks(&chunks, camera, &distances, OBJECT_LOD_NAMA);
+        let wanted =
+            wanted_object_chunks(&chunks, camera, &distances, DEFAULT_OBJECT_LOD_NAMA, None);
         let at = |x: i32, y: i32| {
             wanted
                 .iter()
@@ -930,21 +1514,26 @@ mod tests {
         let distances = TerrainLodDistances::high_preset();
         let camera = DVec2::new(5.5, -11.5) * f64::from(CELL_SIZE);
         assert!(
-            objects.selection_changed(camera, &distances),
+            objects.selection_changed(camera, &distances, 1.0, Some(5)),
             "first selection"
         );
         assert!(
-            !objects.selection_changed(camera, &distances),
-            "same position and distances keep the selection"
+            !objects.selection_changed(camera, &distances, 1.0, Some(5)),
+            "same position, distances and large-ref grid width keep the selection"
         );
+        // A NAMA change re-selects although the camera and distances stay the same.
+        assert!(objects.selection_changed(camera, &distances, 0.25, Some(5)));
+        assert!(!objects.selection_changed(camera, &distances, 0.25, Some(5)));
         // A distance change re-selects although the camera stands still.
         let nearer = TerrainLodDistances {
             block_level1_distance: 30_000.0,
             ..distances
         };
-        assert!(objects.selection_changed(camera, &nearer));
-        assert!(!objects.selection_changed(camera, &nearer));
-        assert!(objects.selection_changed(camera + DVec2::X, &nearer));
+        assert!(objects.selection_changed(camera, &nearer, 0.25, Some(5)));
+        assert!(!objects.selection_changed(camera, &nearer, 0.25, Some(5)));
+        assert!(objects.selection_changed(camera, &nearer, 0.25, None));
+        assert!(!objects.selection_changed(camera, &nearer, 0.25, None));
+        assert!(objects.selection_changed(camera + DVec2::X, &nearer, 0.25, None));
     }
 
     #[test]
@@ -1003,8 +1592,14 @@ mod tests {
     #[test]
     fn nothing_is_wanted_without_chunks() {
         assert!(
-            wanted_object_chunks(&[], DVec2::ZERO, &TerrainLodDistances::high_preset(), 1.0)
-                .is_empty()
+            wanted_object_chunks(
+                &[],
+                DVec2::ZERO,
+                &TerrainLodDistances::high_preset(),
+                1.0,
+                None,
+            )
+            .is_empty()
         );
     }
 
@@ -1029,7 +1624,7 @@ mod tests {
             (&tier4, LodTier::Tier4, IVec2::new(8, -12)),
         ] {
             assert_eq!(
-                distances.object_tier(camera, cell.as_dvec2(), IVec2::new(-96, -96), 1.0),
+                distances.object_tier(camera, cell.as_dvec2(), IVec2::new(-96, -96), 1.0, None),
                 Some(tier)
             );
             assert_eq!(
@@ -1038,11 +1633,14 @@ mod tests {
             );
         }
         let rows = [tier8, tier4, chunk(4, 4)];
-        let wanted = wanted_object_chunks(&rows, camera, &distances, OBJECT_LOD_NAMA);
+        let wanted = wanted_object_chunks(&rows, camera, &distances, DEFAULT_OBJECT_LOD_NAMA, None);
         assert_eq!(wanted, rows.iter().map(|row| row.key).collect::<Vec<_>>());
         // A tier-8 chunk beside the camera is not wanted: the rule picks tier 4 there.
         let near8 = chunk_of(LodTier::Tier8, 13, 10);
-        assert!(wanted_object_chunks(&[near8], camera, &distances, OBJECT_LOD_NAMA).is_empty());
+        assert!(
+            wanted_object_chunks(&[near8], camera, &distances, DEFAULT_OBJECT_LOD_NAMA, None)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1147,6 +1745,159 @@ mod tests {
             .cells
             .remove(&key);
         check(&mut app, Visibility::Inherited);
+    }
+
+    #[test]
+    fn hide_loaded_object_cells_skips_steady_state_scans_and_reacts_to_late_additions() {
+        #[derive(Resource, Default)]
+        struct TestReadinessState(ObjectCellReadinessState);
+
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        fn run_with_state(
+            streaming: Res<StreamingWorld>,
+            children: Query<&Children>,
+            parents: Query<&ChildOf>,
+            pending: Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
+            added_or_reparented_pending: Query<
+                Entity,
+                (
+                    Or<(With<PendingModel>, With<PendingAssetProfile>)>,
+                    Or<(
+                        Added<PendingModel>,
+                        Added<PendingAssetProfile>,
+                        Changed<ChildOf>,
+                    )>,
+                ),
+            >,
+            removed_pending_model: RemovedComponents<PendingModel>,
+            removed_pending_profile: RemovedComponents<PendingAssetProfile>,
+            removed_parent: RemovedComponents<ChildOf>,
+            large: Option<Res<LargeReferences>>,
+            removed_pieces: RemovedComponents<LodObjectCell>,
+            removed_large_pieces: RemovedComponents<LargeReferencePiece>,
+            changed_pieces: Query<
+                (Entity, &LodObjectCell),
+                Or<(
+                    Added<LodObjectCell>,
+                    Changed<LodObjectCell>,
+                    Added<LargeReferencePiece>,
+                )>,
+            >,
+            pieces: Query<(&LodObjectCell, Has<LargeReferencePiece>, &mut Visibility)>,
+            mut state: ResMut<TestReadinessState>,
+        ) {
+            reconcile_loaded_object_cells(
+                &streaming,
+                None,
+                &children,
+                &parents,
+                &pending,
+                &added_or_reparented_pending,
+                removed_pending_model,
+                removed_pending_profile,
+                removed_parent,
+                large.as_deref(),
+                removed_pieces,
+                removed_large_pieces,
+                &changed_pieces,
+                pieces,
+                &mut state.0,
+            );
+        }
+
+        let mut app = App::new();
+        app.init_resource::<StreamingWorld>()
+            .init_resource::<TestReadinessState>()
+            .add_systems(Update, run_with_state);
+
+        let key = CellKey::Exterior {
+            worldspace_id: 60,
+            grid_x: 5,
+            grid_y: -12,
+        };
+        let root = app.world_mut().spawn_empty().id();
+        let model = app
+            .world_mut()
+            .spawn((
+                ChildOf(root),
+                PendingModel {
+                    handle: Handle::default(),
+                    sequence: 0,
+                },
+            ))
+            .id();
+        let piece = app
+            .world_mut()
+            .spawn((LodObjectCell(key), Visibility::Inherited))
+            .id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(key, CellStatus::Resident { root });
+
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        // Transitioning Resident -> Retiring with the same root must not rescan or flip visibility.
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(key, CellStatus::Retiring { root });
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        // Removing PendingModel marks the cell loaded -> Hidden.
+        app.world_mut().entity_mut(model).remove::<PendingModel>();
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        // A new piece added after the cell is already loaded is hidden immediately.
+        let late_piece = app
+            .world_mut()
+            .spawn((LodObjectCell(key), Visibility::Inherited))
+            .id();
+        app.update();
+        assert_eq!(app.world().get(late_piece), Some(&Visibility::Hidden));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        // Adding a new pending child to an already-loaded cell flips pieces back to Inherited.
+        let late_model = app
+            .world_mut()
+            .spawn((ChildOf(root), PendingAssetProfile::test_actor()))
+            .id();
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+        assert_eq!(app.world().get(late_piece), Some(&Visibility::Inherited));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
+
+        app.world_mut()
+            .entity_mut(late_model)
+            .remove::<PendingAssetProfile>();
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+        assert_eq!(app.world().get(late_piece), Some(&Visibility::Hidden));
+        assert_eq!(
+            app.world().resource::<TestReadinessState>().0.subtree_scans,
+            1
+        );
     }
 
     // ---- The real `update_lod_objects` system -------------------------------------------------
@@ -1776,5 +2527,357 @@ mod tests {
         );
         // The runtime controls are optional: the rig has none, as many headless tests do.
         assert!(rig.app.world().get_resource::<StreamingRuntime>().is_none());
+    }
+
+    #[test]
+    fn start_checks_prioritizes_wanted_and_near_chunks_and_bounds_concurrency() {
+        let mut rig = rig(false);
+        let distances = TerrainLodDistances::high_preset();
+        let camera = DVec2::new(f64::from(RIVERWOOD.x), -f64::from(RIVERWOOD.z));
+        // `chunk(4, 4)` at tier 16 is wanted from RIVERWOOD; create a mix of wanted and non-wanted
+        // chunks at different distances.
+        let wanted = chunk_of(LodTier::Tier16, 4, 4);
+        let near_unwanted = chunk_of(LodTier::Tier4, 1, -3);
+        let far_unwanted = chunk_of(LodTier::Tier16, 50, 50);
+        assert_eq!(
+            distances.object_tier(
+                camera,
+                DVec2::new(
+                    chunk_min_grid(wanted.key, wanted.origin).0 as f64,
+                    chunk_min_grid(wanted.key, wanted.origin).1 as f64
+                ),
+                IVec2::new(wanted.origin.grid_x, wanted.origin.grid_y),
+                DEFAULT_OBJECT_LOD_NAMA,
+                None,
+            ),
+            Some(LodTier::Tier16)
+        );
+        let mut ordered = vec![far_unwanted.clone(), near_unwanted.clone(), wanted.clone()];
+        prioritize_object_chunks(
+            &mut ordered,
+            Some(camera),
+            &distances,
+            DEFAULT_OBJECT_LOD_NAMA,
+            None,
+        );
+        assert_eq!(ordered[0].key, wanted.key);
+        assert_eq!(ordered[1].key, near_unwanted.key);
+        assert_eq!(ordered[2].key, far_unwanted.key);
+
+        // Many chunks must still produce only bounded worker tasks in `checking` while verifying every row.
+        let mut batch = Vec::new();
+        for i in 0..16 {
+            let mut c = chunk_of(LodTier::Tier16, 4 + i, 4);
+            rig.write_payload(&mut c, format!("payload-{i}").as_bytes());
+            batch.push(c);
+        }
+        rig.app.insert_resource(StreamingMetrics {
+            active_requests: 1,
+            ..default()
+        });
+        rig.answer(batch, 0);
+        rig.app.update();
+        assert!(
+            rig.objects().checking.len() <= MAX_FOREGROUND_CHECK_WORKERS,
+            "workers bounded while foreground loads run: {}",
+            rig.objects().checking.len()
+        );
+        rig.run_until("all chunks verified", |rig| {
+            rig.objects().chunks().len() == 16
+        });
+        assert!(rig.objects().failure().is_none());
+    }
+
+    #[test]
+    fn hide_loaded_object_cells_hides_parent_lod_when_child_world_cell_loads() {
+        let mut app = App::new();
+        app.insert_resource(EngineConfig {
+            worldspace_id: 107119,
+            ..default()
+        })
+        .init_resource::<StreamingWorld>()
+        .add_systems(Update, hide_loaded_object_cells);
+        let piece = app
+            .world_mut()
+            .spawn((
+                LodObjectCell(CellKey::Exterior {
+                    worldspace_id: 60,
+                    grid_x: 5,
+                    grid_y: -12,
+                }),
+                Visibility::Inherited,
+            ))
+            .id();
+        let root = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(
+                CellKey::Exterior {
+                    worldspace_id: 107119,
+                    grid_x: 5,
+                    grid_y: -12,
+                },
+                CellStatus::Resident { root },
+            );
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+    }
+
+    #[test]
+    fn child_worldspace_inherits_parent_lod_via_pnam_and_applies_own_nama() {
+        let mut rig = rig(false);
+        // Child worldspace 107119 inherits LOD (0x02) from parent 60 while keeping NAMA = 0.25.
+        rig.app
+            .world_mut()
+            .resource_mut::<EngineConfig>()
+            .worldspace_id = 107119;
+        rig.app
+            .insert_resource(EnvironmentCatalog::with_worldspace_lod_for_tests([
+                (60, None, Some(0), Some(1.0)),
+                (107119, Some(60), Some(0x7f), Some(0.25)),
+            ]));
+        // Chunk (7, 5) starts at cell (16, -16), 48,187 units from RIVERWOOD (5.5, -11.5).
+        // Under NAMA = 1.0 (split at 35,000), tier 8 draws; under NAMA = 0.25 (split at 17,500..35,000),
+        // tier 16 draws instead, so tier 8 is not wanted.
+        let mut tier8 = chunk_of(LodTier::Tier8, 14, 10);
+        rig.write_payload(&mut tier8, b"tier8");
+        let mut tier16 = chunk_of(LodTier::Tier16, 7, 5);
+        rig.write_payload(&mut tier16, b"tier16");
+        rig.app.update();
+        let DatabaseRequest::LoadLodObjectChunks {
+            generation,
+            worldspace_id,
+            ..
+        } = rig.requests.try_recv().unwrap()
+        else {
+            panic!("expected LoadLodObjectChunks request");
+        };
+        assert_eq!(worldspace_id, 60);
+        rig.responses
+            .send(LodObjectResponse {
+                generation,
+                worldspace_id,
+                result: Ok(vec![tier8.clone(), tier16.clone()]),
+                atlas: Ok(None),
+            })
+            .unwrap();
+        rig.run_until("verified inherited chunks", |rig| {
+            rig.objects().chunks().len() == 2 && !rig.objects().wanted.is_empty()
+        });
+        assert!(rig.objects().wanted.contains(&tier16.key));
+        assert!(!rig.objects().wanted.contains(&tier8.key));
+    }
+
+    /// An object chunk's meshes, however deep, neither receive nor cast; a mesh elsewhere does both.
+    #[test]
+    fn object_lod_meshes_neither_receive_nor_cast() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        let root = world.spawn_empty().id();
+        let node = world.spawn(ChildOf(root)).id();
+        let deep = world.spawn((Mesh3d(Handle::default()), ChildOf(node))).id();
+        let shallow = world.spawn((Mesh3d(Handle::default()), ChildOf(root))).id();
+        let other_root = world.spawn_empty().id();
+        let elsewhere = world
+            .spawn((Mesh3d(Handle::default()), ChildOf(other_root)))
+            .id();
+        world
+            .run_system_once(
+                move |children: Query<&Children>,
+                      meshes: Query<(), With<Mesh3d>>,
+                      mut commands: Commands| {
+                    unshadow_chunk_meshes(root, &children, &meshes, &mut commands);
+                },
+            )
+            .unwrap();
+        for mesh in [deep, shallow] {
+            let mesh = world.entity(mesh);
+            assert!(mesh.contains::<NotShadowCaster>() && mesh.contains::<NotShadowReceiver>());
+        }
+        let elsewhere = world.entity(elsewhere);
+        assert!(!elsewhere.contains::<NotShadowCaster>());
+        assert!(!elsewhere.contains::<NotShadowReceiver>());
+    }
+
+    /// A converted scene as the loader builds one: a root, a node and a mesh primitive below it.
+    fn scene_with_mesh() -> World {
+        let mut world = World::new();
+        let root = world
+            .spawn((Name::new("scene_root"), Transform::default()))
+            .id();
+        let node = world
+            .spawn((Name::new("node"), Transform::default(), ChildOf(root)))
+            .id();
+        world.spawn((
+            Mesh3d(Handle::default()),
+            Transform::default(),
+            ChildOf(node),
+        ));
+        world
+    }
+
+    /// The root of the hierarchy that `entity` belongs to.
+    fn top_of(world: &World, mut entity: Entity) -> Entity {
+        while let Some(parent) = world.get::<ChildOf>(entity) {
+            entity = parent.parent();
+        }
+        entity
+    }
+
+    /// The registration the plugin makes, driven through the real world-instance spawner: a ready
+    /// object chunk scene (a `LodObjectRoot`) has every mesh unshadowed, and a scene that is not
+    /// an object chunk keeps casting and receiving.
+    #[test]
+    fn the_registered_observer_unshadows_object_chunks_and_nothing_else() {
+        use bevy::world_serialization::WorldSerializationPlugin;
+
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            WorldSerializationPlugin,
+        ))
+        .init_asset::<Mesh>()
+        .init_asset::<Image>()
+        .init_asset::<StandardMaterial>()
+        .register_type::<ChildOf>()
+        .register_type::<Children>()
+        .register_type::<GlobalTransform>()
+        .register_type::<Mesh3d>()
+        .register_type::<Name>()
+        .register_type::<Transform>();
+        crate::streaming::register_lod_shadow_policy(&mut app);
+        let assets = app.world().resource::<AssetServer>().clone();
+        let chunk_scene = assets.add(WorldAsset::new(scene_with_mesh()));
+        let other_scene = assets.add(WorldAsset::new(scene_with_mesh()));
+        // The `Loaded` events are applied in the asset schedule, before the spawner reads them.
+        app.update();
+        let key = ChunkKey::new(60, LodTier::Tier16, ChunkAnchor::new(6, 5));
+        let chunk = app
+            .world_mut()
+            .spawn((LodObjectRoot { key }, WorldAssetRoot(chunk_scene)))
+            .id();
+        let other = app.world_mut().spawn(WorldAssetRoot(other_scene)).id();
+        for _ in 0..4 {
+            app.update();
+        }
+        let world = app.world_mut();
+        let meshes: Vec<Entity> = world
+            .query_filtered::<Entity, With<Mesh3d>>()
+            .iter(world)
+            .collect();
+        let (mut in_chunk, mut elsewhere) = (0, 0);
+        for mesh in meshes {
+            let entity = world.entity(mesh);
+            let casts = !entity.contains::<NotShadowCaster>();
+            let receives = !entity.contains::<NotShadowReceiver>();
+            let top = top_of(world, mesh);
+            if top == chunk {
+                in_chunk += 1;
+                // Both markers, not either one: the mesh neither casts nor receives.
+                assert!(!casts, "an object chunk mesh still casts");
+                assert!(!receives, "an object chunk mesh still receives");
+            } else if top == other {
+                elsewhere += 1;
+                assert!(casts, "a mesh outside an object chunk lost its caster");
+                assert!(receives, "a mesh outside an object chunk lost its receiver");
+            }
+        }
+        assert_eq!((in_chunk, elsewhere), (1, 1), "both scenes spawned a mesh");
+    }
+
+    #[test]
+    fn wanted_object_chunks_forces_overlapping_tier_four_at_boundary_and_low_preset() {
+        let low_split = TerrainLodDistances {
+            block_level0_distance: 100.0,
+            block_level1_distance: 200.0,
+            ..TerrainLodDistances::high_preset()
+        };
+        // Camera in cell (2, -12) with `uLargeRefLODGridSize = 11`: closed square is
+        // [-3, 8] x [-17, -6] in Tamriel (origin (-96, -96)).
+        // Level-8 block [8, 16) x [-16, -8) (anchor (13, 10)) touches at min_x = 8 == hi_x, so
+        // its tier-4 child [8, 12) x [-12, -8) (anchor (26, 21)) is selected.
+        // Outside level-16 block [16, 32) x [-16, 0) (anchor (7, 5)) stays at Tier16.
+        let camera_c2 = DVec2::new(2.5, -11.5) * f64::from(CELL_SIZE);
+        let overlap_tier4 = chunk_of(LodTier::Tier4, 26, 21);
+        let overlap_tier8 = chunk_of(LodTier::Tier8, 13, 10);
+        let outside_tier8 = chunk_of(LodTier::Tier8, 14, 10);
+        let outside_tier4 = chunk_of(LodTier::Tier4, 28, 21);
+        let outside_tier16 = chunk_of(LodTier::Tier16, 7, 5);
+        let rows = [
+            overlap_tier4.clone(),
+            overlap_tier8.clone(),
+            outside_tier8.clone(),
+            outside_tier4.clone(),
+            outside_tier16.clone(),
+        ];
+
+        let active_config = EngineConfig {
+            stream_radius: 2,
+            large_ref_grid_size: 11,
+            terrain_lod: low_split,
+            ..Default::default()
+        };
+        let active = wanted_object_chunks(
+            &rows,
+            camera_c2,
+            &low_split,
+            DEFAULT_OBJECT_LOD_NAMA,
+            active_config.effective_large_ref_grid_size(),
+        );
+        assert!(active.contains(&overlap_tier4.key));
+        assert!(!active.contains(&overlap_tier8.key));
+        assert!(!active.contains(&outside_tier4.key));
+        assert!(active.contains(&outside_tier16.key));
+        assert!(!active.contains(&outside_tier8.key));
+
+        // Low preset (`15,000 / 25,000 / 100,000`, `uLargeRefLODGridSize = 5`, `uGridsToLoad = 5`):
+        // promotion is off, yet 0x8000 stays active. From camera (5, 5), square is [3, 8] x [3, 8];
+        // level-8 block [8, 16) x [8, 16) (anchor (13, 13)) is ~17,378 units away (> 15,000) and
+        // touches (8, 8), so retail forces its tier-4 child [8, 12) x [8, 12) (anchor (26, 26)).
+        let low_preset = TerrainLodDistances {
+            block_level0_distance: 15_000.0,
+            block_level1_distance: 25_000.0,
+            block_maximum_distance: 100_000.0,
+            ..TerrainLodDistances::high_preset()
+        };
+        let low_preset_config = EngineConfig {
+            stream_radius: 2,
+            large_ref_grid_size: 5,
+            terrain_lod: low_preset,
+            ..Default::default()
+        };
+        let low_tier4 = chunk_of(LodTier::Tier4, 26, 26);
+        let low_tier8 = chunk_of(LodTier::Tier8, 13, 13);
+        let low_rows = [low_tier4.clone(), low_tier8.clone()];
+        let camera_c5_5 = DVec2::new(5.0, 5.0) * f64::from(CELL_SIZE);
+        let low = wanted_object_chunks(
+            &low_rows,
+            camera_c5_5,
+            &low_preset,
+            DEFAULT_OBJECT_LOD_NAMA,
+            low_preset_config.effective_large_ref_grid_size(),
+        );
+        assert!(low.contains(&low_tier4.key));
+        assert!(!low.contains(&low_tier8.key));
+
+        // With `uLargeRefLODGridSize = 0` (`None`), [8, 16) x [8, 16) falls back to Tier8.
+        let disabled_config = EngineConfig {
+            stream_radius: 2,
+            large_ref_grid_size: 0,
+            terrain_lod: low_preset,
+            ..Default::default()
+        };
+        let disabled = wanted_object_chunks(
+            &low_rows,
+            camera_c5_5,
+            &low_preset,
+            DEFAULT_OBJECT_LOD_NAMA,
+            disabled_config.effective_large_ref_grid_size(),
+        );
+        assert!(!disabled.contains(&low_tier4.key));
+        assert!(disabled.contains(&low_tier8.key));
     }
 }

@@ -1682,7 +1682,7 @@ pub(crate) fn apply_render_settings(
                 .0;
         }
         light.shadow_maps_enabled = settings.sun && settings.shadows;
-        *cascades = crate::app::sun_shadow_cascades_for(
+        *cascades = crate::sun::sun_shadow_cascades_for(
             &config,
             settings.shadow_cascades,
             settings.shadow_distance_scale,
@@ -2694,7 +2694,7 @@ mod tests {
                         illuminance: 123.0,
                         ..default()
                     },
-                    crate::app::sun_shadow_cascades(&config),
+                    crate::sun::sun_shadow_cascades(&config),
                 ))
                 .id();
             app.insert_resource(config);
@@ -3323,7 +3323,7 @@ mod tests {
     #[test]
     fn menu_apply_gives_the_start_up_cascade_bounds() {
         let config = EngineConfig::default();
-        let startup = crate::app::sun_shadow_cascades(&config);
+        let startup = crate::sun::sun_shadow_cascades(&config);
         let mut app = App::new();
         app.add_plugins(MinimalPlugins)
             .insert_resource(RenderingSettings::default())

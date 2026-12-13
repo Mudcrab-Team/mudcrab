@@ -3,7 +3,8 @@ use crate::{
     config::{EngineConfig, MAX_IO_THREADS},
     console::{ConsolePlugin, console_closed},
     extensions::{open_features, read_data_extensions},
-    metrics::AcceptanceMetricsPlugin,
+    metrics::{AcceptanceCapture, AcceptanceMetricsPlugin, save_acceptance_screenshot},
+    pacing::{StreamingBenchmarkPhase, StreamingBenchmarkRoute},
     physics::{MovementTuning, PhysicsFixturePlugin, WorldPlayerPlugin},
     profiling::{ProfilingPlugin, ProfilingState},
     render::{
@@ -36,16 +37,15 @@ use bevy::{
     camera::visibility::RenderLayers,
     core_pipeline::prepass::DepthPrepass,
     diagnostic::{FrameTimeDiagnosticsPlugin, LogDiagnosticsPlugin},
-    light::{CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLightShadowMap},
+    light::DirectionalLightShadowMap,
     log::{Level, LogPlugin},
-    math::DVec3,
     prelude::*,
     render::diagnostic::RenderDiagnosticsPlugin,
     render::error_handler::{ErrorType, RenderError, RenderErrorHandler, RenderErrorPolicy},
     render::occlusion_culling::OcclusionCulling,
     render::render_asset::RenderAssetBytesPerFrame,
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
+    render::view::screenshot::Screenshot,
     tasks::{IoTaskPool, TaskPoolBuilder},
     window::{
         MonitorSelection, PresentMode, WindowCloseRequested, WindowClosed, WindowLevel,
@@ -134,6 +134,7 @@ struct AssetDirectoryReadLock {
 /// Disable optional grass without a world or readable cache, keeping camera settings and
 /// screenshot readiness consistent with the resources startup actually installs. Cache failure
 /// also restores the non-grass terrain radii in both the config and live preferences.
+#[cfg(test)]
 pub(crate) fn load_optional_grass_cache(
     config: &mut EngineConfig,
     world_active: bool,
@@ -141,6 +142,21 @@ pub(crate) fn load_optional_grass_cache(
         crate::settings::RenderingSettings,
         crate::settings::SettingsFile,
     )>,
+) -> Option<crate::world::grass_cache::GrassCache> {
+    let opened = (config.grass && world_active).then(|| {
+        crate::world::grass_cache::GrassCache::open(&config.assets_dir.join("grass_cache.rkyv"))
+    });
+    finish_optional_grass_cache(config, world_active, preferences, opened)
+}
+
+fn finish_optional_grass_cache(
+    config: &mut EngineConfig,
+    world_active: bool,
+    preferences: Option<&mut (
+        crate::settings::RenderingSettings,
+        crate::settings::SettingsFile,
+    )>,
+    opened: Option<Result<crate::world::grass_cache::GrassCache>>,
 ) -> Option<crate::world::grass_cache::GrassCache> {
     if !config.grass {
         return None;
@@ -155,14 +171,13 @@ pub(crate) fn load_optional_grass_cache(
         }
         None
     } else {
-        match crate::world::grass_cache::GrassCache::open(
-            &config.assets_dir.join("grass_cache.rkyv"),
-        ) {
-            Ok(cache) => Some(cache),
-            Err(error) => {
+        match opened {
+            Some(Ok(cache)) => Some(cache),
+            Some(Err(error)) => {
                 eprintln!("warning: grass disabled for this pack: {error}");
                 None
             }
+            None => None,
         }
     };
     if cache.is_none() {
@@ -179,6 +194,7 @@ pub(crate) fn load_optional_grass_cache(
 }
 
 /// Resolve the optional pack cache before validating enabled-grass requirements.
+#[cfg(test)]
 pub(crate) fn prepare_optional_grass_cache(
     config: &mut EngineConfig,
     world_active: bool,
@@ -192,6 +208,125 @@ pub(crate) fn prepare_optional_grass_cache(
         .validate_grass()
         .map_err(|reason| color_eyre::eyre::eyre!(reason))?;
     Ok(cache)
+}
+
+struct OpenedWorldCatalogs {
+    database: Result<WorldDatabase>,
+    asset_catalog: Result<AssetCatalog>,
+    cell_cache: Result<CellCache>,
+    grass_cache: Option<Result<crate::world::grass_cache::GrassCache>>,
+    environment: rusqlite::Result<crate::world::environment::EnvironmentCatalog>,
+    actor_catalog: ActorCatalog,
+    terrain_merge: crate::terrain_merge::TerrainMerge,
+    grade_source: Result<SceneGradeSource>,
+    movement_tuning: Option<Result<MovementTuning>>,
+    carry_tuning: Option<Result<crate::physics::carry::CarryTuning>>,
+}
+
+/// Open independent pre-Bevy caches and SQLite catalogs concurrently across worker threads.
+fn open_world_catalogs_parallel(
+    config: &EngineConfig,
+    database_path: &Path,
+    database_features: crate::world::database::WorldDatabaseFeatures,
+    retail_world: bool,
+    load_tuning: bool,
+) -> Result<OpenedWorldCatalogs> {
+    std::thread::scope(|scope| {
+        let grass_handle = config.grass.then(|| {
+            let grass_path = config.assets_dir.join("grass_cache.rkyv");
+            scope.spawn(move || crate::world::grass_cache::GrassCache::open(&grass_path))
+        });
+        let actor_handle = scope.spawn(|| ActorCatalog::open(database_path));
+        let environment_handle =
+            scope.spawn(|| crate::world::environment::EnvironmentCatalog::open(database_path));
+        let asset_handle = scope.spawn(|| AssetCatalog::open(database_path));
+        let aux_handle = scope.spawn(|| {
+            let database = WorldDatabase::open_with(database_path, database_features);
+            let terrain_merge = crate::terrain_merge::TerrainMerge::open(&config.assets_dir);
+            let grade_source = SceneGradeSource::load(config, retail_world);
+            let movement_tuning =
+                load_tuning.then(|| MovementTuning::from_world_database(database_path));
+            let carry_tuning = load_tuning
+                .then(|| crate::physics::carry::CarryTuning::from_world_database(database_path));
+            (
+                database,
+                terrain_merge,
+                grade_source,
+                movement_tuning,
+                carry_tuning,
+            )
+        });
+
+        let cell_cache = CellCache::open(&config.assets_dir.join("cell_cache.rkyv"));
+
+        let grass_cache = grass_handle
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| color_eyre::eyre::eyre!("grass cache worker panicked"))
+            })
+            .transpose()?;
+        let actor_catalog = actor_handle
+            .join()
+            .map_err(|_| color_eyre::eyre::eyre!("actor catalog worker panicked"))?;
+        let environment = environment_handle
+            .join()
+            .map_err(|_| color_eyre::eyre::eyre!("environment catalog worker panicked"))?;
+        let asset_catalog = asset_handle
+            .join()
+            .map_err(|_| color_eyre::eyre::eyre!("asset catalog worker panicked"))?;
+        let (database, terrain_merge, grade_source, movement_tuning, carry_tuning) = aux_handle
+            .join()
+            .map_err(|_| color_eyre::eyre::eyre!("auxiliary catalog worker panicked"))?;
+
+        Ok(OpenedWorldCatalogs {
+            database,
+            asset_catalog,
+            cell_cache,
+            grass_cache,
+            environment,
+            actor_catalog,
+            terrain_merge,
+            grade_source,
+            movement_tuning,
+            carry_tuning,
+        })
+    })
+}
+
+#[cfg(test)]
+fn open_world_catalogs_serial(
+    config: &EngineConfig,
+    database_path: &Path,
+    database_features: crate::world::database::WorldDatabaseFeatures,
+    retail_world: bool,
+    load_tuning: bool,
+) -> OpenedWorldCatalogs {
+    let cell_cache = CellCache::open(&config.assets_dir.join("cell_cache.rkyv"));
+    let database = WorldDatabase::open_with(database_path, database_features);
+    let asset_catalog = AssetCatalog::open(database_path);
+    let environment = crate::world::environment::EnvironmentCatalog::open(database_path);
+    let actor_catalog = ActorCatalog::open(database_path);
+    let terrain_merge = crate::terrain_merge::TerrainMerge::open(&config.assets_dir);
+    let grade_source = SceneGradeSource::load(config, retail_world);
+    let movement_tuning = load_tuning.then(|| MovementTuning::from_world_database(database_path));
+    let grass_cache = config.grass.then(|| {
+        crate::world::grass_cache::GrassCache::open(&config.assets_dir.join("grass_cache.rkyv"))
+    });
+    let carry_tuning =
+        load_tuning.then(|| crate::physics::carry::CarryTuning::from_world_database(database_path));
+    OpenedWorldCatalogs {
+        database,
+        asset_catalog,
+        cell_cache,
+        grass_cache,
+        environment,
+        actor_catalog,
+        terrain_merge,
+        grade_source,
+        movement_tuning,
+        carry_tuning,
+    }
 }
 
 /// Prepare the selected world or fixture and run the engine with its available optional resources.
@@ -223,6 +358,8 @@ impl<E: Into<color_eyre::Report>> From<E> for EarlyRunFailure {
 
 fn run_inner(mut config: EngineConfig) -> std::result::Result<CompletedRun, EarlyRunFailure> {
     validate_fixture_selection(&config)?;
+    // Before any asset or database file opens: macOS starts the engine with a soft limit of 256.
+    crate::open_file_limit::raise_and_report();
     let mut preferences = config
         .interactive_world_physics()
         .then(|| crate::settings::prepare_settings(&mut config));
@@ -314,29 +451,76 @@ fn run_inner(mut config: EngineConfig) -> std::result::Result<CompletedRun, Earl
     // The terrain heights along a route are read here, before the window opens, so that following
     // the ground costs nothing while the run is measured.
     let mut route_ground = None;
-    let runtime_data = if config.streaming_fixture {
+    let (
+        runtime_data,
+        environment,
+        actor_catalog,
+        terrain_merge,
+        mut grade_source,
+        movement_tuning,
+        opened_grass,
+        carry_tuning,
+    ) = if config.streaming_fixture {
         let database_path = config.assets_dir.join("skyrim_world.db");
         let (extensions, notices, database_features) =
             open_features(read_data_extensions(&config.assets_dir)?);
-        Some((
-            (
-                WorldDatabase::open_with(&database_path, database_features)?,
-                AssetCatalog::open(&database_path)?,
-                CellCache::open(&config.assets_dir.join("cell_cache.rkyv"))?,
-                InitialCameraGroundHeight(0.0),
-                None,
-            ),
-            extensions,
-            notices,
-        ))
+        let opened =
+            open_world_catalogs_parallel(&config, &database_path, database_features, false, false)?;
+        let database = opened.database?;
+        let asset_catalog = opened.asset_catalog?;
+        let cell_cache = opened.cell_cache?;
+        let environment = opened.environment.unwrap_or_else(|error| {
+            // LogPlugin is installed later, so report this startup failure directly.
+            eprintln!(
+                "warning: environment: cannot open the world database ({error}); using an empty catalog"
+            );
+            Default::default()
+        });
+        let grade_source = opened.grade_source?;
+        (
+            Some((
+                (
+                    database,
+                    asset_catalog,
+                    cell_cache,
+                    InitialCameraGroundHeight(0.0),
+                    None,
+                ),
+                extensions,
+                notices,
+            )),
+            Some(environment),
+            Some(opened.actor_catalog),
+            Some(opened.terrain_merge),
+            grade_source,
+            None,
+            opened.grass_cache,
+            None,
+        )
     } else if !config.loads_world() {
-        None
+        (
+            None,
+            None,
+            None,
+            None,
+            SceneGradeSource::load(&config, false)?,
+            None,
+            None,
+            None,
+        )
     } else {
         validate_runtime_assets(&config)?;
         let database_path = config.assets_dir.join("skyrim_world.db");
         let (extensions, notices, database_features) =
             open_features(read_data_extensions(&config.assets_dir)?);
-        let cache = CellCache::open(&config.assets_dir.join("cell_cache.rkyv"))?;
+        let opened = open_world_catalogs_parallel(
+            &config,
+            &database_path,
+            database_features,
+            true,
+            interactive_world_physics,
+        )?;
+        let cache = opened.cell_cache?;
         let ground_height = initial_camera_ground_height(&config, &database_path, &cache)?;
         let spawn_ground_height = if interactive_world_physics {
             initial_walk_ground_height(
@@ -356,46 +540,40 @@ fn run_inner(mut config: EngineConfig) -> std::result::Result<CompletedRun, Earl
                 &cache,
             )?);
         }
-        Some((
-            (
-                WorldDatabase::open_with(&database_path, database_features)?,
-                AssetCatalog::open(&database_path)?,
-                cache,
-                InitialCameraGroundHeight(ground_height),
-                spawn_ground_height,
-            ),
-            extensions,
-            notices,
-        ))
-    };
-    // Authored lighting, weather, climate and image space, when the database has them (#269).
-    // Read only. The sun consumes climate timing and GMST settings from this catalog, and
-    // InteriorEnvironmentPlugin applies the authored interior lighting from it (RF-LIGHT-CPU-010).
-    let environment = runtime_data.as_ref().map(|_| {
-        crate::world::environment::EnvironmentCatalog::open(
-            &config.assets_dir.join("skyrim_world.db"),
-        )
-        .unwrap_or_else(|error| {
+        let database = opened.database?;
+        let asset_catalog = opened.asset_catalog?;
+        // Authored lighting, weather, climate and image space, when the database has them (#269).
+        // Read only. The sun consumes climate timing and GMST settings from this catalog, and
+        // InteriorEnvironmentPlugin applies the authored interior lighting from it (RF-LIGHT-CPU-010).
+        let environment = opened.environment.unwrap_or_else(|error| {
             // LogPlugin is installed later, so report this startup failure directly.
             eprintln!(
                 "warning: environment: cannot open the world database ({error}); using an empty catalog"
             );
             Default::default()
-        })
-    });
-    // The actor model catalog (#109): the referenced `NPC_` bases this world converted. The spawn
-    // path reads it once per cell commit; a database without the optional tables gives an empty
-    // catalog and every reference spawns exactly as before.
-    let actor_catalog = runtime_data
-        .as_ref()
-        .map(|_| ActorCatalog::open(&config.assets_dir.join("skyrim_world.db")));
-    // The streamed world's merged terrain (#215): the land texture table of this conversion, if it
-    // has one. Opening it reads one small file; the arrays and chunks load as they are needed.
-    let terrain_merge = runtime_data
-        .is_some()
-        .then(|| crate::terrain_merge::TerrainMerge::open(&config.assets_dir));
-    let mut grade_source =
-        SceneGradeSource::load(&config, runtime_data.is_some() && !config.streaming_fixture)?;
+        });
+        let grade_source = opened.grade_source?;
+        (
+            Some((
+                (
+                    database,
+                    asset_catalog,
+                    cache,
+                    InitialCameraGroundHeight(ground_height),
+                    spawn_ground_height,
+                ),
+                extensions,
+                notices,
+            )),
+            Some(environment),
+            Some(opened.actor_catalog),
+            Some(opened.terrain_merge),
+            grade_source,
+            opened.movement_tuning,
+            opened.grass_cache,
+            opened.carry_tuning,
+        )
+    };
     // The sky and fog come from the active weather record (#891). A fixture run has no world
     // database and keeps the built-in `SkyrimClear` palette.
     let weather_note = match environment
@@ -471,21 +649,20 @@ fn run_inner(mut config: EngineConfig) -> std::result::Result<CompletedRun, Earl
         }
     }
     let sky_palette = grade_source.sky_palette(config.visual_preset, config.game_hour);
-    let movement_tuning = (interactive_world_physics
-        && runtime_data.is_some()
-        && !config.streaming_fixture)
-        .then(|| MovementTuning::from_world_database(&config.assets_dir.join("skyrim_world.db")))
-        .transpose()?;
-    let grass_cache =
-        prepare_optional_grass_cache(&mut config, runtime_data.is_some(), preferences.as_mut())?;
-    let carry_tuning =
-        (interactive_world_physics && runtime_data.is_some() && !config.streaming_fixture)
-            .then(|| {
-                crate::physics::carry::CarryTuning::from_world_database(
-                    &config.assets_dir.join("skyrim_world.db"),
-                )
-            })
-            .transpose()?;
+    let movement_tuning = movement_tuning.transpose()?;
+    let grass_cache = {
+        let cache = finish_optional_grass_cache(
+            &mut config,
+            runtime_data.is_some(),
+            preferences.as_mut(),
+            opened_grass,
+        );
+        config
+            .validate_grass()
+            .map_err(|reason| color_eyre::eyre::eyre!(reason))?;
+        cache
+    };
+    let carry_tuning = carry_tuning.transpose()?;
     let benchmark_active = config.benchmark_frames.is_some()
         || config.benchmark_duration_secs.is_some()
         || config.streaming_benchmark_route_speed.is_some();
@@ -624,6 +801,7 @@ fn run_inner(mut config: EngineConfig) -> std::result::Result<CompletedRun, Earl
             crate::nif_material::NifMaterialPlugin,
             crate::emittance::EmittancePlugin,
             crate::object_materials::ObjectMaterialPlugin,
+            crate::texture_binding::TextureBindingPlugin,
         ))
         .add_plugins((
             crate::actor_skin_tone::ActorSkinTonePlugin,
@@ -1191,14 +1369,11 @@ fn io_task_pool_builder(threads: usize) -> TaskPoolBuilder {
         .stack_size(IO_TASK_STACK_BYTES)
 }
 
-/// IO pool size for `requested` threads; `0` means automatic: a quarter of the hardware threads,
-/// at least one and at most four (16 -> 4, 8 -> 2, 4 -> 1, 64 -> 4). A requested size is used as
-/// given, up to [`MAX_IO_THREADS`]: a caller that builds `EngineConfig` by hand skips the
-/// `--io-threads` check, and each thread reserves [`IO_TASK_STACK_BYTES`] of address space.
-///
-/// More threads were measured on a 16-thread machine: 8 loaded a world no faster than 4 (the
-/// ranges overlapped) and lengthened the worst frame while loading (27.5-33.6 ms against
-/// 14.7-20.4 ms, both arming 4 models a frame), so the automatic size stays as it was.
+/// IO pool size for `requested` threads; `0` means automatic: two-thirds of the hardware threads
+/// while leaving at least two cores for the main and render threads, clamped to `1..=16` (14 -> 9,
+/// 16 -> 10, 8 -> 5, 4 -> 2, 2 -> 1, 1 -> 1, 64 -> 16). A requested size is used as given, up to
+/// [`MAX_IO_THREADS`]: a caller that builds `EngineConfig` by hand skips the `--io-threads` check,
+/// and each thread reserves [`IO_TASK_STACK_BYTES`] of address space.
 fn io_pool_threads(requested: usize, available: usize) -> Result<usize> {
     if requested > MAX_IO_THREADS {
         let stack_mib = IO_TASK_STACK_BYTES / (1024 * 1024);
@@ -1210,7 +1385,9 @@ fn io_pool_threads(requested: usize, available: usize) -> Result<usize> {
     Ok(if requested > 0 {
         requested
     } else {
-        available.div_ceil(4).clamp(1, 4)
+        (available * 2 / 3)
+            .min(available.saturating_sub(2))
+            .clamp(1, 16)
     })
 }
 
@@ -2633,192 +2810,6 @@ fn setup_synthetic_benchmark(
     profiler.record_elapsed("startup/synthetic_scene", started);
 }
 
-/// Creation units in a metre. A Creation unit is about 1.43 cm, and this engine renders one
-/// Creation unit as one Bevy world unit, so a distance a renderer's default expresses in metres
-/// is this many times larger here.
-const CREATION_UNITS_PER_METRE: f32 = 70.0;
-
-/// The widest cascade count Bevy supports for one light (`MAX_CASCADES_PER_LIGHT`,
-/// `bevy_pbr-0.19.0` `src/render/light.rs:228`).
-const MAX_SUN_SHADOW_CASCADES: usize = 4;
-
-/// The most cells, from the camera's cell to the far edge of the drawn grid, that
-/// [`sun_shadow_cascades`] fits the sun's shadow range to. `--stream-radius` accepts any integer,
-/// and a radius of 100000 would ask for a range of hundreds of millions of units, in which the
-/// outermost cascade's texels are wider than the cells they are meant to shadow. The engine's own
-/// worlds are a handful of cells across, so the cap is far past anything that streams at a usable
-/// frame rate: it only keeps a nonsense radius from asking for gigametre cascades.
-const SUN_SHADOW_MAX_GRID_CELLS: i32 = 256;
-
-/// The sun's shadow cascades, fitted to a world whose unit is about 1.43 cm.
-///
-/// # Why the sun cast no shadows
-///
-/// `DirectionalLight::shadow_maps_enabled` is already true, but without a [`CascadeShadowConfig`]
-/// of its own the sun gets Bevy's default, which is built for a metre-scale world: four cascades
-/// with a first far bound of 10 and a maximum distance of 150, split geometrically into the far
-/// bounds 10 / 24.7 / 60.8 / 150. Read in Creation units that is a shadow map spent on the two
-/// metres of ground around the camera, with every house, tree and cell of the streamed world
-/// outside the last cascade - the sun lights the scene and none of it falls in shadow.
-///
-/// # The defaults (#949, #857)
-///
-/// Retail's count is `iNumSplits=2`, its range is `[Display] fShadowDistance`, its map is
-/// `iShadowMapResolution`, and its split starts from `fFirstSliceDistance`. The Mudcrab defaults
-/// are in `config.rs`: 2 cascades, 10000 units (`Ultra.ini`), 4096 texels (`Ultra.ini`) and a
-/// first slice of 2000 (`Skyrim_Default.ini`). The far bounds come from the retail split
-/// ([`retail_cascade_bounds`]), not from Bevy's geometric split.
-///
-/// # The range
-///
-/// The range starts as a property of the drawn world:
-/// `streaming::plan_cells` requests `config.stream_radius` cells around the camera's cell and keeps
-/// them until they leave `config.unload_radius`, which the command line sets one ring wider, so
-/// cells - and the geometry they carry - keep drawing out to the unload ring rather than to the
-/// requested radius. The camera stands somewhere inside its own cell, so that grid is at most
-/// `unload_radius + 1` cells from it to the edge and [sqrt(2)] times that to the far corner, and
-/// the grid range is the distance from the camera to that corner, the camera being
-/// [`camera_offset`] above the point it looks at. `[Display] fShadowDistance` caps that range, as
-/// it caps retail's. Where the grid is smaller than the distance, it stops at the drawn grid:
-/// nothing is drawn past the corner, so a wider range would only spend the same shadow map on
-/// coarser cascades. Terrain standing above the ground plane at the corner is further from the
-/// camera than the corner and is not accounted for.
-/// [SUN_SHADOW_MAX_GRID_CELLS] caps the fit for radii the command line accepts but nothing could
-/// stream. At the default `unload_radius` of 3 the grid range is about 23,200 units, so the
-/// default 10000-unit distance is the limit.
-///
-/// # The cost
-///
-/// The shadow pass draws the union of the cascades, which is the camera's view out to the range, so
-/// it draws on the order of what the main pass draws again. A frame rate that suffers is turned back
-/// up by, in order of how much they give, the range, the cascade count, and the map size, which is
-/// fill rate rather than geometry. The biases are left at Bevy's defaults. Measure that cost rather
-/// than assume it: the synthetic scenario (`scripts/phase2-profile.ps1 -Scenario synthetic`) runs
-/// this setup without game data, and `docs/roadmap/02-profiling.md` holds the campaign and its
-/// regression thresholds.
-///
-/// [sqrt(2)]: std::f32::consts::SQRT_2
-pub(crate) fn sun_shadow_cascades(config: &EngineConfig) -> CascadeShadowConfig {
-    sun_shadow_cascades_for(config, config.sun_shadow_cascades, 1.0)
-}
-
-/// [`sun_shadow_cascades`] with an explicit cascade count and a multiplier on the whole range, as
-/// the settings menu's "Sun shadow cascades" and "Sun shadow-distance multiplier" give them. The
-/// count is clamped to 1 through [`MAX_SUN_SHADOW_CASCADES`].
-pub(crate) fn sun_shadow_cascades_for(
-    config: &EngineConfig,
-    cascades: usize,
-    distance_scale: f32,
-) -> CascadeShadowConfig {
-    // Cells draw out to `unload_radius`, one ring past the requested `stream_radius`, and the
-    // `+ 1` is the camera's own cell: the grid is `unload_radius` cells around that cell rather
-    // than around the camera, which may stand at the far edge of its own. The radius is clamped
-    // at both ends: a negative one, which the command line allows, streams nothing and the range
-    // derived from it would fall under the first cascade's near distance, while one past
-    // [SUN_SHADOW_MAX_GRID_CELLS] is more grid than the shadow map can usefully cover.
-    let unload_cells = config.unload_radius.saturating_add(1);
-    let cells = unload_cells.clamp(1, SUN_SHADOW_MAX_GRID_CELLS);
-    let corner = crate::world::components::CELL_SIZE * cells as f32 * std::f32::consts::SQRT_2;
-    let grid_distance = corner.hypot(camera_offset(config).y);
-    // `D` of the retail split: the exterior shadow distance, or the grid where code sets none.
-    let nominal = config.sun_shadow_distance_limit.unwrap_or(grid_distance);
-    let range = grid_distance.min(nominal);
-    let scaled_range = range * distance_scale;
-    CascadeShadowConfig {
-        bounds: retail_cascade_bounds(
-            cascades.clamp(1, MAX_SUN_SHADOW_CASCADES),
-            config.sun_first_slice_distance,
-            nominal * distance_scale,
-            scaled_range,
-            // A Mudcrab-only cap, to keep the bounds increasing: the split needs the near
-            // distance below the range, and `fNearDistance` accepts up to 1000.
-            config.near_distance.min(scaled_range * 0.5),
-        ),
-        // The overlap stays at Bevy's default. Retail's `fSplitOverlap=100` is in units; its
-        // fraction for this layout is not derived yet (#949 audit row 8).
-        overlap_proportion: CascadeShadowConfigBuilder::default().overlap_proportion,
-        minimum_distance: 0.1 * CREATION_UNITS_PER_METRE,
-    }
-}
-
-/// The far bound of each sun shadow cascade, from retail's split (verified by static reading of
-/// 1.7.104, high confidence; skyrim_decomp PR 806, section 2,
-/// <https://github.com/Mudcrab-Team/skyrim_decomp/pull/806>).
-///
-/// `count` is `N` (`iNumSplits`), `first_slice` is `fFirstSliceDistance`, `distance` is `D`
-/// (`fShadowDistance`), `range` is `F` (the farthest distance shadowed) and `near` is `n`, the
-/// camera near distance (`EngineConfig::near_distance`, `[Display] fNearDistance`). The
-/// split fraction is `t0 = min(D / N, max(first_slice, 500)) / D`, and for `N >= 2`
-/// `t_i = t0 + (1 - t0) * i / (N - 1)`. The far bound is
-/// `E_i = 0.5 * (n * (F / n)^t_i + n + (F - n) * t_i)`, an even mix of a geometric and a linear
-/// split. The last bound is `F`. Retail adds `fSplitOverlap` to each bound; Mudcrab uses Bevy's
-/// `overlap_proportion` instead, since the units-to-fraction derivation is open (row 8).
-///
-/// `fFirstSliceDistance` is therefore not the first cascade's end: with `D = 10000`, a first slice
-/// of 2000 and `n = 15`, the first bound is about 1030 units. One cascade reaches `range` (retail
-/// does not trace that case).
-fn retail_cascade_bounds(
-    count: usize,
-    first_slice: f32,
-    distance: f32,
-    range: f32,
-    near: f32,
-) -> Vec<f32> {
-    if count <= 1 {
-        return vec![range];
-    }
-    let n = count as f32;
-    let t0 = (distance / n).min(first_slice.max(500.0)) / distance;
-    (0..count)
-        .map(|i| {
-            let t = t0 + (1.0 - t0) * i as f32 / (n - 1.0);
-            0.5 * (near * (range / near).powf(t) + near + (range - near) * t)
-        })
-        .collect()
-}
-
-/// Rotate toward the evaluated sun unless an explicit Creation bearing/elevation overrides it.
-/// Directional lights emit along local -Z, opposite the toward-sun direction. Without an evaluated
-/// sun (a world with no climate timing, so no sunrise or sunset) the sun has no authored direction
-/// and keeps the identity rotation; no direction is invented. Retail worlds always carry climate
-/// timing, so this is not retail behaviour: it affects only fixtures and benchmarks (a test-only
-/// path).
-pub(crate) fn sun_rotation(config: &EngineConfig, direction: Option<Vec3>) -> Quat {
-    let Some((azimuth_degrees, elevation_degrees)) = config.sun_position else {
-        return match direction {
-            Some(direction) => Quat::from_rotation_arc(Vec3::Z, direction),
-            None => crate::sun::NO_SUN_ROTATION,
-        };
-    };
-    let azimuth = azimuth_degrees.to_radians();
-    let elevation = elevation_degrees.to_radians();
-    let (sin_azimuth, cos_azimuth) = azimuth.sin_cos();
-    let (sin_elevation, cos_elevation) = elevation.sin_cos();
-    let sun_direction = Vec3::new(
-        sin_azimuth * cos_elevation,
-        sin_elevation,
-        -cos_azimuth * cos_elevation,
-    );
-    Quat::from_rotation_arc(Vec3::NEG_Z, -sun_direction)
-}
-
-/// Where `setup_world` stands the camera relative to the point it looks at, the centre of the cell
-/// at the origin of the world grid: the acceptance screenshot is taken from far above it, the
-/// walk-around view from behind and above it. [`sun_shadow_cascades`] measures its range from the
-/// camera, so the offsets live here rather than in two places.
-fn camera_offset(config: &EngineConfig) -> Vec3 {
-    if config.streaming_benchmark_route_speed.is_some() {
-        Vec3::new(0.0, 6000.0, 0.0)
-    } else if config.acceptance_screenshot.is_some() {
-        config
-            .screenshot_camera_offset
-            .map(Vec3::from)
-            .unwrap_or(Vec3::new(0.0, 20_000.0, 1000.0))
-    } else {
-        Vec3::new(0.0, 1200.0, 2500.0)
-    }
-}
-
 /// Spawn the world camera and its clock/climate driven directional sun.
 fn setup_world(
     mut commands: Commands,
@@ -2835,7 +2826,7 @@ fn setup_world(
         let tuning = tuning.as_deref().cloned().unwrap_or_default();
         Vec3::Y * (tuning.eye_height + tuning.capsule_standing_height * 0.5 + 16.0)
     } else {
-        camera_offset(&config)
+        config.camera_offset()
     };
     let camera_position = target + camera_offset;
     let far = crate::world::components::CELL_SIZE * (config.stream_radius.max(1) + 2) as f32 * 2.0;
@@ -2891,7 +2882,7 @@ fn setup_world(
     // The sun's shadows. `shadow_maps_enabled` was never the missing piece - the cascades were:
     // without a configuration of its own the sun gets Bevy's, which reaches 150 metres of a world
     // whose unit is 1.43 cm, and a shadow map spent on that patch is a world lit flat
-    // (`sun_shadow_cascades`).
+    // (`crate::sun::sun_shadow_cascades`).
     commands.insert_resource(DirectionalLightShadowMap {
         size: config.sun_shadow_map_size,
     });
@@ -2904,11 +2895,7 @@ fn setup_world(
     let units = crate::retail_lighting::LightUnits::of(config.visual_profile);
     let (sun_illuminance, ambient_brightness) = units.startup_levels();
     let (sun_colour, ambient_colour) = if units.is_retail() {
-        let mean = weather_lighting.directional_ambient().mean;
-        (
-            crate::retail_lighting::raw_colour(weather_lighting.sunlight),
-            Color::linear_rgb(mean.x, mean.y, mean.z),
-        )
+        weather_lighting.retail_flat_colours()
     } else {
         (weather_lighting.sunlight, weather_lighting.mean_ambient())
     };
@@ -2919,10 +2906,10 @@ fn setup_world(
             shadow_maps_enabled: true,
             ..default()
         },
-        sun_shadow_cascades(&config),
+        crate::sun::sun_shadow_cascades(&config),
         crate::world::environment::interior::WorldSun,
         RenderLayers::from_layers(LIGHT_LAYERS),
-        Transform::from_rotation(sun_rotation(
+        Transform::from_rotation(crate::sun::sun_rotation(
             &config,
             crate::sun::world_sun_direction(
                 &config,
@@ -2961,7 +2948,7 @@ fn initial_camera_ground_height(
     database_path: &std::path::Path,
     cache: &CellCache,
 ) -> Result<f32> {
-    Ok(cell_centre_ground_height(
+    Ok(crate::pacing::cell_centre_ground_height(
         config.worldspace_id,
         config.start_grid,
         database_path,
@@ -3021,148 +3008,8 @@ fn initial_walk_ground_height(
     Ok(height.filter(|height| height.is_finite()))
 }
 
-/// The terrain height at the middle of one exterior cell, or `None` when the cell has no terrain
-/// (or the cache has no height there).
-fn cell_centre_ground_height(
-    worldspace_id: u32,
-    grid: (i32, i32),
-    database_path: &std::path::Path,
-    cache: &CellCache,
-) -> Result<Option<f32>> {
-    let connection = Connection::open_with_flags(database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .wrap_err_with(|| format!("failed to open {}", database_path.display()))?;
-    let cell_id = connection
-        .query_row(
-            crate::world::database::EXTERIOR_CELL_ID_SQL,
-            params![worldspace_id, grid.0, grid.1],
-            |row| row.get::<_, u32>(0),
-        )
-        .optional()?;
-    Ok(cell_id.and_then(|cell_id| cache.centre_height(cell_id)))
-}
-
-/// Where `--benchmark-jump` puts the camera: the middle of exterior cell `grid`, at that cell's
-/// ground height plus the same height offset `setup_world` gives the start position, in the
-/// coordinates of the current render `origin`.
-pub(crate) fn benchmark_jump_position(
-    config: &EngineConfig,
-    cache: &CellCache,
-    origin: IVec2,
-    grid: (i32, i32),
-) -> Vec3 {
-    let database_path = config.assets_dir.join("skyrim_world.db");
-    let ground_height =
-        match cell_centre_ground_height(config.worldspace_id, grid, &database_path, cache) {
-            Ok(Some(height)) => height,
-            // A jump target with no terrain is legitimate (a cell past the map edge the run may
-            // still want to view), but a silent 0 puts the camera at the wrong height, so say so.
-            Ok(None) => {
-                warn!(
-                    grid_x = grid.0,
-                    grid_y = grid.1,
-                    "benchmark jump: no terrain at the target cell, using ground height 0"
-                );
-                0.0
-            }
-            Err(error) => {
-                warn!(%error, "benchmark jump: ground height unavailable, using 0");
-                0.0
-            }
-        };
-    jump_camera_position(grid, origin, ground_height + camera_offset(config).y)
-}
-
-/// The middle of grid square `grid` at height `y`, in the render space around `origin`: +x is east,
-/// +grid_y runs towards -z.
-fn jump_camera_position(grid: (i32, i32), origin: IVec2, y: f32) -> Vec3 {
-    Vec3::new(
-        ((grid.0 - origin.x) as f32 + 0.5) * crate::world::components::CELL_SIZE,
-        y,
-        -((grid.1 - origin.y) as f32 + 0.5) * crate::world::components::CELL_SIZE,
-    )
-}
-
 const CELL_SIZE_HALF: f32 = crate::world::components::CELL_SIZE * 0.5;
 const AUTO_FLIGHT_HALF_SPAN: f32 = crate::world::components::CELL_SIZE * 4.0;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum StreamingBenchmarkPhase {
-    #[default]
-    Waiting,
-    Moving,
-    Tail,
-    Finished,
-}
-
-/// An opt-in real-clock camera workload. CPU settlement plus a fixed quiet
-/// interval does not certify GPU preparation or collision safety.
-#[derive(Resource, Debug, Default)]
-pub(crate) struct StreamingBenchmarkRoute {
-    pub phase: StreamingBenchmarkPhase,
-    pub cpu_settled_real_seconds: Option<f64>,
-    pub movement_started_real_seconds: Option<f64>,
-    pub movement_finished_real_seconds: Option<f64>,
-    pub tail_finished_real_seconds: Option<f64>,
-    pub latest_real_seconds: f64,
-    pub route_distance_units: f64,
-    pub start_world_position: Option<[f64; 3]>,
-}
-
-impl StreamingBenchmarkRoute {
-    fn advance(&mut self, now: f64, cpu_ready: bool, config: &EngineConfig) {
-        self.latest_real_seconds = now;
-        let speed = config.streaming_benchmark_route_speed.unwrap_or(0.0);
-        if self.phase == StreamingBenchmarkPhase::Waiting {
-            if !cpu_ready {
-                self.cpu_settled_real_seconds = None;
-                return;
-            }
-            let settled = *self.cpu_settled_real_seconds.get_or_insert(now);
-            if now - settled + f64::EPSILON < config.streaming_benchmark_settle_secs {
-                return;
-            }
-            self.movement_started_real_seconds = Some(now);
-            self.phase = if speed == 0.0 {
-                self.movement_finished_real_seconds = Some(now);
-                StreamingBenchmarkPhase::Tail
-            } else {
-                StreamingBenchmarkPhase::Moving
-            };
-        }
-        let Some(started) = self.movement_started_real_seconds else {
-            return;
-        };
-        let moving_seconds = if speed == 0.0 {
-            0.0
-        } else {
-            (now - started).clamp(0.0, config.streaming_benchmark_route_secs)
-        };
-        self.route_distance_units = speed * moving_seconds;
-        if self.phase == StreamingBenchmarkPhase::Moving
-            && now - started >= config.streaming_benchmark_route_secs
-        {
-            self.movement_finished_real_seconds =
-                Some(started + config.streaming_benchmark_route_secs);
-            self.phase = StreamingBenchmarkPhase::Tail;
-        }
-        if self.phase == StreamingBenchmarkPhase::Tail
-            && let Some(finished) = self.movement_finished_real_seconds
-            && now - finished >= config.streaming_benchmark_tail_secs
-        {
-            self.tail_finished_real_seconds = Some(finished + config.streaming_benchmark_tail_secs);
-            self.phase = StreamingBenchmarkPhase::Finished;
-        }
-    }
-
-    fn local_position(&self, origin: IVec2) -> Option<Vec3> {
-        let mut position = DVec3::from_array(self.start_world_position?);
-        position.z -= self.route_distance_units;
-        position.x -= f64::from(origin.x) * f64::from(crate::world::components::CELL_SIZE);
-        position.z += f64::from(origin.y) * f64::from(crate::world::components::CELL_SIZE);
-        Some(position.as_vec3())
-    }
-}
 
 fn streaming_benchmark_cpu_ready(
     config: &EngineConfig,
@@ -3184,6 +3031,7 @@ fn streaming_benchmark_cpu_ready(
         && metrics.arming_queue_depth == 0
         && metrics.pending_lod_queries == 0
         && metrics.pending_lod_chunks == 0
+        && metrics.land_fades_pending() == 0
         && admission.active_jobs() == 0
         && admission.queued_jobs() == 0
         && raw_responses == 0
@@ -3305,7 +3153,10 @@ fn add_camera_and_capture_systems(app: &mut App) {
     app.init_resource::<AcceptanceCapture>().add_systems(
         Update,
         (
-            fly_camera.run_if(console_closed),
+            // Before the streamer, so it plans around the camera that it then checks.
+            fly_camera
+                .run_if(console_closed)
+                .before(crate::streaming::StreamingSystems),
             capture_acceptance_screenshot.run_if(console_closed),
         ),
     );
@@ -3478,6 +3329,7 @@ fn screenshot_assets_ready(
         && metrics.loading_cells == 0
         && metrics.pending_lod_queries == 0
         && metrics.pending_lod_chunks == 0
+        && metrics.land_fades_pending() == 0
         && metrics.failed_cells == 0
         && metrics.unrecovered_lod_queries == 0
         && metrics.unrecovered_lod_chunks == 0
@@ -3495,100 +3347,8 @@ fn screenshot_assets_ready(
         && (!config.physics_fixture || metrics.physics_fixture_validated)
 }
 
-#[derive(Resource, Default, PartialEq, Eq)]
-pub(crate) enum AcceptanceCapture {
-    #[default]
-    Waiting,
-    Requested,
-    Saved,
-}
-
-impl AcceptanceCapture {
-    pub(crate) fn ready(&self, config: &EngineConfig) -> bool {
-        config
-            .acceptance_screenshot
-            .as_ref()
-            .is_none_or(|path| *self == Self::Saved && path.is_file())
-    }
-}
-
-pub(crate) fn save_acceptance_screenshot(
-    path: PathBuf,
-) -> impl FnMut(On<ScreenshotCaptured>, ResMut<AcceptanceCapture>) {
-    move |event, mut capture| match write_acceptance_screenshot(event.image.clone(), &path) {
-        Ok(()) => {
-            *capture = AcceptanceCapture::Saved;
-            info!(path = %path.display(), "saved acceptance screenshot");
-        }
-        Err(error) => {
-            error!(%error, path = %path.display(), "failed to save acceptance screenshot")
-        }
-    }
-}
-
-fn write_acceptance_screenshot(image: Image, path: &Path) -> Result<()> {
-    let format = image::ImageFormat::from_path(path)?;
-    let rgb = crate::shots::decode_shot(image).map_err(color_eyre::eyre::Error::msg)?;
-    // Finish encoding before opening the destination. Writing in place follows symlinks
-    // and preserves the existing file's ownership and access permissions.
-    let mut encoded = std::io::Cursor::new(Vec::new());
-    rgb.write_to(&mut encoded, format)?;
-    fs::write(path, encoded.into_inner())?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    #[test]
-    fn acceptance_screenshot_follows_links_and_preserves_access_modes() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
-
-        let dir = tempfile::tempdir().unwrap();
-        let target_dir = dir.path().join("frames");
-        fs::create_dir(&target_dir).unwrap();
-        let reference = target_dir.join("reference");
-        fs::File::create(&reference).unwrap();
-        let target = target_dir.join("frame.png");
-        let link = dir.path().join("latest.png");
-        let intermediate = target_dir.join("current");
-        symlink("frames/current", &link).unwrap();
-        symlink("frame.png", &intermediate).unwrap();
-        write_acceptance_screenshot(Image::default(), &link).unwrap();
-        assert!(image::open(&target).is_ok());
-        assert_eq!(
-            fs::read_link(&intermediate).unwrap(),
-            Path::new("frame.png")
-        );
-        assert_eq!(
-            target.metadata().unwrap().permissions().mode(),
-            reference.metadata().unwrap().permissions().mode()
-        );
-
-        let inode = target.metadata().unwrap().ino();
-        fs::write(&target, b"old frame").unwrap();
-        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
-        write_acceptance_screenshot(Image::default(), &link).unwrap();
-        assert_eq!(target.metadata().unwrap().ino(), inode);
-        assert_eq!(fs::read_link(&link).unwrap(), Path::new("frames/current"));
-        assert!(image::open(&target).is_ok());
-        assert_eq!(
-            target.metadata().unwrap().permissions().mode() & 0o777,
-            0o640
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn acceptance_screenshot_leaves_a_socket_in_place() {
-        use std::os::unix::{fs::FileTypeExt, net::UnixListener};
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("acceptance.png");
-        let _listener = UnixListener::bind(&path).unwrap();
-        assert!(write_acceptance_screenshot(Image::default(), &path).is_err());
-        assert!(path.metadata().unwrap().file_type().is_socket());
-    }
-
     /// Hidden macOS runs skip Bevy's GPU timing recorder. Visible runs, other platforms and the
     /// existing flag keep their behaviour.
     #[test]
@@ -3655,103 +3415,12 @@ mod tests {
     use bevy::asset::{AssetApp, AssetPlugin};
     use bevy::input::ButtonState;
     use bevy::input::keyboard::{Key, KeyboardInput};
+    use bevy::light::CascadeShadowConfig;
+    use bevy::render::view::screenshot::ScreenshotCaptured;
     use bevy::time::TimeUpdateStrategy;
     use bevy::window::{PrimaryWindow, Window};
     use bevy::world_serialization::WorldSerializationPlugin;
     use std::time::Duration;
-
-    #[test]
-    fn benchmark_route_requires_an_uninterrupted_cpu_settled_interval() {
-        let config = EngineConfig {
-            streaming_benchmark_route_speed: Some(370.0),
-            ..default()
-        };
-        let mut route = StreamingBenchmarkRoute::default();
-        route.advance(1.0, false, &config);
-        route.advance(2.0, true, &config);
-        route.advance(6.0, true, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Waiting);
-        assert_eq!(route.cpu_settled_real_seconds, Some(2.0));
-        route.advance(6.5, false, &config);
-        assert_eq!(route.cpu_settled_real_seconds, None);
-        route.advance(8.0, true, &config);
-        route.advance(13.0, true, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Moving);
-        assert_eq!(route.cpu_settled_real_seconds, Some(8.0));
-        assert_eq!(route.movement_started_real_seconds, Some(13.0));
-        // New streaming demand during the route must not restart the wait.
-        route.advance(14.0, false, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Moving);
-        assert_eq!(route.route_distance_units, 370.0);
-    }
-
-    #[test]
-    fn benchmark_route_uses_absolute_real_time_across_large_deltas_and_rebases() {
-        let config = EngineConfig {
-            streaming_benchmark_route_speed: Some(3000.0),
-            streaming_benchmark_settle_secs: 0.0,
-            ..default()
-        };
-        let mut route = StreamingBenchmarkRoute {
-            start_world_position: Some([22_528.0, 5976.0, 47_104.0]),
-            ..default()
-        };
-        route.advance(10.0, true, &config);
-        let mut partitioned = StreamingBenchmarkRoute {
-            start_world_position: route.start_world_position,
-            ..default()
-        };
-        partitioned.advance(10.0, true, &config);
-        for now in [10.1, 10.4, 10.7, 11.0] {
-            partitioned.advance(now, false, &config);
-        }
-        // A one-second real interval is not reduced to virtual time's 250 ms cap.
-        route.advance(11.0, false, &config);
-        assert_eq!(route.route_distance_units, 3000.0);
-        assert_eq!(route.route_distance_units, partitioned.route_distance_units);
-        let before = route.local_position(IVec2::new(5, -12)).unwrap();
-        let after = route.local_position(IVec2::new(5, -11)).unwrap();
-        assert_eq!(before.x, after.x);
-        assert_eq!(before.y, after.y);
-        assert_eq!(after.z - before.z, crate::world::components::CELL_SIZE);
-        let stable = |position: Vec3, origin: IVec2| {
-            f64::from(position.z)
-                - f64::from(origin.y) * f64::from(crate::world::components::CELL_SIZE)
-        };
-        assert_eq!(
-            stable(before, IVec2::new(5, -12)),
-            stable(after, IVec2::new(5, -11))
-        );
-        // A long stalled frame clamps at the planned endpoint and crosses both
-        // phase boundaries without extending the route or the tail.
-        route.advance(1000.0, false, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Finished);
-        assert_eq!(route.route_distance_units, 135_000.0);
-        assert_eq!(route.movement_finished_real_seconds, Some(55.0));
-        assert_eq!(route.tail_finished_real_seconds, Some(65.0));
-    }
-
-    #[test]
-    fn stationary_benchmark_route_enters_tail_without_movement() {
-        let config = EngineConfig {
-            streaming_benchmark_route_speed: Some(0.0),
-            streaming_benchmark_settle_secs: 0.0,
-            streaming_benchmark_tail_secs: 3.0,
-            ..default()
-        };
-        let mut route = StreamingBenchmarkRoute::default();
-        route.advance(4.0, true, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Tail);
-        assert_eq!(route.movement_started_real_seconds, Some(4.0));
-        assert_eq!(route.movement_finished_real_seconds, Some(4.0));
-        assert_eq!(route.route_distance_units, 0.0);
-        route.advance(6.0, false, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Tail);
-        route.advance(7.0, false, &config);
-        assert_eq!(route.phase, StreamingBenchmarkPhase::Finished);
-        assert_eq!(route.tail_finished_real_seconds, Some(7.0));
-        assert_eq!(route.route_distance_units, 0.0);
-    }
 
     #[test]
     fn benchmark_cpu_gate_checks_expected_counts_and_pending_database_payloads() {
@@ -3801,6 +3470,14 @@ mod tests {
         assert!(!ready(
             &StreamingMetrics {
                 pending_lod_queries: 1,
+                ..metrics.clone()
+            },
+            0,
+            0
+        ));
+        assert!(!ready(
+            &StreamingMetrics {
+                pending_land_fades: 1,
                 ..metrics.clone()
             },
             0,
@@ -4107,7 +3784,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                jump_camera_position(grid, origin, 9.0),
+                crate::pacing::jump_camera_position(grid, origin, 9.0),
                 expected,
                 "grid {grid:?} origin {origin:?}"
             );
@@ -4199,12 +3876,14 @@ mod tests {
     }
 
     #[test]
-    fn io_pool_is_a_quarter_of_the_hardware_threads_unless_requested() {
-        assert_eq!(io_pool_threads(0, 16).unwrap(), 4);
-        assert_eq!(io_pool_threads(0, 8).unwrap(), 2);
-        assert_eq!(io_pool_threads(0, 4).unwrap(), 1);
+    fn io_pool_scales_with_hardware_threads_and_leaves_room_for_main_and_render() {
+        assert_eq!(io_pool_threads(0, 14).unwrap(), 9);
+        assert_eq!(io_pool_threads(0, 16).unwrap(), 10);
+        assert_eq!(io_pool_threads(0, 8).unwrap(), 5);
+        assert_eq!(io_pool_threads(0, 4).unwrap(), 2);
+        assert_eq!(io_pool_threads(0, 2).unwrap(), 1);
         assert_eq!(io_pool_threads(0, 1).unwrap(), 1);
-        assert_eq!(io_pool_threads(0, 64).unwrap(), 4);
+        assert_eq!(io_pool_threads(0, 64).unwrap(), 16);
         assert_eq!(io_pool_threads(6, 16).unwrap(), 6);
         assert_eq!(io_pool_threads(32, 16).unwrap(), 32);
         assert_eq!(io_pool_threads(MAX_IO_THREADS, 16).unwrap(), MAX_IO_THREADS);
@@ -4685,6 +4364,86 @@ mod tests {
         app.world_mut()
             .spawn((Transform::default(), StreamingCamera));
         (app, directory)
+    }
+
+    /// The streamer plans the cell window from the camera and checks it in the same frame, so an
+    /// `Update` system that moves the camera must be ordered against the whole streaming chain.
+    /// Without an order the executor may run it between the two, and a long camera move then
+    /// logs the streaming invariant as an error (#217). The unordered control system shows that
+    /// this check finds such a system.
+    #[test]
+    fn camera_drivers_are_ordered_against_the_streaming_chain() {
+        use bevy::ecs::{schedule::NodeId, system::System};
+        use std::collections::{HashMap, HashSet};
+
+        fn unordered_driver(_: Query<&mut Transform, With<StreamingCamera>>) {}
+
+        let (mut app, _directory) = streaming_fixture_app();
+        let (mut file, _) = crate::matched_route::MatchedRoute::parse_for_test(include_str!(
+            "../../../scripts/profiling/fixtures/matched-route.json"
+        ));
+        file.shots.truncate(1);
+        let output = tempfile::tempdir().unwrap();
+        let run = crate::shots::ShotsRun::new(file, output.path().into(), 60);
+        add_camera_and_capture_systems(&mut app);
+        app.add_plugins(crate::shots::ShotsPlugin { run })
+            .add_systems(Update, unordered_driver);
+
+        let [select_space, run_shots] = crate::shots::shot_system_types();
+        let fly = IntoSystem::into_system(fly_camera).system_type();
+        let control = IntoSystem::into_system(unordered_driver).system_type();
+        app.world_mut().schedule_scope(Update, |world, schedule| {
+            schedule
+                .initialize(world)
+                .expect("the Update schedule builds");
+            let graph = schedule.graph();
+            let set = graph
+                .system_sets
+                .get_key(crate::streaming::StreamingSystems.intern())
+                .expect("the streaming set is scheduled");
+            let chain: HashSet<_> = graph
+                .hierarchy()
+                .graph()
+                .neighbors(NodeId::Set(set))
+                .filter_map(|node| match node {
+                    NodeId::System(key) => Some(key),
+                    NodeId::Set(_) => None,
+                })
+                .collect();
+            assert!(chain.len() > 10, "the streaming chain: {}", chain.len());
+            let keys: HashMap<_, _> = schedule
+                .systems()
+                .expect("the schedule is initialized")
+                .map(|(key, system)| (system.system_type(), key))
+                .collect();
+            let unordered = |driver| {
+                let key = keys[&driver];
+                graph
+                    .conflicting_systems()
+                    .0
+                    .iter()
+                    .filter(|(first, second, _)| {
+                        (*first == key && chain.contains(second))
+                            || (*second == key && chain.contains(first))
+                    })
+                    .count()
+            };
+            assert!(
+                unordered(control) > 0,
+                "the check finds an unordered driver"
+            );
+            for (name, driver) in [
+                ("select_shot_space", select_space),
+                ("run_shots", run_shots),
+                ("fly_camera", fly),
+            ] {
+                assert_eq!(
+                    unordered(driver),
+                    0,
+                    "{name} is unordered against the chain"
+                );
+            }
+        });
     }
 
     #[test]
@@ -5191,332 +4950,6 @@ mod tests {
             Some(&render)
         ));
     }
-    /// A configuration whose sun shadow range is the drawn grid, with no `fShadowDistance` cap.
-    fn grid_fitted(config: EngineConfig) -> EngineConfig {
-        EngineConfig {
-            sun_shadow_distance_limit: None,
-            ..config
-        }
-    }
-
-    /// The default sun shadows are retail's: two cascades out to Ultra's 10000 units, with the
-    /// first far bound from the retail split rather than the first slice distance itself. The
-    /// far bounds are usable for the shader, which takes the first bound a fragment is inside, so
-    /// a bound out of order hands everything beyond it to a cascade that cannot see it.
-    #[test]
-    fn the_default_sun_shadows_are_retails_two_cascades_to_ultras_distance() {
-        let config = EngineConfig::default();
-        let cascades = sun_shadow_cascades(&config);
-        assert_eq!(cascades.bounds.len(), 2, "iNumSplits");
-        assert!(
-            (cascades.bounds[1] - 10_000.0).abs() < 0.01,
-            "fShadowDistance from Ultra.ini: {:?}",
-            cascades.bounds
-        );
-        // t0 = min(10000 / 2, max(2000, 500)) / 10000 = 0.2;
-        // E_0 = 0.5 * (15 * (10000 / 15)^0.2 + 15 + 9985 * 0.2) = 1033.5 (retail, without overlap).
-        let expected = 0.5 * (15.0 * (10_000.0_f32 / 15.0).powf(0.2) + 15.0 + 9_985.0 * 0.2);
-        assert!(
-            (cascades.bounds[0] - expected).abs() < 0.01,
-            "the first far bound is {} against the retail split's {expected}",
-            cascades.bounds[0]
-        );
-        assert!((cascades.bounds[0] - 1_033.5).abs() < 0.5);
-        assert_eq!(
-            cascades.minimum_distance,
-            0.1 * CREATION_UNITS_PER_METRE,
-            "Bevy's 10 cm near clamp, in Creation units"
-        );
-        assert_eq!(
-            cascades.overlap_proportion,
-            CascadeShadowConfigBuilder::default().overlap_proportion,
-            "the cascade overlap is the builder's default until retail's is derived (row 8)"
-        );
-        assert!(cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(cascades.minimum_distance < cascades.bounds[0]);
-    }
-
-    /// The split's near distance is the camera's (`fNearDistance`), so an INI value moves the first
-    /// bound and not the last, and a large one cannot make the bounds decrease.
-    #[test]
-    fn an_ini_near_distance_moves_the_first_cascade_bound() {
-        let with_near = |near: &str, distance: &str| {
-            let mut ini = crate::skyrim_ini::SkyrimIni::default();
-            ini.merge_str(&format!(
-                "[Display]\nfNearDistance={near}\nfShadowDistance={distance}\n"
-            ));
-            let mut config = EngineConfig::default();
-            ini.apply(&mut config);
-            sun_shadow_cascades(&config).bounds
-        };
-        let default = sun_shadow_cascades(&EngineConfig::default()).bounds;
-        let moved = with_near("200", "10000");
-        assert_eq!(with_near("15", "10000"), default, "15 is the default");
-        assert!(moved[0] > default[0], "{moved:?} against {default:?}");
-        assert_eq!(moved[1], default[1], "the range does not move");
-        // E_0 = 0.5 * (200 * (10000 / 200)^0.2 + 200 + 9800 * 0.2), by hand.
-        let expected = 0.5 * (200.0 * (10_000.0_f32 / 200.0).powf(0.2) + 200.0 + 9_800.0 * 0.2);
-        assert!(
-            (moved[0] - expected).abs() < 0.01,
-            "{} against {expected}",
-            moved[0]
-        );
-        // The largest accepted near distance on the shortest accepted range still gives increasing
-        // bounds, because the split caps the near distance at half the range.
-        let extreme = with_near("1000", "700");
-        assert!(
-            extreme.windows(2).all(|pair| pair[0] < pair[1]),
-            "{extreme:?}"
-        );
-        assert!(extreme[0] > 7.0, "{extreme:?}");
-    }
-
-    /// The first slice distance feeds the retail split as its first fraction, floored at 500 and
-    /// capped at an even share of the distance, and the last bound is always the range.
-    #[test]
-    fn the_retail_split_uses_the_first_slice_as_a_fraction() {
-        let bounds = |count, first, distance: f32, range| {
-            retail_cascade_bounds(count, first, distance, range, 15.0)
-        };
-        // A first slice of 1250 (the compiled value) moves the first bound down from 2000's.
-        let template = bounds(2, 2_000.0, 8_000.0, 8_000.0);
-        let compiled = bounds(2, 1_250.0, 8_000.0, 8_000.0);
-        assert!(compiled[0] < template[0]);
-        // The fraction is floored at 500 and capped at distance / count.
-        assert_eq!(
-            bounds(2, 100.0, 8_000.0, 8_000.0),
-            bounds(2, 500.0, 8_000.0, 8_000.0)
-        );
-        assert_eq!(
-            bounds(2, 9_000.0, 8_000.0, 8_000.0),
-            bounds(2, 4_000.0, 8_000.0, 8_000.0)
-        );
-        for count in 2..=4 {
-            let bounds = bounds(count, 2_000.0, 10_000.0, 10_000.0);
-            assert_eq!(bounds.len(), count);
-            assert!((bounds[count - 1] - 10_000.0).abs() < 0.01);
-            assert!(
-                bounds.windows(2).all(|pair| pair[0] < pair[1]),
-                "{bounds:?}"
-            );
-        }
-        assert_eq!(bounds(1, 2_000.0, 10_000.0, 7_000.0), vec![7_000.0]);
-    }
-
-    /// The sun's shadows reach the grid the streamer draws, whichever way the camera faces, when no
-    /// `fShadowDistance` caps them. The near distance is Bevy's default read in metres; the last
-    /// bound is this engine's drawn grid.
-    #[test]
-    fn the_sun_shadows_cover_the_drawn_grid() {
-        let config = grid_fitted(EngineConfig {
-            sun_shadow_cascades: 4,
-            ..EngineConfig::default()
-        });
-        let cascades = sun_shadow_cascades(&config);
-        let last = *cascades.bounds.last().unwrap();
-        let cell = crate::world::components::CELL_SIZE;
-        assert_eq!(config.stream_radius, 2);
-        // Cells are requested inside the stream radius and kept until they leave the unload ring,
-        // one wider, so the unload ring is the grid that keeps drawing.
-        assert_eq!(config.unload_radius, 3);
-        assert_eq!(cascades.bounds.len(), 4);
-
-        // The camera stands somewhere inside its own cell and cells stay resident - and keep
-        // drawing - out to `unload_radius` cells around that cell, so the grid is
-        // `unload_radius + 1` cells from the camera to its edge and sqrt(2) times that to its far
-        // corner.
-        let axis = cell * (config.unload_radius as f32 + 1.0);
-        let corner = axis * std::f32::consts::SQRT_2;
-        let reach = corner.hypot(camera_offset(&config).y);
-        assert!(
-            last > axis,
-            "the grid straight ahead is shadowed: {last} covers {axis}"
-        );
-        assert!(
-            (last - reach).abs() < 1.0,
-            "and the far corner is inside the last cascade too: {last} against {reach}"
-        );
-        // The requested radius is not the drawn grid: a range fitted to `stream_radius` alone would
-        // leave the ring the streamer keeps beyond it lit flat.
-        let requested = cell * (config.stream_radius as f32 + 1.0) * std::f32::consts::SQRT_2;
-        assert!(
-            last > requested,
-            "the unload ring is covered as well: {last} against {requested}"
-        );
-
-        assert!(
-            cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]),
-            "the far bounds increase: {:?}",
-            cascades.bounds
-        );
-        assert!(cascades.minimum_distance < cascades.bounds[0]);
-
-        // "Not metre-scale" is what this fix is for: the first cascade on its own reaches further
-        // than everything Bevy's default covered, 150 of its world units away.
-        let metre_scale = CascadeShadowConfig::default();
-        assert!(
-            cascades.bounds[0] > *metre_scale.bounds.last().unwrap(),
-            "a first cascade of {} units against Bevy's whole default range of {:?}",
-            cascades.bounds[0],
-            metre_scale.bounds
-        );
-    }
-
-    #[test]
-    fn the_skyrim_ini_shadow_distance_caps_the_grid_range() {
-        let last = |limit| {
-            let config = EngineConfig {
-                sun_shadow_distance_limit: Some(limit),
-                ..EngineConfig::default()
-            };
-            let cascades = sun_shadow_cascades(&config);
-            assert!(cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]));
-            *cascades.bounds.last().unwrap()
-        };
-        assert!((last(8_000.0) - 8_000.0).abs() < 0.01);
-        // The grid is smaller than 23,200 + 1: the cap is the drawn grid beyond it.
-        let grid = *sun_shadow_cascades(&grid_fitted(EngineConfig::default()))
-            .bounds
-            .last()
-            .unwrap();
-        assert!((last(1.0e6) - grid).abs() < 0.01);
-        assert!((last(700.0) - 700.0).abs() < 0.01);
-    }
-
-    /// Explicit CLI bearings retain their calibrated Creation-to-engine ray mapping.
-    #[test]
-    fn sun_position_maps_clockwise_bearing_and_elevation_to_light_rays() {
-        for (azimuth, elevation, expected) in [
-            (0.0, 0.0, Vec3::Z),
-            (90.0, 0.0, Vec3::NEG_X),
-            (180.0, 0.0, Vec3::NEG_Z),
-            (270.0, 0.0, Vec3::X),
-            (0.0, 90.0, Vec3::NEG_Y),
-        ] {
-            let config = EngineConfig {
-                sun_position: Some((azimuth, elevation)),
-                ..EngineConfig::default()
-            };
-            let rays = sun_rotation(&config, Some(Vec3::Y)) * Vec3::NEG_Z;
-            assert!(
-                rays.distance(expected) < 1.0e-5,
-                "{azimuth},{elevation}: {rays:?}"
-            );
-        }
-    }
-
-    /// Without the CLI override, use the clock/climate evaluator rather than fixed Euler angles.
-    #[test]
-    fn absent_sun_position_uses_the_evaluated_direction() {
-        let direction = Vec3::new(0.3, 0.8, -0.1).normalize();
-        assert!(
-            (sun_rotation(&EngineConfig::default(), Some(direction)) * Vec3::Z).distance(direction)
-                < 1e-6
-        );
-    }
-
-    /// A world with no climate timing has no authored sun direction: identity, nothing invented.
-    #[test]
-    fn no_evaluated_sun_has_no_authored_direction() {
-        assert_eq!(sun_rotation(&EngineConfig::default(), None), Quat::IDENTITY);
-    }
-
-    /// The range is the camera's own distance to the far corner of the drawn grid, not the corner's
-    /// distance from the grid centre: the acceptance screenshot camera is 20,000 units above the
-    /// grid it looks at, and its shadows have to reach as far down and out as it looks.
-    #[test]
-    fn the_shadow_range_counts_the_camera_height() {
-        let overhead = EngineConfig {
-            acceptance_screenshot: Some(std::path::PathBuf::from("acceptance.png")),
-            ..EngineConfig::default()
-        };
-        let cell = crate::world::components::CELL_SIZE;
-        let corner = cell * (overhead.unload_radius as f32 + 1.0) * std::f32::consts::SQRT_2;
-        let walk_around = corner.hypot(camera_offset(&EngineConfig::default()).y);
-        let above = corner.hypot(camera_offset(&overhead).y);
-        assert!(above > walk_around, "the camera's height counts");
-
-        let cascades = sun_shadow_cascades(&grid_fitted(overhead));
-        let last = *cascades.bounds.last().unwrap();
-        assert!(
-            (last - above).abs() < 1.0,
-            "the overhead camera's range reaches its own corner: {last} against {above}"
-        );
-
-        let walk_around_cascades = sun_shadow_cascades(&grid_fitted(EngineConfig::default()));
-        let last = *walk_around_cascades.bounds.last().unwrap();
-        assert!(
-            (last - walk_around).abs() < 1.0,
-            "and the walk-around camera's reaches its: {last} against {walk_around}"
-        );
-    }
-
-    /// The range follows the grid the streamer draws: at each stream radius the command line takes,
-    /// the far corner of the unload ring is inside the last cascade when no `fShadowDistance` caps
-    /// the range.
-    #[test]
-    fn the_shadow_range_follows_the_drawn_grid() {
-        let cell = crate::world::components::CELL_SIZE;
-        let mut previous = 0.0;
-        for radius in [0, 1, 2, 4, 8, 16] {
-            // `--stream-radius` takes one radius and keeps cells a ring wider than it.
-            let args = ["--stream-radius".to_owned(), radius.to_string()];
-            let config = grid_fitted(EngineConfig::run_from_args(args));
-            assert_eq!(
-                (config.stream_radius, config.unload_radius),
-                (radius, radius + 1)
-            );
-            let cascades = sun_shadow_cascades(&config);
-            assert_eq!(cascades.bounds.len(), config.sun_shadow_cascades);
-            let last = *cascades.bounds.last().unwrap();
-            assert!(cascades.minimum_distance < cascades.bounds[0]);
-            assert!(
-                cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]),
-                "the far bounds increase at radius {radius}: {:?}",
-                cascades.bounds
-            );
-
-            // The unload ring is what is still drawn: one ring wider than `stream_radius`.
-            let axis = cell * (config.unload_radius as f32 + 1.0);
-            let corner = axis * std::f32::consts::SQRT_2;
-            let reach = corner.hypot(camera_offset(&config).y);
-            assert!(
-                last > axis,
-                "radius {radius} shadows the grid straight ahead: {last} covers {axis}"
-            );
-            assert!(
-                (last - reach).abs() < 1.0,
-                "radius {radius} reaches the far corner: {last} against {reach}"
-            );
-            assert!(last > previous, "a wider grid is more world to shadow");
-            previous = last;
-        }
-
-        // The command line refuses a negative stream radius, but a configuration built in code can
-        // still hold one. It streams nothing, and the range derived from it would fall under the
-        // cascade near distance. The engine clamps it and starts.
-        let nothing = EngineConfig {
-            stream_radius: -4,
-            unload_radius: -3,
-            ..EngineConfig::default()
-        };
-        let cascades = sun_shadow_cascades(&nothing);
-        assert!(*cascades.bounds.last().unwrap() > 10.0 * CREATION_UNITS_PER_METRE);
-        assert!(cascades.bounds.windows(2).all(|pair| pair[0] < pair[1]));
-
-        // A radius no engine could stream is capped rather than asked for: the range is fitted to
-        // the widest grid `sun_shadow_cascades` will fit one to.
-        let args = ["--stream-radius".to_owned(), "100000".to_owned()];
-        let gigametres = grid_fitted(EngineConfig::run_from_args(args));
-        let widest = cell * SUN_SHADOW_MAX_GRID_CELLS as f32 * std::f32::consts::SQRT_2;
-        let reach = widest.hypot(camera_offset(&gigametres).y);
-        let cascades = sun_shadow_cascades(&gigametres);
-        let last = *cascades.bounds.last().unwrap();
-        assert!(
-            (last - reach).abs() < 1.0,
-            "a radius of 100000 cells is capped at {SUN_SHADOW_MAX_GRID_CELLS}: {last} against {reach}"
-        );
-    }
 
     #[test]
     fn v1_world_and_visual_fixture_cameras_have_explicit_hdr_output() {
@@ -5560,7 +4993,7 @@ mod tests {
         };
         assert!(light.shadow_maps_enabled);
 
-        let expected = sun_shadow_cascades(&config);
+        let expected = crate::sun::sun_shadow_cascades(&config);
         assert_eq!(cascades.bounds, expected.bounds);
         assert_eq!(cascades.minimum_distance, expected.minimum_distance);
 
@@ -6520,5 +5953,209 @@ mod tests {
             app.update();
         }
         assert!(app.world().get::<Transform>(camera).unwrap().translation.y > 0.0);
+    }
+
+    #[test]
+    fn parallel_world_catalog_open_matches_serial_open_and_preserves_errors() {
+        use shared::grass::{GRASS_EXCLUSION_SIDE, GrassCell, GrassQuadrant};
+        use shared::records::{ArchivedRecordData, ArchivedSubRecord};
+
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("skyrim_world.db");
+        let connection = Connection::open(&database_path).unwrap();
+        converter::esm::exporter::create_tables(&connection).unwrap();
+
+        let archive = |subs: &[(&[u8; 4], Vec<u8>)]| {
+            let record = ArchivedRecordData {
+                subrecords: subs
+                    .iter()
+                    .map(|(tag, data)| ArchivedSubRecord {
+                        tag: **tag,
+                        data: data.clone(),
+                    })
+                    .collect(),
+            };
+            rkyv::to_bytes::<rkyv::rancor::Error>(&record)
+                .unwrap()
+                .to_vec()
+        };
+
+        let mut race_data = vec![0_u8; 124];
+        race_data[16..20].copy_from_slice(&1.02_f32.to_le_bytes());
+        race_data[20..24].copy_from_slice(&0.98_f32.to_le_bytes());
+        let mut npc_acbs = vec![0_u8; 24];
+        npc_acbs[14..16].copy_from_slice(&110_u16.to_le_bytes());
+        let mut gmst_jump = 84.0_f32.to_le_bytes().to_vec();
+        gmst_jump.resize(4, 0);
+
+        connection
+            .execute_batch(
+                "INSERT INTO plugins VALUES (1, 'Skyrim.esm', 0, X'00');
+                 INSERT INTO worldspaces(id, editor_id, parent_world, flags) VALUES (60, 'Tamriel', NULL, 0);
+                 INSERT INTO worldspace_environment(worldspace_id, data_flags, climate_id) VALUES (60, 0, 100);
+                 INSERT INTO climates(id, sunrise_begin, sunrise_end, sunset_begin, sunset_end) VALUES (100, 30, 48, 108, 126);
+                 INSERT INTO cells(id, worldspace_id, grid_x, grid_y, flags) VALUES (42, 60, 0, 0, 0);
+                 INSERT INTO cell_environment(cell_id, data_flags, image_space_id) VALUES (42, 1, 200);
+                 INSERT INTO cell_lighting(cell_id, fog_near) VALUES (42, 128.0);
+                 INSERT INTO image_spaces(id, saturation, dof_strength, dof_distance, dof_range) VALUES (200, 1.1, 0.5, 50.0, 200.0);
+                 INSERT INTO texture_sets(id, diffuse_path, normal_path) VALUES (10, 'landscape\\dirt.dds', 'landscape\\dirt_n.dds');
+                 INSERT INTO base_texture_swaps VALUES (500, 0, 'Rock:0', 0, 10, 'texture_set'), (501, 0, 'Hide:0', 0, 0, 'null_texture_set');
+                 INSERT INTO landscape_textures(id, editor_id, texture_set_id) VALUES (1, 'Dirt', 10);
+                 INSERT INTO movement_types VALUES (700, 'Default_MT', 10, 20, 10, 20, 80, 300, 10, 20, 0);
+                 INSERT INTO race_movement_links VALUES (13, 700, 700, 0);
+                 INSERT INTO default_objects VALUES ('DMWL', 700), ('DMRN', 700);
+                 INSERT INTO movement_game_settings VALUES (901, 'fJumpHeightMin', 76.0, 0);
+                 INSERT INTO npcs(id, race_id, flags) VALUES (7, 13, 0);
+                 INSERT INTO actor_models(id, race_id, sex, resolution) VALUES (7, 13, 'male', 'body');
+                 INSERT INTO actor_model_parts(npc_id, slot, model_path) VALUES (7, 'body', 'Meshes\\Actors\\Character\\Character Assets\\MaleBody_1.nif');",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO records(form_id, record_type, load_order, data) VALUES (13, 'RACE', 0, ?1), (7, 'NPC_', 0, ?2), (900, 'GMST', 0, ?3)",
+                params![
+                    archive(&[(b"DATA", race_data)]),
+                    archive(&[
+                        (b"ACBS", npc_acbs),
+                        (b"RNAM", 13_u32.to_le_bytes().to_vec()),
+                        (b"NAM6", 1.05_f32.to_le_bytes().to_vec()),
+                    ]),
+                    archive(&[(b"EDID", b"fZKeyMaxForce\0".to_vec()), (b"DATA", gmst_jump)]),
+                ],
+            )
+            .unwrap();
+        drop(connection);
+
+        let cell_cache_path = directory.path().join("cell_cache.rkyv");
+        let cell_cache_data = shared::CellCache {
+            version: shared::CELL_CACHE_VERSION,
+            cells: vec![shared::CachedLand {
+                cell_id: 42,
+                width: 2,
+                height: 2,
+                heights: vec![1.0, 2.0, 3.0, 4.0],
+                normals: vec![0; 12],
+                vertex_colors: vec![255; 12],
+                layers: vec![],
+                water_height: Some(5.0),
+                water_type_form_id: None,
+            }],
+        };
+        let cell_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&cell_cache_data).unwrap();
+        std::fs::write(&cell_cache_path, &cell_bytes).unwrap();
+
+        let grass_cache_path = directory.path().join("grass_cache.rkyv");
+        let grass_data = shared::grass::GrassCache {
+            version: shared::grass::GRASS_CACHE_VERSION,
+            types: vec![],
+            cells: vec![GrassCell {
+                cell_id: 42,
+                worldspace_id: 60,
+                grid_x: 0,
+                grid_y: 0,
+                input_hash: [0; 32],
+                obstruction_failures: vec![],
+                expanded_sampling: 0,
+                heights: vec![1.0; 33 * 33],
+                normals: vec![],
+                vertex_colors: vec![],
+                water_height: None,
+                quadrants: (0..4)
+                    .map(|quadrant| GrassQuadrant {
+                        quadrant,
+                        layers: vec![],
+                        exclusion: vec![0; GRASS_EXCLUSION_SIDE * GRASS_EXCLUSION_SIDE / 8],
+                    })
+                    .collect(),
+            }],
+        };
+        let grass_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&grass_data).unwrap();
+        std::fs::write(&grass_cache_path, &grass_bytes).unwrap();
+
+        let config = EngineConfig {
+            assets_dir: directory.path().to_owned(),
+            grass: true,
+            ..default()
+        };
+        let features = crate::world::database::WorldDatabaseFeatures::default();
+
+        let serial = open_world_catalogs_serial(&config, &database_path, features, true, true);
+        let parallel =
+            open_world_catalogs_parallel(&config, &database_path, features, true, true).unwrap();
+
+        let serial_cells = serial.cell_cache.unwrap();
+        let parallel_cells = parallel.cell_cache.unwrap();
+        assert_eq!(parallel_cells.cell_ids(), serial_cells.cell_ids());
+        for id in serial_cells.cell_ids() {
+            assert_eq!(parallel_cells.terrain(id), serial_cells.terrain(id));
+        }
+
+        let serial_grass = serial.grass_cache.unwrap().unwrap();
+        let parallel_grass = parallel.grass_cache.unwrap().unwrap();
+        parallel_grass.assert_equivalent(&serial_grass);
+
+        assert_eq!(parallel.actor_catalog, serial.actor_catalog);
+        assert_eq!(parallel.environment.unwrap(), serial.environment.unwrap());
+        assert_eq!(
+            parallel.asset_catalog.unwrap(),
+            serial.asset_catalog.unwrap()
+        );
+        assert_eq!(
+            parallel.movement_tuning.unwrap().unwrap(),
+            serial.movement_tuning.unwrap().unwrap()
+        );
+        assert_eq!(
+            parallel.carry_tuning.unwrap().unwrap(),
+            serial.carry_tuning.unwrap().unwrap()
+        );
+        assert_eq!(
+            parallel.grade_source.unwrap().record,
+            serial.grade_source.unwrap().record
+        );
+        assert!(parallel.database.is_ok() && serial.database.is_ok());
+
+        // Corrupt cell_cache.rkyv is still rejected with the exact same error message.
+        std::fs::write(&cell_cache_path, [0_u8; 7]).unwrap();
+        let serial_err = open_world_catalogs_serial(&config, &database_path, features, true, false)
+            .cell_cache
+            .err()
+            .unwrap()
+            .to_string();
+        let parallel_err =
+            open_world_catalogs_parallel(&config, &database_path, features, true, false)
+                .unwrap()
+                .cell_cache
+                .err()
+                .unwrap()
+                .to_string();
+        assert_eq!(parallel_err, serial_err);
+
+        // Corrupt grass_cache.rkyv is rejected identically and disables grass cleanly.
+        std::fs::write(&cell_cache_path, &cell_bytes).unwrap();
+        std::fs::write(&grass_cache_path, [0_u8; 7]).unwrap();
+        let serial_grass_err =
+            open_world_catalogs_serial(&config, &database_path, features, true, false)
+                .grass_cache
+                .unwrap()
+                .err()
+                .unwrap()
+                .to_string();
+        let parallel_grass_opened =
+            open_world_catalogs_parallel(&config, &database_path, features, true, false)
+                .unwrap()
+                .grass_cache;
+        let parallel_grass_err = parallel_grass_opened
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(parallel_grass_err, serial_grass_err);
+        let mut disabled = config;
+        assert!(
+            finish_optional_grass_cache(&mut disabled, true, None, parallel_grass_opened).is_none()
+        );
+        assert!(!disabled.grass);
     }
 }

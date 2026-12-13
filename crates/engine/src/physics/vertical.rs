@@ -9,7 +9,7 @@ const GRAVITY_HAVOK: f32 = f32::from_bits(0x411c_f5c3);
 const FALLING_HISTORY_MULTIPLIER: f32 = 1.35;
 
 /// Finite signed effective Creation height. Native launch uses its magnitude.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JumpHeight {
     creation: f32,
     source: String,
@@ -115,11 +115,10 @@ impl VerticalMotion {
                 launched: true,
             };
         } else if !matches!(self.phase, Phase::Airborne { .. }) {
-            // Leaving support uses the same history law. RF-CC-013 (0x1410c8549-0x1410c855e): an
-            // unsupported-cast miss requests InAir and zeroes vertical velocity when the OnGround
-            // state byte (+0x10) is set. Treating +0x10 as set here is inferred, unverified
-            // in-game; it ensures 4x-gravity glide pull never launches a free fall faster than
-            // 1.35x falling gravity allows (RF-CC-003).
+            // Leaving support uses the same history law. RF-CC-013: an unsupported-cast miss
+            // requests InAir and unconditionally zeroes vertical velocity when leaving the OnGround
+            // state, preventing 4 x gravity glide pull from carrying over into free fall
+            // (RF-CC-003).
             let maximum_y = match self.phase {
                 Phase::Supported { y } | Phase::Gliding { y, .. } => y,
                 _ => resolved.y,
@@ -192,5 +191,17 @@ impl VerticalMotion {
 
     pub(super) fn jump_apex(&self) -> f32 {
         self.observation.map_or(0.0, |observation| observation.apex)
+    }
+
+    /// Shifts stored vertical reference heights when the player's capsule resizes with fixed feet.
+    pub(super) fn shift_heights(&mut self, delta_y: f32) {
+        match &mut self.phase {
+            Phase::Uninitialized => {}
+            Phase::Supported { y } | Phase::Gliding { y, .. } => *y += delta_y,
+            Phase::Airborne { maximum_y, .. } => *maximum_y += delta_y,
+        }
+        if let Some(observation) = &mut self.observation {
+            observation.origin_y += delta_y;
+        }
     }
 }

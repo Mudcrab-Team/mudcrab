@@ -43,6 +43,7 @@ pub mod movement_speeds;
 pub mod nif_depth;
 pub mod nif_material;
 pub mod object_materials;
+pub mod open_file_limit;
 pub mod output_scale;
 pub mod pacing;
 pub mod papyrus_host;
@@ -85,6 +86,7 @@ mod streaming_gpu_metrics;
 mod streaming_preparation;
 mod streaming_trace;
 pub mod sun;
+pub mod sun_shadow_fade;
 pub mod swap_bridge;
 mod terrain_lod_noise;
 pub mod terrain_merge;
@@ -93,6 +95,7 @@ mod terrain_normal;
 pub mod terrain_upload;
 #[cfg(test)]
 mod test_support;
+pub mod texture_binding;
 pub mod texture_fallback;
 pub mod tone_mapping;
 mod underwater;
@@ -101,6 +104,8 @@ mod underwater_pass;
 mod vendored_bevy_patches;
 #[cfg(test)]
 mod vendored_morph_shader;
+#[cfg(test)]
+mod vendored_shadow_shader;
 pub mod visibility_optimization;
 pub mod visual_profile;
 mod water_depth;
@@ -113,6 +118,9 @@ mod mesh_residency_audit;
 
 #[doc(hidden)]
 pub mod collision_measure;
+
+#[doc(hidden)]
+pub mod perf_span;
 
 #[cfg(feature = "collision-measure")]
 mod scene_placement_probe;

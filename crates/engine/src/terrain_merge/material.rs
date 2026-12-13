@@ -209,6 +209,67 @@ impl MergedTerrainExtension {
             &self.normal_8,
         ]
     }
+
+    /// Checks the seam blend textures and all bound 2D array class slots before binding.
+    pub(crate) fn sanitize_textures(&mut self, images: &Assets<Image>, model: &str) -> usize {
+        use crate::texture_binding::{ExpectedFormatClass, TextureSlotExpectation, sanitize_slot};
+        let mut cleared = 0;
+        if !sanitize_slot(
+            &mut self.seam_overlay,
+            images,
+            model,
+            "merged_terrain.seam_overlay",
+            TextureSlotExpectation::FLAT_2D_FLOAT,
+        ) {
+            self.seam_settings.atlas.w = 0.0;
+            cleared += 1;
+        }
+        if !sanitize_slot(
+            &mut self.seam_noise,
+            images,
+            model,
+            "merged_terrain.seam_noise",
+            TextureSlotExpectation::FLAT_2D_LINEAR,
+        ) {
+            self.seam_settings.atlas.w = 0.0;
+            cleared += 1;
+        }
+        let diffuse_expect =
+            TextureSlotExpectation::d2_array(None, ExpectedFormatClass::FilterableFloat);
+        for (slot, handle) in [
+            ("merged_terrain.diffuse_0", &mut self.diffuse_0),
+            ("merged_terrain.diffuse_1", &mut self.diffuse_1),
+            ("merged_terrain.diffuse_2", &mut self.diffuse_2),
+            ("merged_terrain.diffuse_3", &mut self.diffuse_3),
+            ("merged_terrain.diffuse_4", &mut self.diffuse_4),
+            ("merged_terrain.diffuse_5", &mut self.diffuse_5),
+            ("merged_terrain.diffuse_6", &mut self.diffuse_6),
+            ("merged_terrain.diffuse_7", &mut self.diffuse_7),
+            ("merged_terrain.diffuse_8", &mut self.diffuse_8),
+        ] {
+            if !sanitize_slot(handle, images, model, slot, diffuse_expect) {
+                cleared += 1;
+            }
+        }
+        let normal_expect =
+            TextureSlotExpectation::d2_array(None, ExpectedFormatClass::FilterableLinear);
+        for (slot, handle) in [
+            ("merged_terrain.normal_0", &mut self.normal_0),
+            ("merged_terrain.normal_1", &mut self.normal_1),
+            ("merged_terrain.normal_2", &mut self.normal_2),
+            ("merged_terrain.normal_3", &mut self.normal_3),
+            ("merged_terrain.normal_4", &mut self.normal_4),
+            ("merged_terrain.normal_5", &mut self.normal_5),
+            ("merged_terrain.normal_6", &mut self.normal_6),
+            ("merged_terrain.normal_7", &mut self.normal_7),
+            ("merged_terrain.normal_8", &mut self.normal_8),
+        ] {
+            if !sanitize_slot(handle, images, model, slot, normal_expect) {
+                cleared += 1;
+            }
+        }
+        cleared
+    }
 }
 
 impl From<&MergedTerrainExtension> for TerrainClassKey {

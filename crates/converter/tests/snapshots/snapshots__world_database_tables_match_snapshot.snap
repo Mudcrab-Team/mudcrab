@@ -209,9 +209,9 @@ schema_info|version=9
 ## script_property_values (0 rows)
 ## scripts (0 rows)
 ## statics (3 rows)
-statics|id=3|editor_id="GeneratedStatic"|model_path="meshes/generated.nif"|flags=0|full_name=NULL|bounds_min_x=-64.000000000|bounds_min_y=-64.000000000|bounds_min_z=-64.000000000|bounds_max_x=64.000000000|bounds_max_y=64.000000000|bounds_max_z=64.000000000|bounds_valid=0
-statics|id=5|editor_id="AutoLoadDoor01"|model_path="meshes/generated.nif"|flags=0|full_name=NULL|bounds_min_x=-64.000000000|bounds_min_y=-64.000000000|bounds_min_z=-64.000000000|bounds_max_x=64.000000000|bounds_max_y=64.000000000|bounds_max_z=64.000000000|bounds_valid=0
-statics|id=6|editor_id="GeneratedDoor01"|model_path="meshes/generated.nif"|flags=0|full_name=NULL|bounds_min_x=-64.000000000|bounds_min_y=-64.000000000|bounds_min_z=-64.000000000|bounds_max_x=64.000000000|bounds_max_y=64.000000000|bounds_max_z=64.000000000|bounds_valid=0
+statics|id=3|editor_id="GeneratedStatic"|model_path="meshes/generated.nif"|flags=0|full_name=NULL|bounds_min_x=NULL|bounds_min_y=NULL|bounds_min_z=NULL|bounds_max_x=NULL|bounds_max_y=NULL|bounds_max_z=NULL|bounds_valid=0
+statics|id=5|editor_id="AutoLoadDoor01"|model_path="meshes/generated.nif"|flags=0|full_name=NULL|bounds_min_x=NULL|bounds_min_y=NULL|bounds_min_z=NULL|bounds_max_x=NULL|bounds_max_y=NULL|bounds_max_z=NULL|bounds_valid=0
+statics|id=6|editor_id="GeneratedDoor01"|model_path="meshes/generated.nif"|flags=0|full_name=NULL|bounds_min_x=NULL|bounds_min_y=NULL|bounds_min_z=NULL|bounds_max_x=NULL|bounds_max_y=NULL|bounds_max_z=NULL|bounds_valid=0
 ## subset_nonplacement_deletions (0 rows)
 ## texture_sets (1 rows)
 texture_sets|id=2|editor_id="GeneratedTextures"|diffuse_path="textures/generated_color.dds"|normal_path="textures/generated_normal.dds"|glow_path=NULL|height_path=NULL|environment_path=NULL|mask_path=NULL|specular_path=NULL|detail_path=NULL

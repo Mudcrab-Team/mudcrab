@@ -192,6 +192,18 @@ impl WeatherLighting {
         Color::LinearRgba(self.ambient_toward(Vec3::ZERO))
     }
 
+    /// The sun colour and flat ambient colour a `skyrim` scene holds before a weather or a cell
+    /// writes them: the raw bytes of the sun and the mean of the `DALC` faces, with no sRGB
+    /// decode. `app::setup_world` spawns them from [`Self::default`]. The near objects keep them
+    /// for a weather that lacks a value (#1007), and the `DistantTree` LOD takes them then too.
+    pub fn retail_flat_colours(&self) -> (Color, Color) {
+        let mean = self.directional_ambient().mean;
+        (
+            crate::retail_lighting::raw_colour(self.sunlight),
+            Color::linear_rgb(mean.x, mean.y, mean.z),
+        )
+    }
+
     /// The whole cube as the render resource the `skyrim` profile's ambient term reads (#1010,
     /// #653 open point 4): the mean and the three half differences in Creation axes, from the
     /// raw colour bytes divided by 255, with no sRGB decode. Retail's Lighting shader adds the
@@ -1622,15 +1634,21 @@ mod tests {
                  INSERT INTO cell_lighting(cell_id,xcll_size,inherit_flags,fog_near_r,
                     fog_near_g,fog_near_b,fog_near,fog_far,fog_max)
                  VALUES(77,92,0,31,52,46,100.0,4000.0,1.0);
-                 INSERT INTO lighting_templates(id,fog_near_r,fog_near_g,fog_near_b)
-                 VALUES(88,7,8,9);
+                 INSERT INTO lighting_templates(id,fog_near_r,fog_near_g,fog_near_b,fog_near,fog_far)
+                 VALUES(88,7,8,9,200.0,3000.0);
                  INSERT INTO room_bounds(ref_id,cell_id,pos_x,pos_y,pos_z,rot_x,rot_y,rot_z,
                     half_x,half_y,half_z,lighting_template_id)
                  VALUES(99,77,1000,0,0,0,0,0,100,100,100,88);",
             )
             .unwrap();
         let mut app = App::new();
-        app.init_resource::<Assets<Mesh>>()
+        // The room blend counts game time and takes at most 1/6 s of a frame, so a room crossing
+        // below runs the frames its three seconds need.
+        app.add_plugins(bevy::time::TimePlugin)
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs(4),
+            ))
+            .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<SkyMaterial>>()
             .init_resource::<SkyPalette>()
             .init_resource::<CameraSpace>()
@@ -1686,11 +1704,15 @@ mod tests {
             .get_mut::<Transform>(camera)
             .unwrap()
             .translation = Vec3::new(1000.0, 0.0, 0.0);
-        app.update();
+        // A room change blends over 3 s of game time (RF-LIGHT-CPU-024), at most 1/6 s a frame.
+        for _ in 0..25 {
+            app.update();
+        }
         assert_eq!(
             linear(&app),
-            Some((Color::srgb_u8(7, 8, 9), 100.0, 4000.0)),
-            "room fog colour in the crossing frame"
+            // The room template supplies the fog distances too (RF-LIGHT-CPU-023).
+            Some((Color::srgb_u8(7, 8, 9), 200.0, 3000.0)),
+            "room fog colour and distances after the blend"
         );
     }
 

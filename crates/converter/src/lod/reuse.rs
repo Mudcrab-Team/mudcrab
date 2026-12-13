@@ -55,6 +55,18 @@ pub(crate) struct LodManifest {
     /// SHA-256 of each shared object normal atlas, by payload path.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub object_normal_atlases: BTreeMap<String, String>,
+    /// Number of retail tree LOD chunks in `lod_tree_chunks`. Absent (0) without tree LOD.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tree_chunks: u64,
+    /// Producer revision of the tree chunk compiler. Absent (0) without tree LOD.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub trees_compiler_version: u32,
+    /// Input proof of each tree chunk, by payload path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tree_chunk_inputs: BTreeMap<String, String>,
+    /// SHA-256 of each shared tree atlas file, by payload path.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tree_atlases: BTreeMap<String, String>,
     /// Counts of retail LOD files the converter skipped, by world, level and reason class. Used
     /// only by `converter reconcile`; absent in a pack made before the block existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -82,10 +82,6 @@
       "disposition": "dropped",
       "evidence": [
         {
-          "anchor": "/// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that",
-          "path": "crates/engine/src/config.rs"
-        },
-        {
           "anchor": "//! Streaming of object LOD chunks: the retail `.bto` blocks the converter imports into the",
           "path": "crates/engine/src/streaming/lod_objects.rs"
         },
@@ -969,10 +965,6 @@
     "ARMO.RecordHeader.bit15": {
       "disposition": "dropped",
       "evidence": [
-        {
-          "anchor": "/// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that",
-          "path": "crates/engine/src/config.rs"
-        },
         {
           "anchor": "//! Streaming of object LOD chunks: the retail `.bto` blocks the converter imports into the",
           "path": "crates/engine/src/streaming/lod_objects.rs"
@@ -3148,11 +3140,11 @@
           "path": "crates/engine/src/world/environment/interior.rs"
         },
         {
-          "anchor": "/// The near/far clamps are not traced. Clip distance is reported in [`InteriorLighting`] only.",
+          "anchor": "/// Clip distance is reported in [`InteriorLighting`] only.",
           "path": "crates/engine/src/world/environment/interior.rs"
         },
         {
-          "anchor": "colour are reported only. `far <= near` draws no fog. The near/far clamps and the clip",
+          "anchor": "the same). The far clamp above 163,840 and the clip distance are not applied.",
           "path": "docs/specs/engine/interior-environment.md"
         }
       ],
@@ -3866,10 +3858,6 @@
     "COMMON.RecordHeader.bit15": {
       "disposition": "dropped",
       "evidence": [
-        {
-          "anchor": "/// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that",
-          "path": "crates/engine/src/config.rs"
-        },
         {
           "anchor": "//! Streaming of object LOD chunks: the retail `.bto` blocks the converter imports into the",
           "path": "crates/engine/src/streaming/lod_objects.rs"
@@ -11576,7 +11564,7 @@
           "path": "crates/converter/src/esm/exporter.rs"
         },
         {
-          "anchor": "//! TX01 (normal) is not applied and the shape keeps its model material. Directional MATO layers",
+          "anchor": "//! Directional MATO layers and a general TXST shader remain with their own owners.",
           "path": "crates/engine/src/object_materials.rs"
         },
         {
@@ -11599,7 +11587,7 @@
           "path": "crates/converter/src/esm/exporter.rs"
         },
         {
-          "anchor": "//! TX01 (normal) is not applied and the shape keeps its model material. Directional MATO layers",
+          "anchor": "//! Directional MATO layers and a general TXST shader remain with their own owners.",
           "path": "crates/engine/src/object_materials.rs"
         },
         {
@@ -14045,13 +14033,13 @@
           "path": "crates/engine/src/nif_material/retail.rs"
         },
         {
-          "anchor": "\"STAND-IN(#362): a blended surface with an alpha test and no depth write is not cut\"",
-          "path": "crates/engine/src/nif_material/pass_audit.rs"
+          "anchor": "alpha_reference: blended_reference,",
+          "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
       "issue": "",
       "owner": "Mudcrab maintainers",
-      "reason": "Alpha Test maps to AlphaMode::Mask with retail threshold * alpha rounding, but when combined with alpha_blend and ZBuffer_Write == 0 under skyrim profile retail::apply switches to AlphaMode::Blend and drops alpha testing (Gap::BlendWithoutCut)."
+      "reason": "Alpha Test maps to AlphaMode::Mask with retail threshold * alpha rounding, and a blended retail surface keeps the cut in its shader. A blended surface with an alpha test and depth write still draws as a hard cut-out (Gap::CutoutWithBlend)."
     },
     "NIF.AlphaFlags.clone_unique": {
       "disposition": "not-applicable",
@@ -14704,10 +14692,14 @@
         {
           "anchor": "let environment = matches!(",
           "path": "crates/converter/src/material.rs"
+        },
+        {
+          "anchor": "let environment = values",
+          "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "LightingShaderType 1 (Environment Map) is parsed (and EnvMap/Parallax slots tagged in OPEN_SKYRIM_material.textureSlots), but the engine lacks the corresponding shader implementation (cubemap envmap, parallax, POM, snow, multilayer parallax, cloud, or LOD noise/blend)."
+      "reason": "LightingShaderType 1 (Environment Map) publishes its scale, and the skyrim profile draws the cube reflection when the surface also has the environment technique. The distance fade and cut are not implemented (#490)."
     },
     "NIF.BSLightingShaderType.eye_envmap": {
       "disposition": "system-not-implemented",
@@ -18681,39 +18673,35 @@
       "reason": "SLSF1 bit 1 (Skinned) is preserved in glTF extras/extension shaderFlags1 but never read (skinning uses BSTriShape.skin; FaceGen/SkinTint use ShaderType; terrain uses ESM LAND; MODS uses ObjectGeometryIndex)."
     },
     "NIF.SLSF1.bit10": {
-      "disposition": "dropped",
+      "disposition": "partial",
       "evidence": [
         {
-          "anchor": "pub shader_flags_1: Fallout4ShaderPropertyFlags1,",
-          "path": "vendor/project-wormhole-nif/src/nif_block.rs"
+          "anchor": "} else if has(10) {",
+          "path": "crates/engine/src/nif_material/technique.rs"
         },
         {
-          "anchor": "output[\"extras\"][\"openSkyrim\"][\"shaderFlags1\"] = serde_json::json!(material.shader_flags_1);",
-          "path": "crates/converter/src/material.rs"
-        },
-        {
-          "anchor": "fn native_depth_flags(material: &gltf::Material<'_>) -> Option<(u32, u32)> {",
+          "anchor": "let face = self.technique_allows(source, Technique::Face);",
           "path": "crates/engine/src/nif_material.rs"
         }
       ],
       "issue": "#1041",
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1 bit 10 (Facegen_Detail_Map) is preserved in glTF extras/extension shaderFlags1 but never read (skinning uses BSTriShape.skin; FaceGen/SkinTint use ShaderType; terrain uses ESM LAND; MODS uses ObjectGeometryIndex)."
+      "reason": "SLSF1 bit 10 (Facegen_Detail_Map): the engine reads it. Under skyrim it ranks the face technique (SPEC-1 section 9.1), which gates the face inputs of a surface. The inputs themselves still come from the NIF shader type, and mudcrab does not read the flag."
     },
     "NIF.SLSF1.bit11": {
-      "disposition": "not-applicable",
+      "disposition": "respected",
       "evidence": [
         {
-          "anchor": "<bitflags name=\"SkyrimShaderPropertyFlags1\" storage=\"uint\" prefix=\"SLSF1\" versions=\"#SKY# #SSE#\">",
-          "path": "vendor/project-wormhole-nif/src/nif_flags.rs"
+          "anchor": "} else if has(11) {",
+          "path": "crates/engine/src/nif_material/technique.rs"
         },
         {
-          "anchor": "| LightingShaderType::MultiLayerParallax",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "material.depth_map.is_none() && technique(flags_1, flags_2) == Technique::Parallax",
+          "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1_Parallax (bit 11) is unused in Skyrim SE (nif.xml marks 'Unused?'); parallax uses ShaderType 3 / 7."
+      "reason": "SLSF1 bit 11 (Parallax): the engine reads it. Under skyrim it selects the parallax technique, which binds the height map and takes the one-step offset of SPEC-1 sections 9.1 and 9.2. mudcrab does not read it."
     },
     "NIF.SLSF1.bit12": {
       "disposition": "respected",
@@ -18758,24 +18746,16 @@
       "reason": "SLSF1 bit 13 (Non_Projective_Shadows) is preserved in shaderFlags1 metadata, but the corresponding shader/render feature is not implemented in engine."
     },
     "NIF.SLSF1.bit14": {
-      "disposition": "dropped",
+      "disposition": "partial",
       "evidence": [
         {
-          "anchor": "pub shader_flags_1: Fallout4ShaderPropertyFlags1,",
-          "path": "vendor/project-wormhole-nif/src/nif_block.rs"
-        },
-        {
-          "anchor": "output[\"extras\"][\"openSkyrim\"][\"shaderFlags1\"] = serde_json::json!(material.shader_flags_1);",
-          "path": "crates/converter/src/material.rs"
-        },
-        {
-          "anchor": "fn native_depth_flags(material: &gltf::Material<'_>) -> Option<(u32, u32)> {",
-          "path": "crates/engine/src/nif_material.rs"
+          "anchor": "} else if has(14) {",
+          "path": "crates/engine/src/nif_material/technique.rs"
         }
       ],
       "issue": "#1041",
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1 bit 14 (Landscape) is preserved in glTF extras/extension shaderFlags1 but never read (skinning uses BSTriShape.skin; FaceGen/SkinTint use ShaderType; terrain uses ESM LAND; MODS uses ObjectGeometryIndex)."
+      "reason": "SLSF1 bit 14 (Landscape): the engine reads it to rank the landscape technique over the other NIF techniques. A NIF surface takes no landscape shading from it; terrain comes from LAND records."
     },
     "NIF.SLSF1.bit15": {
       "disposition": "system-not-implemented",
@@ -18785,7 +18765,7 @@
           "path": "crates/engine/src/nif_material/pass_audit.rs"
         },
         {
-          "anchor": "Self::Refraction => {",
+          "anchor": "Self::Refraction => \"STAND-IN(#362): a refraction effect surface draws as a surface\",",
           "path": "crates/engine/src/nif_material/pass_audit.rs"
         },
         {
@@ -18794,7 +18774,7 @@
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1 bit 15 (Refraction) is documented as an Open::Refraction stand-in in pass_audit.rs; screen-space refraction distortion is not implemented."
+      "reason": "The engine reads it. SLSF1 bit 15 (Refraction): the skyrim profile draws no lit pass for a refraction surface, a refraction effect surface draws as a surface (Open::Refraction), and screen-space refraction distortion is not implemented."
     },
     "NIF.SLSF1.bit16": {
       "disposition": "system-not-implemented",
@@ -18811,16 +18791,12 @@
       "disposition": "system-not-implemented",
       "evidence": [
         {
-          "anchor": "output[\"extras\"][\"openSkyrim\"][\"shaderFlags1\"] = serde_json::json!(material.shader_flags_1);",
-          "path": "crates/converter/src/material.rs"
-        },
-        {
-          "anchor": "\"shaderFlags1\": material.shader_flags_1,",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "if has(17) {",
+          "path": "crates/engine/src/nif_material/technique.rs"
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1 bit 17 (Eye_Environment_Mapping) is preserved in shaderFlags1 metadata, but the corresponding shader/render feature is not implemented in engine."
+      "reason": "SLSF1 bit 17 (Eye_Environment_Mapping): the engine reads it only to rank the eye technique over the other techniques. Eye shading is not implemented (#490, #1082)."
     },
     "NIF.SLSF1.bit18": {
       "disposition": "partial",
@@ -18865,7 +18841,7 @@
           "path": "crates/engine/src/nif_material/pass_audit.rs"
         },
         {
-          "anchor": "Self::Refraction => {",
+          "anchor": "Self::Refraction => \"STAND-IN(#362): a refraction effect surface draws as a surface\",",
           "path": "crates/engine/src/nif_material/pass_audit.rs"
         },
         {
@@ -18874,42 +18850,38 @@
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1 bit 2 (Temp_Refraction) is documented as an Open::Refraction stand-in in pass_audit.rs; screen-space refraction distortion is not implemented."
+      "reason": "The engine reads it. SLSF1 bit 2 (Temp_Refraction): the skyrim profile draws no lit pass for a refraction surface, a refraction effect surface draws as a surface (Open::Refraction), and screen-space refraction distortion is not implemented."
     },
     "NIF.SLSF1.bit20": {
-      "disposition": "system-not-implemented",
+      "disposition": "respected",
       "evidence": [
         {
-          "anchor": "output[\"extras\"][\"openSkyrim\"][\"shaderFlags1\"] = serde_json::json!(material.shader_flags_1);",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "const SLSF1_BLACK_BASE: u32 = 1 << 20;",
+          "path": "crates/engine/src/nif_material/retail.rs"
         },
         {
-          "anchor": "\"shaderFlags1\": material.shader_flags_1,",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "if flags_1 & SLSF1_BLACK_BASE != 0 {",
+          "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1 bit 20 (Localmap_Hide_Secret) is preserved in shaderFlags1 metadata, but the corresponding shader/render feature is not implemented in engine."
+      "reason": "SLSF1 bit 20: the engine reads it. Under skyrim the surface takes a black base map (SPEC-1 section 5); the nif.xml name of the bit differs. mudcrab does not read it."
     },
     "NIF.SLSF1.bit21": {
-      "disposition": "dropped",
+      "disposition": "partial",
       "evidence": [
         {
-          "anchor": "pub shader_flags_1: Fallout4ShaderPropertyFlags1,",
-          "path": "vendor/project-wormhole-nif/src/nif_block.rs"
+          "anchor": "} else if has(21) {",
+          "path": "crates/engine/src/nif_material/technique.rs"
         },
         {
-          "anchor": "output[\"extras\"][\"openSkyrim\"][\"shaderFlags1\"] = serde_json::json!(material.shader_flags_1);",
-          "path": "crates/converter/src/material.rs"
-        },
-        {
-          "anchor": "fn native_depth_flags(material: &gltf::Material<'_>) -> Option<(u32, u32)> {",
+          "anchor": "if is_skin_tint(material) && self.technique_allows(material, Technique::FaceTint) {",
           "path": "crates/engine/src/nif_material.rs"
         }
       ],
       "issue": "#1041",
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1 bit 21 (FaceGen_RGB_Tint) is preserved in glTF extras/extension shaderFlags1 but never read (skinning uses BSTriShape.skin; FaceGen/SkinTint use ShaderType; terrain uses ESM LAND; MODS uses ObjectGeometryIndex)."
+      "reason": "SLSF1 bit 21 (FaceGen_RGB_Tint): the engine reads it. Under skyrim it ranks the face tint technique (SPEC-1 section 9.1), which gates the tint inputs of a surface. The inputs themselves still come from the NIF shader type, and mudcrab does not read the flag."
     },
     "NIF.SLSF1.bit22": {
       "disposition": "partial",
@@ -18923,7 +18895,7 @@
           "path": "crates/engine/src/nif_material.rs"
         },
         {
-          "anchor": "let emission = if flags_1 & SLSF1_OWN_EMIT != 0 {",
+          "anchor": "let emission = if flags_1 & SLSF1_OWN_EMIT != 0 && !external {",
           "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
@@ -18935,16 +18907,12 @@
       "disposition": "system-not-implemented",
       "evidence": [
         {
-          "anchor": "output[\"extras\"][\"openSkyrim\"][\"shaderFlags1\"] = serde_json::json!(material.shader_flags_1);",
-          "path": "crates/converter/src/material.rs"
-        },
-        {
-          "anchor": "\"shaderFlags1\": material.shader_flags_1,",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "let snow = snows(flags_1, flags_2) && flags_1 & SLSF1_PROJECTED_UV == 0;",
+          "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1 bit 23 (Projected_UV) is preserved in shaderFlags1 metadata, but the corresponding shader/render feature is not implemented in engine."
+      "reason": "SLSF1 bit 23 (Projected_UV): the engine reads it only to exclude the object snow rule and to rank the projected environment technique. The projection is not implemented."
     },
     "NIF.SLSF1.bit24": {
       "disposition": "dropped",
@@ -19046,16 +19014,12 @@
       "disposition": "system-not-implemented",
       "evidence": [
         {
-          "anchor": "output[\"extras\"][\"openSkyrim\"][\"shaderFlags1\"] = serde_json::json!(material.shader_flags_1);",
-          "path": "crates/converter/src/material.rs"
-        },
-        {
-          "anchor": "\"shaderFlags1\": material.shader_flags_1,",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "} else if has(28) {",
+          "path": "crates/engine/src/nif_material/technique.rs"
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1 bit 28 (Parallax_Occlusion) is preserved in shaderFlags1 metadata, but the corresponding shader/render feature is not implemented in engine."
+      "reason": "SLSF1 bit 28 (Parallax_Occlusion): the engine reads it to give no technique, as SPEC-1 section 9.1 states for the compiled setting bEnableParallaxOcclusion = 0. Parallax occlusion is not implemented."
     },
     "NIF.SLSF1.bit29": {
       "disposition": "respected",
@@ -19100,19 +19064,20 @@
       "reason": "SLSF1_Vertex_Alpha (bit 3) gates vertex alpha preservation in apply_vertex_color_contract (suppressed only for tree_or_lod); shaders multiply vertex color alpha."
     },
     "NIF.SLSF1.bit30": {
-      "disposition": "system-not-implemented",
+      "disposition": "partial",
       "evidence": [
         {
-          "anchor": "output[\"extras\"][\"openSkyrim\"][\"shaderFlags1\"] = serde_json::json!(material.shader_flags_1);",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "const SLSF1_SOFT_EFFECT: u32 = 1 << 30;",
+          "path": "crates/engine/src/nif_material/retail.rs"
         },
         {
-          "anchor": "\"shaderFlags1\": material.shader_flags_1,",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "flags_2 & excluded == 0 && (snow || flags_1 & SLSF1_SOFT_EFFECT != 0)",
+          "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
+      "issue": "#435",
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1 bit 30 (Soft_Effect) is preserved in shaderFlags1 metadata, but the corresponding shader/render feature is not implemented in engine."
+      "reason": "SLSF1 bit 30: the engine reads it. Under skyrim it turns the object snow rule on, so the surface adds no specular colour (SPEC-1 section 9.4). The snow rim and the composite snow term are not drawn."
     },
     "NIF.SLSF1.bit31": {
       "disposition": "respected",
@@ -19196,10 +19161,14 @@
         {
           "anchor": ") || flags_1 & SLSF1_ENVIRONMENT_MAPPING != 0;",
           "path": "crates/converter/src/material.rs"
+        },
+        {
+          "anchor": "let environment = values",
+          "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF1_Environment_Mapping (bit 7) classifies texture slots 4/5 as EnvironmentCube/EnvironmentMask in converter, but engine has no cubemap reflection shader."
+      "reason": "The engine reads it. SLSF1_Environment_Mapping (bit 7) classifies texture slots 4/5 in the converter, and the skyrim profile draws the technique 1 cube reflection from published material values. The distance fade and the fEnvmapLODFadeEnd cut, model-space surfaces and the mudcrab profile are not implemented (#490)."
     },
     "NIF.SLSF1.bit8": {
       "disposition": "dropped",
@@ -19265,28 +19234,20 @@
       "reason": "SLSF2_ZBuffer_Write (bit 0) controls depth_write_enabled on unblended draws and retail cutout-vs-blend disambiguation."
     },
     "NIF.SLSF2.bit1": {
-      "disposition": "dropped",
+      "disposition": "partial",
       "evidence": [
         {
-          "anchor": "output[\"extras\"][\"openSkyrim\"][\"shaderFlags2\"] = serde_json::json!(material.shader_flags_2);",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "} else if has(33) {",
+          "path": "crates/engine/src/nif_material/technique.rs"
         },
         {
-          "anchor": "\"shaderFlags2\": material.shader_flags_2,",
-          "path": "crates/converter/src/material.rs"
-        },
-        {
-          "anchor": "let tree_or_lod = material.shader_flags_2 & (1 << 29) != 0",
-          "path": "crates/converter/src/mesh.rs"
-        },
-        {
-          "anchor": "const LOD_LANDSCAPE: u32 = 1 << 1;",
-          "path": "crates/engine/src/nif_material/pass_audit.rs"
+          "anchor": "const SLSF2_LOD_AND_BLEND_BITS: u32 = (1 << 1) | (1 << 2) | (1 << 14) | (1 << 31);",
+          "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
       "issue": "#1041",
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF2 bit 1 (LOD_Landscape) is preserved in shaderFlags2 metadata (and bits 1/2 only checked in pass_audit.rs test diagnostic) without altering conversion or runtime rendering."
+      "reason": "SLSF2 bit 1 (LOD_Landscape, flag 33): the engine reads it to rank the LOD land noise technique and to exclude the object snow rule. It selects no further shading of a NIF surface."
     },
     "NIF.SLSF2.bit10": {
       "disposition": "system-not-implemented",
@@ -19361,16 +19322,16 @@
       "disposition": "system-not-implemented",
       "evidence": [
         {
-          "anchor": "output[\"extras\"][\"openSkyrim\"][\"shaderFlags2\"] = serde_json::json!(material.shader_flags_2);",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "} else if has(46) {",
+          "path": "crates/engine/src/nif_material/technique.rs"
         },
         {
-          "anchor": "\"shaderFlags2\": material.shader_flags_2,",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "const SLSF2_LOD_AND_BLEND_BITS: u32 = (1 << 1) | (1 << 2) | (1 << 14) | (1 << 31);",
+          "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF2 bit 14 (No_LOD_Land_Blend) is preserved in shaderFlags2 metadata, but the corresponding shader/render feature is not implemented in engine."
+      "reason": "SLSF2 bit 14 (No_LOD_Land_Blend, flag 46): the engine reads it only to rank the land LOD blend technique and to exclude the object snow rule. That technique is not drawn for a NIF surface."
     },
     "NIF.SLSF2.bit15": {
       "disposition": "system-not-implemented",
@@ -19457,28 +19418,20 @@
       "reason": "SLSF2_Premult_Alpha (bit 19) is exported into OPEN_SKYRIM_material.premultipliedAlpha at material.rs:761, but engine never reads it or uses premultiplied blend factors."
     },
     "NIF.SLSF2.bit2": {
-      "disposition": "dropped",
+      "disposition": "partial",
       "evidence": [
         {
-          "anchor": "output[\"extras\"][\"openSkyrim\"][\"shaderFlags2\"] = serde_json::json!(material.shader_flags_2);",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "} else if has(34) {",
+          "path": "crates/engine/src/nif_material/technique.rs"
         },
         {
-          "anchor": "\"shaderFlags2\": material.shader_flags_2,",
-          "path": "crates/converter/src/material.rs"
-        },
-        {
-          "anchor": "let tree_or_lod = material.shader_flags_2 & (1 << 29) != 0",
-          "path": "crates/converter/src/mesh.rs"
-        },
-        {
-          "anchor": "const LOD_LANDSCAPE: u32 = 1 << 1;",
-          "path": "crates/engine/src/nif_material/pass_audit.rs"
+          "anchor": "const SLSF2_LOD_AND_BLEND_BITS: u32 = (1 << 1) | (1 << 2) | (1 << 14) | (1 << 31);",
+          "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
       "issue": "#1041",
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF2 bit 2 (LOD_Objects) is preserved in shaderFlags2 metadata (and bits 1/2 only checked in pass_audit.rs test diagnostic) without altering conversion or runtime rendering."
+      "reason": "SLSF2 bit 2 (LOD_Objects, flag 34): the engine reads it to rank the LOD objects technique and to exclude the object snow rule. It selects no further shading of a NIF surface."
     },
     "NIF.SLSF2.bit20": {
       "disposition": "system-not-implemented",
@@ -19549,16 +19502,12 @@
       "disposition": "system-not-implemented",
       "evidence": [
         {
-          "anchor": "output[\"extras\"][\"openSkyrim\"][\"shaderFlags2\"] = serde_json::json!(material.shader_flags_2);",
-          "path": "crates/converter/src/material.rs"
-        },
-        {
-          "anchor": "\"shaderFlags2\": material.shader_flags_2,",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "} else if has(56) {",
+          "path": "crates/engine/src/nif_material/technique.rs"
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF2 bit 24 (Multi_Layer_Parallax) is preserved in shaderFlags2 metadata, but the corresponding shader/render feature is not implemented in engine."
+      "reason": "SLSF2 bit 24 (Multi_Layer_Parallax, flag 56): the engine reads it only to rank the multilayer parallax technique, which is not implemented."
     },
     "NIF.SLSF2.bit25": {
       "disposition": "system-not-implemented",
@@ -19606,15 +19555,16 @@
       "reason": "SLSF2 bit 27 (Back_Lighting) is preserved in shaderFlags2 metadata, but the corresponding shader/render feature is not implemented in engine."
     },
     "NIF.SLSF2.bit28": {
-      "disposition": "not-applicable",
+      "disposition": "partial",
       "evidence": [
         {
-          "anchor": "<bitflags name=\"SkyrimShaderPropertyFlags2\" storage=\"uint\" prefix=\"SLSF2\" versions=\"#SKY# #SSE#\">",
-          "path": "vendor/project-wormhole-nif/src/nif_flags.rs"
+          "anchor": "let snow = flags_2 & SLSF2_SNOW != 0 && flags_2 & SLSF2_TREE_ANIM == 0;",
+          "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
+      "issue": "#435",
       "owner": "Mudcrab maintainers",
-      "reason": "Unused/unknown bit 28 in SkyrimShaderPropertyFlags2."
+      "reason": "SLSF2 bit 28 (flag 60): the engine reads it. Under skyrim it turns the object snow rule on without the tree animation flag, so the surface adds no specular colour (SPEC-1 section 9.4). The snow rim and the composite snow term are not drawn."
     },
     "NIF.SLSF2.bit29": {
       "disposition": "partial",
@@ -19662,16 +19612,16 @@
       "disposition": "system-not-implemented",
       "evidence": [
         {
-          "anchor": "output[\"extras\"][\"openSkyrim\"][\"shaderFlags2\"] = serde_json::json!(material.shader_flags_2);",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "} else if has(63) {",
+          "path": "crates/engine/src/nif_material/technique.rs"
         },
         {
-          "anchor": "\"shaderFlags2\": material.shader_flags_2,",
-          "path": "crates/converter/src/material.rs"
+          "anchor": "const SLSF2_LOD_AND_BLEND_BITS: u32 = (1 << 1) | (1 << 2) | (1 << 14) | (1 << 31);",
+          "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF2 bit 31 (HD_LOD_Objects) is preserved in shaderFlags2 metadata, but the corresponding shader/render feature is not implemented in engine."
+      "reason": "SLSF2 bit 31 (HD_LOD_Objects, flag 63): the engine reads it only to rank the HD LOD technique and to exclude the object snow rule. That technique is not drawn for a NIF surface."
     },
     "NIF.SLSF2.bit4": {
       "disposition": "respected",
@@ -19739,7 +19689,7 @@
           "path": "crates/engine/src/nif_material.rs"
         },
         {
-          "anchor": "// The emissive texture is the glow map alone.",
+          "anchor": "// The emissive texture is the glow map alone, which only the glow technique reads.",
           "path": "crates/engine/src/nif_material/retail.rs"
         }
       ],
@@ -19789,7 +19739,7 @@
       "disposition": "partial",
       "evidence": [
         {
-          "anchor": "//!   0 or 41. STAND-IN(#362): the converter clamps the strength and the colour to `[0, 1]`, drops",
+          "anchor": "const SLSF2_SPECULAR_BIT_41: u32 = 1 << 9;",
           "path": "crates/engine/src/nif_material/retail.rs"
         },
         {
@@ -19807,7 +19757,7 @@
       ],
       "issue": "",
       "owner": "Mudcrab maintainers",
-      "reason": "SLSF2 bit 9 enables retail specular (bit 41) in retail.rs:97, but converter material.rs:679 checks only SLSF1_Specular so specular strength is dropped when bit 0 is unset; Multi_Index_Snow effect itself is unimplemented."
+      "reason": "SLSF2 bit 9 enables retail specular (bit 41) in retail::apply, with the NIF strength from published material values; a pack without them keeps the converter's strength, which is dropped when bit 0 is unset. The Multi_Index_Snow effect itself is not implemented."
     },
     "NIF.ShadeFlags.shading_hard": {
       "disposition": "format-not-read",
@@ -25547,11 +25497,11 @@
           "path": "crates/engine/src/streaming.rs"
         },
         {
-          "anchor": "let female = u32::from_le_bytes(acbs[..4].try_into()?) & 1 != 0;",
+          "anchor": "let sex = sex_index(true, acbs_flags);",
           "path": "crates/engine/src/physics.rs"
         },
         {
-          "anchor": "let race_height = heights[usize::from(female)];",
+          "anchor": "let selected_race_height = race_height(heights.race, heights.sex_index);",
           "path": "crates/engine/src/physics.rs"
         },
         {
@@ -25560,7 +25510,7 @@
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "Read from effective Traits root ACBS bytes 0..4 bit 0, exported to actor_models.sex, and consumed for composed/armature body selection, default head, skin texture set, outfit model, animation clips, and player jump height."
+      "reason": "Read from effective Traits root ACBS bytes 0..4 bit 0, exported to actor_models.sex, and consumed for composed/armature body selection, default head, skin texture set, outfit model, animation clips, and player jump, capsule, and eye heights."
     },
     "NPC_.ACBS.invulnerable": {
       "disposition": "system-not-implemented",
@@ -34787,10 +34737,6 @@
       "disposition": "dropped",
       "evidence": [
         {
-          "anchor": "/// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that",
-          "path": "crates/engine/src/config.rs"
-        },
-        {
           "anchor": "//! Streaming of object LOD chunks: the retail `.bto` blocks the converter imports into the",
           "path": "crates/engine/src/streaming/lod_objects.rs"
         },
@@ -35046,10 +34992,6 @@
       "disposition": "dropped",
       "evidence": [
         {
-          "anchor": "/// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that",
-          "path": "crates/engine/src/config.rs"
-        },
-        {
           "anchor": "//! Streaming of object LOD chunks: the retail `.bto` blocks the converter imports into the",
           "path": "crates/engine/src/streaming/lod_objects.rs"
         },
@@ -35304,10 +35246,6 @@
     "REFR.TREE.RecordHeader.bit15": {
       "disposition": "dropped",
       "evidence": [
-        {
-          "anchor": "/// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that",
-          "path": "crates/engine/src/config.rs"
-        },
         {
           "anchor": "//! Streaming of object LOD chunks: the retail `.bto` blocks the converter imports into the",
           "path": "crates/engine/src/streaming/lod_objects.rs"
@@ -38279,7 +38217,7 @@
           "path": "crates/converter/src/records/schema.json"
         },
         {
-          "anchor": "if record.record_type == *b\"STAT\" {",
+          "anchor": "if super::object_materials::is_model_base(&record.record_type) {",
           "path": "crates/converter/src/esm/exporter.rs"
         },
         {
@@ -39126,17 +39064,17 @@
           "path": "crates/converter/src/material.rs"
         },
         {
-          "anchor": "let mut sets = if has_sets {",
+          "anchor": "let joined = if has_sets {",
           "path": "crates/engine/src/object_materials.rs"
         },
         {
-          "anchor": "let new_normal =",
+          "anchor": "standard.normal_map_texture = textures.normal;",
           "path": "crates/engine/src/object_materials.rs"
         }
       ],
       "issue": "#1040",
       "owner": "Mudcrab maintainers",
-      "reason": "Converter decodes TXST.DNAM (schema.json:830) but exporter.rs:284-288,1374-1391 projects texture_sets without DNAM. object_materials.rs:533-548 always binds swapped TX01 as a tangent-space normal_map_texture, and material.rs:1208-1245 checks only the NIF's SLSF1_MODEL_SPACE_NORMALS flag."
+      "reason": "Converter decodes TXST.DNAM but the exporter projects texture_sets without DNAM. object_materials.rs always binds a swapped TX01 as a normal_map_texture, and material.rs checks only the NIF's SLSF1_MODEL_SPACE_NORMALS flag."
     },
     "TXST.DNAM.no_specular_map": {
       "disposition": "dropped",
@@ -39162,17 +39100,17 @@
           "path": "crates/converter/src/material.rs"
         },
         {
-          "anchor": "let mut sets = if has_sets {",
+          "anchor": "let joined = if has_sets {",
           "path": "crates/engine/src/object_materials.rs"
         },
         {
-          "anchor": "derived.base_color_texture = new_diffuse;",
+          "anchor": "standard.base_color_texture = textures.diffuse;",
           "path": "crates/engine/src/object_materials.rs"
         }
       ],
       "issue": "#1040",
       "owner": "Mudcrab maintainers",
-      "reason": "Converter decodes TXST.DNAM (schema.json:828) but exporter.rs:284-288,1374-1391 projects texture_sets without DNAM. Both apply_skin_texture_set (material.rs:1208-1245) and ObjectTextureCatalog/apply_swaps (object_materials.rs:95-104,542-547) consume texture_sets without honoring no_specular_map."
+      "reason": "Converter decodes TXST.DNAM but the exporter projects texture_sets without DNAM. Both apply_skin_texture_set (converter) and ObjectTextureCatalog/apply_swaps consume texture_sets without honoring no_specular_map."
     },
     "VMAD.INFO.fragment.onbegin": {
       "disposition": "system-not-implemented",
@@ -40616,7 +40554,7 @@
           "path": "crates/engine/src/world/environment.rs"
         },
         {
-          "anchor": "pub fn worldspace_climate(&self, mut worldspace: u32) -> Option<u32> {",
+          "anchor": "pub fn worldspace_climate(&self, worldspace: u32) -> Option<u32> {",
           "path": "crates/engine/src/world/environment.rs"
         }
       ],
@@ -40635,44 +40573,42 @@
       "reason": "Unused WRLD parent use flag (TESWorldSpace::ParentUseFlag::kUseImageSpaceData)."
     },
     "WRLD.PNAM.use_land_data": {
-      "disposition": "dropped",
+      "disposition": "respected",
       "evidence": [
         {
           "anchor": ".put(\"parent_flags\", sized(view, b\"PNAM\", &[2]).first().copied())",
           "path": "crates/converter/src/esm/environment.rs"
         },
         {
-          "anchor": ".and_then(normalize_default_water_height);",
+          "anchor": "const WRLD_PNAM_USE_LAND_DATA: u16 = 0x1;",
           "path": "crates/converter/src/esm/cell_cache.rs"
-        },
-        {
-          "anchor": "pub fn worldspace_climate(&self, mut worldspace: u32) -> Option<u32> {",
-          "path": "crates/engine/src/world/environment.rs"
         }
       ],
-      "issue": "#1038",
       "owner": "Mudcrab maintainers",
-      "reason": "parent_flags is exported in worldspace_environment, yet engine and cell_cache only traverse parent_worlds for climate (0x10), ignoring parent land defaults (0x1)."
+      "reason": "Converter cell_cache follows parent_world along PNAM bit 0x1 for DNAM default water height; WRLD DNAM default_land_height has no runtime consumer (#1079)."
     },
     "WRLD.PNAM.use_lod_data": {
-      "disposition": "dropped",
+      "disposition": "respected",
       "evidence": [
         {
           "anchor": ".put(\"parent_flags\", sized(view, b\"PNAM\", &[2]).first().copied())",
           "path": "crates/converter/src/esm/environment.rs"
         },
         {
-          "anchor": "\"SELECT w.id, w.editor_id, w.lod_origin_x, w.lod_origin_y FROM worldspaces w \\",
+          "anchor": "const WRLD_PNAM_USE_LOD_DATA: i64 = 0x2;",
           "path": "crates/converter/src/lod/object_stage.rs"
         },
         {
-          "anchor": "pub fn worldspace_climate(&self, mut worldspace: u32) -> Option<u32> {",
+          "anchor": "pub fn worldspace_lod(&self, worldspace: u32) -> Option<u32> {",
           "path": "crates/engine/src/world/environment.rs"
+        },
+        {
+          "anchor": "pub(super) fn lod_data_worldspace(",
+          "path": "crates/engine/src/streaming/lod.rs"
         }
       ],
-      "issue": "#1038",
       "owner": "Mudcrab maintainers",
-      "reason": "LOD stages query worldspaces directly without resolving parent_worlds inheritance via PNAM bit 0x2."
+      "reason": "object_stage skips child worldspaces with PNAM bit 0x2, and engine LOD streaming resolves parent_world via worldspace_lod."
     },
     "WRLD.PNAM.use_map_data": {
       "disposition": "system-not-implemented",
@@ -40697,24 +40633,19 @@
       "reason": "Sky-cell / distant sky-portal worldspace inheritance is not implemented in engine."
     },
     "WRLD.PNAM.use_water_data": {
-      "disposition": "dropped",
+      "disposition": "respected",
       "evidence": [
         {
           "anchor": ".put(\"parent_flags\", sized(view, b\"PNAM\", &[2]).first().copied())",
           "path": "crates/converter/src/esm/environment.rs"
         },
         {
-          "anchor": ".and_then(normalize_default_water_height);",
+          "anchor": "const WRLD_PNAM_USE_WATER_DATA: u16 = 0x8;",
           "path": "crates/converter/src/esm/cell_cache.rs"
-        },
-        {
-          "anchor": "pub fn worldspace_climate(&self, mut worldspace: u32) -> Option<u32> {",
-          "path": "crates/engine/src/world/environment.rs"
         }
       ],
-      "issue": "#1038",
       "owner": "Mudcrab maintainers",
-      "reason": "parent_flags bit 0x8 is ignored when resolving cell water height/type defaults; cell_cache reads only the cell's own WRLD water height/type."
+      "reason": "Converter cell_cache follows parent_world along PNAM bit 0x8 for NAM2 water type."
     },
     "WRLD.RecordHeader.bit12": {
       "disposition": "dropped",

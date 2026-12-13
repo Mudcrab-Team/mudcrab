@@ -10,13 +10,15 @@
 //! `meshes/actors/character/composed/default/{sex}/body.glb` when that file exists and falls back
 //! to the catalog's authored `body` part otherwise.
 
-use super::actor_scale::{ActorHeightQuery, read_npc_heights};
+use super::actor_scale::{ActorHeightQuery, NpcHeightInputs, has_records_table};
 use crate::actor_skin_tone::ActorSkinTone;
 use crate::actors::{
     Actor, ActorHead, ActorHeadSource, ActorOutfit, ActorPart, ActorParts, ActorResolution,
     ActorSex, ActorSlot, ActorSpawnDiagnostic, ActorSpawnSkip, composed_body_scene,
 };
-use crate::movement_speeds::{ActorMovementCatalog, ActorMovementSpeeds};
+use crate::movement_speeds::{
+    ActorMovementCatalog, ActorMovementSpeeds, NpcSpeedTable, check_movement_prerequisites,
+};
 use bevy::prelude::*;
 use retail_rules::scale::NpcHeights;
 use rusqlite::{Connection, OpenFlags};
@@ -111,7 +113,7 @@ impl ActorSpawnPlan {
     }
 }
 
-#[derive(Resource, Debug, Clone, Default)]
+#[derive(Resource, Debug, Clone, Default, PartialEq)]
 pub struct ActorCatalog {
     models: HashMap<u32, ActorModel>,
     assets_root: Option<PathBuf>,
@@ -349,19 +351,18 @@ impl ActorCatalog {
                 female: model.sex == ActorSex::Female,
             })
             .collect();
-        let heights = read_npc_heights(connection, &queries);
+        let resolved_actors: Vec<_> = models
+            .values()
+            .filter(|model| model.resolution.is_resolved())
+            .map(|model| (model.base_form_id, model.race_id))
+            .collect();
+        let (heights, movement) =
+            read_actor_heights_and_movement(connection, &queries, &resolved_actors);
         for model in models.values_mut() {
             if let Some(heights) = heights.get(&model.base_form_id) {
                 model.heights = *heights;
             }
         }
-        let movement = ActorMovementCatalog::read(
-            connection,
-            models
-                .values()
-                .filter(|model| model.resolution.is_resolved())
-                .map(|model| (model.base_form_id, model.race_id)),
-        );
 
         Self {
             models,
@@ -532,6 +533,103 @@ impl ActorCatalog {
         }
         Ok(plan)
     }
+}
+
+/// Reads `NPC_` and `RACE` records in a single pass for both height scaling and movement speeds.
+fn read_actor_heights_and_movement(
+    connection: &Connection,
+    queries: &[ActorHeightQuery],
+    resolved_actors: &[(u32, u32)],
+) -> (HashMap<u32, NpcHeights>, ActorMovementCatalog) {
+    if queries.is_empty() && resolved_actors.is_empty() {
+        return (HashMap::new(), ActorMovementCatalog::default());
+    }
+    let has_records = has_records_table(connection);
+    let movement_defaults = if resolved_actors.is_empty() {
+        None
+    } else {
+        check_movement_prerequisites(connection)
+    };
+    if !has_records {
+        return (HashMap::new(), ActorMovementCatalog::default());
+    }
+    let mut statement = match connection.prepare(
+        "SELECT form_id, record_type, data FROM records WHERE record_type IN ('NPC_','RACE')",
+    ) {
+        Ok(statement) => statement,
+        Err(error) => {
+            debug!("actors: cannot read NPC_ and RACE records ({error}); no height scale");
+            if movement_defaults.is_some() {
+                warn!(
+                    "actors: cannot read NPC_ records for movement speeds ({error:#}); no record speeds"
+                );
+            }
+            return (HashMap::new(), ActorMovementCatalog::default());
+        }
+    };
+    let rows = match statement.query_map([], |row| {
+        Ok((
+            row.get::<_, u32>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Vec<u8>>(2)?,
+        ))
+    }) {
+        Ok(rows) => rows,
+        Err(error) => {
+            warn!("actors: failed to query NPC_ and RACE records ({error}); no height scale");
+            if movement_defaults.is_some() {
+                warn!(
+                    "actors: cannot read NPC_ records for movement speeds ({error:#}); no record speeds"
+                );
+            }
+            return (HashMap::new(), ActorMovementCatalog::default());
+        }
+    };
+    let mut height_inputs = NpcHeightInputs::default();
+    let mut speed_table = NpcSpeedTable::default();
+    let mut aligned = rkyv::util::AlignedVec::<16>::new();
+    for row in rows {
+        let (form_id, record_type, data) = match row {
+            Ok(row) => row,
+            Err(error) => {
+                warn!("actors: failed reading NPC_/RACE row ({error}); skipping");
+                if movement_defaults.is_some() {
+                    warn!(
+                        "actors: failed reading NPC_ row for movement speeds ({error}); skipping"
+                    );
+                }
+                continue;
+            }
+        };
+        aligned.clear();
+        aligned.extend_from_slice(&data);
+        let parsed =
+            rkyv::from_bytes::<shared::records::ArchivedRecordData, rkyv::rancor::Error>(&aligned);
+        if record_type == "NPC_" {
+            match &parsed {
+                Ok(record) => height_inputs.insert_npc(form_id, record),
+                Err(_) => debug!("actors: {record_type} {form_id:08X} has an unreadable payload"),
+            }
+            if movement_defaults.is_some() {
+                speed_table.insert_record(form_id, parsed.as_ref());
+            }
+        } else if let Ok(record) = &parsed {
+            height_inputs.insert_race(form_id, record);
+        } else {
+            debug!("actors: {record_type} {form_id:08X} has an unreadable payload");
+        }
+    }
+    let heights = height_inputs.resolve(queries);
+    let movement = match movement_defaults {
+        Some(defaults) => ActorMovementCatalog::resolve_with_table(
+            connection,
+            resolved_actors,
+            &defaults,
+            &speed_table,
+        ),
+        None => ActorMovementCatalog::default(),
+    };
+    (heights, movement)
 }
 
 #[cfg(test)]
@@ -1343,5 +1441,153 @@ mod tests {
         model.head_model = None;
         let plan = catalog.spawn_plan(&model).unwrap();
         assert!(plan.head.is_none());
+    }
+
+    #[test]
+    fn single_pass_actor_scan_matches_separate_height_and_movement_reads() {
+        use super::super::actor_scale::read_npc_heights;
+        use shared::records::{ArchivedRecordData, ArchivedSubRecord};
+
+        let connection = connection();
+        connection
+            .execute_batch(
+                "CREATE TABLE records (form_id INTEGER PRIMARY KEY, record_type TEXT NOT NULL,
+                    cell_id INTEGER, worldspace_id INTEGER, load_order INTEGER NOT NULL, data BLOB NOT NULL);
+                 CREATE TABLE plugins (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                    priority INTEGER NOT NULL, checksum BLOB NOT NULL);
+                 CREATE TABLE movement_types (id INTEGER PRIMARY KEY, editor_id TEXT NOT NULL,
+                    left_walk REAL NOT NULL, left_run REAL NOT NULL, right_walk REAL NOT NULL,
+                    right_run REAL NOT NULL, forward_walk REAL NOT NULL, forward_run REAL NOT NULL,
+                    back_walk REAL NOT NULL, back_run REAL NOT NULL, load_order INTEGER NOT NULL);
+                 CREATE TABLE race_movement_links (id INTEGER PRIMARY KEY, walk_movt_id INTEGER,
+                    run_movt_id INTEGER, load_order INTEGER NOT NULL);
+                 CREATE TABLE default_objects (key TEXT PRIMARY KEY, form_id INTEGER NOT NULL);
+                 INSERT INTO movement_types VALUES (500,'Test_MT',10,20,10,20,80,300,10,20,0);
+                 INSERT INTO race_movement_links VALUES (13, 500, 500, 0);",
+            )
+            .unwrap();
+
+        let archive = |subs: &[(&[u8; 4], Vec<u8>)]| {
+            let record = ArchivedRecordData {
+                subrecords: subs
+                    .iter()
+                    .map(|(tag, data)| ArchivedSubRecord {
+                        tag: **tag,
+                        data: data.clone(),
+                    })
+                    .collect(),
+            };
+            rkyv::to_bytes::<rkyv::rancor::Error>(&record)
+                .unwrap()
+                .to_vec()
+        };
+
+        let mut race_data = vec![0_u8; 36];
+        race_data[16..20].copy_from_slice(&1.05_f32.to_le_bytes());
+        race_data[20..24].copy_from_slice(&0.95_f32.to_le_bytes());
+        connection
+            .execute(
+                "INSERT INTO records VALUES (13, 'RACE', NULL, NULL, 0, ?1)",
+                params![archive(&[(b"DATA", race_data)])],
+            )
+            .unwrap();
+
+        // Template NPC 0x100: multiplier 125, height 1.2
+        let mut tpl_acbs = vec![0_u8; 24];
+        tpl_acbs[14..16].copy_from_slice(&125_u16.to_le_bytes());
+        connection
+            .execute(
+                "INSERT INTO records VALUES (256, 'NPC_', NULL, NULL, 0, ?1)",
+                params![archive(&[
+                    (b"ACBS", tpl_acbs),
+                    (b"NAM6", 1.2_f32.to_le_bytes().to_vec()),
+                ])],
+            )
+            .unwrap();
+
+        // Actor 0x200: Use Traits (0x01) | Use Stats (0x02) from 0x100
+        let mut actor_acbs = vec![0_u8; 24];
+        actor_acbs[14..16].copy_from_slice(&100_u16.to_le_bytes());
+        actor_acbs[18..20].copy_from_slice(&0x0003_u16.to_le_bytes());
+        connection
+            .execute(
+                "INSERT INTO records VALUES (512, 'NPC_', NULL, NULL, 0, ?1)",
+                params![archive(&[
+                    (b"ACBS", actor_acbs),
+                    (b"TPLT", 256_u32.to_le_bytes().to_vec()),
+                    (b"NAM6", 0.5_f32.to_le_bytes().to_vec()),
+                ])],
+            )
+            .unwrap();
+
+        // Actor 0x201: corrupt archive payload
+        connection
+            .execute(
+                "INSERT INTO records VALUES (513, 'NPC_', NULL, NULL, 0, ?1)",
+                params![vec![1_u8, 2, 3]],
+            )
+            .unwrap();
+
+        for id in [256_u32, 512, 513] {
+            insert_actor(&connection, id, 13, "female", "body", None, None);
+            insert_part(
+                &connection,
+                id,
+                "body",
+                r"Meshes\Actors\Character\Character Assets\FemaleBody_1.nif",
+            );
+        }
+
+        let catalog = ActorCatalog::from_connection(&connection);
+        let queries = [
+            ActorHeightQuery {
+                npc_id: 256,
+                race_id: 13,
+                female: true,
+            },
+            ActorHeightQuery {
+                npc_id: 512,
+                race_id: 13,
+                female: true,
+            },
+            ActorHeightQuery {
+                npc_id: 513,
+                race_id: 13,
+                female: true,
+            },
+        ];
+        let separate_heights = read_npc_heights(&connection, &queries);
+        let separate_movement =
+            ActorMovementCatalog::read(&connection, [(256, 13), (512, 13), (513, 13)]);
+
+        for id in [256_u32, 512, 513] {
+            assert_eq!(catalog.get(id).unwrap().heights, separate_heights[&id]);
+            assert_eq!(
+                catalog.movement.get(id),
+                separate_movement.get(id),
+                "movement speed mismatch for {id}"
+            );
+        }
+        assert_eq!(
+            catalog.movement.resolved_count(),
+            separate_movement.resolved_count()
+        );
+        assert_eq!(
+            catalog.movement.unresolved_count(),
+            separate_movement.unresolved_count()
+        );
+        // `rkyv` error text includes the temporary `AlignedVec` buffer pointer; compare prefixes.
+        let single_reasons: Vec<_> = catalog
+            .movement
+            .unresolved_reasons()
+            .iter()
+            .map(|(reason, count)| (reason.split(" ptr 0x").next().unwrap(), *count))
+            .collect();
+        let separate_reasons: Vec<_> = separate_movement
+            .unresolved_reasons()
+            .iter()
+            .map(|(reason, count)| (reason.split(" ptr 0x").next().unwrap(), *count))
+            .collect();
+        assert_eq!(single_reasons, separate_reasons);
     }
 }

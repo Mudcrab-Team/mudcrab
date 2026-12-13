@@ -1,4 +1,4 @@
-# Vendored `bevy_transform` 0.19.0, with a dirty-tree marking fix
+# Vendored `bevy_transform` 0.19.0, with bevy#25419
 
 Source: the published [`bevy_transform` 0.19.0 crate](https://crates.io/crates/bevy_transform/0.19.0),
 SHA-256 `c95fefe69c9223d10e6b52a0fdf12811bab9d0c7dcb27570cb86824b451f180d`. Upstream provenance is
@@ -30,14 +30,14 @@ the world, and cast a large shadow.
 
 | Change | Where it comes from | Files |
 |---|---|---|
-| Send only live entities of `RemovedComponents<ChildOf>` to the climb | Mudcrab. No upstream issue or pull request was found in a search on 2026-11-28 | `src/systems.rs` |
+| Send orphaned entity IDs only to the dirty-bit consumer. Includes the upstream `did_propagate_after_entity_index_reuse` test. | [bevy#25419](https://github.com/bevyengine/bevy/pull/25419) fixes [bevy#25416](https://github.com/bevyengine/bevy/issues/25416). Bevy merged it as `c38fa547bf` on 2026-10-18 for milestone 0.20.1. | `src/systems.rs` |
 
 Every Mudcrab comment starts with `mudcrab:`, so `grep -rn "mudcrab:" src` lists the touched spots.
 
 ## Updating or removing this copy
 
-Drop this directory and the `bevy_transform` entry in the root `[patch.crates-io]` when a Bevy
-release that Mudcrab uses fixes the fault. The tests
+Drop this directory and the `bevy_transform` entry in the root `[patch.crates-io]` when Mudcrab
+uses Bevy >= 0.20.1. The tests
 `a_new_subtree_that_reuses_a_despawned_index_gets_its_transform` and
 `streamed_transforms_hold_over_rounds_of_reused_indices` in
 `crates/engine/src/vendored_bevy_patches.rs` must pass without it; remove only the source check
