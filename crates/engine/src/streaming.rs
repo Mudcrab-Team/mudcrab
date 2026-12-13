@@ -2438,9 +2438,7 @@ fn spawn_cell(
                 });
             }
             if let Some(plan) = &actor_plan {
-                if (transform.scale.x - reference.scale).abs() > f32::EPSILON
-                    && reference.scale.is_finite()
-                {
+                if transform.scale.x != reference.scale && reference.scale.is_finite() {
                     entity.insert(ActorScaleFallback {
                         reference_scale: reference.scale,
                         unscaled_movement: plan.movement,
@@ -3965,7 +3963,7 @@ fn track_asset_readiness(
                     } = &error
                         && pending.actor_scene
                         && let Some(fallback) = actor_scale_fallback.filter(|fallback| {
-                            (fallback.reference_scale - local.scale.x).abs() > f32::EPSILON
+                            fallback.reference_scale != local.scale.x
                                 && crate::world::actor_scale::usable_actor_hierarchy_scale(
                                     fallback.reference_scale,
                                     *min_relative_det,
@@ -10711,6 +10709,59 @@ mod tests {
             Some(&Visibility::Hidden)
         );
         assert!(app.world().get::<PendingAssetProfile>(actor).is_none());
+    }
+
+    #[test]
+    fn actor_child_below_transform_floor_recovers_across_sub_epsilon_scale_difference() {
+        let mut app = model_app();
+        app.add_plugins(bevy::transform::TransformPlugin);
+        let mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::new(2.0, 2.0, 2.0));
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let mut scene = World::new();
+        let scene_root = scene.spawn((Name::new("actor"), Transform::default())).id();
+        scene.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(material),
+            Transform::from_scale(Vec3::splat(0.71815)),
+            ChildOf(scene_root),
+        ));
+        let handle = add_converted_model(&mut app, scene);
+        let actor = spawn_model_reference(&mut app, handle, None);
+        let reference_scale = 0.003_f32;
+        let composed_scale = reference_scale * 0.99998_f32;
+        assert!((composed_scale - reference_scale).abs() < f32::EPSILON);
+        let composed_transform = Transform::from_scale(Vec3::splat(composed_scale));
+        {
+            let mut entity_mut = app.world_mut().entity_mut(actor);
+            entity_mut.insert((
+                composed_transform,
+                GlobalTransform::from(composed_transform),
+                WorldTransform(composed_transform.to_matrix()),
+                ActorScaleFallback {
+                    reference_scale,
+                    unscaled_movement: None,
+                },
+            ));
+            let mut pending = entity_mut.get_mut::<PendingAssetProfile>().unwrap();
+            pending.actor_scene = true;
+            pending.path = "meshes/actors/sub_epsilon.glb".to_owned();
+        }
+
+        let metrics = settle_readiness(&mut app);
+        assert_eq!(metrics.transform_bounds_validation_failures, 0);
+        assert_eq!(metrics.asset_load_failures, 0);
+        assert!(app.world().get::<PendingAssetProfile>(actor).is_none());
+        assert!(app.world().get::<ActorScaleFallback>(actor).is_none());
+        assert_eq!(
+            app.world().get::<Transform>(actor).unwrap().scale,
+            Vec3::splat(reference_scale)
+        );
     }
 
     /// The reference root components every model path shares, as [`spawn_cell`] spawns them: the
