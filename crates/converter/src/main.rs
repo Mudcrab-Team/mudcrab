@@ -124,7 +124,7 @@ const CHECK_PROBLEM_LINES: usize = 20;
 const DERIVE_OUTFITS_USAGE: &str = "usage: converter derive-outfits <target> --registry <packs.json> --clone-of <pack> [--replace] [--converter-head <sha>]";
 
 /// Usage line of `derive-grass`, printed by its help and its errors.
-const DERIVE_GRASS_USAGE: &str = "usage: converter derive-grass <target> --registry <packs.json> --clone-of <pack> [--replace] [--converter-head <sha>]";
+const DERIVE_GRASS_USAGE: &str = "usage: converter derive-grass <target> --registry <packs.json> --clone-of <pack> [--force] [--converter-head <sha>]";
 
 /// Usage line of `derive-material-values`, printed by its help and its errors.
 const DERIVE_MATERIAL_VALUES_USAGE: &str = "usage: converter derive-material-values <pack> --registry <packs.json> --data <Skyrim Data> --output <new file>";
@@ -1448,7 +1448,7 @@ fn parse_derive_grass_options(
     let mut positional = Vec::new();
     let mut registry = None;
     let mut clone_of = None;
-    let mut replace = false;
+    let mut force = false;
     let mut converter_head = None;
     let mut args = args.iter().cloned();
     while let Some(argument) = args.next() {
@@ -1469,7 +1469,7 @@ fn parse_derive_grass_options(
                     color_eyre::eyre::eyre!("--converter-head value is not valid UTF-8")
                 })?);
             }
-            Some("--replace") => replace = true,
+            Some("--force") => force = true,
             Some(flag) if flag.starts_with('-') => {
                 bail!("unknown derive-grass option {flag:?}")
             }
@@ -1494,7 +1494,7 @@ fn parse_derive_grass_options(
         target,
         registry,
         clone_of,
-        replace,
+        force,
         converter_head,
         command: command_line,
     })
@@ -1858,7 +1858,7 @@ fn usage() -> &'static str {
        converter check <output directory> [--full]
        converter apply-room-placements <asset directory> (--plugin FILE | --native FILE)
        converter derive-outfits <target> --registry <packs.json> --clone-of <pack> [--replace] [--converter-head <sha>]
-       converter derive-grass <target> --registry <packs.json> --clone-of <pack> [--replace] [--converter-head <sha>]
+       converter derive-grass <target> --registry <packs.json> --clone-of <pack> [--force] [--converter-head <sha>]
        converter derive-terrain-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data> [--force] [--converter-head <sha>]
        converter derive-object-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data>
                  [--worldspace <EditorID>] [--force] [--converter-head <sha>]
@@ -1965,8 +1965,14 @@ conversion with --mo2-instance. It cannot resume or cooperatively cancel.
 derive-outfits writes only actor-outfits.json and a receipt into an APFS clone of a registered pack,
 from the records the pack already holds. It reads no game data and never writes into a registered pack.
 
-derive-grass writes only grass_cache.rkyv and a receipt into an APFS clone of a registered pack.
-It never writes into a registered pack.
+derive-grass writes only grass_cache.rkyv and grass-overlay-receipt.json into a writable clone of
+a registered pack (an APFS clone via `cp -c -R` on macOS, or a full copy on Windows or Linux),
+from the world database, land cache and models the pack already holds. It reads no game data,
+holds the pack lock, stages output before replacing an existing cache with --force, and never
+writes into a registered pack. It re-bakes grass for the pack's existing world database; it does
+not yet include mods added after conversion or MudCrab-native mods. conversion-manifest.json is
+left unchanged so later derive runs still recognize the clone; if the manifest already lists
+derived/grass-cache, converter check can report a size or hash mismatch on grass_cache.rkyv.
 
 derive-terrain-lod replaces the terrain LOD chunks of an APFS clone of a registered pack with chunks
 compiled from the retail .btr meshes, colour maps and normal maps in the Skyrim Data folder. It
@@ -2544,7 +2550,7 @@ mod tests {
                 "packs.json",
                 "--clone-of",
                 "base",
-                "--replace",
+                "--force",
                 "--converter-head",
                 "abc123",
             ]),
@@ -2554,9 +2560,35 @@ mod tests {
         assert_eq!(options.target, PathBuf::from("clone"));
         assert_eq!(options.registry, PathBuf::from("packs.json"));
         assert_eq!(options.clone_of, "base");
-        assert!(options.replace);
+        assert!(options.force);
         assert_eq!(options.converter_head.as_deref(), Some("abc123"));
         assert_eq!(options.command, command_line);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn derive_grass_accepts_non_unicode_paths_for_receipt_command() {
+        use std::os::unix::ffi::OsStringExt;
+        let target = OsString::from_vec(b"clone-\xff".to_vec());
+        let registry = OsString::from_vec(b"packs-\xfe.json".to_vec());
+        let raw_args = vec![
+            target.clone(),
+            OsString::from("--registry"),
+            registry.clone(),
+            OsString::from("--clone-of"),
+            OsString::from("base"),
+        ];
+        let recorded = receipt_command(
+            [OsString::from("converter"), OsString::from("derive-grass")]
+                .into_iter()
+                .chain(raw_args.iter().cloned()),
+        );
+        let options = parse_derive_grass_options(&raw_args, recorded.clone()).unwrap();
+        assert_eq!(options.target, PathBuf::from(target));
+        assert_eq!(options.registry, PathBuf::from(registry));
+        assert_eq!(options.command, recorded);
+        assert!(recorded.iter().any(|item| item.contains(r"\xFF")));
+        assert!(recorded.iter().any(|item| item.contains(r"\xFE")));
     }
 
     #[test]
