@@ -272,6 +272,10 @@ fn reads_a_row(expr: &Expr) -> bool {
         Expr::Paren(inner) => reads_a_row(&inner.expr),
         Expr::Group(inner) => reads_a_row(&inner.expr),
         Expr::Reference(inner) => reads_a_row(&inner.expr),
+        Expr::Block(block) => match block.block.stmts.last() {
+            Some(syn::Stmt::Expr(inner, None)) => reads_a_row(inner),
+            _ => false,
+        },
         _ => false,
     }
 }
@@ -448,7 +452,9 @@ fn collect_use_tree(
         }
         syn::UseTree::Rename(rename) => {
             let mut target = prefix.to_vec();
-            target.push(rename.ident.to_string());
+            if rename.ident != "self" {
+                target.push(rename.ident.to_string());
+            }
             imports.insert(
                 rename.rename.to_string(),
                 resolve_use_prefix(current_mod, &target),
@@ -465,6 +471,12 @@ fn collect_use_tree(
     }
 }
 
+#[derive(Default)]
+struct LocalScope {
+    imports: HashMap<String, Vec<String>>,
+    globs: Vec<Vec<String>>,
+}
+
 /// All non-test struct definitions, `Option` fields, and per-module `use` tables.
 #[derive(Default)]
 struct StructIndex {
@@ -475,15 +487,62 @@ struct StructIndex {
 }
 
 impl StructIndex {
+    /// Resolves an absolute module-space path `head::name` through module reexports and globs.
+    fn resolve_target(
+        &self,
+        path: &[String],
+        visited: &mut HashSet<Vec<String>>,
+    ) -> Option<StructKey> {
+        if path.is_empty() || visited.len() >= 16 || !visited.insert(path.to_vec()) {
+            return None;
+        }
+        if let Some((last, head)) = path.split_last() {
+            let mod_key = join_module(head);
+            let key = (mod_key.clone(), last.clone());
+            if self.defined.contains(&key) {
+                return Some(key);
+            }
+            if let Some(target) = self.imports.get(&mod_key).and_then(|map| map.get(last))
+                && let Some(found) = self.resolve_target(target, visited)
+            {
+                return Some(found);
+            }
+            if let Some(glob_mods) = self.globs.get(&mod_key) {
+                for glob_mod in glob_mods {
+                    let mut candidate = glob_mod.clone();
+                    candidate.push(last.clone());
+                    if let Some(found) = self.resolve_target(&candidate, visited) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        // Expand module-prefix reexports such as `pub use crate::model as api;`.
+        for split in (1..path.len()).rev() {
+            let parent_mod = join_module(&path[..split - 1]);
+            let alias = &path[split - 1];
+            if let Some(target) = self.imports.get(&parent_mod).and_then(|map| map.get(alias)) {
+                let mut expanded = target.clone();
+                expanded.extend(path[split..].iter().cloned());
+                if let Some(found) = self.resolve_target(&expanded, visited) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
     fn resolve_segments(
         &self,
         current_mod: &[String],
         self_struct: Option<&StructKey>,
+        local_scopes: &[LocalScope],
         segments: &[String],
     ) -> Option<StructKey> {
         if segments.is_empty() {
             return None;
         }
+        let mut visited = HashSet::new();
         if segments.len() == 1 {
             let name = &segments[0];
             if name == "Self" {
@@ -494,19 +553,31 @@ impl StructIndex {
             if self.defined.contains(&local) {
                 return Some(local);
             }
-            if let Some(target) = self.imports.get(&mod_key).and_then(|map| map.get(name))
-                && let Some((last, head)) = target.split_last()
-            {
-                let key = (join_module(head), last.clone());
-                if self.defined.contains(&key) {
-                    return Some(key);
+            for scope in local_scopes.iter().rev() {
+                if let Some(target) = scope.imports.get(name)
+                    && let Some(found) = self.resolve_target(target, &mut visited)
+                {
+                    return Some(found);
                 }
+                for glob_mod in &scope.globs {
+                    let mut candidate = glob_mod.clone();
+                    candidate.push(name.clone());
+                    if let Some(found) = self.resolve_target(&candidate, &mut visited) {
+                        return Some(found);
+                    }
+                }
+            }
+            if let Some(target) = self.imports.get(&mod_key).and_then(|map| map.get(name))
+                && let Some(found) = self.resolve_target(target, &mut visited)
+            {
+                return Some(found);
             }
             if let Some(glob_mods) = self.globs.get(&mod_key) {
                 for glob_mod in glob_mods {
-                    let key = (join_module(glob_mod), name.clone());
-                    if self.defined.contains(&key) {
-                        return Some(key);
+                    let mut candidate = glob_mod.clone();
+                    candidate.push(name.clone());
+                    if let Some(found) = self.resolve_target(&candidate, &mut visited) {
+                        return Some(found);
                     }
                 }
             }
@@ -516,7 +587,12 @@ impl StructIndex {
         let expanded = match segments[0].as_str() {
             "crate" | "self" | "super" => resolve_use_prefix(current_mod, segments),
             first => {
-                if let Some(prefix) = self.imports.get(&mod_key).and_then(|map| map.get(first)) {
+                if let Some(prefix) = local_scopes
+                    .iter()
+                    .rev()
+                    .find_map(|scope| scope.imports.get(first))
+                    .or_else(|| self.imports.get(&mod_key).and_then(|map| map.get(first)))
+                {
                     let mut out = prefix.clone();
                     out.extend(segments.iter().skip(1).cloned());
                     out
@@ -525,10 +601,19 @@ impl StructIndex {
                 }
             }
         };
-        if let Some((last, head)) = expanded.split_last() {
-            let key = (join_module(head), last.clone());
-            if self.defined.contains(&key) {
-                return Some(key);
+        if let Some(found) = self.resolve_target(&expanded, &mut visited) {
+            return Some(found);
+        }
+        for glob_mod in local_scopes
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.globs.iter())
+            .chain(self.globs.get(&mod_key).into_iter().flatten())
+        {
+            let mut candidate = glob_mod.clone();
+            candidate.extend(segments.iter().cloned());
+            if let Some(found) = self.resolve_target(&candidate, &mut visited) {
+                return Some(found);
             }
         }
         None
@@ -538,19 +623,21 @@ impl StructIndex {
         &self,
         current_mod: &[String],
         self_struct: Option<&StructKey>,
+        local_scopes: &[LocalScope],
         ty: &Type,
     ) -> Option<StructKey> {
         let segments = type_path_segments(ty)?;
-        self.resolve_segments(current_mod, self_struct, &segments)
+        self.resolve_segments(current_mod, self_struct, local_scopes, &segments)
     }
 
     fn resolve_path(
         &self,
         current_mod: &[String],
         self_struct: Option<&StructKey>,
+        local_scopes: &[LocalScope],
         path: &syn::Path,
     ) -> Option<StructKey> {
-        self.resolve_segments(current_mod, self_struct, &path_segments(path))
+        self.resolve_segments(current_mod, self_struct, local_scopes, &path_segments(path))
     }
 }
 
@@ -579,6 +666,13 @@ impl<'ast> Visit<'ast> for StructCollector<'_> {
         collect_use_tree(&item.tree, &[], &self.mods, imports, globs);
     }
 
+    // Do not walk function, impl, trait, or block bodies so block-local `use` items never leak
+    // into module-level `StructIndex` tables.
+    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
+    fn visit_item_impl(&mut self, _: &'ast syn::ItemImpl) {}
+    fn visit_item_trait(&mut self, _: &'ast syn::ItemTrait) {}
+    fn visit_block(&mut self, _: &'ast Block) {}
+
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
         let key = (join_module(&self.mods), item.ident.to_string());
         self.index.defined.insert(key.clone());
@@ -600,6 +694,7 @@ impl<'ast> Visit<'ast> for StructCollector<'_> {
 struct RowStructs<'a> {
     index: &'a StructIndex,
     mods: Vec<String>,
+    local_imports: Vec<LocalScope>,
     self_struct: Option<StructKey>,
     filled: HashSet<(StructKey, String)>,
 }
@@ -617,10 +712,31 @@ impl<'ast> Visit<'ast> for RowStructs<'_> {
         self.mods.pop();
     }
 
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        if let Some(scope) = self.local_imports.last_mut() {
+            collect_use_tree(
+                &item.tree,
+                &[],
+                &self.mods,
+                &mut scope.imports,
+                &mut scope.globs,
+            );
+        }
+    }
+
+    fn visit_block(&mut self, block: &'ast Block) {
+        self.local_imports.push(LocalScope::default());
+        visit::visit_block(self, block);
+        self.local_imports.pop();
+    }
+
     fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
-        let resolved =
-            self.index
-                .resolve_type(&self.mods, self.self_struct.as_ref(), &item.self_ty);
+        let resolved = self.index.resolve_type(
+            &self.mods,
+            self.self_struct.as_ref(),
+            &self.local_imports,
+            &item.self_ty,
+        );
         let outer = std::mem::replace(&mut self.self_struct, resolved);
         visit::visit_item_impl(self, item);
         self.self_struct = outer;
@@ -645,10 +761,12 @@ impl<'ast> Visit<'ast> for RowStructs<'_> {
     }
 
     fn visit_expr_struct(&mut self, expr: &'ast syn::ExprStruct) {
-        if let Some(struct_key) =
-            self.index
-                .resolve_path(&self.mods, self.self_struct.as_ref(), &expr.path)
-        {
+        if let Some(struct_key) = self.index.resolve_path(
+            &self.mods,
+            self.self_struct.as_ref(),
+            &self.local_imports,
+            &expr.path,
+        ) {
             for field in &expr.fields {
                 if let Member::Named(name) = &field.member
                     && reads_a_row(&field.expr)
@@ -687,17 +805,14 @@ fn has_null_ok_comment(line: &str) -> bool {
                 && bytes.get(i + 1) == Some(&b'r')
                 && matches!(bytes.get(i + 2), Some(b'"' | b'#')));
         if is_raw {
-            if bytes[i] != b'r' {
-                i += 1;
-            }
-            i += 1; // skip 'r'
+            let mut probe = if bytes[i] == b'r' { i + 1 } else { i + 2 };
             let mut hashes = 0usize;
-            while bytes.get(i) == Some(&b'#') {
+            while bytes.get(probe) == Some(&b'#') {
                 hashes += 1;
-                i += 1;
+                probe += 1;
             }
-            if bytes.get(i) == Some(&b'"') {
-                i += 1;
+            if bytes.get(probe) == Some(&b'"') {
+                i = probe + 1;
                 while i < bytes.len() {
                     if bytes[i] == b'"' {
                         let mut matched = 0;
@@ -789,6 +904,7 @@ struct Scanner<'a> {
     mods: Vec<String>,
     inline_mods: Vec<String>,
     scopes: Vec<HashMap<String, Binding>>,
+    local_imports: Vec<LocalScope>,
     functions: Vec<String>,
     self_type: Option<String>,
     self_struct: Option<StructKey>,
@@ -798,6 +914,16 @@ struct Scanner<'a> {
 impl Scanner<'_> {
     fn is_row_struct(&self, key: &StructKey) -> bool {
         self.fields.iter().any(|(owner, _)| owner == key)
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+        self.local_imports.push(LocalScope::default());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+        self.local_imports.pop();
     }
 
     fn lookup(&self, name: &str) -> Binding {
@@ -819,6 +945,9 @@ impl Scanner<'_> {
         let top = self.scopes.len().saturating_sub(1);
         for (depth, scope) in self.scopes.iter_mut().enumerate().rev() {
             if let Some(slot) = scope.get_mut(name) {
+                if matches!(slot, Binding::Struct(_)) && binding == Binding::Plain {
+                    break;
+                }
                 if binding != Binding::Plain || depth == top {
                     *slot = binding;
                 }
@@ -828,12 +957,51 @@ impl Scanner<'_> {
     }
 
     fn closure_nullable(&mut self, closure: &syn::ExprClosure) -> bool {
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         for input in &closure.inputs {
             self.bind(input, None, None);
         }
         let result = self.nullable(&closure.body);
-        self.scopes.pop();
+        self.pop_scope();
+        result
+    }
+
+    fn block_nullable(&mut self, block: &Block) -> bool {
+        let Some((last, init_stmts)) = block.stmts.split_last() else {
+            return false;
+        };
+        let syn::Stmt::Expr(tail, None) = last else {
+            return false;
+        };
+        self.push_scope();
+        for stmt in init_stmts {
+            match stmt {
+                syn::Stmt::Local(local) if !is_test_only(&local.attrs) => {
+                    self.bind(&local.pat, local.init.as_ref().map(|i| &*i.expr), None);
+                }
+                syn::Stmt::Expr(Expr::Assign(assign), _) => {
+                    if let Some(name) = local_name(&assign.left) {
+                        let binding = self.classify(Some(BoundSource::Expr(&assign.right)), None);
+                        self.reassign(&name, binding);
+                    }
+                }
+                syn::Stmt::Item(Item::Use(item_use))
+                    if !is_test_only(&item_use.attrs)
+                        && let Some(scope) = self.local_imports.last_mut() =>
+                {
+                    collect_use_tree(
+                        &item_use.tree,
+                        &[],
+                        &self.mods,
+                        &mut scope.imports,
+                        &mut scope.globs,
+                    );
+                }
+                _ => {}
+            }
+        }
+        let result = self.nullable(tail);
+        self.pop_scope();
         result
     }
 
@@ -858,10 +1026,7 @@ impl Scanner<'_> {
             Expr::Paren(inner) => self.nullable(&inner.expr),
             Expr::Group(inner) => self.nullable(&inner.expr),
             Expr::Reference(inner) => self.nullable(&inner.expr),
-            Expr::Block(block) => match block.block.stmts.last() {
-                Some(syn::Stmt::Expr(inner, _)) => self.nullable(inner),
-                _ => false,
-            },
+            Expr::Block(block) => self.block_nullable(&block.block),
             Expr::Path(_) => {
                 local_name(expr).is_some_and(|name| self.lookup(&name) == Binding::Row)
             }
@@ -879,13 +1044,23 @@ impl Scanner<'_> {
 
     fn resolve_expr_struct(&self, path: &syn::Path) -> Option<StructKey> {
         self.index
-            .resolve_path(&self.mods, self.self_struct.as_ref(), path)
+            .resolve_path(
+                &self.mods,
+                self.self_struct.as_ref(),
+                &self.local_imports,
+                path,
+            )
             .filter(|key| self.is_row_struct(key))
     }
 
     fn resolve_type_struct(&self, ty: &Type) -> Option<StructKey> {
         self.index
-            .resolve_type(&self.mods, self.self_struct.as_ref(), ty)
+            .resolve_type(
+                &self.mods,
+                self.self_struct.as_ref(),
+                &self.local_imports,
+                ty,
+            )
             .filter(|key| self.is_row_struct(key))
     }
 
@@ -972,6 +1147,7 @@ impl Scanner<'_> {
                 let owner = self.index.resolve_path(
                     &self.mods,
                     self.self_struct.as_ref(),
+                    &self.local_imports,
                     &destructured.path,
                 );
                 for field in &destructured.fields {
@@ -1044,7 +1220,8 @@ impl Scanner<'_> {
     /// Visit a function body with its own scopes: it cannot see the caller's locals.
     fn function(&mut self, signature: &syn::Signature, body: &Block) {
         let outer = std::mem::take(&mut self.scopes);
-        self.scopes.push(HashMap::new());
+        let outer_imports = std::mem::take(&mut self.local_imports);
+        self.push_scope();
         self.functions
             .push(self.function_key(&signature.ident.to_string()));
         for input in &signature.inputs {
@@ -1061,15 +1238,16 @@ impl Scanner<'_> {
         }
         self.visit_nested_block(body);
         self.functions.pop();
+        self.local_imports = outer_imports;
         self.scopes = outer;
     }
 
     fn visit_nested_block(&mut self, block: &Block) {
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         for statement in &block.stmts {
             <Self as Visit<'_>>::visit_stmt(self, statement);
         }
-        self.scopes.pop();
+        self.pop_scope();
     }
 
     fn record(&mut self, start: Span, end: Span) {
@@ -1111,6 +1289,20 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
         self.mods.pop();
     }
 
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        if !self.functions.is_empty()
+            && let Some(scope) = self.local_imports.last_mut()
+        {
+            collect_use_tree(
+                &item.tree,
+                &[],
+                &self.mods,
+                &mut scope.imports,
+                &mut scope.globs,
+            );
+        }
+    }
+
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         self.function(&item.sig, &item.block);
     }
@@ -1128,9 +1320,12 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
                 self_name
             }
         });
-        let resolved_struct =
-            self.index
-                .resolve_type(&self.mods, self.self_struct.as_ref(), &item.self_ty);
+        let resolved_struct = self.index.resolve_type(
+            &self.mods,
+            self.self_struct.as_ref(),
+            &self.local_imports,
+            &item.self_ty,
+        );
         let outer_type = std::mem::replace(&mut self.self_type, owner_name);
         let outer_struct = std::mem::replace(&mut self.self_struct, resolved_struct);
         visit::visit_item_impl(self, item);
@@ -1188,19 +1383,19 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
     }
 
     fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         for input in &closure.inputs {
             self.bind(input, None, None);
         }
         self.visit_expr(&closure.body);
-        self.scopes.pop();
+        self.pop_scope();
     }
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         self.bind(&arm.pat, None, None);
         visit::visit_arm(self, arm);
-        self.scopes.pop();
+        self.pop_scope();
     }
 
     fn visit_expr_let(&mut self, expr: &'ast syn::ExprLet) {
@@ -1209,28 +1404,28 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
     }
 
     fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         self.visit_expr(&expr.cond);
         self.visit_block(&expr.then_branch);
-        self.scopes.pop();
+        self.pop_scope();
         if let Some((_, otherwise)) = &expr.else_branch {
             self.visit_expr(otherwise);
         }
     }
 
     fn visit_expr_while(&mut self, expr: &'ast syn::ExprWhile) {
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         self.visit_expr(&expr.cond);
         self.visit_block(&expr.body);
-        self.scopes.pop();
+        self.pop_scope();
     }
 
     fn visit_expr_for_loop(&mut self, expr: &'ast syn::ExprForLoop) {
         self.visit_expr(&expr.expr);
-        self.scopes.push(HashMap::new());
+        self.push_scope();
         self.bind(&expr.pat, None, None);
         self.visit_block(&expr.body);
-        self.scopes.pop();
+        self.pop_scope();
     }
 
     fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
@@ -1270,6 +1465,7 @@ fn scan(
         mods: file_module_segments(relative),
         inline_mods: Vec::new(),
         scopes: vec![HashMap::new()],
+        local_imports: vec![LocalScope::default()],
         functions: Vec::new(),
         self_type: None,
         self_struct: None,
@@ -1300,6 +1496,7 @@ fn scan_sources(sources: &[(&str, &str, File)]) -> Vec<(String, Site)> {
             let mut structs = RowStructs {
                 index: &index,
                 mods: file_module_segments(relative),
+                local_imports: Vec::new(),
                 self_struct: None,
                 filled: std::mem::take(&mut filled),
             };
@@ -1658,4 +1855,47 @@ mod b {
     let sites = scan_sources(&[("snippet", qualified, file)]);
     assert_eq!(sites.len(), 1);
     assert_eq!(sites[0].1.function, "inner::Foo::new");
+
+    // 11. Block expressions in row readers, `or_else` blocks, reexports, `self as`, scoped
+    // `use`, struct reassignments, and malformed raw-string prefixes.
+    let block_and_reexport = "
+mod model {
+    pub struct Entry { pub val: Option<u32> }
+    pub fn read(row: &Row) -> Entry {
+        Entry { val: { log(); row.get::<_, Option<u32>>(0)?.or_else(|| { row.get(1)? }) } }
+    }
+}
+mod api {
+    pub use super::model::Entry;
+    pub use super::model::{self as m};
+}
+fn use_reexport(r: api::Entry, m_entry: api::m::Entry) {
+    keep(r.val.unwrap_or(0));
+    keep(m_entry.val.unwrap_or(0));
+}
+fn scoped_import_a(row: &Row) {
+    use model::Entry;
+    let mut e: Entry = make_entry();
+    e = reset_entry();
+    keep(e.val.unwrap_or(0));
+    let _ = row;
+}
+mod clean {
+    pub struct Entry { pub val: Option<u32> }
+    pub fn use_clean(e: Entry) { keep(e.val.unwrap_or(0)); }
+}
+use clean::Entry;
+fn sibling_uses_clean(e: Entry) {
+    keep(e.val.unwrap_or(0));
+}
+fn block_with_local(row: &Row) {
+    let v = { let inner = row.get::<_, Option<u32>>(0)?; inner };
+    keep(v.unwrap_or(0));
+}
+";
+    assert_eq!(coercions(block_and_reexport), vec![13, 14, 20, 33]);
+
+    assert!(!has_null_ok_comment("r#"));
+    assert!(!has_null_ok_comment("br#foo"));
+    assert!(has_null_ok_comment("r# // null-ok: retail default"));
 }
