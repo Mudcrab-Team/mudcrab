@@ -432,7 +432,7 @@ impl WeatherSky {
     /// The sun colour and ambient cube at a game hour: the record's four slots mixed by
     /// [`slot_weights`], as 8-bit sRGB like the sky colours. At noon this is the record's day
     /// slot, at midnight its night slot. `None` when the record lacks any sun colour or `DALC`
-    /// block ([`Self::lighting_omissions`]): the caller keeps its own light and says so.
+    /// block ([`Self::lighting_omissions`]): the caller falls back to the stand-in light and says so.
     /// STAND-IN(#1007): one missing value drops the sun and the ambient together.
     ///
     /// The mix carries the whole night look. There is no night factor here: a dark night slot
