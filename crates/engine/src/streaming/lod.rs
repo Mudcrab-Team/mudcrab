@@ -53,6 +53,10 @@ const MAX_IN_FLIGHT_TERRAIN_BATCH_TASKS: usize = 32;
 const TERRAIN_BATCH_FRAME_BUDGET_MICROS: u64 = 4_000;
 const TERRAIN_BATCH_FINALIZE_MAX_PATCHES_PER_FRAME: usize = 4_096;
 
+/// Test override for [`TERRAIN_BATCH_FRAME_BUDGET_MICROS`] when running [`update_terrain_lod_visibility`].
+#[derive(Resource, Clone, Copy, Debug)]
+pub(super) struct TerrainBatchFinalizeBudget(pub(super) u64);
+
 /// The terrain split tests that decided the current selection, with their answers. The selection
 /// cannot change until one of these answers changes, so a frame in which none changes needs no
 /// refresh and a tier change is never late (#1205). Retail instead refreshes part of the tree on
@@ -1675,6 +1679,7 @@ pub(super) fn update_terrain_lod_visibility(
     mut index: Local<TerrainLodIndex>,
     mut batches: terrain_batching::LodBatchVisibility,
     mut budget: Option<ResMut<StreamingCommitBudget>>,
+    finalize_budget: Option<Res<TerrainBatchFinalizeBudget>>,
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
 ) {
@@ -1894,9 +1899,13 @@ pub(super) fn update_terrain_lod_visibility(
         let mut state = streaming.p1();
         if terrain_batch_time_available(budget, config.max_commit_micros_per_frame) {
             let activation_started = Instant::now();
-            let finalize_budget_micros = config
-                .max_commit_micros_per_frame
-                .min(TERRAIN_BATCH_FRAME_BUDGET_MICROS);
+            let frame_budget_micros = finalize_budget
+                .as_deref()
+                .map_or(TERRAIN_BATCH_FRAME_BUDGET_MICROS, |override_budget| {
+                    override_budget.0
+                });
+            let finalize_budget_micros =
+                config.max_commit_micros_per_frame.min(frame_budget_micros);
             let finalized = batches.finalize_within_budget(
                 &mut state.replaced_source_quadrants,
                 budget.frame_started,

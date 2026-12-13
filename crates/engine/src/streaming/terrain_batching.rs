@@ -2774,21 +2774,19 @@ mod tests {
         drain_batching(&mut app, &[first.root, second.root]);
         acknowledge_uploads(&app, first.root);
         acknowledge_uploads(&app, second.root);
-        // Use an unlimited time budget so busy machines do not flake on the 4 ms frame cap.
-        let finalized = app
-            .world_mut()
-            .run_system_once(|mut batches: LodBatchVisibility| {
-                let mut replaced_sources = HashSet::default();
-                batches.finalize_within_budget(
-                    &mut replaced_sources,
-                    Instant::now(),
-                    u64::MAX,
-                    u64::MAX,
-                    4_096,
-                )
-            })
-            .unwrap();
-        assert_eq!(finalized, 2);
+        // Use an unlimited batch-finalize time cap so busy machines do not flake on the 4 ms cap
+        // while still exercising `update_terrain_lod_visibility` across both ready chunks.
+        let before = app
+            .world()
+            .resource::<super::super::LodStreaming>()
+            .terrain_batch_activated_chunks;
+        app.insert_resource(super::super::TerrainBatchFinalizeBudget(u64::MAX));
+        app.update();
+        let after = app
+            .world()
+            .resource::<super::super::LodStreaming>()
+            .terrain_batch_activated_chunks;
+        assert_eq!(after - before, 2);
         for item in [&first, &second] {
             assert!(
                 app.world()
@@ -2796,7 +2794,7 @@ mod tests {
                     .unwrap()
                     .source_children
                     .is_none(),
-                "both ready chunks finalize within one frame's time budget"
+                "both ready chunks finalize in one update"
             );
             assert!(
                 item.primitives
