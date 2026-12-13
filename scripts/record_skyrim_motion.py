@@ -77,8 +77,11 @@ class GameWindow:
 
 
 def sha256(path):
+    digest = hashlib.sha256()
     with path.open('rb') as source:
-        return hashlib.file_digest(source, 'sha256').hexdigest()
+        for chunk in iter(lambda: source.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def prepare_session(game, save, proton, session, profile_name='v3'):
@@ -206,10 +209,11 @@ def stopped_capture_services(output, attempt):
         sessions = set()
 
         def lock_session(session, mode):
-            if session not in sessions:
-                lock = locks.enter_context((session / '.recording.lock').open(mode))
+            resolved = session.resolve()
+            if resolved not in sessions:
+                lock = locks.enter_context((resolved / '.recording.lock').open(mode))
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                sessions.add(session)
+                sessions.add(resolved)
 
         if 'private_session' in attempt:
             lock_session(Path(attempt['private_session']), 'a')
