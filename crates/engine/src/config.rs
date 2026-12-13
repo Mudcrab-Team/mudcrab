@@ -634,6 +634,9 @@ pub struct EngineConfig {
     /// Minimum painted texture contribution, in 0..=1.
     pub grass_texture_threshold: f32,
     pub grass_enable_fade: bool,
+    /// Multiplier on the grass wind shader constant (`[Display] fWindGrassMultiplier`,
+    /// RF-GRASS-002; retail default `1.0`).
+    pub grass_wind_multiplier: f32,
     /// Imported INI values and provenance, before explicit numeric CLI overrides.
     pub grass_settings_report: Option<Arc<shared::grass_settings::Report>>,
     /// Runtime support and streaming clamp diagnostics for imported grass settings.
@@ -962,6 +965,7 @@ impl Default for EngineConfig {
             grass_max_types_per_texture: grass.max_grass_types_per_texture as usize,
             grass_texture_threshold: grass.texture_pct_threshold as f32,
             grass_enable_fade: grass.enable_grass_fade,
+            grass_wind_multiplier: crate::grass::wind::WIND_GRASS_MULTIPLIER,
             grass_settings_report: None,
             grass_settings_diagnostics: Vec::new(),
             grass_settings_error: None,
@@ -1333,6 +1337,37 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl EngineConfig {
+    /// Initial game hour (`[0, 24)`).
+    pub fn game_hour(&self) -> f64 {
+        self.game_hour
+    }
+
+    /// Game seconds per real second (`0` freezes the clock).
+    pub fn timescale(&self) -> f64 {
+        self.timescale
+    }
+
+    /// Apply pack `GameHour` / `TimeScale` defaults unless `--game-hour` or `--timescale` was
+    /// passed on the command line.
+    pub fn apply_pack_clock_defaults(&mut self, game_hour: Option<f64>, timescale: Option<f64>) {
+        if let Some(hour) = game_hour
+            && !self
+                .settings_overrides
+                .iter()
+                .any(|flag| flag == "--game-hour")
+        {
+            self.game_hour = hour;
+        }
+        if let Some(scale) = timescale
+            && !self
+                .settings_overrides
+                .iter()
+                .any(|flag| flag == "--timescale")
+        {
+            self.timescale = scale;
+        }
+    }
+
     /// The terrain and object LOD distances in force.
     pub fn lod_distances(&self) -> TerrainLodDistances {
         TerrainLodDistances {

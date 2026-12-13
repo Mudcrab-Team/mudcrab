@@ -222,6 +222,10 @@ pub struct EnvironmentCatalog {
     parent_worlds: HashMap<u32, u32>,
     /// The pack's winning sun GMSTs in `sun::SUN_KEYS` order; `None` where the pack has none.
     sun_settings: [Option<f32>; 5],
+    /// Winning `GameHour` global (`GLOB` `0x38` / `GameHour`) from the pack's `records` table.
+    game_hour: Option<f64>,
+    /// Winning `TimeScale` global (`GLOB` `0x3A` / `TimeScale`) from the pack's `records` table.
+    timescale: Option<f64>,
     /// Room marker data by cell, in reference ID order.
     room_bounds: HashMap<u32, Vec<RoomBound>>,
 }
@@ -514,6 +518,7 @@ impl EnvironmentCatalog {
         );
         let sun_timings = read_sun_timings(connection);
         let sun_settings = read_sun_settings(connection);
+        let (game_hour, timescale) = read_clock_globals(connection);
         let weathers = read_weathers(connection);
         let mut climate_weathers: HashMap<u32, Vec<ClimateWeather>> = HashMap::new();
         for (climate, entry) in read_rows(
@@ -592,6 +597,8 @@ impl EnvironmentCatalog {
             sun_timings,
             parent_worlds,
             sun_settings,
+            game_hour,
+            timescale,
         }
     }
 
@@ -709,6 +716,18 @@ impl EnvironmentCatalog {
     /// `sun::SunSettings::resolve` then uses the retail exe default for it (RF-SUN-003).
     pub fn sun_settings(&self) -> [Option<f32>; 5] {
         self.sun_settings
+    }
+
+    /// Winning `GameHour` global (`GLOB` `0x38` / `GameHour`) from the pack's `records` table,
+    /// when present and valid in `[0, 24)`.
+    pub fn game_hour(&self) -> Option<f64> {
+        self.game_hour
+    }
+
+    /// Winning `TimeScale` global (`GLOB` `0x3A` / `TimeScale`) from the pack's `records` table,
+    /// when present and valid in `[0, 1_000_000]`.
+    pub fn timescale(&self) -> Option<f64> {
+        self.timescale
     }
 
     /// Test catalog with one worldspace climate, its sun timing and the given GMSTs.
@@ -890,6 +909,122 @@ fn read_sun_settings(connection: &Connection) -> [Option<f32>; 5] {
         );
     }
     settings
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClockGlobal {
+    GameHour,
+    TimeScale,
+}
+
+impl ClockGlobal {
+    fn from_form_id(form_id: u32) -> Option<Self> {
+        match form_id {
+            0x38 => Some(Self::GameHour),
+            0x3A => Some(Self::TimeScale),
+            _ => None,
+        }
+    }
+
+    fn from_editor_id(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("GameHour") {
+            Some(Self::GameHour)
+        } else if name.eq_ignore_ascii_case("TimeScale") {
+            Some(Self::TimeScale)
+        } else {
+            None
+        }
+    }
+
+    fn valid(self, value: f64) -> bool {
+        value.is_finite()
+            && match self {
+                Self::GameHour => (0.0..24.0).contains(&value),
+                Self::TimeScale => (0.0..=1_000_000.0).contains(&value),
+            }
+    }
+}
+
+/// Read winning `GameHour` (`0x38`) and `TimeScale` (`0x3A`) `GLOB` payloads already published by
+/// the converter. Malformed or out-of-range records warn and are ignored while keeping valid
+/// neighbors, and a missing `records` table or missing record leaves its value `None`.
+fn read_clock_globals(connection: &Connection) -> (Option<f64>, Option<f64>) {
+    let mut game_hour = None;
+    let mut timescale = None;
+    let Ok(mut query) = connection.prepare(
+        "SELECT form_id, data FROM records WHERE record_type='GLOB' ORDER BY load_order, form_id",
+    ) else {
+        return (game_hour, timescale);
+    };
+    let Ok(rows) = query.query_map([], |row| {
+        Ok((row.get::<_, u32>(0)?, row.get::<_, Vec<u8>>(1)?))
+    }) else {
+        return (game_hour, timescale);
+    };
+    let mut invalid = 0;
+    for row in rows {
+        let Ok((form_id, bytes)) = row else {
+            invalid += 1;
+            continue;
+        };
+        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+        aligned.extend_from_slice(&bytes);
+        let Ok(record) =
+            rkyv::from_bytes::<shared::records::ArchivedRecordData, rkyv::rancor::Error>(&aligned)
+        else {
+            invalid += 1;
+            continue;
+        };
+        let id_target = ClockGlobal::from_form_id(form_id);
+        let mut edids = record.subrecords.iter().filter(|sub| sub.tag == *b"EDID");
+        let first_edid = edids.next();
+        let extra_edid = edids.next().is_some();
+        let edid_target = match first_edid {
+            Some(edid) => match std::str::from_utf8(&edid.data) {
+                Ok(name) => ClockGlobal::from_editor_id(name.trim_end_matches('\0')),
+                Err(_) => {
+                    if id_target.is_some() {
+                        invalid += 1;
+                    }
+                    continue;
+                }
+            },
+            None => None,
+        };
+        let target = match (id_target, edid_target) {
+            (Some(id_kind), Some(edid_kind)) if id_kind != edid_kind => {
+                invalid += 1;
+                continue;
+            }
+            (Some(kind), _) | (None, Some(kind)) => kind,
+            (None, None) => continue,
+        };
+        let mut fltvs = record.subrecords.iter().filter(|sub| sub.tag == *b"FLTV");
+        let value = fltvs.next().and_then(|sub| {
+            let raw: [u8; 4] = match sub.data.as_slice().try_into() {
+                Ok(bytes) => bytes,
+                Err(_) => return None,
+            };
+            Some(f64::from(f32::from_le_bytes(raw)))
+        });
+        if !extra_edid
+            && fltvs.next().is_none()
+            && let Some(value) = value.filter(|&v| target.valid(v))
+        {
+            match target {
+                ClockGlobal::GameHour => game_hour = Some(value),
+                ClockGlobal::TimeScale => timescale = Some(value),
+            }
+        } else {
+            invalid += 1;
+        }
+    }
+    if invalid > 0 {
+        eprintln!(
+            "warning: environment: ignored {invalid} unusable optional GLOB clock inputs; retaining valid settings"
+        );
+    }
+    (game_hour, timescale)
 }
 
 /// The `weathers` columns behind [`WeatherData`], in read order.
@@ -1665,5 +1800,164 @@ mod tests {
         let reduced_imgs = reduced_catalog.image_space(200).unwrap();
         assert_eq!(reduced_imgs.saturation, Some(1.25));
         assert_eq!(reduced_imgs.depth_of_field, [None; 4]);
+    }
+
+    fn insert_glob(
+        connection: &Connection,
+        form_id: u32,
+        load_order: i32,
+        edid: Option<&str>,
+        fltv: Option<&[u8]>,
+    ) {
+        let mut subrecords = Vec::new();
+        if let Some(name) = edid {
+            subrecords.push((b"EDID".to_vec(), format!("{name}\0").into_bytes()));
+        }
+        if let Some(bytes) = fltv {
+            subrecords.push((b"FLTV".to_vec(), bytes.to_vec()));
+        }
+        let data = converter::esm::extractors::serialize_subrecords(&subrecords);
+        connection
+            .execute(
+                "INSERT INTO records(form_id, record_type, load_order, data) VALUES(?1, 'GLOB', ?2, ?3)",
+                rusqlite::params![form_id, load_order, data],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn glob_clock_reads_form_id_case_insensitive_edid_and_load_order() {
+        let empty = Connection::open_in_memory().unwrap();
+        let empty_catalog = EnvironmentCatalog::from_connection(&empty);
+        assert_eq!(empty_catalog.game_hour(), None);
+        assert_eq!(empty_catalog.timescale(), None);
+
+        // Matched by canonical FormID (0x38, 0x3A) even without an EDID.
+        let by_id = Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&by_id).unwrap();
+        insert_glob(&by_id, 0x38, 0, None, Some(&8.5_f32.to_le_bytes()));
+        insert_glob(&by_id, 0x3A, 0, None, Some(&15.0_f32.to_le_bytes()));
+        let catalog = EnvironmentCatalog::from_connection(&by_id);
+        assert_eq!(catalog.game_hour(), Some(8.5));
+        assert_eq!(catalog.timescale(), Some(15.0));
+
+        // Matched by case-insensitive EDID with non-standard FormIDs, and overridden by higher
+        // load_order.
+        let by_edid = Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&by_edid).unwrap();
+        insert_glob(
+            &by_edid,
+            0x1001,
+            0,
+            Some("gamehour"),
+            Some(&6.0_f32.to_le_bytes()),
+        );
+        insert_glob(
+            &by_edid,
+            0x1002,
+            0,
+            Some("TIMESCALE"),
+            Some(&10.0_f32.to_le_bytes()),
+        );
+        insert_glob(
+            &by_edid,
+            0x1003,
+            0,
+            Some("OtherGlobal"),
+            Some(&99.0_f32.to_le_bytes()),
+        );
+        insert_glob(
+            &by_edid,
+            0x38,
+            2,
+            Some("GameHour"),
+            Some(&14.25_f32.to_le_bytes()),
+        );
+        insert_glob(
+            &by_edid,
+            0x3A,
+            3,
+            Some("TimeScale"),
+            Some(&0.0_f32.to_le_bytes()),
+        );
+        let catalog = EnvironmentCatalog::from_connection(&by_edid);
+        assert_eq!(catalog.game_hour(), Some(14.25));
+        assert_eq!(catalog.timescale(), Some(0.0));
+    }
+
+    #[test]
+    fn glob_clock_ignores_malformed_and_out_of_range_while_keeping_valid_neighbors() {
+        let connection = Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&connection).unwrap();
+        // Valid lower-load-order entries.
+        insert_glob(
+            &connection,
+            0x38,
+            0,
+            Some("GameHour"),
+            Some(&9.5_f32.to_le_bytes()),
+        );
+        insert_glob(
+            &connection,
+            0x3A,
+            0,
+            Some("TimeScale"),
+            Some(&25.0_f32.to_le_bytes()),
+        );
+        // Higher-load-order malformed / out-of-range overrides must be ignored, retaining 9.5 and
+        // 25.0.
+        insert_glob(&connection, 0x2001, 1, Some("GameHour"), Some(&[1, 2])); // short FLTV
+        insert_glob(&connection, 0x2002, 2, Some("GameHour"), None); // missing FLTV
+        insert_glob(
+            &connection,
+            0x2003,
+            3,
+            Some("GameHour"),
+            Some(&24.0_f32.to_le_bytes()),
+        );
+        insert_glob(
+            &connection,
+            0x2004,
+            4,
+            Some("GameHour"),
+            Some(&(-0.5_f32).to_le_bytes()),
+        );
+        insert_glob(
+            &connection,
+            0x2005,
+            5,
+            Some("GameHour"),
+            Some(&f32::NAN.to_le_bytes()),
+        );
+        insert_glob(
+            &connection,
+            0x2006,
+            1,
+            Some("TimeScale"),
+            Some(&(-1.0_f32).to_le_bytes()),
+        );
+        insert_glob(
+            &connection,
+            0x2007,
+            2,
+            Some("TimeScale"),
+            Some(&1_000_001.0_f32.to_le_bytes()),
+        );
+        insert_glob(
+            &connection,
+            0x2008,
+            3,
+            Some("TimeScale"),
+            Some(&f32::INFINITY.to_le_bytes()),
+        );
+        connection
+            .execute(
+                "INSERT INTO records(form_id, record_type, load_order, data) VALUES(0x9999, 'GLOB', 4, X'010203')",
+                [],
+            )
+            .unwrap();
+        let catalog = EnvironmentCatalog::from_connection(&connection);
+        assert_eq!(catalog.game_hour(), Some(9.5));
+        assert_eq!(catalog.timescale(), Some(25.0));
     }
 }

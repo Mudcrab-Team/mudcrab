@@ -163,6 +163,7 @@
     "crates/engine/src/world/environment.rs::prepare::239129b74dd812c4::1": null,
     "crates/engine/src/world/environment.rs::prepare::4c301bb68a34a2d7::1": "49f39ee36604227d",
     "crates/engine/src/world/environment.rs::prepare::4ec7c53222c8a758::1": null,
+    "crates/engine/src/world/environment.rs::prepare::678bf87c23139126::1": "55ab87d23204bf40",
     "crates/engine/src/world/environment.rs::prepare::f6dc4be1049bc192::1": "dfd2a083a31e4451",
     "crates/engine/src/world/environment.rs::prepare::fbb4d9e7039b7d1c::1": "95f513c40a0aa004",
     "crates/engine/src/world/imagespace.rs::prepare::6688130150955807::1": "21b8190fd7a3b16a",
