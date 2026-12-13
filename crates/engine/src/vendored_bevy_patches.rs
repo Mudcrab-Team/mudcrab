@@ -407,6 +407,7 @@ fn check_patches(pbr: &Path, render: &Path) {
             "src/render/mesh_view_types.wgsl",
             "FOG_MODE_POWER_RAMP_BLENDED",
         ),
+        ("src/render/fog.wgsl", "FOG_MODE_POWER_RAMP_BLENDED"),
         (
             "src/render/pbr_functions.wgsl",
             "fn fogged_by_opaque_composite(",
@@ -418,6 +419,14 @@ fn check_patches(pbr: &Path, render: &Path) {
             "{file} lost the blended-only power ramp fog (`{needed}` or its `{MARKER_POWER_RAMP}` marker)"
         );
     }
+    let fog_wgsl = code(&required_source(pbr, "src/render/fog.wgsl"));
+    assert!(
+        fog_wgsl.contains("const POWER_RAMP_BLENDED_OUTPUT_SCALE: f32 = 0.8333333;")
+            && fog_wgsl.contains(
+                "if (fog_params.mode == FOG_MODE_POWER_RAMP_BLENDED) { fog_rgb *= POWER_RAMP_BLENDED_OUTPUT_SCALE; }"
+            ),
+        "power_ramp_fog lost the blended output scale (0.8333333) for FOG_MODE_POWER_RAMP_BLENDED (#1091)"
+    );
     let functions = code(&required_source(pbr, "src/render/pbr_functions.wgsl"));
     assert!(
         functions.contains("view_bindings::fog.mode == mesh_view_types::FOG_MODE_POWER_RAMP_BLENDED && fogged_by_opaque_composite(pbr_input.material)"),
@@ -698,6 +707,14 @@ fn dropping_the_power_ramp_shader_branch_fails() {
 fn changing_the_power_ramp_formula_fails() {
     check_copy(&vendored_copy("src/render/fog.wgsl", |text| {
         text.replace("exp2(log2(s) * power)", "s")
+    }));
+}
+
+#[test]
+#[should_panic(expected = "lost the blended output scale")]
+fn dropping_power_ramp_blended_output_scale_fails() {
+    check_copy(&vendored_copy("src/render/fog.wgsl", |text| {
+        text.replace("fog_rgb *= POWER_RAMP_BLENDED_OUTPUT_SCALE;", "")
     }));
 }
 
