@@ -615,6 +615,8 @@ def extract_capture(
     tail_draws: int = 120,
 ) -> tuple[dict, dict | None, dict]:
     """Run live RenderDoc extraction and return (main_receipt, pre_vl_receipt, gates_report)."""
+    if tail_draws <= 0:
+        raise ValueError("tail_draws must be positive")
     capture_hash = sha256_file(capture_path)
     build_id = exe_sha256 or capture_hash
     client = RdocMcpClient(renderdoc_mcp)
@@ -937,6 +939,8 @@ def main() -> None:
     parser.add_argument("--ref-height", type=int, default=720, help="Reference viewport height for probe patch_px")
     parser.add_argument("--tail-draws", type=int, default=120, help="How many tail draws to scan backwards")
     args = parser.parse_args()
+    if args.tail_draws <= 0:
+        parser.error("--tail-draws must be positive")
 
     spec_doc = json.loads(args.shot_spec.read_text())
     shot = spec_doc["shots"][0] if "shots" in spec_doc else spec_doc

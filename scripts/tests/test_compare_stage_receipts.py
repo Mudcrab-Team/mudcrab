@@ -197,11 +197,12 @@ class CompareStageReceiptsTests(unittest.TestCase):
         self.assertEqual(skipped, [])
         self.assertEqual(passed, ["sunlit-thatch hdr_pre_tonemap", "sunlit-thatch output"])
 
-        # Equivalent yaw across 0 / 360 boundary matches.
-        north_ref, north_cand = receipt(), receipt()
-        north_ref["pose"]["yaw"] = 360.0
-        north_cand["pose"]["yaw"] = 0.0
-        self.assertEqual(run(north_ref, north_cand)[0], [])
+        # Equivalent yaw across 0 / 360 boundary and exact ANGLE_ABS_TOL boundary match.
+        for ref_yaw, cand_yaw in ((360.0, 0.0), (0.0, 0.0001), (359.9999, 0.0)):
+            north_ref, north_cand = receipt(), receipt()
+            north_ref["pose"]["yaw"] = ref_yaw
+            north_cand["pose"]["yaw"] = cand_yaw
+            self.assertEqual(run(north_ref, north_cand)[0], [])
 
     def test_small_real_pose_or_probe_shifts_and_non_finite_identity_still_fail(self):
         moved_pose = receipt()
