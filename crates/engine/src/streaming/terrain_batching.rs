@@ -716,9 +716,16 @@ pub(crate) struct LodBatchVisibility<'w, 's> {
     meshes: Option<ResMut<'w, Assets<Mesh>>>,
     commands: Commands<'w, 's>,
     readiness: Option<Res<'w, TerrainMeshUploadReadiness>>,
+    finalize_budget: Option<Res<'w, super::TerrainBatchFinalizeBudget>>,
 }
 
 impl LodBatchVisibility<'_, '_> {
+    pub(super) fn finalize_budget_micros(&self, default_micros: u64) -> u64 {
+        self.finalize_budget
+            .as_deref()
+            .map_or(default_micros, |override_budget| override_budget.0)
+    }
+
     pub(super) fn pending_count(&self) -> usize {
         self.chunks
             .iter()

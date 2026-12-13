@@ -1980,7 +1980,6 @@ pub(super) fn update_terrain_lod_visibility(
     mut held_cache: Local<HeldCache>,
     mut batches: terrain_batching::LodBatchVisibility,
     mut budget: Option<ResMut<StreamingCommitBudget>>,
-    finalize_budget: Option<Res<TerrainBatchFinalizeBudget>>,
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
 ) {
@@ -2335,20 +2334,17 @@ pub(super) fn update_terrain_lod_visibility(
     // within the commit time and despawn budget.
     let mut activated = false;
     if let Some(budget) = budget.as_deref_mut() {
+        let max_commit_micros = config.max_commit_micros_per_frame;
         let mut state = streaming.p1();
-        if terrain_batch_time_available(budget, config.max_commit_micros_per_frame) {
+        if terrain_batch_time_available(budget, max_commit_micros) {
             let activation_started = Instant::now();
-            let frame_budget_micros = finalize_budget
-                .as_deref()
-                .map_or(TERRAIN_BATCH_FRAME_BUDGET_MICROS, |override_budget| {
-                    override_budget.0
-                });
-            let finalize_budget_micros =
-                config.max_commit_micros_per_frame.min(frame_budget_micros);
+            let frame_budget_micros =
+                batches.finalize_budget_micros(TERRAIN_BATCH_FRAME_BUDGET_MICROS);
+            let finalize_budget_micros = max_commit_micros.min(frame_budget_micros);
             let finalized = batches.finalize_within_budget(
                 &mut state.replaced_source_quadrants,
                 budget.frame_started,
-                config.max_commit_micros_per_frame,
+                max_commit_micros,
                 finalize_budget_micros,
                 TERRAIN_BATCH_FINALIZE_MAX_PATCHES_PER_FRAME,
             );
