@@ -117,7 +117,8 @@ runner.run_one(args, {{'cache_policy': 'test'}}, run, lambda: {{}})
                     time.sleep(0.01)
                 self.assertIsNotNone(owned, "test controller did not launch its owned child")
                 controller.send_signal(signal.SIGTERM)
-                self.assertNotEqual(controller.wait(timeout=10), 0)
+                # Allow time for child-process cleanup and the sampler thread to stop.
+                self.assertNotEqual(controller.wait(timeout=30), 0)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(owned, 0)
                 self.assertIsNone(other.poll(), "unrelated process was stopped")

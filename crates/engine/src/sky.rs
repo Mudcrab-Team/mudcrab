@@ -194,8 +194,11 @@ impl WeatherLighting {
 
     /// The sun colour and flat ambient colour a `skyrim` scene holds before a weather or a cell
     /// writes them: the raw bytes of the sun and the mean of the `DALC` faces, with no sRGB
-    /// decode. `app::setup_world` spawns them from [`Self::default`]. The near objects keep them
-    /// for a weather that lacks a value (#1007), and the `DistantTree` LOD takes them then too.
+    /// decode. `app::setup_world` spawns them from [`Self::default`]. When an active weather lacks
+    /// a lighting value under `skyrim`, [`drive_exterior_lighting`] writes this fixed day light for
+    /// near objects (`STAND-IN(#1007): fixed day light replaces an incomplete weather record`)
+    /// instead of keeping the previous weather's colours, matching `DistantTree` LOD, and warns
+    /// once per weather and missing row.
     pub fn retail_flat_colours(&self) -> (Color, Color) {
         let mean = self.directional_ambient().mean;
         (
@@ -880,6 +883,20 @@ fn drive_sky_palette(
     palette.set_if_neq(source.sky_palette(*preset, clock.hour));
 }
 
+/// The missing lighting rows of `weather_id` not yet logged. Each `(weather_id, omission)` pair
+/// is returned once.
+fn unreported_weather_omissions<'a>(
+    reported: &mut std::collections::HashSet<(u32, String)>,
+    weather_id: u32,
+    omissions: &'a [String],
+) -> Vec<&'a str> {
+    omissions
+        .iter()
+        .filter(|omission| reported.insert((weather_id, (*omission).clone())))
+        .map(String::as_str)
+        .collect()
+}
+
 /// Follows the game clock: sets the exterior sun and ambient from the active weather at the
 /// clock's hour (#653).
 ///
@@ -895,14 +912,22 @@ fn drive_sky_palette(
 /// ([`DirectionalAmbientCube`]) at a brightness of 1, so a surface reads the ambient of its own
 /// normal. The flat ambient colour (the cube's mean) serves only what Bevy's own shaders draw.
 ///
-/// This runs under the `skyrim` profile only. `mudcrab` keeps its fixed look. A weather that lacks
-/// one of these colours leaves the light as it is (the start-up report names what is missing). A
-/// sun that holds an interior key light (`ExteriorSunState`) is not touched, and the ambient stays
-/// with it: the interior system owns both until the player returns outside. Values are written
-/// only when they differ, so a frozen clock leaves both change ticks quiet.
+/// This runs under the `skyrim` profile only. `mudcrab` keeps its fixed look. When an active
+/// weather lacks any `NAM0` Sunlight colour or `DALC` block, this system writes the fixed day
+/// light ([`WeatherLighting::default`], `STAND-IN(#1007): fixed day light replaces an incomplete
+/// weather record`) instead of keeping the previous weather's colours, matching `DistantTree` LOD
+/// ([`WeatherLighting::retail_flat_colours`]), and warns once per weather and missing row. A
+/// weatherless fixture run (`SceneGradeSource::weather` is `None`) leaves the built-in light as
+/// it is. A sun that holds an interior key light (`ExteriorSunState`) is not touched, and the
+/// ambient stays with it: the interior system owns both until the player returns outside. Values are
+/// written only when they differ, so a frozen clock leaves both change ticks quiet.
 ///
 /// The settings' sun colour, strength and ambient controls have no effect under `skyrim` (#1006):
 /// only the sun's on and off switch does.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a Bevy system: each argument is a resource or query it reads"
+)]
 pub(crate) fn drive_exterior_lighting(
     clock: Option<Res<crate::sun::GameClock>>,
     source: Option<Res<crate::color_pipeline::SceneGradeSource>>,
@@ -917,6 +942,7 @@ pub(crate) fn drive_exterior_lighting(
     >,
     ambient: Option<ResMut<GlobalAmbientLight>>,
     cube: Option<ResMut<DirectionalAmbientCube>>,
+    mut reported_omissions: Local<std::collections::HashSet<(u32, String)>>,
 ) {
     let (Some(clock), Some(source)) = (clock, source) else {
         return;
@@ -924,12 +950,37 @@ pub(crate) fn drive_exterior_lighting(
     if source.profile != crate::visual_profile::VisualProfile::Skyrim {
         return;
     }
-    let Some(lighting) = source
-        .weather
-        .as_ref()
-        .and_then(|weather| weather.lighting_at(clock.hour))
-    else {
+    let Some(weather) = source.weather.as_ref() else {
         return;
+    };
+    if suns.is_empty() {
+        return;
+    }
+    let lighting = if let Some(lighting) = weather.lighting_at(clock.hour) {
+        lighting
+    } else {
+        let weather_name = weather.editor_id.as_deref();
+        for omission in unreported_weather_omissions(
+            &mut reported_omissions,
+            weather.form_id,
+            &weather.lighting_omissions,
+        ) {
+            if let Some(editor_id) = weather_name {
+                warn!(
+                    weather = editor_id,
+                    form_id = format_args!("{:08X}", weather.form_id),
+                    "exterior lighting uses the fixed day light at every hour: the weather record has no {omission} (#1007)"
+                );
+            } else {
+                warn!(
+                    form_id = format_args!("{:08X}", weather.form_id),
+                    "exterior lighting uses the fixed day light at every hour: the weather record has no {omission} (#1007)"
+                );
+            }
+        }
+        // STAND-IN(#1007): the fixed day light replaces an incomplete weather record at every hour so
+        // near objects match tree LOD and never keep the previous weather's colours.
+        WeatherLighting::default()
     };
     let sunlight_scale = crate::retail_hdr::scene_block(image_space.as_deref()).sunlight_scale;
     let sun_on = settings.as_deref().is_none_or(|settings| settings.sun);
@@ -939,16 +990,11 @@ pub(crate) fn drive_exterior_lighting(
         0.0
     };
     let colour = crate::retail_lighting::raw_colour(lighting.sunlight);
-    let mut outside = false;
     for mut sun in &mut suns {
-        outside = true;
         if sun.color != colour || sun.illuminance != illuminance {
             sun.color = colour;
             sun.illuminance = illuminance;
         }
-    }
-    if !outside {
-        return;
     }
     // The near ambient is the whole `DALC` cube by normal (SPEC-1 section 2.5). Indoors the
     // interior system writes the cube of the cell.
@@ -2613,6 +2659,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn missing_weather_omissions_are_reported_once_per_weather_and_row() {
+        let mut reported = std::collections::HashSet::new();
+        let omissions = vec!["sunlight (Night)".to_owned(), "DALC (Sunrise)".to_owned()];
+        assert_eq!(
+            unreported_weather_omissions(&mut reported, 0x81A, &omissions),
+            ["sunlight (Night)", "DALC (Sunrise)"]
+        );
+        assert!(unreported_weather_omissions(&mut reported, 0x81A, &omissions).is_empty());
+        let extra = vec!["sunlight (Night)".to_owned(), "sunlight (Day)".to_owned()];
+        assert_eq!(
+            unreported_weather_omissions(&mut reported, 0x81A, &extra),
+            ["sunlight (Day)"]
+        );
+        assert_eq!(
+            unreported_weather_omissions(&mut reported, 0x81B, &omissions),
+            ["sunlight (Night)", "DALC (Sunrise)"]
+        );
+    }
+
     /// Under `skyrim` the exterior ambient is the whole cube, not its mean (#1010). The fixture's
     /// faces are all equal, so every slope is zero. The cube's mean is the raw bytes divided by
     /// 255, the object LOD material's rows, and not the sRGB-decoded flat colour.
@@ -2827,9 +2893,11 @@ mod tests {
         }
     }
 
-    /// A weather record without sun colours and DALC blocks gives no lighting: nothing is filled in.
+    /// An active weather record without sun colours and DALC blocks writes the fixed start-up day
+    /// light under `skyrim` (`STAND-IN(#1007)`), matching tree LOD rather than leaving the old
+    /// light alone.
     #[test]
-    fn a_record_without_sun_colours_leaves_the_light_alone() {
+    fn a_record_without_sun_colours_writes_the_stand_in_day_light() {
         use crate::visual_profile::VisualProfile;
         let (mut app, sun) = lighting_app(VisualProfile::Skyrim, 0.0);
         // A record with the sky colours and no sun colour or DALC at all.
@@ -2847,9 +2915,78 @@ mod tests {
                 .with_weather(VisualProfile::Skyrim, Some(bare)),
         );
         app.update();
+        let (expected_sun, expected_ambient) = WeatherLighting::default().retail_flat_colours();
         assert_eq!(
             app.world().get::<DirectionalLight>(sun).unwrap().color,
-            WeatherLighting::default().sunlight
+            expected_sun
+        );
+        assert_eq!(
+            app.world().resource::<GlobalAmbientLight>().color,
+            expected_ambient
+        );
+        assert_eq!(
+            *app.world().resource::<DirectionalAmbientCube>(),
+            WeatherLighting::default().directional_ambient()
+        );
+    }
+
+    #[test]
+    fn switching_from_complete_to_incomplete_weather_resets_near_lighting_to_stand_in() {
+        use crate::visual_profile::VisualProfile;
+
+        let (mut app, sun) = lighting_app(VisualProfile::Skyrim, 12.0);
+        // First frame: near objects reflect the complete fixture weather (200, 190, 180).
+        app.update();
+        assert_eq!(
+            app.world().get::<DirectionalLight>(sun).unwrap().color,
+            crate::retail_lighting::raw_bytes([200, 190, 180])
+        );
+
+        // Switch to an incomplete weather lacking a lighting colour: near objects must replace
+        // the previous weather's colours with the same STAND-IN(#1007) light as tree LOD.
+        let mut incomplete = crate::world::environment::Weather::default();
+        for time in crate::world::environment::TimeOfDay::ALL {
+            for name in ["sky_upper", "sky_lower", "horizon", "fog_near", "fog_far"] {
+                incomplete
+                    .colors
+                    .insert((name.to_owned(), time), [90, 100, 110]);
+            }
+        }
+        let timing = crate::sun::SunTiming([33, 60, 96, 123]);
+        let sky = crate::weather_sky::WeatherSky::from_weather(0x81B, &incomplete, timing).unwrap();
+        app.insert_resource(
+            crate::color_pipeline::SceneGradeSource::default()
+                .with_weather(VisualProfile::Skyrim, Some(sky)),
+        );
+        app.update();
+
+        let (fallback_sun, fallback_ambient) = WeatherLighting::default().retail_flat_colours();
+        assert_eq!(
+            app.world().get::<DirectionalLight>(sun).unwrap().color,
+            fallback_sun
+        );
+        assert_eq!(
+            app.world().resource::<GlobalAmbientLight>().color,
+            fallback_ambient
+        );
+        assert_eq!(
+            *app.world().resource::<DirectionalAmbientCube>(),
+            WeatherLighting::default().directional_ambient()
+        );
+
+        // Subsequent updates under the incomplete weather keep change ticks quiet.
+        app.update();
+        assert!(
+            !app.world()
+                .resource_ref::<GlobalAmbientLight>()
+                .is_changed()
+        );
+        assert!(
+            !app.world()
+                .entity(sun)
+                .get_ref::<DirectionalLight>()
+                .unwrap()
+                .is_changed()
         );
     }
 }

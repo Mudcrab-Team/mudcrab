@@ -27,7 +27,7 @@ all worktrees and lifecycle hooks must use the same override.
 | `builds/slot-0`, `builds/slot-1` | Two reusable Cargo output directories | `incremental` trimmed above a cap; idle pruning |
 | `pins/` | `--keep` pins for isolated builds | Expire by themselves |
 | `builds/isolated-*` | Validation builds owned by a checkout and task | Retired after a successful check or test, when superseded, or by `prune` |
-| `sccache/` | Compiled crates shared by isolated builds (see below) | sccache evicts the oldest entries above `MUDCRAB_SCCACHE_SIZE` (default 30G) |
+| `sccache/` | Compiled crates shared by isolated builds (see below) | sccache evicts the oldest entries above `MUDCRAB_SCCACHE_SIZE` (default 15G) |
 | `packs/` | Named converted packs and adjacent conversion caches | Explicit owner review |
 | `scratch/` | Temporary task-owned experiments | Owner checks consumers and removes finished work |
 | `evidence/` | Reports, checksums, receipts, selected binaries | Retain what supports current claims |
@@ -82,7 +82,7 @@ returns the output of the exact same compiler inputs, so build results do not ch
 
 Shared slots are not wrapped: they use incremental compilation, which sccache cannot cache.
 Set `MUDCRAB_NO_SCCACHE=1` to turn the cache off for one command. A `RUSTC_WRAPPER` that you
-set yourself is kept. `MUDCRAB_SCCACHE_SIZE` sets the cache limit (default `30G`).
+set yourself is kept. `MUDCRAB_SCCACHE_SIZE` sets the cache limit (default `15G`).
 
 sccache runs one background server, and the first command that starts it fixes its cache
 directory and size limit. Before each wrapped build, the wrapper asks the server where it
