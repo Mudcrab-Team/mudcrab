@@ -1094,6 +1094,7 @@ fn system_summary(snapshot: &Value, sanitizer: &Sanitizer) -> String {
                 "/session/active_space/name",
                 "/session/active_space",
                 "/session/cell",
+                "/session/cell_identity/name",
                 "/session/cell_identity",
             ],
         ),
