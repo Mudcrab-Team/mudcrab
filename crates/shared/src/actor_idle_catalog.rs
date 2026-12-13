@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const PATH: &str = "meshes/actor-idles/catalog.json";
 pub const VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ActorIdleCatalog {
     pub version: u32,
     pub bindings: Vec<ActorIdleBinding>,
@@ -20,7 +20,7 @@ pub struct ActorIdleCatalog {
     pub excluded: Vec<UnresolvedIdle>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActorIdleBinding {
     pub race_id: u32,
     pub sex: String,
@@ -36,7 +36,7 @@ pub struct ActorIdleBinding {
     pub clips: BTreeMap<String, ActorIdleClip>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActorIdleClip {
     pub scene: String,
     pub frame_count: u32,
@@ -47,7 +47,7 @@ pub struct ActorIdleClip {
     pub skipped_tracks: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IdleClipIssue {
     pub race_id: u32,
     pub sex: String,
@@ -58,7 +58,7 @@ pub struct IdleClipIssue {
     pub identified_as_idle: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnresolvedIdle {
     pub race_id: u32,
     pub sex: String,

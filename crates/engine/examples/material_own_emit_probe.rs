@@ -54,6 +54,7 @@ fn fixture(output: &Path) {
         shader_block: 0,
         texture_set_block: None,
         alpha_property_block: None,
+        alpha_property: None,
         shader_flags_1: (1 << 31) | (1 << 22),
         shader_flags_2: 1,
         base_color: [1.0; 4],
@@ -76,6 +77,7 @@ fn fixture(output: &Path) {
         uv_scale: [1.0; 2],
         texture_clamp_mode: 0,
         tint_color: None,
+        environment_map_scale: None,
     };
     let mut document =
         serde_json::json!({"asset":{"version":"2.0"},"meshes":[{"primitives":[{}]}]});

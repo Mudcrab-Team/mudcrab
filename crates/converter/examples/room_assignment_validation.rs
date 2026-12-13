@@ -5,7 +5,10 @@
 use color_eyre::{Result, eyre::ensure};
 use converter::{
     archive::ArchiveExtractor,
-    asset_path::{AssetKind, AssetSourceIndex, canonical_asset_path, is_authoring_resource},
+    asset_path::{
+        AssetKind, AssetSourceIndex, canonical_asset_path, is_authoring_resource,
+        is_authoring_source_name,
+    },
     mesh::{MeshConverter, SkeletonIndex, is_skeleton_path},
     pipeline::active_data_bsa_paths,
 };
@@ -30,9 +33,7 @@ fn run(args: &[String]) -> Result<()> {
     let data = Path::new(&args[0]);
     let assets = Path::new(&args[1]);
     validate_private_assets(assets)?;
-    let _asset_lock = shared::asset_lock::AssetLock::acquire_exclusive(assets)?;
-    // Any failure below leaves a visible incomplete marker instead of a previous success receipt.
-    write_receipt(assets, &serde_json::json!({"complete": false}))?;
+    let asset_lock = shared::asset_lock::AssetLock::acquire_exclusive(assets)?;
     let cells: BTreeSet<u32> = args[2]
         .split(',')
         .map(str::parse)
@@ -41,6 +42,19 @@ fn run(args: &[String]) -> Result<()> {
         assets.join("skyrim_world.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
+    for cell in &cells {
+        ensure!(
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cells WHERE id=?1 AND worldspace_id IS NULL
+                 AND grid_x IS NULL AND grid_y IS NULL)",
+                [cell],
+                |row| row.get::<_, bool>(0)
+            )?,
+            "requested cell {cell} is absent or exterior"
+        );
+    }
+    // From the first mutation onward, an interrupted run has an incomplete receipt.
+    publish_receipt(assets, &serde_json::json!({"complete": false}))?;
     let verified = conn.query_row(
         "SELECT count(*)=2 FROM room_graph_stats WHERE (name='visibility_version' AND value=2)
          OR (name='assignment_version' AND value=1)",
@@ -53,14 +67,6 @@ fn run(args: &[String]) -> Result<()> {
     );
     let mut models = BTreeSet::new();
     for &cell in &cells {
-        ensure!(
-            conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM cells WHERE id=?1)",
-                [cell],
-                |row| row.get::<_, bool>(0)
-            )?,
-            "requested cell {cell:#010x} is absent from the fixture database"
-        );
         let paths=conn.prepare("SELECT DISTINCT s.model_path FROM statics s JOIN \"references\" r ON r.base_form_id=s.id WHERE r.cell_id=?1 AND s.model_path IS NOT NULL AND s.model_path<>''")?
             .query_map([cell],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         for path in paths {
@@ -86,10 +92,29 @@ fn run(args: &[String]) -> Result<()> {
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     drop(conn);
-    let (sources, extracted, staged) =
-        prepare_model_sources(data, assets.parent().unwrap(), &models, &plugins)?;
-    let results = convert_capture_models(sources.path(), assets, &models, &staged)?;
-    converter::integration::finalize_world_database(assets)?;
+    let sources = capture_scratch(&asset_lock)?;
+    let (extracted, staged, textures) =
+        prepare_model_sources(data, sources.path(), &models, &plugins)?;
+    let results = convert_capture_models(sources.path(), assets, &models, &staged, &textures)?;
+    let changed: Vec<_> = results
+        .iter()
+        .filter(|result| result.converted)
+        .map(|result| {
+            result
+                .model
+                .with_extension("glb")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    if !changed.is_empty() {
+        converter::integration::refresh_converted_model_bounds(&asset_lock, &changed)?;
+    }
+    ensure!(
+        changed.len() == models.len() && results.iter().all(|result| result.error.is_none()),
+        "capture preparation incomplete: one or more requested source conversions failed: {}",
+        serde_json::to_string(&results)?
+    );
     let conn = Connection::open(assets.join("skyrim_world.db"))?;
     let bounds: u64 = conn.query_row("SELECT count(*) FROM room_model_bounds", [], |r| r.get(0))?;
     let report = serde_json::json!({
@@ -101,7 +126,7 @@ fn run(args: &[String]) -> Result<()> {
         "base_records_with_source_bounds": bounds,
         "results": results,
     });
-    write_receipt(assets, &report)?;
+    publish_receipt(assets, &report)?;
     println!(
         "Prepared {} models, {bounds} base records with source bounds",
         models.len()
@@ -109,10 +134,12 @@ fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn write_receipt(assets: &Path, report: &serde_json::Value) -> Result<()> {
-    let mut file = tempfile::NamedTempFile::new_in(assets)?;
-    serde_json::to_writer_pretty(file.as_file_mut(), report)?;
-    file.persist(assets.join("room-assignment-preparation.json"))?;
+const RECEIPT: &str = "room-assignment-preparation.json";
+
+fn publish_receipt(assets: &Path, report: &serde_json::Value) -> Result<()> {
+    let file = tempfile::NamedTempFile::new_in(assets)?;
+    serde_json::to_writer_pretty(file.as_file(), report)?;
+    file.persist(assets.join(RECEIPT))?;
     Ok(())
 }
 
@@ -147,52 +174,110 @@ fn validate_private_assets(assets: &Path) -> Result<()> {
     Ok(())
 }
 
+#[derive(serde::Serialize)]
+struct CaptureResult {
+    model: PathBuf,
+    converted: bool,
+    error: Option<String>,
+}
+
 fn convert_capture_models(
     sources: &Path,
     assets: &Path,
     models: &BTreeSet<PathBuf>,
     staged: &BTreeSet<PathBuf>,
-) -> Result<Vec<serde_json::Value>> {
+    textures: &BTreeSet<String>,
+) -> Result<Vec<CaptureResult>> {
     let paths = staged
         .iter()
         .map(|key| (key.clone(), sources.join(key)))
         .collect();
     let skeletons = SkeletonIndex::from_sources(&paths);
-    let results: Vec<_> = models
-        .par_iter()
-        .map(|model| {
-            let source = sources.join(model);
-            let output = assets.join(model).with_extension("glb");
-            let converted = source.is_file().then(|| {
-                MeshConverter::convert_nif_to_glb_from_index(model, &source, &output, &skeletons)
-                    .map_err(|error| format!("{error:#}"))
-            });
-            serde_json::json!({
-                "model": model,
-                "converted": matches!(converted, Some(Ok(()))),
-                "error": converted.and_then(|result| result.err())
-            })
+    let keys: Vec<_> = models
+        .iter()
+        .map(|model| model.with_extension("glb").to_string_lossy().into_owned())
+        .collect();
+    let root = assets.canonicalize()?;
+    let installed =
+        converter::integration::installed_glb_paths(&root, keys.iter().map(String::as_str))?;
+    let outputs: Vec<_> = models
+        .iter()
+        .zip(keys)
+        .map(|(model, key)| {
+            let output = installed
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| root.join(key));
+            (model, output)
         })
         .collect();
-    ensure!(
-        results.iter().all(|result| result["converted"] == true),
-        "capture preparation incomplete: one or more requested source conversions failed: {}",
-        serde_json::to_string(&results)?
-    );
+    let results: Vec<_> = outputs
+        .par_iter()
+        .map(|(model, output)| {
+            let source = sources.join(model);
+            let converted = if source.is_file() {
+                MeshConverter::convert_nif_to_glb_from_index(model, &source, output, &skeletons)
+                    .map_err(|error| format!("{error:#}"))
+            } else {
+                Err(format!("missing staged model {}", source.display()))
+            };
+            CaptureResult {
+                model: (*model).clone(),
+                converted: converted.is_ok(),
+                error: converted
+                    .and_then(|()| {
+                        MeshConverter::prune_glb_texture_uris(&root, output, textures)
+                            .map(|_| ())
+                            .map_err(|error| format!("{error:#}"))
+                    })
+                    .err(),
+            }
+        })
+        .collect();
     Ok(results)
+}
+
+fn capture_scratch(lock: &shared::asset_lock::AssetLock) -> Result<tempfile::TempDir> {
+    const NAME: &str = ".room-assignment-nifs";
+    const MARKER: &str = ".capture-owner";
+    const SIGNATURE: &[u8] = b"Mudcrab private capture scratch v1\n";
+    let parent = lock.asset_dir();
+    let path = parent.join(NAME);
+    if path.try_exists()? || path.is_symlink() {
+        ensure!(
+            path.symlink_metadata()?.is_dir(),
+            "invalid capture scratch directory"
+        );
+        let owner = path.join(MARKER);
+        if owner.try_exists()? {
+            ensure!(
+                owner.symlink_metadata()?.is_file() && fs::read(&owner)? == SIGNATURE,
+                "unrecognized capture scratch ownership at {}",
+                path.display()
+            );
+            ArchiveExtractor::reclaim_abandoned(&path)?;
+            fs::remove_dir_all(&path)?;
+        } else {
+            // An interruption between creating the directory and marking it can leave an empty root.
+            fs::remove_dir(&path)?;
+        }
+    }
+    let sources = tempfile::Builder::new()
+        .prefix(NAME)
+        .rand_bytes(0)
+        .tempdir_in(parent)?;
+    fs::write(sources.path().join(MARKER), SIGNATURE)?;
+    Ok(sources)
 }
 
 fn prepare_model_sources(
     data: &Path,
-    parent: &Path,
+    sources: &Path,
     models: &BTreeSet<PathBuf>,
     plugins: &[String],
-) -> Result<(tempfile::TempDir, usize, BTreeSet<PathBuf>)> {
-    let sources = tempfile::Builder::new()
-        .prefix("room-assignment-nifs-")
-        .tempdir_in(parent)?;
+) -> Result<(usize, BTreeSet<PathBuf>, BTreeSet<String>)> {
     if models.is_empty() {
-        return Ok((sources, 0, BTreeSet::new()));
+        return Ok((0, BTreeSet::new(), BTreeSet::new()));
     }
     let directories: BTreeSet<_> = models.iter().filter_map(|path| path.parent()).collect();
     // Full-cover ranking uses skeletons from all sources and joint names from
@@ -206,7 +291,20 @@ fn prepare_model_sources(
     let plugins: Vec<_> = plugins.iter().map(PathBuf::from).collect();
     let archives = active_data_bsa_paths(data, &plugins)?;
     let mut staged = BTreeSet::new();
-    let is_runtime = |name: &str| !is_authoring_resource(name);
+    let is_runtime = |name: &str| !is_authoring_source_name(name);
+    let mut textures: BTreeSet<_> = AssetSourceIndex::build_with_name_filter(
+        &[data.to_path_buf()],
+        AssetKind::Texture,
+        |name| {
+            is_runtime(name)
+                && Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dds"))
+        },
+    )?
+    .assets()
+    .map(|asset| asset.key.clone())
+    .collect();
     let loose = AssetSourceIndex::build_with_name_filter(
         &[data.to_path_buf()],
         AssetKind::Mesh,
@@ -217,9 +315,9 @@ fn prepare_model_sources(
         if needed(path) {
             staged.insert(path.to_owned());
             if let Some(parent) = path.parent() {
-                fs::create_dir_all(sources.path().join(parent))?;
+                fs::create_dir_all(sources.join(parent))?;
             }
-            fs::copy(&source.path, sources.path().join(path))?;
+            fs::copy(&source.path, sources.join(path))?;
         }
     }
     // Higher-priority sources claim each path first. Selection and extraction
@@ -228,19 +326,55 @@ fn prepare_model_sources(
     for archive in archives.iter().rev() {
         let files = ArchiveExtractor::extract_matching_with_name_filter(
             archive,
-            sources.path(),
+            sources,
             is_runtime,
-            |path| needed(path) && !staged.contains(path),
+            |path| {
+                if path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("dds"))
+                {
+                    textures.insert(path.to_string_lossy().into_owned());
+                }
+                needed(path) && !staged.contains(path)
+            },
         )?;
         extracted += files.len();
         staged.extend(files.into_iter().map(|file| file.path));
     }
-    Ok((sources, extracted, staged))
+    Ok((extracted, staged, textures))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prepare_model_sources(
+        data: &Path,
+        parent: &Path,
+        models: &BTreeSet<PathBuf>,
+        plugins: &[String],
+    ) -> Result<(tempfile::TempDir, usize, BTreeSet<PathBuf>)> {
+        let sources = tempfile::tempdir_in(parent)?;
+        let (count, staged, _) =
+            super::prepare_model_sources(data, sources.path(), models, plugins)?;
+        Ok((sources, count, staged))
+    }
+
+    #[test]
+    fn capture_retry_recovers_its_own_scratch() {
+        let root = tempfile::tempdir().unwrap();
+        let lock = shared::asset_lock::AssetLock::acquire_exclusive(root.path()).unwrap();
+        let previous = capture_scratch(&lock).unwrap().keep();
+        fs::write(previous.join("old.nif"), b"previous run").unwrap();
+        let retry = capture_scratch(&lock).unwrap();
+        assert_eq!(retry.path(), previous);
+        assert!(!retry.path().join("old.nif").exists());
+        drop(retry);
+        fs::create_dir(&previous).unwrap();
+        fs::write(previous.join("unrelated"), b"preserve").unwrap();
+        assert!(capture_scratch(&lock).is_err());
+        assert!(previous.join("unrelated").exists());
+    }
 
     #[cfg(unix)]
     use converter::esm::exporter::create_tables;
@@ -274,14 +408,32 @@ mod tests {
                 .contains("authored room assignments")
         );
         conn.execute_batch(
-            "INSERT INTO room_graph_stats VALUES('assignment_version',1);
+            "INSERT INTO room_graph_stats VALUES('assignment_version',1),('occlusion_version',1);
+             INSERT INTO room_occluders VALUES(83,8,3,0,0,0,0,0,0,1,1,0,1,0,0,0,NULL);
+             INSERT INTO room_occluder_links VALUES(99,0,83,1);
+             INSERT INTO statics(id,flags,model_path,bounds_valid,bounds_min_x) VALUES(91,0,'unselected.glb',1,-17);
              INSERT INTO room_reference_rules VALUES(81,8,'unknown',NULL);
              INSERT INTO room_portals VALUES(82,0,8,0,0,0,0,0,0,1,1,NULL,NULL,1,0);",
         )
         .unwrap();
-        for selection in ["7", "7,8"] {
+        let fresh = root.join("fresh");
+        fs::create_dir(&fresh).unwrap();
+        drop(conn);
+        fs::copy(
+            assets.join("skyrim_world.db"),
+            fresh.join("skyrim_world.db"),
+        )
+        .unwrap();
+        for (copy, selection) in [(&assets, "7"), (&assets, "7,8"), (&fresh, "7,8")] {
+            args[1] = copy.display().to_string();
             args[2] = selection.into();
             run(&args).unwrap();
+            let conn = Connection::open(copy.join("skyrim_world.db")).unwrap();
+            let planes: u32 = conn.query_row(
+                "SELECT count(*) FROM room_occluders o JOIN room_occluder_links l ON l.linked_ref=o.ref_id
+                 WHERE o.cell_id=8 AND o.ref_id=83 AND l.ref_id=99", [], |row| row.get(0)
+            ).unwrap();
+            assert_eq!(planes, 1);
             let state: (bool, String, bool, bool) = conn
                 .query_row(
                     "SELECT g.complete,r.assignment,p.unbounded_a,p.unbounded_b
@@ -293,7 +445,176 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(state, (false, "unknown".to_owned(), true, false));
+            assert_eq!(
+                conn.query_row(
+                    "SELECT bounds_min_x FROM statics WHERE id=91 AND bounds_valid=1",
+                    [],
+                    |r| r.get::<_, f64>(0)
+                )
+                .unwrap(),
+                -17.0
+            );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn invalid_requests_preserve_the_existing_graph_and_empty_interiors_can_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let assets = root.join("assets");
+        let data = root.join("Data");
+        fs::create_dir(&assets).unwrap();
+        fs::create_dir(&data).unwrap();
+        let db = assets.join("skyrim_world.db");
+        let conn = Connection::open(&db).unwrap();
+        create_tables(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cells(id,flags,worldspace_id) VALUES(7,1,NULL),(8,0,1);
+            INSERT INTO room_graph_cells VALUES(9,0);
+            INSERT INTO room_graph_stats VALUES('visibility_version',2),('assignment_version',1);",
+        )
+        .unwrap();
+        drop(conn);
+        let prepare = |cells: &str| {
+            run(&[
+                data.display().to_string(),
+                assets.display().to_string(),
+                cells.to_owned(),
+            ])
+        };
+        fs::write(assets.join(RECEIPT), b"previous receipt").unwrap();
+        for cells in ["7,999", "7,8"] {
+            assert!(
+                prepare(cells)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("absent or exterior")
+            );
+            assert_eq!(fs::read(assets.join(RECEIPT)).unwrap(), b"previous receipt");
+            assert_eq!(
+                Connection::open(&db)
+                    .unwrap()
+                    .query_row("SELECT cell_id FROM room_graph_cells", [], |r| r
+                        .get::<_, u32>(0))
+                    .unwrap(),
+                9
+            );
+        }
+        prepare("7").unwrap();
+        let receipt: serde_json::Value =
+            serde_json::from_reader(fs::File::open(assets.join(RECEIPT)).unwrap()).unwrap();
+        assert_eq!(receipt["complete"], true);
+        assert_eq!(receipt["requested_models"], 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sibling_receipts_are_independent_even_if_originally_hard_linked() {
+        let root = tempfile::tempdir().unwrap();
+        let a = root.path().join("a");
+        let b = root.path().join("b");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        publish_receipt(&a, &serde_json::json!({"complete":true})).unwrap();
+        fs::hard_link(a.join(RECEIPT), b.join(RECEIPT)).unwrap();
+        publish_receipt(&b, &serde_json::json!({"complete":false})).unwrap();
+        for (copy, complete) in [(a, true), (b, false)] {
+            let receipt: serde_json::Value =
+                serde_json::from_reader(fs::File::open(copy.join(RECEIPT)).unwrap()).unwrap();
+            assert_eq!(receipt["complete"], complete);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_capture_refreshes_only_successful_outputs() {
+        use dummy_content::nif::{StaticShape, static_shape};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let assets = root.join("assets");
+        let data = root.join("Data");
+        fs::create_dir_all(data.join("meshes")).unwrap();
+        fs::create_dir_all(assets.join("meshes")).unwrap();
+        let mesh = static_shape(&StaticShape {
+            name: "Triangle",
+            positions: &[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+            normals: &[[0., 0., 1.]; 3],
+            uvs: &[[0., 0.]; 3],
+            indices: &[[0, 1, 2]],
+            diffuse: "textures/d.dds",
+            normal_texture: "textures/n.dds",
+        })
+        .unwrap();
+        fs::create_dir(data.join("textures")).unwrap();
+        fs::write(data.join("textures/d.dds"), b"present source").unwrap();
+        fs::write(data.join("meshes/good.nif"), mesh).unwrap();
+        fs::write(data.join("meshes/bad.nif"), b"invalid fixture").unwrap();
+        fs::write(
+            assets.join("meshes/good.glb"),
+            b"previous successful output",
+        )
+        .unwrap();
+        fs::write(assets.join("meshes/bad.glb"), b"previous output").unwrap();
+        let conn = Connection::open(assets.join("skyrim_world.db")).unwrap();
+        create_tables(&conn).unwrap();
+        conn.execute_batch("INSERT INTO cells(id,flags) VALUES(7,0);
+            INSERT INTO room_graph_stats VALUES('visibility_version',2),('assignment_version',1);
+            INSERT INTO statics(id,flags,model_path,bounds_valid,bounds_min_x) VALUES
+                (91,0,'good.nif',1,-17),(92,0,'bad.nif',1,-17),(93,0,'missing.nif',1,-17);
+            INSERT INTO [references](id,cell_id,base_form_id,is_exterior,pos_x,pos_y,pos_z,rot_x,rot_y,rot_z)
+                VALUES (11,7,91,0,0,0,0,0,0,0),(12,7,92,0,0,0,0,0,0,0),(13,7,93,0,0,0,0,0,0,0);").unwrap();
+        let args = [
+            data.display().to_string(),
+            assets.display().to_string(),
+            "7".into(),
+        ];
+        let error = run(&args).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requested source conversions failed"),
+            "{error:#}"
+        );
+        let detail = error.to_string();
+        let (_, results) = detail
+            .split_once("requested source conversions failed: ")
+            .unwrap();
+        let results: Vec<serde_json::Value> = serde_json::from_str(results).unwrap();
+        let missing = results
+            .iter()
+            .find(|result| result["model"] == "meshes/missing.nif")
+            .unwrap();
+        assert_eq!(missing["converted"], false);
+        let diagnostic = missing["error"].as_str().unwrap();
+        assert!(diagnostic.starts_with("missing staged model "));
+        assert!(diagnostic.ends_with("/meshes/missing.nif"));
+        let bound = |id| {
+            conn.query_row(
+                "SELECT bounds_min_x FROM statics WHERE id=?1 AND bounds_valid=1",
+                [id],
+                |r| r.get::<_, f64>(0),
+            )
+            .unwrap()
+        };
+        let glb = fs::read(assets.join("meshes/good.glb")).unwrap();
+        let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let json: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+        let images = json["images"].as_array().unwrap();
+        assert_eq!(images.len(), 1, "{images:?}");
+        assert!(images[0]["uri"].as_str().unwrap().contains("/d."));
+        assert_eq!(bound(91), 0.);
+        assert_eq!(bound(92), -17.);
+        assert_eq!(bound(93), -17.);
+        assert_eq!(
+            fs::read(assets.join("meshes/bad.glb")).unwrap(),
+            b"previous output"
+        );
+        let receipt = fs::read(assets.join("room-assignment-preparation.json")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&receipt).unwrap()["complete"],
+            false
+        );
     }
 
     #[cfg(unix)]
@@ -305,7 +626,7 @@ mod tests {
         fs::create_dir(&assets).unwrap();
         let database = assets.join("skyrim_world.db");
         fs::write(&database, b"independent database").unwrap();
-        let report = assets.join("room-assignment-preparation.json");
+        let report = assets.join(RECEIPT);
         fs::write(&report, b"previous receipt").unwrap();
         let reader = shared::asset_lock::AssetLock::acquire_shared(&assets).unwrap();
         let args = vec![
@@ -330,52 +651,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn missing_cell_preserves_graph_and_sibling_receipt() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
-        let first = root.join("first");
-        let second = root.join("second");
-        fs::create_dir(&first).unwrap();
-        fs::create_dir(&second).unwrap();
-        let successful = serde_json::json!({"complete": true});
-        write_receipt(&first, &successful).unwrap();
-        let db = second.join("skyrim_world.db");
-        let conn = Connection::open(&db).unwrap();
-        create_tables(&conn).unwrap();
-        conn.execute_batch(
-            "INSERT INTO cells(id,flags) VALUES(7,0);
-          INSERT INTO room_graph_stats(name,value) VALUES('visibility_version',2),('assignment_version',1);
-          INSERT INTO room_graph_cells(cell_id,complete) VALUES(7,1);",
-        )
-        .unwrap();
-        let args = [
-            root.display().to_string(),
-            second.display().to_string(),
-            "7,8".into(),
-        ];
-        assert!(run(&args).unwrap_err().to_string().contains("0x00000008"));
-        assert!(
-            conn.query_row(
-                "SELECT complete FROM room_graph_cells WHERE cell_id=7",
-                [],
-                |r| r.get::<_, bool>(0)
-            )
-            .unwrap()
-        );
-        for (copy, expected) in [
-            (first, successful),
-            (second, serde_json::json!({"complete":false})),
-        ] {
-            let saved = fs::read(copy.join("room-assignment-preparation.json")).unwrap();
-            assert_eq!(
-                serde_json::from_slice::<serde_json::Value>(&saved).unwrap(),
-                expected
-            );
-        }
-    }
-
     #[cfg(not(unix))]
     #[test]
     fn capture_preparation_refuses_unverified_database_independence() {
@@ -396,7 +671,7 @@ mod tests {
                 .contains("requires Unix hard-link validation")
         );
         assert_eq!(fs::read(&database).unwrap(), b"independent database");
-        assert!(!assets.join("room-assignment-preparation.json").exists());
+        assert!(!assets.join(RECEIPT).exists());
     }
 
     #[cfg(unix)]
@@ -465,13 +740,17 @@ mod tests {
         fs::write(&output, b"previous capture").unwrap();
         let models = BTreeSet::from([model.clone()]);
         assert!(
-            convert_capture_models(&sources, &assets, &models, &models).is_err(),
+            !convert_capture_models(&sources, &assets, &models, &models, &BTreeSet::new()).unwrap()
+                [0]
+            .converted,
             "a missing source must abort before finalization"
         );
         fs::create_dir(sources.join("meshes")).unwrap();
         fs::write(sources.join(model), b"invalid NIF").unwrap();
         assert!(
-            convert_capture_models(&sources, &assets, &models, &models).is_err(),
+            !convert_capture_models(&sources, &assets, &models, &models, &BTreeSet::new()).unwrap()
+                [0]
+            .converted,
             "a failed conversion must abort before finalization"
         );
     }
@@ -489,6 +768,100 @@ mod tests {
         )
         .unwrap();
         path
+    }
+
+    #[test]
+    fn staged_skinned_mesh_matches_the_normal_tree_with_an_unplaced_skeleton() {
+        use dummy_content::nif::{LegacySkin, SkinInstanceKind, legacy_skinned_shape};
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("Data");
+        fs::create_dir(&data).unwrap();
+        let model = Path::new("meshes/actors/moth/body.nif");
+        let skeleton = Path::new("meshes/actors/other/skeleton.nif");
+        let skin = LegacySkin {
+            name: "CaptureSkin",
+            instance_kind: SkinInstanceKind::Plain,
+            bone_transforms: [([0.0; 3], [0.0, 0.0, 0.0, 1.0], 1.0); 2],
+            palette: &[0, 1],
+            weights: &[[1.0, 0.0, 0.0, 0.0]; 4],
+            with_geometry: true,
+            joint_override: None,
+        };
+        let mesh = legacy_skinned_shape(&skin).unwrap();
+        use nom_derive::Parse;
+        use project_wormhole_nif::nif_header::NifHeader;
+        let mut rig = legacy_skinned_shape(&LegacySkin {
+            with_geometry: false,
+            ..skin
+        })
+        .unwrap();
+        let (blocks, _) = NifHeader::parse(&rig).unwrap();
+        let root_node = rig.len() - blocks.len();
+        // Name the skeleton root with the first entry in the fixture’s string table.
+        rig[root_node..root_node + 4].copy_from_slice(&0u32.to_le_bytes());
+        let (_, parsed) = project_wormhole_nif::nif_file::NifFile::parse(&rig).unwrap();
+        assert_eq!(parsed.blocks[0].as_node().unwrap().children, [1, 2]);
+        let archive = data.join("Skyrim - Meshes.bsa");
+        fs::write(
+            &archive,
+            dummy_content::bsa::v105(
+                &[
+                    dummy_content::Entry::new(model.to_str().unwrap(), &mesh),
+                    dummy_content::Entry::new(skeleton.to_str().unwrap(), &rig),
+                ],
+                dummy_content::bsa::Compression::None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let normal = root.path().join("normal");
+        ArchiveExtractor::extract(&archive, &normal).unwrap();
+        let (staged, count, _) = prepare_model_sources(
+            &data,
+            root.path(),
+            &BTreeSet::from([model.to_owned()]),
+            &["Skyrim.esm".to_owned()],
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        let convert = |tree: &Path| {
+            let nif = tree.join(model);
+            assert_eq!(MeshConverter::dependency_paths(&nif), [tree.join(skeleton)]);
+            let glb = tree.join("output.glb");
+            MeshConverter::convert_nif_to_glb(&nif, &glb).unwrap();
+            fs::read(glb).unwrap()
+        };
+        assert_eq!(convert(&normal), convert(staged.path()));
+    }
+
+    #[test]
+    fn archive_texture_inventory_decodes_each_name_once() {
+        use dummy_content::{Entry, bsa};
+
+        let data = tempfile::tempdir().unwrap();
+        let sources = tempfile::tempdir().unwrap();
+        let archive = data.path().join("Skyrim - Textures.bsa");
+        let models = BTreeSet::from([PathBuf::from("meshes/test.nif")]);
+        let entries = [
+            Entry::new("textures/a%2520b.dds", b"dds"),
+            Entry::new("textures/a%20b.dds", b"dds"),
+        ];
+        for count in 1..=entries.len() {
+            fs::write(
+                &archive,
+                bsa::v105(&entries[..count], bsa::Compression::None).unwrap(),
+            )
+            .unwrap();
+            let (_, _, textures) = super::prepare_model_sources(
+                data.path(),
+                sources.path(),
+                &models,
+                &["Skyrim.esm".into()],
+            )
+            .unwrap();
+            assert!(textures.contains("textures/a%20b.dds"));
+            assert_eq!(textures.contains("textures/a b.dds"), count == 2);
+        }
     }
 
     #[test]
@@ -535,6 +908,7 @@ mod tests {
         for (directory, bytes) in [
             ("Meshes", b"runtime".as_slice()),
             ("CalienteTools/Meshes", b"authoring".as_slice()),
+            ("%43alienteTools/Meshes", b"encoded authoring".as_slice()),
         ] {
             fs::create_dir_all(data.join(directory)).unwrap();
             fs::write(data.join(directory).join("Test.NIF"), bytes).unwrap();
@@ -609,14 +983,20 @@ mod tests {
             )
             .unwrap();
         };
-        write_later("CalienteTools/Meshes/Test.NIF");
-        let (sources, count, _) =
-            prepare_model_sources(&data, root.path(), &models, &plugins).unwrap();
-        assert_eq!(count, 1);
-        assert_eq!(
-            fs::read(sources.path().join(model)).unwrap(),
-            b"later runtime"
-        );
+        for alias in [
+            "CalienteTools/Meshes/Test.NIF",
+            "%43alienteTools/Meshes/Test.NIF",
+            "tools%5cCalienteTools%2fMeshes/Test.NIF",
+        ] {
+            write_later(alias);
+            let (sources, count, _) =
+                prepare_model_sources(&data, root.path(), &models, &plugins).unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(
+                fs::read(sources.path().join(&model)).unwrap(),
+                b"later runtime"
+            );
+        }
 
         write_later("Runtime/Meshes/Test.NIF");
         let error = prepare_model_sources(&data, root.path(), &models, &plugins).unwrap_err();
@@ -699,8 +1079,11 @@ mod tests {
             prepare_model_sources(&data, root.path(), &models, &plugins).unwrap();
         assert_eq!(count, 4);
         assert_eq!(fs::read(sources.path().join(skeleton)).unwrap(), winner);
-        convert_capture_models(sources.path(), &assets, &models, &staged).unwrap();
-        let output = assets.join(model).with_extension("glb");
+        let output = assets.join("Meshes/Actors/Selected/50%Fern.GLB");
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+        fs::write(&output, b"old winner").unwrap();
+        convert_capture_models(sources.path(), &assets, &models, &staged, &BTreeSet::new())
+            .unwrap();
         let captured = fs::read(&output).unwrap();
         let bone_translation = |bytes: &[u8]| {
             gltf::Gltf::from_slice(bytes)
@@ -720,13 +1103,15 @@ mod tests {
             Some(&sources.path().join(skeleton)),
         )
         .unwrap();
+        MeshConverter::prune_glb_texture_uris(&assets, &output, &BTreeSet::new()).unwrap();
         assert_eq!(fs::read(&output).unwrap(), captured);
         MeshConverter::convert_nif_to_glb_with_skeleton(&sources.path().join(model), &output, None)
             .unwrap();
         assert_eq!(bone_translation(&fs::read(&output).unwrap()), [0.0; 3]);
         fs::remove_file(sources.path().join(sibling_path)).unwrap();
         staged.remove(Path::new(sibling_path));
-        convert_capture_models(sources.path(), &assets, &models, &staged).unwrap();
+        convert_capture_models(sources.path(), &assets, &models, &staged, &BTreeSet::new())
+            .unwrap();
         assert_eq!(
             bone_translation(&fs::read(output).unwrap()),
             [7.0, 0.0, 0.0]

@@ -25,6 +25,7 @@ pub mod grass_cache;
 pub mod inhouse;
 mod inhouse_script_properties;
 mod inhouse_terrain_diagnostics;
+pub(crate) mod large_references;
 mod legacy_text;
 pub mod load_order;
 pub mod lodsettings;
@@ -70,11 +71,15 @@ pub(crate) struct RecordConversion {
     pub(crate) records: HashMap<u32, RawRecord>,
     pub(crate) warnings: Vec<String>,
     pub(crate) notices: Vec<String>,
+    /// Records omitted on purpose because they have no usable value. Not failures (#811).
+    pub(crate) omissions: Vec<crate::cache::IntendedOmission>,
     /// In-house stage seconds for the database profile; legacy exports record none.
     pub(crate) phases: std::collections::BTreeMap<String, f64>,
 }
 
 struct LegacyPluginMerge {
+    large_references: large_references::LargeReferences,
+    deleted_ids: HashSet<u32>,
     conversion: RecordConversion,
     damaged_cells: HashSet<u32>,
     room_link_layouts: HashMap<u32, rooms::RoomLinkLayout>,
@@ -89,7 +94,7 @@ struct LegacyPlacementCandidate {
 struct LegacyPlacementPredecessor {
     previous: Option<RawRecord>,
     previous_layout: Option<rooms::RoomLinkLayout>,
-    previous_damage: Option<HashSet<u32>>,
+    previous_damage: Option<HashSet<Option<u32>>>,
     previous_candidate: Option<LegacyPlacementCandidate>,
 }
 
@@ -97,7 +102,8 @@ struct LegacyPlacementPredecessor {
 /// A later usable record or deletion supersedes damage with a proven identity.
 #[derive(Default)]
 struct PlacementDamage {
-    cells_by_reference: HashMap<Option<u32>, HashSet<u32>>,
+    cells_by_reference: HashMap<Option<u32>, HashSet<Option<u32>>>,
+    unknown_scope: bool,
 }
 
 impl PlacementDamage {
@@ -135,8 +141,13 @@ impl PlacementDamage {
         let cell = source_cell
             .and_then(|raw| header_runtime_id(b"CELL", raw, plugin, order))
             .filter(|&cell| cell != 0);
-        if id.is_some() || cell.is_some() {
-            self.cells_by_reference.entry(id).or_default().extend(cell);
+        if id.is_none() && cell.is_none() {
+            self.unknown_scope = true;
+        } else {
+            let cells = self.cells_by_reference.entry(id).or_default();
+            if source_cell.is_some() {
+                cells.insert(cell);
+            }
         }
     }
 
@@ -145,14 +156,27 @@ impl PlacementDamage {
     }
 
     fn affected_cells(self, winners: &HashMap<u32, RawRecord>) -> HashSet<u32> {
+        let all_cells = || {
+            winners
+                .values()
+                .filter(|record| record.record_type == *b"CELL")
+                .map(|record| record.form_id)
+                .collect()
+        };
+        if self.unknown_scope {
+            return all_cells();
+        }
         let mut cells = HashSet::new();
         for (id, rejected) in self.cells_by_reference {
-            cells.extend(rejected);
-            if let Some(earlier) = id.and_then(|id| winners.get(&id))
-                && is_placed_record_type(&earlier.record_type)
-            {
-                cells.extend(earlier.cell_form_id);
+            let earlier_cell = id
+                .and_then(|id| winners.get(&id))
+                .filter(|record| is_placed_record_type(&record.record_type))
+                .and_then(|record| record.cell_form_id);
+            if earlier_cell.is_none() && rejected.contains(&None) {
+                return all_cells();
             }
+            cells.extend(rejected.into_iter().flatten());
+            cells.extend(earlier_cell);
         }
         cells
     }
@@ -298,33 +322,22 @@ impl EsmParser {
         string_sources: inhouse::StringSources<'_>,
     ) -> Result<RecordConversion> {
         let order = load_order::LoadOrder::read(plugin_paths)?;
-        let LegacyPluginMerge {
-            conversion: mut master,
-            damaged_cells,
-            room_link_layouts,
-        } = Self::merge_plugins_with_load_order(plugin_paths, &order)?;
+        let mut merged = Self::merge_plugins_with_load_order(plugin_paths, &order)?;
         let (unresolved, localization_warnings, localization_notices) =
             legacy_text::resolve_localized_fields(
-                &mut master.records,
+                &mut merged.conversion.records,
                 plugin_paths,
                 &order,
                 string_sources,
             );
         let conn = Connection::open(db_path)?;
         create_tables(&conn)?;
-        exporter::export_plugins_to_db(
-            &conn,
-            &master.records,
-            &order,
-            plugin_paths,
-            &unresolved,
-            &damaged_cells,
-            &room_link_layouts,
-        )?;
+        exporter::export_plugins_to_db(&conn, &merged, &order, plugin_paths, &unresolved)?;
 
         for diagnostic in localization_warnings.iter().chain(&localization_notices) {
             eprintln!("{diagnostic}");
         }
+        let mut master = merged.conversion;
         master.warnings.extend(localization_warnings);
         master.notices.extend(localization_notices);
         Ok(master)
@@ -347,8 +360,10 @@ impl EsmParser {
         let mut damaged_cells = HashSet::new();
         let mut unknown_discarded_scope = false;
         let mut room_link_layouts = HashMap::new();
+        let mut large_references = large_references::LargeReferences::default();
         let mut placement_candidates = BTreeMap::new();
         let mut deleted_ids = crate::records::DeletedBases::default();
+        let mut unproven_deletions = HashSet::new();
         let mut summaries = Vec::new();
         // Unlike ordinary forms, game settings override by EditorID. Retain
         // the first definition's key/owner while taking the last setting value.
@@ -427,12 +442,15 @@ impl EsmParser {
                             validate_placement_parent(&record_type, record.cell_form_id, || None)
                                 .map_err(color_eyre::eyre::Report::msg)?;
                             let view = extractors::SubrecordView::new(&record.subrecords);
-                            if merged.contains_key(&record.form_id) {
-                                color_eyre::eyre::ensure!(
-                                    valid_placement_transform(view.find_all(b"DATA")),
-                                    "invalid placement override transform"
-                                );
-                            }
+                            let valid_transform = if merged.contains_key(&record.form_id) {
+                                valid_placement_transform(view.find_all(b"DATA"))
+                            } else {
+                                valid_initial_placement_transform(view.find(b"DATA"))
+                            };
+                            color_eyre::eyre::ensure!(
+                                valid_transform,
+                                "invalid placement transform"
+                            );
                             color_eyre::eyre::ensure!(
                                 view.unique_form_id(b"NAME").is_some_and(|id| id != 0),
                                 "placement requires exactly one nonzero NAME reference"
@@ -453,7 +471,7 @@ impl EsmParser {
                 };
                 if let Err(error) = admission {
                     reject_placement(&mut damaged_placements);
-                    warnings.skipped_record(
+                    warnings.rejected_record(
                         &order.names[priority],
                         &record,
                         source_id,
@@ -519,19 +537,33 @@ impl EsmParser {
                 }
                 sources.insert(remapped_source_id, (source_id, out_of_range));
                 let id = record.form_id;
+                if record.record_type == *b"WRLD" && !record.is_deleted() {
+                    large_references.collect(&record, source_id, priority, order);
+                }
                 let previous_layout = room_link_layouts.remove(&id);
                 if let Some(layout) = room_link_layout {
                     room_link_layouts.insert(id, layout);
                 }
                 if record.is_deleted() {
-                    let prior_kind = merged.get(&id).and_then(|prior| {
-                        legacy_prior_kind(
-                            prior,
-                            placement_candidates.get(&id),
-                            &merged,
-                            &deleted_ids,
-                        )
-                    });
+                    // Legacy remapping can admit a compatibility alias that is too weak to
+                    // establish a confirmed removal for RNAM.
+                    if crate::records::source_identity::header_runtime_id(
+                        &record.record_type,
+                        source_id,
+                        priority,
+                        order,
+                    ) == Some(id)
+                    {
+                        unproven_deletions.remove(&id);
+                    } else {
+                        unproven_deletions.insert(id);
+                    }
+                    let prior_kind = settle_legacy_predecessor(
+                        id,
+                        placement_candidates.get(&id),
+                        &merged,
+                        &mut deleted_ids,
+                    );
                     deleted_ids.record(id, record.load_order, record.record_type, prior_kind);
                     merged.remove(&id);
                     placement_candidates.remove(&id);
@@ -542,8 +574,21 @@ impl EsmParser {
                     {
                         merge_default_objects(previous, &mut record);
                     }
-                    deleted_ids.restored(id, record.load_order);
                     let placed = is_placed_record_type(&record.record_type);
+                    if !placed {
+                        // An earlier placement can close the interval once its targets are valid.
+                        if deleted_ids.needs_restoration(id)
+                            && placement_candidates.contains_key(&id)
+                        {
+                            settle_legacy_predecessor(
+                                id,
+                                placement_candidates.get(&id),
+                                &merged,
+                                &mut deleted_ids,
+                            );
+                        }
+                        deleted_ids.restored(id, record.load_order);
+                    }
                     let previous = merged.insert(id, record);
                     if placed {
                         let previous_candidate = placement_candidates.remove(&id);
@@ -582,22 +627,27 @@ impl EsmParser {
             order,
             &warnings,
         );
+        let omissions = warnings.omissions();
         let (remap_warnings, notices) = warnings.report();
         summaries.extend(remap_warnings);
-        if unknown_discarded_scope {
-            damaged_cells.extend(
-                merged
-                    .values()
-                    .filter(|record| record.record_type == *b"CELL")
-                    .map(|record| record.form_id),
-            );
-        }
+        damaged_placements.unknown_scope |= unknown_discarded_scope;
+        large_references.confirm_removed(|id| {
+            !merged.contains_key(&id)
+                && !unproven_deletions.contains(&id)
+                && !damaged_placements
+                    .cells_by_reference
+                    .contains_key(&Some(id))
+                && deleted_ids.is_unrestored_reference(id)
+        });
         damaged_cells.extend(damaged_placements.affected_cells(&merged));
         Ok(LegacyPluginMerge {
+            large_references,
+            deleted_ids: deleted_ids.absent_from(&merged),
             conversion: RecordConversion {
                 records: merged,
                 warnings: summaries,
                 notices,
+                omissions,
                 phases: BTreeMap::new(),
             },
             damaged_cells,
@@ -606,31 +656,43 @@ impl EsmParser {
     }
 }
 
-fn legacy_prior_kind<'a>(
-    mut record: &'a RawRecord,
-    mut candidate: Option<&'a LegacyPlacementCandidate>,
+fn settle_legacy_predecessor(
+    id: u32,
+    candidate: Option<&LegacyPlacementCandidate>,
     winners: &HashMap<u32, RawRecord>,
-    deleted: &crate::records::DeletedBases,
+    deleted: &mut crate::records::DeletedBases,
 ) -> Option<[u8; 4]> {
-    while let Some(placement) = candidate {
-        if crate::records::validate_placement_targets(
-            None,
-            &record.record_type,
-            record.load_order,
-            &legacy_dependencies(record, placement),
-            None,
-            |target| winners.get(&target).map(|record| record.record_type),
-            deleted,
-        )
-        .is_ok()
-        {
-            break;
-        }
-        let predecessor = placement.predecessor.as_ref()?;
-        record = predecessor.previous.as_ref()?;
-        candidate = predecessor.previous_candidate.as_ref();
+    let latest = winners.get(&id)?;
+    let versions = std::iter::successors(Some((latest, candidate)), |&(_, candidate)| {
+        let predecessor = candidate?.predecessor.as_ref()?;
+        Some((
+            predecessor.previous.as_ref()?,
+            predecessor.previous_candidate.as_ref(),
+        ))
+    });
+    let mut accepted = versions.filter(|&(record, candidate)| {
+        candidate.is_none_or(|placement| {
+            let result = crate::records::validate_placement_targets(
+                None,
+                &record.record_type,
+                record.load_order,
+                &legacy_dependencies(record, placement),
+                None,
+                |target| winners.get(&target).map(|record| record.record_type),
+                deleted,
+            );
+            matches!(
+                result,
+                Ok(()) | Err(crate::records::PlacementFailure::RetiredBase(_))
+            )
+        })
+    });
+    let (latest, _) = accepted.next()?;
+    if deleted.needs_restoration(id) {
+        let earliest = accepted.last().map_or(latest, |(record, _)| record);
+        deleted.restored(id, earliest.load_order);
     }
-    Some(record.record_type)
+    Some(latest.record_type)
 }
 
 fn legacy_dependencies(
@@ -696,6 +758,10 @@ fn resolve_legacy_placements(
             let priority = record.load_order as usize;
             match reason {
                 crate::records::PlacementFailure::Invalid(reason) => {
+                    let source_slot = (candidate.source_id >> 24) as usize;
+                    let resolved =
+                        (source_slot <= order.metadata[priority].masters.len()).then_some(id);
+                    damage.reject_resolved(resolved, candidate.source_cell, priority, order);
                     warnings.skipped_record(
                         &order.names[priority],
                         record,
@@ -711,9 +777,6 @@ fn resolve_legacy_placements(
                     entry.0 += 1;
                 }
             }
-            let source_slot = (candidate.source_id >> 24) as usize;
-            let resolved = (source_slot <= order.metadata[priority].masters.len()).then_some(id);
-            damage.reject_resolved(resolved, candidate.source_cell, priority, order);
             winners.remove(&id);
             layouts.remove(&id);
             if let Some(predecessor) = candidate.predecessor {
@@ -988,6 +1051,9 @@ pub(crate) fn merge_default_objects(previous: &RawRecord, record: &mut RawRecord
 /// Per-plugin count of out-of-range master indices, with the first ID and its record type.
 type OutOfRangeCounts = BTreeMap<String, (u64, u32, [u8; 4])>;
 
+/// Intended omissions keyed by plugin, record type and reason class: count and first example.
+type OmittedRecords = BTreeMap<(String, String, &'static str), (u64, String)>;
+
 /// Remap diagnostics counted per plugin (including references), each keeping its first
 /// example, so memory and log volume scale with plugins, not records.
 #[derive(Default)]
@@ -1003,6 +1069,9 @@ struct RemapWarnings {
     retired_base_placements: RefCell<BTreeMap<String, (u64, u32, u32)>>,
     /// Unusable candidates never replace an earlier complete record.
     skipped_records: RefCell<BTreeMap<String, (u64, String)>>,
+    /// Intended omissions (#811): records with no usable value, by plugin, record type and
+    /// reason class. Counted apart from `skipped_records`, so they never warn.
+    omitted_records: RefCell<OmittedRecords>,
 }
 
 impl RemapWarnings {
@@ -1027,6 +1096,47 @@ impl RemapWarnings {
         let mut counts = self.skipped_optional.borrow_mut();
         let entry = counts.entry(plugin.to_owned()).or_insert((0, example));
         entry.0 += 1;
+    }
+
+    /// Count a rejection as an intended omission when its reason is one, else as a skipped
+    /// record. A malformed authored field is never an intended omission.
+    fn rejected_record(&self, plugin: &str, record: &RawRecord, source_id: u32, reason: String) {
+        let Some(class) = crate::records::intended_omission_class(&reason) else {
+            return self.skipped_record(plugin, record, source_id, reason);
+        };
+        let example = format!(
+            "{} {:08X}: unusable runtime candidate: {reason}",
+            String::from_utf8_lossy(&record.record_type),
+            record.form_id
+        );
+        let key = (
+            plugin.to_owned(),
+            String::from_utf8_lossy(&record.record_type).into_owned(),
+            class,
+        );
+        let mut counts = self.omitted_records.borrow_mut();
+        let entry = counts.entry(key).or_insert_with(|| (0, example.clone()));
+        entry.0 += 1;
+        if example < entry.1 {
+            entry.1 = example;
+        }
+    }
+
+    /// The intended omissions as manifest rows, in plugin, record type and class order.
+    fn omissions(&self) -> Vec<crate::cache::IntendedOmission> {
+        self.omitted_records
+            .borrow()
+            .iter()
+            .map(|((plugin, record_type, class), (count, example))| {
+                crate::cache::IntendedOmission {
+                    source: plugin.clone(),
+                    record_type: record_type.clone(),
+                    class: (*class).to_owned(),
+                    count: *count,
+                    first_example: example.clone(),
+                }
+            })
+            .collect()
     }
 
     fn skipped_record(&self, plugin: &str, record: &RawRecord, source_id: u32, reason: String) {
@@ -1081,6 +1191,11 @@ impl RemapWarnings {
             let summary = format!(
                 "notice: {plugin}: omitted {count} placement candidate(s) whose base was deleted by a later plugin (first: {id:08X}, required NAME {base:08X})"
             );
+            eprintln!("{summary}");
+            notice_lines.push(summary);
+        }
+        for row in self.omissions() {
+            let summary = row.notice();
             eprintln!("{summary}");
             notice_lines.push(summary);
         }
@@ -1146,17 +1261,24 @@ fn is_required_form_id_subrecord(record_type: &[u8; 4], tag: &[u8]) -> bool {
     tag == b"NAME" && is_placed_record_type(record_type)
 }
 
-/// A publishable placement transform is exactly one position/rotation tuple.
+/// A first definition with no projectable DATA retains its canonical identity.
+fn valid_initial_placement_transform(data: Option<&[u8]>) -> bool {
+    data.and_then(|bytes| bytes.first_chunk::<24>())
+        .is_none_or(|transform| {
+            transform
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|word| f32::from_le_bytes(*word).is_finite())
+        })
+}
+
+/// Replacing a placement requires exactly one position/rotation tuple.
 pub(crate) fn valid_placement_transform<'a>(mut fields: impl Iterator<Item = &'a [u8]>) -> bool {
     let Some(data) = fields.next().filter(|bytes| bytes.len() == 24) else {
         return false;
     };
-    fields.next().is_none()
-        && data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|word| f32::from_le_bytes(*word).is_finite())
+    fields.next().is_none() && valid_initial_placement_transform(Some(data))
 }
 
 /// A missing parent disqualifies an override only if a usable predecessor owns a cell.
@@ -1282,6 +1404,10 @@ fn form_id_layout(record_type: &[u8; 4], tag: &[u8]) -> Option<FormIdLayout> {
         },
         b"XLRM" | b"LNAM" | b"INAM" if record_type == b"REFR" => Fixed(SINGLE),
         b"XMBR" if is_placed_record_type(record_type) => Fixed(SINGLE),
+        // xEdit 4.1.5f defines four nullable REFR FormIDs, each an itU32 via wbFormIDCk.
+        // https://github.com/TES5Edit/TES5Edit/blob/xedit-4.1.5f/Core/wbDefinitionsTES5.pas#L12272-L12278
+        // https://github.com/TES5Edit/TES5Edit/blob/xedit-4.1.5f/Core/wbInterface.pas#L9585-L9595
+        b"XORD" if record_type == b"REFR" => Fixed(&[(16, &[0, 4, 8, 12])]),
         // Regions.
         b"XCLR" if record_type == b"CELL" => Array {
             stride: 4,
@@ -1379,6 +1505,15 @@ fn remap_record_form_ids(
         record.worldspace_form_id = None;
         return Ok(());
     }
+    let occluder = record_type == *b"REFR"
+        && extractors::SubrecordView::new(&record.subrecords)
+            .find_all(b"NAME")
+            // silent-ok: Only a complete NAME can identify the marker during this probe.
+            .filter_map(|data| <[u8; 4]>::try_from(data).ok())
+            .any(|word| {
+                remap_link(u32::from_le_bytes(word))
+                    .is_ok_and(|id| id == rooms::OCCLUSION_MARKER_BASE)
+            });
     record.cell_form_id = record.cell_form_id.map(&remap_link).transpose()?;
     record.worldspace_form_id = record.worldspace_form_id.map(&remap_link).transpose()?;
     if record.record_type == *b"LAND" {
@@ -1389,10 +1524,11 @@ fn remap_record_form_ids(
     }
     let mut malformed_subrecords = Vec::new();
     for (index, (tag, data)) in record.subrecords.iter_mut().enumerate() {
-        if record.record_type == *b"STAT" && tag.as_slice() == b"MODS" {
+        if object_materials::is_world_swap(&record_type, tag) {
+            let owner = format!("{} {source_id:08X}", record_type.escape_ascii());
+            let field = tag.escape_ascii().to_string();
             let Some(offsets) = object_materials::form_offsets(data) else {
-                warnings
-                    .skipped_optional(plugin_name, format!("STAT {source_id:08X}: malformed MODS"));
+                warnings.skipped_optional(plugin_name, format!("{owner}: malformed {field}"));
                 malformed_subrecords.push(index);
                 continue;
             };
@@ -1401,7 +1537,7 @@ fn remap_record_form_ids(
                 let resolved = remap_link(value).unwrap_or_else(|error| {
                     warnings.skipped_optional(
                         plugin_name,
-                        format!("STAT {source_id:08X} MODS reference {value:08X}: {error}"),
+                        format!("{owner} {field} reference {value:08X}: {error}"),
                     );
                     0
                 });
@@ -1509,7 +1645,15 @@ fn remap_record_form_ids(
                             record.form_id
                         ),
                     );
-                    malformed_subrecords.push(index);
+                    if (record_type == *b"REFR" && tag.as_slice() == b"XORD")
+                        || (occluder && matches!(tag.as_slice(), b"XESP" | b"XMBR"))
+                    {
+                        // Presence marks uncertain occlusion state. Dropping it could
+                        // promote this marker to an independently usable occluder.
+                        data.clear();
+                    } else {
+                        malformed_subrecords.push(index);
+                    }
                     continue;
                 }
             };
@@ -1591,6 +1735,83 @@ fn remap_record_form_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occlusion_links_remap_all_four_slots_and_keep_malformed_presence() {
+        let indices = HashMap::from([("base.esm".into(), 0), ("patch.esp".into(), 2)]);
+        let warnings = RemapWarnings::default();
+        let mut record = RawRecord {
+            form_id: 0x0100_0800,
+            record_type: *b"REFR",
+            flags: 0,
+            subrecords: vec![
+                (
+                    b"XORD".to_vec(),
+                    [0x0100_0900u32, 0x0000_0901, 0x0100_0902, 0x0300_0903]
+                        .into_iter()
+                        .flat_map(u32::to_le_bytes)
+                        .collect(),
+                ),
+                (b"XORD".to_vec(), vec![1; 12]),
+            ],
+            cell_form_id: None,
+            worldspace_form_id: None,
+            load_order: 0,
+        };
+        remap_record_form_ids(
+            &mut record,
+            "patch.esp",
+            &["base.esm".into()],
+            &indices,
+            &HashMap::new(),
+            &warnings,
+        )
+        .unwrap();
+        assert_eq!(
+            record.subrecords[0].1,
+            [0x0200_0900u32, 0x0000_0901, 0x0200_0902, 0]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(record.subrecords[1], (b"XORD".to_vec(), Vec::new()));
+    }
+
+    #[test]
+    fn malformed_occlusion_state_preserves_enable_parent_and_override_presence() {
+        let indices = HashMap::from([
+            ("other.esm".into(), 1),
+            ("skyrim.esm".into(), 0),
+            ("patch.esp".into(), 2),
+        ]);
+        for (raw_base, retained) in [(0x0100_0017u32, true), (0x17, false)] {
+            let mut record = RawRecord {
+                form_id: 0x0200_0800,
+                record_type: *b"REFR",
+                flags: 0,
+                subrecords: vec![
+                    (b"NAME".to_vec(), raw_base.to_le_bytes().to_vec()),
+                    (b"XESP".to_vec(), vec![0; 3]),
+                    (b"XMBR".to_vec(), vec![0; 3]),
+                ],
+                cell_form_id: None,
+                worldspace_form_id: None,
+                load_order: 0,
+            };
+            remap_record_form_ids(
+                &mut record,
+                "patch.esp",
+                &["other.esm".into(), "skyrim.esm".into()],
+                &indices,
+                &HashMap::new(),
+                &RemapWarnings::default(),
+            )
+            .unwrap();
+            let view = extractors::SubrecordView::new(&record.subrecords);
+            assert_eq!(view.find(b"XMBR"), Some([].as_slice()));
+            assert_eq!(view.find(b"XESP"), retained.then_some([].as_slice()));
+        }
+    }
 
     #[test]
     fn invalid_optional_links_are_cleared_and_warnings_are_aggregated() {

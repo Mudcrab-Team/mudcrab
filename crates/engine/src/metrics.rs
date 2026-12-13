@@ -1,9 +1,8 @@
 use crate::{
-    app::AcceptanceCapture,
     config::EngineConfig,
     fingerprint::{RunFingerprint, records_measurements},
     frame_budget::{FrameBudgetReport, FrameSides, ScoredFrame, attribute},
-    pacing::{PacingReport, PacingTracker},
+    pacing::{PacingReport, PacingTracker, StreamingBenchmarkPhase, StreamingBenchmarkRoute},
     profiling::{
         CpuReport, GpuPassReport, MemoryReport, MetricSummary, ProfilingState,
         RenderMeasurementProbe, SceneReport, SystemMetadata, cpu_asset_bytes, reconcile_scene,
@@ -35,15 +34,60 @@ use bevy::{
         },
         mesh::RenderMesh,
         texture::GpuImage,
+        view::screenshot::ScreenshotCaptured,
     },
     world_serialization::WorldAsset,
 };
+use color_eyre::Result;
 use serde::Serialize;
 use std::{
     collections::BTreeMap,
     fs,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[derive(Resource, Default, PartialEq, Eq)]
+pub(crate) enum AcceptanceCapture {
+    #[default]
+    Waiting,
+    Requested,
+    Saved,
+}
+
+impl AcceptanceCapture {
+    pub(crate) fn ready(&self, config: &EngineConfig) -> bool {
+        config
+            .acceptance_screenshot
+            .as_ref()
+            .is_none_or(|path| *self == Self::Saved && path.is_file())
+    }
+}
+
+pub(crate) fn save_acceptance_screenshot(
+    path: PathBuf,
+) -> impl FnMut(On<ScreenshotCaptured>, ResMut<AcceptanceCapture>) {
+    move |event, mut capture| match write_acceptance_screenshot(event.image.clone(), &path) {
+        Ok(()) => {
+            *capture = AcceptanceCapture::Saved;
+            info!(path = %path.display(), "saved acceptance screenshot");
+        }
+        Err(error) => {
+            error!(%error, path = %path.display(), "failed to save acceptance screenshot")
+        }
+    }
+}
+
+fn write_acceptance_screenshot(image: Image, path: &Path) -> Result<()> {
+    let format = image::ImageFormat::from_path(path)?;
+    let rgb = crate::shots::decode_shot(image).map_err(color_eyre::eyre::Error::msg)?;
+    // Finish encoding before opening the destination. Writing in place follows symlinks
+    // and preserves the existing file's ownership and access permissions.
+    let mut encoded = std::io::Cursor::new(Vec::new());
+    rgb.write_to(&mut encoded, format)?;
+    fs::write(path, encoded.into_inner())?;
+    Ok(())
+}
 
 pub struct AcceptanceMetricsPlugin;
 
@@ -194,10 +238,9 @@ fn benchmark_window(config: &EngineConfig, samples: &BenchmarkSamples) -> Benchm
 }
 
 fn route_snapshot(
-    route: &crate::app::StreamingBenchmarkRoute,
+    route: &StreamingBenchmarkRoute,
     elapsed_ms: f64,
 ) -> StreamingBenchmarkRouteSnapshot {
-    use crate::app::StreamingBenchmarkPhase;
     let offset_ms = elapsed_ms - route.latest_real_seconds * 1000.0;
     let timestamp = |seconds: f64| offset_ms + seconds * 1000.0;
     StreamingBenchmarkRouteSnapshot {
@@ -217,8 +260,7 @@ fn route_snapshot(
     }
 }
 
-fn route_window(route: &crate::app::StreamingBenchmarkRoute) -> BenchmarkWindow {
-    use crate::app::StreamingBenchmarkPhase;
+fn route_window(route: &StreamingBenchmarkRoute) -> BenchmarkWindow {
     match route.phase {
         StreamingBenchmarkPhase::Waiting => BenchmarkWindow::Warmup,
         StreamingBenchmarkPhase::Moving => BenchmarkWindow::Measured,
@@ -308,7 +350,7 @@ fn sample_streaming_trace(
     mut pending_ids: Local<Vec<bevy::asset::AssetId<WorldAsset>>>,
     mut profiler: ResMut<ProfilingState>,
     runtime: Option<Res<crate::streaming::runtime::StreamingRuntime>>,
-    route: Option<Res<crate::app::StreamingBenchmarkRoute>>,
+    route: Option<Res<StreamingBenchmarkRoute>>,
 ) {
     // Trace v1 has no interior identity. Do not label interior coordinates as exterior world
     // positions or compare motion across the transition; resume observations after leaving.
@@ -476,13 +518,113 @@ struct Thresholds {
 /// The run's fingerprint, the render-world probe, the loaded assets and the `--route` file's runner,
 /// grouped so that `collect_and_finish` stays within Bevy's system-parameter limit.
 #[derive(SystemParam)]
-struct MeasurementInputs<'w> {
+struct MeasurementInputs<'w, 's> {
     capture: Res<'w, AcceptanceCapture>,
     fingerprint: Option<Res<'w, RunFingerprint>>,
     render_measurement_probe: Option<Res<'w, RenderMeasurementProbe>>,
     meshes: Res<'w, Assets<Mesh>>,
     images: Res<'w, Assets<Image>>,
+    lod_object_cells: Query<
+        'w,
+        's,
+        (Option<&'static Mesh3d>, Option<&'static Children>),
+        With<crate::streaming::lod_objects::LodObjectCell>,
+    >,
+    mesh_handles: Query<'w, 's, &'static Mesh3d>,
     file_route: Option<Res<'w, RouteRunner>>,
+}
+
+/// Measure CPU vertex and index residency for cell-tagged tier-4 object LOD segments.
+///
+/// Bevy's glTF loader creates one `Mesh` per segment primitive, so each unique `AssetId<Mesh>`
+/// referenced by a `LodObjectCell` entity (or its child primitive entity) uploads its full
+/// vertex attribute range independently to GPU buffers.
+fn record_tier4_object_lod_gauges(profiler: &mut ProfilingState, measurements: &MeasurementInputs) {
+    if measurements.lod_object_cells.is_empty() {
+        return;
+    }
+    let mut unique_meshes = std::collections::HashSet::new();
+    for (mesh, children) in &measurements.lod_object_cells {
+        if let Some(handle) = mesh {
+            unique_meshes.insert(handle.id());
+        }
+        if let Some(children) = children {
+            for &child in children {
+                if let Ok(child_mesh) = measurements.mesh_handles.get(child) {
+                    unique_meshes.insert(child_mesh.id());
+                }
+            }
+        }
+    }
+    let mut vertex_count = 0u64;
+    let mut vertex_bytes = 0u64;
+    let mut index_bytes = 0u64;
+    let mut missing_meshes = 0u32;
+    let mut attribute_errors = 0u32;
+    let mut index_errors = 0u32;
+    for id in &unique_meshes {
+        let Some(mesh) = measurements.meshes.get(*id) else {
+            missing_meshes = missing_meshes.saturating_add(1);
+            continue;
+        };
+        match mesh.try_attributes() {
+            Ok(attributes) => {
+                let mut mesh_vertices: Option<usize> = None;
+                let mut mesh_bytes = 0u64;
+                for (attribute, values) in attributes {
+                    let len = values.len();
+                    mesh_vertices = Some(match mesh_vertices {
+                        Some(prev) => prev.min(len),
+                        None => len,
+                    });
+                    mesh_bytes = mesh_bytes.saturating_add(len as u64 * attribute.format.size());
+                }
+                vertex_count = vertex_count.saturating_add(mesh_vertices.unwrap_or(0) as u64);
+                vertex_bytes = vertex_bytes.saturating_add(mesh_bytes);
+            }
+            Err(_) => {
+                attribute_errors = attribute_errors.saturating_add(1);
+            }
+        }
+        // A mesh without an index buffer is valid (non-indexed draw): zero index bytes.
+        match mesh.try_indices_option() {
+            Ok(None) => {}
+            Ok(Some(indices)) => {
+                let elem_bytes = match indices {
+                    bevy::mesh::Indices::U16(_) => 2u64,
+                    bevy::mesh::Indices::U32(_) => 4u64,
+                };
+                index_bytes = index_bytes.saturating_add(indices.len() as u64 * elem_bytes);
+            }
+            Err(_) => {
+                index_errors = index_errors.saturating_add(1);
+            }
+        }
+    }
+    if missing_meshes > 0 || attribute_errors > 0 || index_errors > 0 {
+        warn!(
+            missing_meshes,
+            attribute_errors,
+            index_errors,
+            "tier4 object LOD gauge collection encountered missing or unreadable meshes"
+        );
+    }
+    profiler.set_gauge("lod/tier4_cell_segment_meshes", unique_meshes.len() as f64);
+    profiler.set_gauge("lod/tier4_cell_segment_vertices", vertex_count as f64);
+    profiler.set_gauge("lod/tier4_cell_segment_vertex_bytes", vertex_bytes as f64);
+    profiler.set_gauge("lod/tier4_cell_segment_index_bytes", index_bytes as f64);
+    profiler.set_gauge(
+        "lod/tier4_cell_segment_missing_meshes",
+        f64::from(missing_meshes),
+    );
+    profiler.set_gauge(
+        "lod/tier4_cell_segment_attribute_errors",
+        f64::from(attribute_errors),
+    );
+    profiler.set_gauge(
+        "lod/tier4_cell_segment_index_errors",
+        f64::from(index_errors),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -501,7 +643,7 @@ fn collect_and_finish(
     mut samples: ResMut<BenchmarkSamples>,
     mut profiler: ResMut<ProfilingState>,
     mut exit: MessageWriter<AppExit>,
-    route: Option<Res<crate::app::StreamingBenchmarkRoute>>,
+    route: Option<Res<StreamingBenchmarkRoute>>,
 ) {
     if samples.finished || !config.is_benchmark_run() {
         return;
@@ -573,8 +715,7 @@ fn collect_and_finish(
         // deadline ends a route that never became ready or never reached its end.
         let complete = match route.as_deref() {
             Some(route) => {
-                route.phase == crate::app::StreamingBenchmarkPhase::Finished
-                    || route_deadline_reached
+                route.phase == StreamingBenchmarkPhase::Finished || route_deadline_reached
             }
             None => {
                 frame_limit_reached
@@ -678,7 +819,7 @@ fn collect_and_finish(
         && screenshot_captured
         && route
             .as_ref()
-            .is_none_or(|route| route.phase == crate::app::StreamingBenchmarkPhase::Finished)
+            .is_none_or(|route| route.phase == StreamingBenchmarkPhase::Finished)
         // A `--route` run passes only once its route has finished: a window closed by its frame
         // or duration limit reports the partial route, and that is not a pass.
         && measurements.file_route.as_deref().is_none_or(RouteRunner::finished);
@@ -699,6 +840,7 @@ fn collect_and_finish(
     let entity_count = diagnostic_value(&diagnostics, &EntityCountDiagnosticsPlugin::ENTITY_COUNT)
         .map(|value| value as u64);
     let scene = profiler.scene_report(entity_count, renderer_fingerprint);
+    record_tier4_object_lod_gauges(&mut profiler, &measurements);
     let cpu = profiler.cpu_report();
     let system_snapshot = system.map(|value| SystemSnapshot {
         os: value.os.clone(),
@@ -877,7 +1019,7 @@ fn record_frame_ledger(
     render_timings: Res<RenderTimings>,
     streaming: Option<Res<StreamingMetrics>>,
     route: Option<Res<RouteRunner>>,
-    streaming_route: Option<Res<crate::app::StreamingBenchmarkRoute>>,
+    streaming_route: Option<Res<StreamingBenchmarkRoute>>,
     mut samples: ResMut<BenchmarkSamples>,
 ) {
     if samples.finished || samples.measurement_complete || !config.is_benchmark_run() {
@@ -923,7 +1065,7 @@ fn record_frame_ledger(
 /// summary measures: the waiting for the world and the moving tail are not scored, so a loading
 /// hitch there cannot fail the frame budget. A file route scores its own frames.
 fn route_scoring(
-    streaming: Option<&crate::app::StreamingBenchmarkRoute>,
+    streaming: Option<&StreamingBenchmarkRoute>,
     file: Option<&RouteRunner>,
 ) -> Option<bool> {
     match (streaming, file) {
@@ -1183,7 +1325,7 @@ mod tests {
 
     #[test]
     fn route_report_clock_keeps_uncapped_real_frame_intervals() {
-        use crate::{app::StreamingBenchmarkPhase, profiling::ProfilingPlugin};
+        use crate::profiling::ProfilingPlugin;
         use bevy::time::TimeUpdateStrategy;
 
         let mut app = App::new();
@@ -1192,7 +1334,7 @@ mod tests {
                 streaming_benchmark_route_speed: Some(370.0),
                 ..default()
             })
-            .insert_resource(crate::app::StreamingBenchmarkRoute {
+            .insert_resource(StreamingBenchmarkRoute {
                 phase: StreamingBenchmarkPhase::Moving,
                 movement_started_real_seconds: Some(0.0),
                 ..default()
@@ -1390,7 +1532,7 @@ mod tests {
     /// bundle and the report are written, and acceptance fails because the route did not finish.
     #[test]
     fn unsettled_route_writes_bundle_and_fails_at_its_real_time_deadline() {
-        use crate::{app::StreamingBenchmarkRoute, profiling::ProfilingPlugin};
+        use crate::profiling::ProfilingPlugin;
         use bevy::time::TimeUpdateStrategy;
 
         let directory = tempfile::tempdir().unwrap();
@@ -1433,8 +1575,6 @@ mod tests {
 
     #[test]
     fn route_windows_exclude_wait_and_moving_tail_but_measure_stationary_tail() {
-        use crate::app::{StreamingBenchmarkPhase, StreamingBenchmarkRoute};
-
         let mut route = StreamingBenchmarkRoute::default();
         assert_eq!(route_window(&route), BenchmarkWindow::Warmup);
         route.phase = StreamingBenchmarkPhase::Moving;
@@ -1459,11 +1599,8 @@ mod tests {
     /// the same frame while the route moves is scored and misses the bar.
     #[test]
     fn a_streaming_route_scores_only_its_measured_window() {
-        use crate::{
-            app::{StreamingBenchmarkPhase, StreamingBenchmarkRoute},
-            frame_budget::{FrameBudgetReport, ScoredFrame},
-            profiling::ProfilingPlugin,
-        };
+        use crate::frame_budget::{FrameBudgetReport, ScoredFrame};
+        use crate::profiling::ProfilingPlugin;
         use bevy::time::TimeUpdateStrategy;
 
         let directory = tempfile::tempdir().unwrap();
@@ -2009,7 +2146,7 @@ mod tests {
         let world = app.world_mut();
         let request = world
             .spawn_empty()
-            .observe(crate::app::save_acceptance_screenshot(path.to_owned()))
+            .observe(save_acceptance_screenshot(path.to_owned()))
             .id();
         world.trigger(ScreenshotCaptured {
             entity: request,
@@ -2173,6 +2310,192 @@ mod tests {
         assert!(
             fs::read_dir(directory.path()).unwrap().next().is_none(),
             "the failed run left a report behind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acceptance_screenshot_follows_links_and_preserves_access_modes() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("frames");
+        fs::create_dir(&target_dir).unwrap();
+        let reference = target_dir.join("reference");
+        fs::File::create(&reference).unwrap();
+        let target = target_dir.join("frame.png");
+        let link = dir.path().join("latest.png");
+        let intermediate = target_dir.join("current");
+        symlink("frames/current", &link).unwrap();
+        symlink("frame.png", &intermediate).unwrap();
+        write_acceptance_screenshot(Image::default(), &link).unwrap();
+        assert!(image::open(&target).is_ok());
+        assert_eq!(
+            fs::read_link(&intermediate).unwrap(),
+            Path::new("frame.png")
+        );
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode(),
+            reference.metadata().unwrap().permissions().mode()
+        );
+
+        let inode = target.metadata().unwrap().ino();
+        fs::write(&target, b"old frame").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        write_acceptance_screenshot(Image::default(), &link).unwrap();
+        assert_eq!(target.metadata().unwrap().ino(), inode);
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("frames/current"));
+        assert!(image::open(&target).is_ok());
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acceptance_screenshot_leaves_a_socket_in_place() {
+        use std::os::unix::{fs::FileTypeExt, net::UnixListener};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("acceptance.png");
+        let _listener = UnixListener::bind(&path).unwrap();
+        assert!(write_acceptance_screenshot(Image::default(), &path).is_err());
+        assert!(path.metadata().unwrap().file_type().is_socket());
+    }
+
+    fn tier4_gauge_test_app() -> App {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<AcceptanceCapture>()
+            .init_resource::<ProfilingState>()
+            .add_systems(
+                Update,
+                |mut profiler: ResMut<ProfilingState>, measurements: MeasurementInputs| {
+                    record_tier4_object_lod_gauges(&mut profiler, &measurements);
+                },
+            );
+        app
+    }
+
+    #[test]
+    fn tier4_object_lod_gauges_emit_nothing_when_no_cells_match() {
+        let mut app = tier4_gauge_test_app();
+        app.update();
+        let profiler = app.world().resource::<ProfilingState>();
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_meshes"), None);
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_vertices"), None);
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_vertex_bytes"), None);
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_index_bytes"), None);
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_missing_meshes"),
+            None
+        );
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_attribute_errors"),
+            None
+        );
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_index_errors"), None);
+    }
+
+    #[test]
+    fn tier4_object_lod_gauges_count_missing_and_unreadable_meshes() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::PrimitiveTopology;
+
+        let mut app = tier4_gauge_test_app();
+        let (valid_handle, missing_handle, render_only_handle) = {
+            let mut meshes = app.world_mut().resource_mut::<Assets<Mesh>>();
+            let valid = meshes.add(Mesh::from(Cuboid::default()));
+            let removed = meshes.add(Mesh::from(Cuboid::default()));
+            let removed_id = removed.id();
+            meshes.remove(removed_id);
+            let mut render_only = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::RENDER_WORLD,
+            );
+            render_only.take_gpu_data().unwrap();
+            let render_only = meshes.add(render_only);
+            (valid, removed, render_only)
+        };
+
+        app.world_mut().spawn((
+            crate::streaming::lod_objects::LodObjectCell::test_cell(),
+            Mesh3d(valid_handle),
+        ));
+        app.world_mut()
+            .spawn(crate::streaming::lod_objects::LodObjectCell::test_cell())
+            .with_child(Mesh3d(missing_handle));
+        app.world_mut().spawn((
+            crate::streaming::lod_objects::LodObjectCell::test_cell(),
+            Mesh3d(render_only_handle),
+        ));
+
+        app.update();
+
+        let profiler = app.world().resource::<ProfilingState>();
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_meshes"), Some(3.0));
+        assert!(profiler.gauge("lod/tier4_cell_segment_vertices").unwrap() > 0.0);
+        assert!(
+            profiler
+                .gauge("lod/tier4_cell_segment_vertex_bytes")
+                .unwrap()
+                > 0.0
+        );
+        assert!(
+            profiler
+                .gauge("lod/tier4_cell_segment_index_bytes")
+                .unwrap()
+                > 0.0
+        );
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_missing_meshes"),
+            Some(1.0)
+        );
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_attribute_errors"),
+            Some(1.0)
+        );
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_index_errors"),
+            Some(1.0)
+        );
+    }
+
+    #[test]
+    fn tier4_object_lod_gauges_accept_non_indexed_meshes() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::PrimitiveTopology;
+
+        let mut app = tier4_gauge_test_app();
+        let handle = {
+            let mut mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::default(),
+            );
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            );
+            app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh)
+        };
+        app.world_mut().spawn((
+            crate::streaming::lod_objects::LodObjectCell::test_cell(),
+            Mesh3d(handle),
+        ));
+
+        app.update();
+
+        let profiler = app.world().resource::<ProfilingState>();
+        assert_eq!(profiler.gauge("lod/tier4_cell_segment_vertices"), Some(3.0));
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_index_bytes"),
+            Some(0.0)
+        );
+        assert_eq!(
+            profiler.gauge("lod/tier4_cell_segment_index_errors"),
+            Some(0.0)
         );
     }
 }

@@ -8,6 +8,10 @@ verifies its portal graph, the engine keeps the cell's entire main-camera mesh l
 This policy uses Skyrim's authored room and portal records, but does not claim exact replication
 of Skyrim's traversal.
 
+Portal order can change which meshes appear downstream even with a single starting room.
+Mudcrab can replay a measured load’s order. Ordinary packs use deterministic FormID order.
+See the [two retail renders and comparison procedure](skyrim-culling-rea-parity.md#portal-order-within-one-starting-room-changes-the-image).
+
 ## Evidence
 
 Research checked on 2026-11-15:
@@ -57,7 +61,8 @@ Research checked on 2026-11-15:
   connects it. It also warns about disappearing dropped objects, misplaced object pivots, and
   overlapping or separated room bounds. Its performance section attributes overhead to many
   visible portals and their frustum operations. The page recommends `MBC` to toggle multibound
-  culling and `TCL` to inspect geometry, but those commands were not exercised in Skyrim here.
+  culling and `TCL` to inspect geometry. The later 1.7.104.0 runtime experiment used `TCL`, but
+  found that this executable's `MBC` callback returns success without changing multibound state.
 - Bethesda's [optimization tutorial for Fallout](https://geckwiki.com/index.php/Bethsoft_Tutorial_Optimization)
   additionally names a separate unbounded space connected through portals. That terminology and
   its exact traversal rules are not established by the supplied Skyrim pages. Skyrim's outside-
@@ -68,11 +73,14 @@ Skyrim's native compound-frustum interpreter evaluates unions and intersections 
 including occluder exclusions. Our runtime now retains unions of convex portal volumes and tests
 individual transformed mesh bounds against them. Separate paths retain their apertures rather
 than filling the screen rectangle between them. Versioned graphs also traverse unbounded space
-and test portal-shared geometry against both endpoint volumes. Occluder exclusions remain absent;
+and test portal-shared geometry against both endpoint volumes. Source-verified independent plane
+and box occluders now contribute path-local exclusions, tested with conservative enclosing spheres;
 unresolved connections still draw the whole cell.
 
-No reconstruction source was copied into the engine. No original Skyrim runtime comparison was
-performed. The native trace now establishes how room volumes reach object culling and how
+No reconstruction source was copied into the engine. A later
+[four-pose original-game comparison](skyrim-original-comparison.md) supports the broad visibility
+decisions in three disputed shell views and retains the joined-room cave. It does not establish
+object-by-object or whole-engine parity. The native trace establishes how room volumes reach object culling and how
 unbounded space enters traversal. Exact clipping tolerances, path merging and revisits, full
 specialized assignment paths, actor updates, lights, and shadows still need further tracing
 or controlled Skyrim experiments.
@@ -105,11 +113,11 @@ The flag/target distribution supports the `NONE` interpretation; it is not a con
 or a reconstruction of Skyrim's assignment code.
 
 The room-basics page describes Skyrim restricting views from outside room bounds to portals.
-Mudcrab keeps whole-cell rendering when the camera is outside every room, including in versioned
-graphs, because gaps between bounds are not verified outside space. From a containing room,
-versioned graphs can traverse an authored outside endpoint through its portal aperture. Legacy
-NULL endpoints cannot distinguish authored outside from invalid links. Unknown references remain
-drawn. This conservative camera-start policy differs from the traced native null-room traversal.
+Complete authored graphs start in unbounded space when no room contains the near-shifted lookup
+point. Both traversal directions use source-verified outside endpoints. Legacy NULL endpoints
+cannot distinguish outside space from invalid links, so legacy gaps retain full rendering.
+Unknown references remain drawn. The [Gallows Rock replay](skyrim-culling-rea-parity.md#gallows-rock-west-doorway)
+checks this rule against the stock interior.
 
 Its dropped-object warning also shows why a reference's original placement is insufficient for
 moving objects. Actors and animated categories remain exempt. Supported loose objects now
@@ -122,33 +130,47 @@ The tutorial recommends measuring performance and limiting long chains of visibl
 
 ## Runtime choices
 
-Each view starts from all containing authored room unions with the camera frustum. Portal polygons
+A perspective view starts from all containing authored room unions with the camera frustum. Portal polygons
 are clipped against incoming convex volumes; aperture edges and the doorway plane narrow the next
-volume. Separate paths remain a union. Perspective views use converging rays and orthographic views
-use parallel rays. The work limits remain 16 contributions per space and 64 planes per volume;
-exceeding either widens that space conservatively. These limits differ from the native operator budget.
+volume. Separate paths remain a union. Orthographic views retain full rendering in interiors with rooms
+because their near plane can span multiple disconnected rooms. On a newly reached bounded room, an incoming
+program of 26 or more native operator records drops its inherited constraints after the exit passes its aperture test.
+The exit and the room’s own occluders still constrain its meshes. See the
+[retail threshold captures](skyrim-culling-rea-parity.md#the-26-operator-fallback-retains-local-constraints).
+Independent work limits can also widen a complex volume. Authored graphs allow at least one contribution per physical portal in the cell before applying that limit.
+
+Full source conversions publish `occlusion_version = 1` with authored plane and box geometry.
+Supported independent occluders add exclusions to their containing joined room or unbounded space.
+Exclusions propagate with each path; an alternative clear path retains the mesh. Rejection requires
+full containment of the mesh AABB's enclosing sphere. Budget widening retains local exclusions.
+An explicitly targeted plane can hide meshes when the converted source confirms its unique containing room as the target. The loader treats an isolated, source-verified pair of linked planes with the same owner as two independent occluders. Other overrides, complex links, stateful primitives, and ambiguous assignments remain inactive. Older exports
+retain their previous behavior until reconverted. See the [occluder implementation contract](skyrim-culling-rea-parity.md#independent-occluder-implementation).
+
+An interior with no authored rooms can apply verified independent occluders directly to the full
+camera volume. In an interior with rooms, occluders do not establish portal coverage: older packs without authored assignment and complete endpoint data retain full rendering when the lookup point falls outside every room.
 
 Graphs with `visibility_version = 2` have explicit unbounded space. Only endpoints verified as zero
 in source `XPOD` name it. Missing, invalid, or foreign-cell links remain unknown and trigger full
-rendering. Room-to-outside traversal narrows its volume through the same aperture tests. A camera
-outside every room keeps full rendering: room boxes can have seams, so their complement is not
-verified outside-space coverage. This conservative start policy deliberately differs from the
-traced native null-room traversal. Older conversions retain their outside-camera fallback.
+rendering. Room-to-outside traversal narrows its volume through the same aperture tests. When the near-shifted camera point falls outside every authored room union in a complete graph, traversal starts in unbounded space and follows its authored portals. Older conversions retain their outside-camera fallback.
 
 New conversions additionally publish `assignment_version = 1`, ordered `XLRM` links, per-reference
 rules, source NIF spheres, and per-cell completeness. `XRMR[2]` selects explicit masters. Slaves
 resolve direct masters before recursive links, in native list order, with reciprocal master links
 and cycle handling. A room is the union of its primary and joined boxes, not their enclosing AABB.
 Portals naming slaves redirect to masters. Distinct explicit masters stay distinct. Incomplete cells
-and unresolved/ambiguous master construction keep full rendering. Authored graphs remove implicit
-overlap edges and the portal-less-room heuristic.
+and unresolved/ambiguous master construction keep full rendering. The unique authored walk omits implicit
+overlap edges and the portal-less-room heuristic. Duplicate portal rows select the legacy walk,
+which keeps the portal-less-room fallback.
 
 Supported model bounds retain native source spheres and ordered child merges. They are not rebuilt
 from render AABBs. A reference's current cell-local transform places that sphere; its center selects
 containing master rooms. Initial named targets override geometric containment without requiring
 a source sphere. Later transform changes
 recompute ownership, including after a moving object returns to its spawn pose. Missing bounds remain visible during automatic assignment and updates. `NONE`, unknown
-targets, nonuniform or sheared assignment transforms, actors, doors, and activators stay visible.
+targets, nonuniform or sheared assignment transforms, actors, and doors stay visible.
+Activators with supported source bounds now use authored assignment. The
+[geometry-mismatch investigation](skyrim-culling-mismatches.md) verifies the web and foliage fixes
+against live native bounds and matched camera captures.
 Native overlapping-room hash order cannot be reconstructed from persistent IDs, so possible owners
 are combined. Named-target neighbor priority and specialized native paths remain conservative limits.
 
@@ -249,8 +271,9 @@ pose changes 320,661 pixels, Gallows Rock outside-away changes 366,348, and its 
 view changes 207,106. These historical equality failures were recorded before a retail oracle
 was available. The [2026-11-17 retail comparison](room-assignment-review-20261117.md) now shows
 that Skyrim also omits the large background shells at the Bleak Falls and inside-out Gallows
-poses. Fog, lighting, props, and material sampling still differ. The new outside-camera policy
-keeps full rendering at outside-away, deliberately drawing extra geometry to protect gaps.
+poses. Fog, lighting, props, and material sampling still differ. At `b3a1793e`, the outside-away pose kept full rendering. With a complete reconverted graph,
+the camera now traverses unbounded space and retains the five meshes of the stair arch.
+See the [Gallows Rock seam replay](skyrim-culling-rea-parity.md#gallows-rock-west-doorway).
 The two new [joined-room views](../../crates/engine/tests/fixtures/room-assignment-shots.json),
 inside the master and slave cave geometry, match in every pairing while exercising culling.
 No final capture timed out or retained pending/failed room-graph reads. These results support the

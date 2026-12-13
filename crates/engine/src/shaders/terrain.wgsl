@@ -1,7 +1,13 @@
+#import engine::terrain_blend::{NearTerrainBlendSettings, noise_multiplier, noisy_land_colour, retail_land_alpha, terrain_atlas_uv, terrain_blend_ramp, terrain_blend_weight}
+#import engine::terrain_normal::{retail_terrain_normal, terrain_blend_divisor, terrain_blended_normal, terrain_tangent_normal, terrain_tbn}
+
 #import bevy_pbr::{
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
-    forward_io::{VertexOutput, FragmentOutput},
+    forward_io::{Vertex, VertexOutput, FragmentOutput},
+    mesh_functions,
+    pbr_types::STANDARD_MATERIAL_FLAGS_RETAIL_LIGHTING_BIT,
+    view_transformations::position_world_to_clip,
 }
 
 // One overlay's weight grid: 17x17 opacities, four to a vec4, padded to whole vec4s so every
@@ -26,7 +32,9 @@ struct TerrainSettings {
     // whose only layer is its base, which has no overlays for the field to hold.
     weight_source: vec4<f32>,
     // 1.0 where a layer has a normal map bound: layers 0-3 in `normal_layers_0`, 4-5 in
-    // `normal_layers_1.xy`. A layer without one keeps the geometric normal.
+    // `normal_layers_1.xy`. A layer without one keeps the geometric normal under `mudcrab` and
+    // takes the black texel under `skyrim` (SPEC-1 section 5). `normal_layers_1.z` is 1 when a
+    // normal map failed to load: the whole quadrant then keeps its geometric normal.
     normal_layers_0: vec4<f32>,
     normal_layers_1: vec4<f32>,
     weights: array<vec4<f32>, 365>,
@@ -49,38 +57,85 @@ struct TerrainSettings {
 @group(#{MATERIAL_BIND_GROUP}) @binding(117) var normal_4: texture_2d<f32>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(118) var normal_5: texture_2d<f32>;
 
-// Skyrim's `_n` maps are DirectX-convention: green points down the texture, so it is flipped to
-// the tangent frame's +Y. One constant, settled by an A/B render of lit slopes.
-const NORMAL_GREEN_SIGN: f32 = -1.0;
+@group(#{MATERIAL_BIND_GROUP}) @binding(121) var<uniform> seam: NearTerrainBlendSettings;
+@group(#{MATERIAL_BIND_GROUP}) @binding(122) var seam_overlay: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(123) var seam_overlay_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(124) var seam_noise: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(125) var seam_noise_sampler: sampler;
+
+struct TerrainVertexOutput {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world_position: vec4<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+#ifdef VERTEX_UVS_B
+    @location(3) uv_b: vec2<f32>,
+#endif
+#ifdef VERTEX_TANGENTS
+    @location(4) world_tangent: vec4<f32>,
+#endif
+#ifdef VERTEX_COLORS
+    @location(5) color: vec4<f32>,
+#endif
+#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
+    @location(6) @interpolate(flat) instance_index: u32,
+#endif
+#ifdef VISIBILITY_RANGE_DITHER
+    @location(7) @interpolate(flat) visibility_range_dither: i32,
+#endif
+    @location(8) seam_ramp: f32,
+}
+
+@vertex
+fn vertex(in: Vertex) -> TerrainVertexOutput {
+    var out: TerrainVertexOutput;
+    let world_from_local = mesh_functions::get_world_from_local(in.instance_index);
+    out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(in.position, 1.0));
+    out.position = position_world_to_clip(out.world_position.xyz);
+    out.world_normal = mesh_functions::mesh_normal_local_to_world(in.normal, in.instance_index);
+    out.uv = in.uv;
+#ifdef VERTEX_UVS_B
+    out.uv_b = in.uv_b;
+#endif
+#ifdef VERTEX_TANGENTS
+    out.world_tangent = mesh_functions::mesh_tangent_local_to_world(world_from_local, in.tangent, in.instance_index);
+#endif
+#ifdef VERTEX_COLORS
+    out.color = in.color;
+#endif
+#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
+    out.instance_index = in.instance_index;
+#endif
+#ifdef VISIBILITY_RANGE_DITHER
+    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(in.instance_index, world_from_local[3]);
+#endif
+    out.seam_ramp = terrain_blend_ramp(distance(vec2<f32>(in.position.x, -in.position.z), seam.centre.xy));
+    return out;
+}
 
 // xyz = tangent-space normal, w = authored specular intensity. Skyrim landscape uses normal
 // alpha, independently of diffuse alpha and the LTEX exponent: Community Shaders (GPL-3.0),
 // Lighting.hlsl at e53c0a1ffaa01199490c6097a7dabb559932a88e, lines 1192-1357 and 1968-1976.
 // Rebuild z as before; a missing map keeps the geometric normal and contributes no specular mask.
-fn layer_surface(map: texture_2d<f32>, uv: vec2<f32>, present: f32) -> vec4<f32> {
+// Under `skyrim` a missing map is the black texel (SPEC-1 section 5).
+fn layer_surface(map: texture_2d<f32>, uv: vec2<f32>, present: f32, retail: bool) -> vec4<f32> {
     if present < 0.5 {
+        if retail {
+            return vec4<f32>(retail_terrain_normal(vec3<f32>(0.0)), 0.0);
+        }
         return vec4<f32>(0.0, 0.0, 1.0, 0.0);
     }
     let sample = textureSample(map, layer_sampler, uv);
-    let xy = sample.xy * 2.0 - 1.0;
-    let tilt = vec2<f32>(xy.x, NORMAL_GREEN_SIGN * xy.y);
-    return vec4<f32>(tilt, sqrt(max(0.0, 1.0 - dot(tilt, tilt))), sample.a);
+    if retail {
+        return vec4<f32>(retail_terrain_normal(sample.xyz), sample.a);
+    }
+    return vec4<f32>(terrain_tangent_normal(sample.xy), sample.a);
 }
 
 // A PBR bridge, not Skyrim's Blinn-Phong lobe: Bevy uses F0 = 0.16 * reflectance^2,
 // so sqrt(mask) scales F0 linearly by the normalized authored intensity. Keep roughness separate.
 fn terrain_reflectance(reflectance: vec3<f32>, mask_sum: f32, total: f32) -> vec3<f32> {
     return reflectance * sqrt(clamp(mask_sum / total, 0.0, 1.0));
-}
-
-// The terrain's tangent frame. Its texture coordinates run exactly along world +X (u) and world -Z
-// (v) - `build_terrain_quadrant_mesh` maps grid point (x, y) to position (x, h, -y) and uv (x, y) -
-// so the frame is analytic: the u axis made perpendicular to the interpolated normal, and the v
-// axis from their cross product. The mesh's tangent attribute cannot be used: it carries weights.
-fn terrain_tbn(n: vec3<f32>) -> mat3x3<f32> {
-    let u_axis = vec3<f32>(1.0, 0.0, 0.0);
-    let t = normalize(u_axis - n * dot(n, u_axis) + vec3<f32>(0.0, 0.0, 1.0e-6));
-    return mat3x3<f32>(t, cross(n, t), n);
 }
 
 // One sample of an overlay's weight grid, in the order LAND's `VTXT` entries use: `y * 17 + x` on
@@ -125,8 +180,28 @@ fn grid_weight(overlay: u32, coordinate: vec2<f32>) -> f32 {
 }
 
 @fragment
-fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
-    var pbr_input = pbr_input_from_standard_material(in, is_front);
+fn fragment(in: TerrainVertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
+    var standard_in: VertexOutput;
+    standard_in.position = in.position;
+    standard_in.world_position = in.world_position;
+    standard_in.world_normal = in.world_normal;
+    standard_in.uv = in.uv;
+#ifdef VERTEX_UVS_B
+    standard_in.uv_b = in.uv_b;
+#endif
+#ifdef VERTEX_TANGENTS
+    standard_in.world_tangent = in.world_tangent;
+#endif
+#ifdef VERTEX_COLORS
+    standard_in.color = in.color;
+#endif
+#ifdef VERTEX_OUTPUT_INSTANCE_INDEX
+    standard_in.instance_index = in.instance_index;
+#endif
+#ifdef VISIBILITY_RANGE_DITHER
+    standard_in.visibility_range_dither = in.visibility_range_dither;
+#endif
+    var pbr_input = pbr_input_from_standard_material(standard_in, is_front);
     var weights = array<f32, 6>(
         terrain.fallback_weights_0.x,
         terrain.fallback_weights_0.y,
@@ -168,25 +243,55 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     color += textureSample(layer_3, layer_sampler, uv) * weights[3];
     color += textureSample(layer_4, layer_sampler, uv) * weights[4];
     color += textureSample(layer_5, layer_sampler, uv) * weights[5];
-    pbr_input.material.base_color *= color / total;
+    let retail =
+        (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_RETAIL_LIGHTING_BIT) != 0u;
+    let divisor = terrain_blend_divisor(total, retail);
+    color = color / divisor;
+    let seam_weight = terrain_blend_weight(in.seam_ramp, seam.atlas.w);
+    // Retail's landscape writes a target 0 alpha of 0, or the distant blend's.
+    var land_alpha = 0.0;
+    if seam.atlas.w != 0.0 {
+        let distant_uv = terrain_atlas_uv(in.uv, seam.atlas);
+        let distant = textureSample(seam_overlay, seam_overlay_sampler, distant_uv);
+        let noisy = noisy_land_colour(distant.rgb, seam_noise, seam_noise_sampler, distant_uv);
+        let red = textureSample(seam_noise, seam_noise_sampler, 3.0 * distant_uv).r;
+        var vertex_alpha = 1.0;
+#ifdef VERTEX_COLORS
+        vertex_alpha = in.color.a;
+#endif
+        land_alpha = retail_land_alpha(distant.a, noise_multiplier(distant.rgb, red), seam_weight, vertex_alpha);
+        color = vec4<f32>(mix(color.rgb, noisy, seam_weight), color.a);
+    }
+    // Technique 19 order (skyrim_decomp#979): noise scales the distant sample before blending.
+    // Vertex tint scales the full lit diffuse before the first fog bound. Highlights enter
+    // separately before a second bound when enabled.
+    // Bevy's vertex color scales the blended base color before diffuse lighting. The specular
+    // reflectance of these opaque dielectric materials is independent of base color.
+    // Bevy fog processes the combined lit result. The separate fog bounds need draw inputs
+    // that this pass does not bind.
+    pbr_input.material.base_color *= color;
     // The layers' normal maps, blended by the same weights in the shared tangent frame and turned
     // into a world normal once. Only materials with at least one map do the extra reads.
     var specular_mask = 0.0;
-    if dot(terrain.normal_layers_0, vec4<f32>(1.0)) + terrain.normal_layers_1.x + terrain.normal_layers_1.y > 0.5 {
-        var surface = layer_surface(normal_0, uv, terrain.normal_layers_0.x) * weights[0];
-        surface += layer_surface(normal_1, uv, terrain.normal_layers_0.y) * weights[1];
-        surface += layer_surface(normal_2, uv, terrain.normal_layers_0.z) * weights[2];
-        surface += layer_surface(normal_3, uv, terrain.normal_layers_0.w) * weights[3];
-        surface += layer_surface(normal_4, uv, terrain.normal_layers_1.x) * weights[4];
-        surface += layer_surface(normal_5, uv, terrain.normal_layers_1.y) * weights[5];
+    let normals_dropped = terrain.normal_layers_1.z > 0.5;
+    if !normals_dropped && (retail || dot(terrain.normal_layers_0, vec4<f32>(1.0)) + terrain.normal_layers_1.x + terrain.normal_layers_1.y > 0.5) {
+        var surface = layer_surface(normal_0, uv, terrain.normal_layers_0.x, retail) * weights[0];
+        surface += layer_surface(normal_1, uv, terrain.normal_layers_0.y, retail) * weights[1];
+        surface += layer_surface(normal_2, uv, terrain.normal_layers_0.z, retail) * weights[2];
+        surface += layer_surface(normal_3, uv, terrain.normal_layers_0.w, retail) * weights[3];
+        surface += layer_surface(normal_4, uv, terrain.normal_layers_1.x, retail) * weights[4];
+        surface += layer_surface(normal_5, uv, terrain.normal_layers_1.y, retail) * weights[5];
         specular_mask = surface.w;
         let geometric = normalize(pbr_input.world_normal);
-        pbr_input.N = normalize(terrain_tbn(geometric) * normalize(surface.xyz));
+        pbr_input.N = normalize(terrain_tbn(geometric) * terrain_blended_normal(mix(surface.xyz / divisor, vec3<f32>(0.0, 0.0, 1.0), seam_weight)));
     }
     pbr_input.material.reflectance = terrain_reflectance(pbr_input.material.reflectance, specular_mask, total);
     pbr_input.material.base_color = alpha_discard(pbr_input.material, pbr_input.material.base_color);
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr_input);
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+    if retail {
+        out.color.a = land_alpha;
+    }
     return out;
 }

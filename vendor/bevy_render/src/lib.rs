@@ -129,7 +129,9 @@ use std::sync::{Mutex, OnceLock};
 pub struct RenderPlugin {
     pub render_creation: RenderCreation,
     /// If `true`, disables asynchronous pipeline compilation.
-    /// This has no effect on macOS, Wasm, iOS, or without the `multi_threaded` feature.
+    /// On macOS, asynchronous compilation is enabled only for the Metal backend.
+    /// This has no effect on Wasm or without the `multi_threaded` feature.
+    // mudcrab: bevyengine/bevy#26151
     pub synchronous_pipeline_compilation: bool,
     /// Debugging flags that can optionally be set when constructing the renderer.
     pub debug_flags: RenderDebugFlags,

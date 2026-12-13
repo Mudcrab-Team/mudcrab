@@ -35,10 +35,28 @@ warnings. Usable neighboring records still publish, but data-loss warnings mark
 both the report and conversion manifest incomplete and make the CLI exit with
 code 1. Compatibility notices remain visible without affecting completeness or
 the exit code; a mixed run retains both severities and stays incomplete.
-Recoverable configured-default land texture fallbacks are also `notices`: an unusable
-diffuse uses generated white, while an unusable optional normal leaves a valid diffuse intact.
+An unusable optional default land normal is a `notice` and leaves a valid diffuse intact. An
+unusable default land diffuse fails the conversion; no generated white texture replaces it (#811).
+`--terrain-default white` still selects white on purpose.
 These advisories alone do not make the report or manifest incomplete or make the CLI exit 1;
 failures that prevent publishing usable output still fail conversion.
+
+**Intended omissions (#811).** A retail record can exist in the source and have no usable
+value, for example a `LAND` without `VHGT`. The converter omits it and invents nothing. This is
+not a reader failure, so it is not a warning. The reader counts it apart from skipped records and
+reports one `notice` per plugin, record type and reason class. The report lists it in
+`intended_omissions`. The manifest lists it in the additive `intended_omissions` array of
+`{source, record_type, class, count, first_example}` rows. The journal keeps each event in
+`record_diagnostics` with category `omission` and action `omitted`. Intended omissions never
+clear `record_data_complete` or `complete`. A parse error, an unexpected layout or an unknown
+subrecord is not an intended omission: it stays a warning and still marks the run incomplete.
+Only the classes in `intended_omission_class` and the `omitted` projection severity
+(`db-schema.md` §19) qualify. A site is listed there only when the field is absent from the record.
+A field that is present but short, empty or unreadable stays data loss (a `VHGT` with no bytes is
+not an absent `VHGT`). Both record readers apply the same boundary for `LAND`. Known gap: a
+`WRLD` with a present but empty `EDID` is not checked yet. It passes framing and gets a worldspace
+row with no data-loss row (unverified whether retail ships one). Older manifests and notes
+without the field read as empty.
 `--report-json`, the CLI and the launcher show the warnings and notices. Reader
 recovery does not increment the separate skipped-asset counter. Metadata rebuild
 and `--reuse-assets` use the same severity and completeness rules when they
@@ -56,6 +74,8 @@ fields before admission, so an unusable later candidate preserves its usable
 predecessor without crossing an admitted deletion.
 Version 12 keeps zero-FormID GMST settings distinct and prevents a rejected
 identity collision from blocking a later usable definition.
+Version 16, with legacy projection 7, adds the `base_texture_swaps` rows of every base with a world
+model. It changes no asset bytes.
 In-house identity includes the
 authored schema SHA-256, adapter version, string-table language and encodings, and
 `inhouse-reader-diagnostics.json` records bounded decoder and adapter issues.
@@ -238,7 +258,7 @@ MO2 also checks the longest installed owner, using all root plugin identities in
 
 Metadata rebuilds use the source package's checksum-matched plugin order for archive priority. The longest installed direct-Data owner must appear in that order before an archive supplies current LOD settings or terrain diffuse inputs. Verified source assets remain retained.
 
-Default-only terrain sources are collected only when the rebuilt cell cache needs the configured Skyrim land default. Default-only images are regenerated from current source bytes and are not compared with retained asset hashes. Unusable default archive entries or loose overrides are omitted with advisory notices so default publication can fall back to white or omit only the normal. A path also named by an LTEX remains an ordinary required source with strict extraction, overlay and source-identity checks.
+Default-only terrain sources are collected only when the rebuilt cell cache needs the configured Skyrim land default. Default-only images are regenerated from current source bytes and are not compared with retained asset hashes. Unusable default archive entries or loose overrides are omitted with advisory notices. Publication then omits only an unusable normal; an unusable diffuse fails the conversion (#811). A path also named by an LTEX remains an ordinary required source with strict extraction, overlay and source-identity checks.
 
 Asset repair selects replacement sources with the same installed-owner filters after recovering the selected plugins. It keeps recorded database plugin provenance and existing assets outside the repair targets. It retains non-MO2 standalone admission and MO2 unowned-archive exclusion. Archive sorting uses the same shared matcher and longest matching active stem, keeping the first load-order slot for equal stems.
 

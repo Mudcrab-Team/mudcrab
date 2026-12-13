@@ -35,6 +35,27 @@ pub enum OmissionCategory {
     GrassUnusableData,
     /// A placed record without a readable DATA transform keeps only its canonical row.
     ReferenceUnusableData,
+    /// A placed record without a four-byte `NAME` (base form) gets no placement row.
+    ReferenceMissingBase,
+    /// A placed record whose `XSCL` is present but shorter than four bytes gets no placement row.
+    ReferenceShortScale,
+    /// A placed record with no parent cell gets no placement row.
+    ReferenceMissingCell,
+    /// A `WRLD` without an `EDID` gets no worldspace row.
+    WorldspaceMissingEditorId,
+    /// An `ARMA` without a readable `RNAM` gets a NULL armature race in its part rows.
+    ArmatureMissingRace,
+    /// A room marker whose `XRMR` header is present but unreadable gets no `room_bounds` row.
+    RoomMarkerUnreadableFlags,
+    /// A LAND without a `VHGT` height field gets no `land` row.
+    LandMissingHeights,
+    /// A LAND whose `VHGT` is present but empty gets no `land` row. The field is authored and
+    /// unusable, so this is data loss, not an intended omission.
+    LandUnusableHeights,
+    /// A PlaneMarker with unusable geometry gets no occluder row.
+    OccluderUnusableGeometry,
+    /// A PlaneMarker has malformed XORD or an unresolved target in an authored slot.
+    OccluderUnusableLinks,
     /// An LGTM with missing or unsupported DATA keeps its other fields but no DATA lighting.
     LightingTemplateUnusableData,
     /// A RACE whose animation authoring cannot be read has no animation source rows.
@@ -47,6 +68,8 @@ pub enum OmissionCategory {
     EmittanceRegionNoWeather,
     /// An `XEMI` target `REGN` whose weather has no Effect Lighting colours.
     EmittanceWeatherNoLighting,
+    /// A `CELL`'s `XCLW` held an unset or out-of-range marker (non-finite or `abs >= 1e7`, such as `FLT_MAX`), so `water_height` was omitted as `NULL`.
+    CellWaterHeightMarker,
     /// An `XEMI` target that is neither a `LIGH` nor a `REGN`.
     EmittanceTargetWrongType,
 }
@@ -59,8 +82,19 @@ impl OmissionCategory {
             Self::LightShortData => "light_short_data",
             Self::GrassUnusableData => "grass_unusable_data",
             Self::ReferenceUnusableData => "reference_unusable_data",
+            Self::ReferenceMissingBase => "reference_missing_base",
+            Self::ReferenceShortScale => "reference_short_scale",
+            Self::ReferenceMissingCell => "reference_missing_cell",
+            Self::WorldspaceMissingEditorId => "worldspace_missing_editor_id",
+            Self::ArmatureMissingRace => "armature_missing_race",
+            Self::RoomMarkerUnreadableFlags => "room_marker_unreadable_flags",
+            Self::LandMissingHeights => "land_missing_heights",
+            Self::LandUnusableHeights => "land_unusable_heights",
+            Self::OccluderUnusableGeometry => "occluder_unusable_geometry",
+            Self::OccluderUnusableLinks => "occluder_unusable_links",
             Self::LightingTemplateUnusableData => "lighting_template_unusable_data",
             Self::RaceUnreadableAuthoring => "race_unreadable_authoring",
+            Self::CellWaterHeightMarker => "cell_water_height_marker",
             Self::EmittanceTargetAbsent => "emittance_target_absent",
             Self::EmittanceLightUnusableData => "emittance_light_unusable_data",
             Self::EmittanceRegionNoWeather => "emittance_region_no_weather",
@@ -70,13 +104,29 @@ impl OmissionCategory {
     }
 
     /// Lost supported rows or fields warn and mark the conversion incomplete. An unresolved
-    /// emittance target keeps the model's own emission, the documented fallback.
+    /// emittance target keeps the model's own emission, the documented fallback. A record whose
+    /// source has no value to publish is an intended omission (#811): listed, never a failure.
+    ///
+    /// Only an absent field of a record whose other data is sound is intended. A field that is
+    /// present but short or unreadable, a missing placement base or cell, and a missing armature
+    /// race stay data loss until retail evidence shows they are authored absences (unverified).
     pub fn severity(self) -> Severity {
         match self {
+            Self::LandMissingHeights
+            | Self::WorldspaceMissingEditorId
+            | Self::CellWaterHeightMarker => Severity::Omitted,
             Self::LightMissingData
             | Self::LightShortData
             | Self::GrassUnusableData
             | Self::ReferenceUnusableData
+            | Self::ReferenceMissingBase
+            | Self::ReferenceShortScale
+            | Self::ReferenceMissingCell
+            | Self::ArmatureMissingRace
+            | Self::RoomMarkerUnreadableFlags
+            | Self::LandUnusableHeights
+            | Self::OccluderUnusableGeometry
+            | Self::OccluderUnusableLinks
             | Self::LightingTemplateUnusableData
             | Self::RaceUnreadableAuthoring => Severity::DataLoss,
             Self::EmittanceTargetAbsent
@@ -96,6 +146,9 @@ pub enum Severity {
     DataLoss,
     /// The runtime falls back to authored behaviour: the conversion notes it and stays complete.
     Fallback,
+    /// The source has no usable value, so the record is omitted and none is invented (#811).
+    /// The conversion notes it and stays complete; the manifest lists it.
+    Omitted,
 }
 
 impl Severity {
@@ -103,6 +156,7 @@ impl Severity {
         match self {
             Self::DataLoss => "data_loss",
             Self::Fallback => "fallback",
+            Self::Omitted => "omitted",
         }
     }
 
@@ -110,6 +164,7 @@ impl Severity {
     fn parse(name: &str) -> Self {
         match name {
             "fallback" => Self::Fallback,
+            "omitted" => Self::Omitted,
             _ => Self::DataLoss,
         }
     }

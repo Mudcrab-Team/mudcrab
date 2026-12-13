@@ -1,6 +1,5 @@
 ---
 source: crates/converter/tests/snapshots.rs
-assertion_line: 217
 expression: manifest
 ---
 {
@@ -81,11 +80,11 @@ expression: manifest
   },
   "asset_configuration_hashes": {
     "dds": "1495cf3ec0f02a297c0bf31210e650b2c41df7f8b5e2bdda71f0a65f84b9db65",
-    "nif": "ad25600f2438ceab759a27f93ff7d98fad3fef004a33db084f0354c2fac68eac",
-    "pex": "cf13370688eb7906eb315807a3ff9fff826e24c65351c5a229f96d2d2ea85a7f"
+    "nif": "33d8946c62c28124f7f820b91c3312c3eddd0df04060dfb8ff274a20905982d9",
+    "pex": "35dd4c67bbcbedf2d8307dbb1eb4db725ef8a9a5128afafe249aeaf361d19994"
   },
   "complete": true,
-  "configuration_hash": "39c027ffccf48bca6a178e96174d86476daca7e47a76c82945575de5adb2f5ac",
+  "configuration_hash": "5ecb9f352d95684390cf85736493500cba5e5002435d7b61561ad484249bf5df",
   "entries": {
     "derived/grass-cache": {
       "output": "grass_cache.rkyv",
@@ -96,7 +95,7 @@ expression: manifest
     "meshes/generated.nif": {
       "output": "meshes/generated.glb",
       "output_hash": "[output_hash]",
-      "output_size": 2452,
+      "output_size": 2652,
       "source_hash": "[source_hash]"
     },
     "scripts/generated.pex": {

@@ -190,6 +190,10 @@ pub struct Shot {
     /// `<out>/<name>.stages.json`.
     #[serde(default)]
     pub probes: Vec<crate::hdr_probe::ProbePoint>,
+    /// Consecutive frames to capture after the image. The run writes `<out>/<name>.frames.csv`
+    /// and fails on a solid or flashing frame ([`crate::frame_sequence`]).
+    #[serde(default)]
+    pub sequence: u32,
 }
 
 /// Preserve grass for existing shot files regardless of their names.
@@ -213,6 +217,13 @@ impl Shot {
     }
 
     fn validate(&self) -> Result<(), ShotsError> {
+        if self.sequence > crate::frame_sequence::MAX_FRAMES {
+            return Err(ShotsError(format!(
+                "shot \"{}\": a sequence takes at most {} frames",
+                self.name,
+                crate::frame_sequence::MAX_FRAMES
+            )));
+        }
         let name = &self.name;
         if name.is_empty() {
             return Err(ShotsError(
@@ -430,6 +441,13 @@ pub struct SettleCounts {
     pub pending_room_graphs: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub failed_room_graphs: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub pending_tree_lod: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub failed_tree_lod: usize,
+    /// Cells whose land fade still runs, so the LOD land lowering rectangle can still move.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub pending_land_fades: usize,
 }
 
 /// Omit idle room-graph counters from capture receipts.
@@ -498,7 +516,7 @@ impl SettleCounts {
     ) -> Self {
         let now = Failures::read(streaming, renderer);
         Self {
-            loading_cells: streaming.loading_cells,
+            loading_cells: streaming.loading_cells + streaming.loading_large_reference_cells,
             active_requests: streaming.active_requests,
             pending_asset_instances: streaming.pending_asset_instances,
             pending_surface_instances: streaming.pending_surface_instances,
@@ -517,19 +535,35 @@ impl SettleCounts {
             quiet_frames,
             pending_lod_queries: streaming.pending_lod_queries,
             pending_lod_chunks: streaming.pending_lod_chunks,
+            pending_land_fades: streaming.land_fades_pending(),
             failed_lod_work: now.failed_lod_work.saturating_sub(baseline.failed_lod_work),
             ..default()
         }
     }
 
-    /// Adds room culling's graph reads when the world has its startup resources.
+    /// Only culled shots depend on room graph reads for settling and capture receipts.
     pub fn with_room_graphs(
         self,
         room_culling: Option<&crate::room_culling::RoomCullingState>,
+        no_room_culling: bool,
     ) -> Self {
+        let room_culling = room_culling.filter(|_| !no_room_culling);
         Self {
             pending_room_graphs: room_culling.map_or(0, |state| state.pending_reads()),
             failed_room_graphs: room_culling.map_or(0, |state| state.failed_reads()),
+            ..self
+        }
+    }
+
+    /// Wait for enabled DistantTree LOD chunks/atlas/fades and hold back if tree LOD failed closed.
+    pub fn with_tree_lod(
+        self,
+        tree_lod: Option<&crate::streaming::lod_trees::LodTrees>,
+        no_tree_lod: bool,
+    ) -> Self {
+        Self {
+            pending_tree_lod: tree_lod.map_or(0, |trees| trees.pending_count(no_tree_lod)),
+            failed_tree_lod: tree_lod.map_or(0, |trees| trees.failure_count(no_tree_lod)),
             ..self
         }
     }
@@ -560,6 +594,9 @@ impl SettleCounts {
             && self.grass_failures == 0
             && self.pending_room_graphs == 0
             && self.failed_room_graphs == 0
+            && self.pending_tree_lod == 0
+            && self.failed_tree_lod == 0
+            && self.pending_land_fades == 0
             && self.renderer_ready
     }
 
@@ -582,7 +619,7 @@ impl SettleCounts {
             self.grass_failures,
             self.renderer_ready
         ) + &format!(
-            " lod_queries={} lod_chunks={} lod_failures={} terrain_transfers={} batch_cpu={} initial_uploads={} selection_uploads={} specializations={:?} render_transfers={:?} room_graphs={} room_graph_failures={}",
+            " lod_queries={} lod_chunks={} lod_failures={} terrain_transfers={} batch_cpu={} initial_uploads={} selection_uploads={} specializations={:?} render_transfers={:?} room_graphs={} room_graph_failures={} tree_lod={} tree_lod_failures={} land_fades={}",
             self.pending_lod_queries,
             self.pending_lod_chunks,
             self.failed_lod_work,
@@ -593,7 +630,10 @@ impl SettleCounts {
             self.pending_specializations,
             self.pending_render_transfers,
             self.pending_room_graphs,
-            self.failed_room_graphs
+            self.failed_room_graphs,
+            self.pending_tree_lod,
+            self.failed_tree_lod,
+            self.pending_land_fades
         )
     }
 }
@@ -645,11 +685,27 @@ impl Plugin for ShotsPlugin {
                 None,
             ));
         // In `Update`, so the pose is in the camera's `Transform` before `PostUpdate` reads it
-        // (the sky dome follows the camera there, and transforms propagate).
+        // (the sky dome follows the camera there, and transforms propagate). Before the
+        // streamer, so a new pose is planned in the frame it is set.
         app.insert_resource(self.run.clone())
             .insert_resource(ShotOutputImage(image))
-            .add_systems(Update, (select_shot_space, run_shots).chain());
+            .add_systems(
+                Update,
+                (select_shot_space, run_shots)
+                    .chain()
+                    .before(crate::streaming::StreamingSystems),
+            );
     }
+}
+
+/// The types of the systems that [`ShotsPlugin`] adds, for the schedule order test.
+#[cfg(test)]
+pub(crate) fn shot_system_types() -> [std::any::TypeId; 2] {
+    use bevy::ecs::system::System;
+    [
+        IntoSystem::into_system(select_shot_space).system_type(),
+        IntoSystem::into_system(run_shots).system_type(),
+    ]
 }
 
 /// Selects a pose's space before moving its camera. As with a load-door crossing, old cells
@@ -723,6 +779,8 @@ pub struct ShotsRun {
     probes: Option<crate::hdr_probe::ProbeTicket>,
     /// Stage 4 per probe and the profile, taken from the captured image by its observer.
     stage_output: Option<StageOutput>,
+    /// The consecutive frames of the current shot.
+    sequence: crate::frame_sequence::Sequence,
     directory_made: bool,
     /// The render target's size when the last screenshot was requested.
     window_size: Option<(u32, u32)>,
@@ -746,6 +804,8 @@ enum Phase {
     Settle,
     /// The screenshot has been asked for; wait for it on disk.
     Capture,
+    /// Capture the shot's consecutive frames, one request each frame.
+    Sequence,
     /// Write the log and exit.
     Done,
 }
@@ -774,6 +834,7 @@ impl ShotsRun {
             capture: None,
             probes: None,
             stage_output: None,
+            sequence: Default::default(),
             directory_made: false,
             window_size: None,
             log_started: false,
@@ -1011,6 +1072,7 @@ type GrassShotReadiness<'w, 's> = (
     Option<Res<'w, crate::grass_render::GrassRenderMetrics>>,
     Query<'w, 's, &'static crate::grass::GrassBatch>,
     Option<Res<'w, crate::grass_render::GrassCaptureControls>>,
+    Option<Res<'w, crate::streaming::lod_trees::LodTrees>>,
 );
 
 #[allow(clippy::too_many_arguments)]
@@ -1033,7 +1095,7 @@ fn run_shots(
     transfers: Res<crate::capture_frame::TransferReadiness>,
     room_culling: Option<Res<crate::room_culling::RoomCullingState>>,
 ) {
-    let (config, grass, grass_renderer, grass_batches, controls) = grass_readiness;
+    let (config, grass, grass_renderer, grass_batches, controls, tree_lod) = grass_readiness;
     // Borrowed once: the shot is taken from the file without cloning it, and the arms below still
     // write the run's other fields, which the borrow checker allows field by field.
     let run = &mut *run;
@@ -1139,6 +1201,7 @@ fn run_shots(
             );
             counts.pending_lod_queries = streaming.pending_lod_queries;
             counts.pending_lod_chunks = streaming.pending_lod_chunks;
+            counts.pending_land_fades = streaming.land_fades_pending();
             counts.outstanding_terrain_uploads = uploads.outstanding();
             counts.pending_batch_cpu = profiler
                 .gauge("lod/pending_terrain_batch_chunks")
@@ -1152,7 +1215,9 @@ fn run_shots(
             counts.pending_specializations = *retries.0.lock().unwrap();
             counts.pending_render_transfers = *transfers.0.lock().unwrap();
             counts.read_grass(config.grass, grass.as_deref(), grass_renderer.as_deref());
-            let counts = counts.with_room_graphs(room_culling.as_deref());
+            let counts = counts
+                .with_room_graphs(room_culling.as_deref(), config.shots_no_room_culling)
+                .with_tree_lod(tree_lod.as_deref(), config.no_tree_lod);
             // The window is counted in before it is read, so a view that has been quiet for
             // `SETTLE_QUIET_FRAMES` frames running is photographed on that very frame: the log's
             // `frames=` is then the constant, not one more (the count read here is the previous
@@ -1245,10 +1310,14 @@ fn run_shots(
                 }
                 let path = run.shot_path(shot);
                 let line = run.log_line(shot, &path);
+                let sequence = shot.sequence;
                 run.note(line);
                 if run.transition_capture {
                     run.transition_capture = false;
                     run.start_settle();
+                } else if sequence > 0 {
+                    run.sequence = Default::default();
+                    run.enter(Phase::Sequence);
                 } else {
                     run.advance();
                 }
@@ -1262,8 +1331,69 @@ fn run_shots(
                 run.advance();
             }
         }
+        Phase::Sequence => {
+            place_camera(
+                shot,
+                run.file.aspect(),
+                origin.0,
+                &mut transform,
+                &mut projection,
+            );
+            run.timer += time.delta_secs();
+            let wanted = shot.sequence;
+            if run.sequence.asked < wanted {
+                run.sequence.asked += 1;
+                request_sequence_frame(&mut commands, &run.sequence, &output.0);
+            } else if let Some(result) = run.sequence.finished(wanted) {
+                let path = run.output_dir.join(format!("{}.frames.csv", shot.name));
+                let name = shot.name.clone();
+                match result.and_then(|frames| {
+                    std::fs::write(&path, crate::frame_sequence::csv(&frames))
+                        .map_err(|error| format!("{}: {error}", path.display()))?;
+                    Ok(crate::frame_sequence::faults(&frames))
+                }) {
+                    Ok(faults) if faults.is_empty() => run.note(format!(
+                        "{name} sequence frames={wanted} faults=0 csv={}",
+                        path.display()
+                    )),
+                    Ok(faults) => run.fail(format!(
+                        "shot \"{name}\": {} of {wanted} frames are wrong, first: {}",
+                        faults.len(),
+                        faults[0]
+                    )),
+                    Err(reason) => run.fail(format!("shot \"{name}\": {reason}")),
+                }
+                run.advance();
+            } else if run.timer >= CAPTURE_TIMEOUT_SECONDS + wanted as f32 {
+                let message = format!(
+                    "shot \"{}\": the {wanted} sequence frames did not all arrive",
+                    shot.name
+                );
+                run.fail(message);
+                run.advance();
+            }
+        }
         Phase::Done => {}
     }
+}
+
+/// Asks for one frame of the running sequence; its observer keeps only the statistics.
+fn request_sequence_frame(
+    commands: &mut Commands,
+    sequence: &crate::frame_sequence::Sequence,
+    output: &Handle<Image>,
+) {
+    let frame = sequence.asked;
+    let received = sequence.received.clone();
+    commands.spawn(Screenshot::image(output.clone())).observe(
+        move |trigger: On<ScreenshotCaptured>| {
+            let stats = decode_shot(trigger.image.clone())
+                .map(|image| crate::frame_sequence::FrameStats::of(frame, &image));
+            if let Ok(mut received) = received.lock() {
+                received.push(stats);
+            }
+        },
+    );
 }
 
 /// A serialized runner has one image-target request in flight. Keep the ticket on that
@@ -2502,6 +2632,10 @@ mod tests {
             },
             SettleCounts {
                 pending_lod_chunks: 1,
+                ..ready
+            },
+            SettleCounts {
+                pending_land_fades: 1,
                 ..ready
             },
             SettleCounts {

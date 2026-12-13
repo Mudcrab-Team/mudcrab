@@ -4,6 +4,13 @@ Build for every entry unless stated: `SkyrimSE.exe` 1.7.104.0, SHA-256 `846efccf
 Methods: **trace** = static instruction/decompiler trace; **data** = record or setting bytes; **xcheck** = agreement with another source. Confidence: high / medium-high / medium / low.
 Detail for each entry: the `qN-*.md` file named in the entry.
 
+Kind: a row may start its Fact cell with `kind: rule`, `kind: quirk` or `kind: defect`. A row without the field is a rule. The kinds follow [ADR-0015](../../adr/0015-retail-rule-quirk-defect.md).
+- **rule**: intended behaviour. Mudcrab copies it.
+- **quirk**: odd but observable, and content may depend on it. Mudcrab copies it in the `skyrim` profile. A fix may exist in `mudcrab` mode.
+- **defect**: a crash, undefined contents, memory corruption, unbounded growth, a race, frame-rate-coupled physics or precision loss. Mudcrab does not copy it. The row says what Mudcrab does instead.
+
+A research finding whose trace shows undefined behaviour, unbounded growth, a race or frame-rate coupling is tagged "possible defect" until review sets the kind. `scripts/check_retail_claims.py` rejects an added row with an invalid kind, or a row that says quirk or defect without a `kind:` field.
+
 | ID | Fact (own words) | Address(es) | Method | Conf. | Cross-checked | Used by |
 |---|---|---|---|---|---|---|
 | RF-WATER-001 | WATR DNAM is copied (max 0xE8 bytes) to TESWaterForm +0xD0. Noise wind direction[i] at form +0x134+4i, wind speed[i] at +0x140+4i. | `0x1403065e0`, `0x1403068c1`, `0x140306970` | trace | high | xEdit / CommonLib DNAM layout (#299 water.md) | #299 |
@@ -24,7 +31,7 @@ Detail for each entry: the `qN-*.md` file named in the entry.
 | RF-CAM-004 | Controller byte +0x1C5 = "controls-driven" (ToggleControlsDriven). The spring runs in normal player-controlled play. | `0x14037b3a0`, `0x1407969f0`, `0x140796940` | trace | medium-high | — | #511 #619 |
 | RF-CAM-005 | No slope threshold, no slack, no per-tick clamp, no vertical-only speed gate in first-person follow. | `0x1408f47a0` | trace (absence in a fully decompiled function) | high | — | #511 #619 |
 | RF-CAM-006 | Third-person follow has no vertical spring; only collision recovery (min dist^2 4000, speed 3.0*T). | `0x1408fe3c0` | trace | high | #520 | #511 |
-| RF-CAM-007 | Camera clock T = ms delta * 0.001, clamped at 166.67 ms -> 0.1667 s, then multiplied by the global slow-time factor (1.0 normally); the optional N-frame average is inactive in this build. | `0x140ce36b0` | trace | medium-high | #520 | #511 |
+| RF-CAM-007 | Camera clock T = ms delta * 0.001, clamped at 166.67 ms -> 0.1667 s, then multiplied by the global slow-time factor (1.0 normally). The N-frame trimmed mean is active by default: bCompensateUnstableFrameTime:Display defaults to 1 and iUnstableFrameTimeHistorySize:Display to 8, and UpdateTimeManager passes 8 each frame (same timer as RF-TIME-001). | `0x140ce36b0`; settings and `UpdateTimeManager`, see skyrim_decomp #1052 #1245 #1272 #1276 | trace | medium-high | #520; skyrim_decomp #1052 #1245 #1272 #1276 (#1120) | #511 |
 | RF-GMST-001 | Skyrim.esm overrides fZKeyMaxForce = 100 (exe 250) and fZKeyMaxForceWeightHigh = 150 (exe 300). | GMST 0x108B7B, 0x108B7C | data | high | — | #689 |
 | RF-CARRY-001 | Activate: tap = activate; hold > fZKeyDelay (0.2 s) = grab; the release ending that hold does nothing; next release drops. | `0x1407b2660` | trace | high | spud app_internal.hpp:774 | #689 |
 | RF-CARRY-002 | Grab refused above fGrabMaxWeightWalking 100 kg (body mass). fGrabMaxWeightRunning has no code reference. | `0x140751974` | trace | high | spud | #689 |

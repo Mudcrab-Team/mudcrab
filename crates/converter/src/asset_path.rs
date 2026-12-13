@@ -133,6 +133,10 @@ impl AssetSourceIndex {
         self.entries.get(canonical_key)
     }
 
+    pub fn entries(&self) -> impl Iterator<Item = &IndexedAsset> {
+        self.assets()
+    }
+
     pub fn assets(&self) -> impl Iterator<Item = &IndexedAsset> {
         self.entries.values()
     }
@@ -147,6 +151,14 @@ pub fn is_authoring_resource(path: &str) -> bool {
     path.replace('\\', "/")
         .split('/')
         .any(|part| part.eq_ignore_ascii_case("calientetools"))
+}
+
+/// Recognizes authoring directories in an original source name before canonicalization.
+pub fn is_authoring_source_name(name: &str) -> bool {
+    let name = name.trim();
+    is_authoring_resource(name)
+        || (name.contains('%')
+            && percent_decode(name).is_ok_and(|path| is_authoring_resource(&path)))
 }
 
 /// Canonicalizes a Bethesda asset path into a lowercase, root-relative key.

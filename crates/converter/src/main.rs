@@ -6,7 +6,7 @@ use converter::archive::IngestionSync;
 use converter::config::RecordReader;
 use converter::{
     AssetPipeline, PipelineConfig, PipelineReport, ProgressEvent, ProgressStage, TextureEncoder,
-    config::TerrainDefaultTexture,
+    config::{TerrainDefaultTexture, TerrainLodSource},
     pipeline::{Cancellation, Interrupted, PipelineFailure},
     progress::{ProgressRenderer, format_bytes, format_elapsed},
 };
@@ -47,6 +47,7 @@ struct Cli {
     invalidate_cache: bool,
     verify_cache: bool,
     no_lod: bool,
+    terrain_lod_source: TerrainLodSource,
     merged_terrain: bool,
     terrain_default_texture: TerrainDefaultTexture,
     terrain_ini: Option<PathBuf>,
@@ -71,6 +72,7 @@ impl Cli {
         config.invalidate_cache = self.invalidate_cache;
         config.verify_cache = self.verify_cache;
         config.no_lod = self.no_lod;
+        config.terrain_lod_source = self.terrain_lod_source;
         config.merged_terrain = self.merged_terrain;
         config.terrain_default_texture = self.terrain_default_texture;
         config.terrain_ini = self.terrain_ini.clone();
@@ -123,6 +125,15 @@ const DERIVE_OUTFITS_USAGE: &str = "usage: converter derive-outfits <target> --r
 
 /// Usage line of `derive-grass`, printed by its help and its errors.
 const DERIVE_GRASS_USAGE: &str = "usage: converter derive-grass <target> --registry <packs.json> --clone-of <pack> [--replace] [--converter-head <sha>]";
+
+/// Usage line of `derive-material-values`, printed by its help and its errors.
+const DERIVE_MATERIAL_VALUES_USAGE: &str = "usage: converter derive-material-values <pack> --registry <packs.json> --data <Skyrim Data> --output <new file>";
+
+/// Usage line of `derive-object-lod`, printed by its help and its errors.
+const DERIVE_OBJECT_LOD_USAGE: &str = "usage: converter derive-object-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data> [--worldspace <EditorID>] [--force] [--converter-head <sha>]";
+
+/// Usage line of `derive-tree-lod`, printed by its help and its errors.
+const DERIVE_TREE_LOD_USAGE: &str = "usage: converter derive-tree-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data> [--worldspace <EditorID>] [--force] [--converter-head <sha>]";
 
 #[derive(Debug, Serialize)]
 struct FailureReport {
@@ -202,8 +213,7 @@ impl RunWatch {
         if event.is_asset_failure() {
             self.failures += 1;
             if self.failed.len() < Self::NAMED_FAILURES {
-                self.failed
-                    .extend(event.current_file.clone().map(|file| file.to_path_buf()));
+                self.failed.extend(event.current_file.clone());
             }
         }
     }
@@ -235,8 +245,26 @@ async fn main() -> Result<()> {
         return derive_outfits(&args[1..], command_line);
     }
     if args.first().and_then(|argument| argument.to_str()) == Some("derive-grass") {
-        let command_line = std::env::args().collect::<Vec<String>>();
+        let command_line = receipt_command(std::env::args_os());
         return derive_grass(&args[1..], command_line);
+    }
+    if args.first().and_then(|argument| argument.to_str()) == Some("derive-terrain-lod") {
+        let command_line = receipt_command(std::env::args_os());
+        return derive_terrain_lod(&args[1..], command_line);
+    }
+    if args.first().and_then(|argument| argument.to_str()) == Some("derive-object-lod") {
+        let command_line = std::env::args().collect::<Vec<String>>();
+        return derive_object_lod(&args[1..], command_line);
+    }
+    if args.first().and_then(|argument| argument.to_str()) == Some("derive-tree-lod") {
+        let command_line = receipt_command(std::env::args_os());
+        return derive_tree_lod(&args[1..], command_line);
+    }
+    if args.first().and_then(|argument| argument.to_str()) == Some("derive-material-values") {
+        return derive_material_values(&args[1..]);
+    }
+    if args.first().and_then(|argument| argument.to_str()) == Some("reconcile") {
+        return reconcile(&args[1..]);
     }
     let command = parse_command(args)?;
     let mo2 = match &command {
@@ -615,6 +643,9 @@ fn resume_command(program: &str, cli: &Cli, staging: &Path) -> String {
     if cli.no_lod {
         command.push_str(" --no-lod");
     }
+    if cli.terrain_lod_source != TerrainLodSource::default() {
+        command.push_str(" --terrain-lod self-built");
+    }
     command.push_str(match cli.record_reader {
         RecordReader::Legacy => " --record-reader legacy",
         RecordReader::Inhouse => " --record-reader inhouse",
@@ -929,6 +960,156 @@ fn parse_check(args: impl Iterator<Item = OsString>) -> Result<CheckCli> {
     })
 }
 
+/// Usage line of `derive-terrain-lod`, printed by its help and its errors.
+const DERIVE_TERRAIN_LOD_USAGE: &str = "usage: converter derive-terrain-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data> [--force] [--converter-head <sha>]";
+
+/// Usage line of `reconcile`, printed by its help and its errors.
+const RECONCILE_USAGE: &str = "usage: converter reconcile <Skyrim Data> <pack> [--json <path>]";
+
+/// Parse `reconcile` options, run the read-only count check and print its table.
+fn reconcile(args: &[OsString]) -> Result<()> {
+    if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h")) {
+        println!("{RECONCILE_USAGE}");
+        return Ok(());
+    }
+    let mut positional = Vec::new();
+    let mut json = None;
+    let mut arguments = args.iter().cloned();
+    while let Some(argument) = arguments.next() {
+        match argument.to_str() {
+            Some("--json") => {
+                let value = arguments.next().ok_or_else(|| {
+                    color_eyre::eyre::eyre!("--json requires a path\n{RECONCILE_USAGE}")
+                })?;
+                json = Some(PathBuf::from(value));
+            }
+            Some("--help" | "-h") => {
+                println!("{RECONCILE_USAGE}");
+                return Ok(());
+            }
+            Some(flag) if flag.starts_with('-') => {
+                bail!("unknown option {flag}\n{RECONCILE_USAGE}");
+            }
+            _ => positional.push(PathBuf::from(argument)),
+        }
+    }
+    if positional.len() != 2 {
+        bail!("{RECONCILE_USAGE}");
+    }
+    let options = converter::reconcile::Options {
+        data: positional.remove(0),
+        pack: positional.remove(0),
+        json,
+    };
+    let report = converter::reconcile::run(&options)?;
+    converter::reconcile::print_report(&report);
+    if let Some(path) = &options.json {
+        converter::reconcile::write_json(path, &report)?;
+        println!("JSON: {}", path.display());
+    }
+    if !report.passed() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Keep Unicode arguments verbatim and escape otherwise unrepresentable bytes in the receipt.
+fn receipt_command(args: impl IntoIterator<Item = OsString>) -> Vec<String> {
+    args.into_iter()
+        .map(|arg| match arg.into_string() {
+            Ok(arg) => arg,
+            Err(arg) => format!("{arg:?}"),
+        })
+        .collect()
+}
+
+/// Parse `derive-terrain-lod` options, import the retail terrain LOD and report the counts.
+fn derive_terrain_lod(args: &[OsString], command_line: Vec<String>) -> Result<()> {
+    if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h")) {
+        println!("{DERIVE_TERRAIN_LOD_USAGE}");
+        return Ok(());
+    }
+    let (mut positional, mut registry, mut clone_of, mut data) = (Vec::new(), None, None, None);
+    let (mut force, mut converter_head) = (false, None);
+    let mut rest = args.iter().cloned();
+    while let Some(argument) = rest.next() {
+        match argument.to_str() {
+            Some("--registry") => {
+                registry = Some(PathBuf::from(next_value(&mut rest, "--registry")?))
+            }
+            Some("--data") => data = Some(PathBuf::from(next_value(&mut rest, "--data")?)),
+            Some("--clone-of") => {
+                clone_of = Some(
+                    next_value(&mut rest, "--clone-of")?
+                        .into_string()
+                        .map_err(|_| {
+                            color_eyre::eyre::eyre!("--clone-of value is not valid UTF-8")
+                        })?,
+                );
+            }
+            Some("--converter-head") => {
+                converter_head = Some(
+                    next_value(&mut rest, "--converter-head")?
+                        .into_string()
+                        .map_err(|_| {
+                            color_eyre::eyre::eyre!("--converter-head value is not valid UTF-8")
+                        })?,
+                );
+            }
+            Some("--force") => force = true,
+            Some(flag) if flag.starts_with('-') => {
+                bail!("unknown derive-terrain-lod option {flag:?}")
+            }
+            _ => {
+                if !positional.is_empty() {
+                    bail!("{DERIVE_TERRAIN_LOD_USAGE}");
+                }
+                positional.push(PathBuf::from(argument));
+            }
+        }
+    }
+    let (Some(target), Some(registry), Some(clone_of), Some(data)) =
+        (positional.into_iter().next(), registry, clone_of, data)
+    else {
+        bail!("{DERIVE_TERRAIN_LOD_USAGE}");
+    };
+    let report = converter::derive_terrain_lod::run(
+        &converter::derive_terrain_lod::DeriveTerrainLodOptions {
+            target,
+            registry,
+            clone_of,
+            data,
+            force,
+            converter_head,
+            command: command_line,
+        },
+    )?;
+    println!(
+        "Derived retail terrain LOD: {} chunks in {} ms",
+        report.chunks, report.elapsed_ms
+    );
+    for world in &report.worlds {
+        println!(
+            "{}: found {:?}, wrote {:?}, removed {} self-built, skipped {:?}, kept {} retail chunks from previous generation, dropped {} collapsed fan triangles",
+            world.editor_id,
+            world.found,
+            world.compiled,
+            world.old_chunks_removed,
+            world.skipped_by_class,
+            world.kept_from_previous_generation,
+            world.collapsed_triangles
+        );
+    }
+    if !report.kept_self_built.is_empty() {
+        println!(
+            "Kept self-built chunks (no retail blocks compiled): {:?}",
+            report.kept_self_built
+        );
+    }
+    println!("Receipt: {}", report.receipt.display());
+    Ok(())
+}
+
 /// Parse `derive-outfits` options and report what the overlay produced.
 fn derive_outfits(args: &[OsString], command_line: Vec<String>) -> Result<()> {
     if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h")) {
@@ -949,6 +1130,225 @@ fn derive_outfits(args: &[OsString], command_line: Vec<String>) -> Result<()> {
         report.actors_with_outfit, report.parts, report.skipped
     );
     Ok(())
+}
+
+/// Parse `derive-material-values` options, write the sidecar and report what it left out.
+fn derive_material_values(args: &[OsString]) -> Result<()> {
+    let mut positional = Vec::new();
+    let (mut registry, mut data, mut output) = (None, None, None);
+    let mut args = args.iter().cloned();
+    while let Some(argument) = args.next() {
+        match argument.to_str() {
+            Some("--help" | "-h") => {
+                println!("{DERIVE_MATERIAL_VALUES_USAGE}");
+                return Ok(());
+            }
+            Some("--registry") => {
+                registry = Some(PathBuf::from(next_value(&mut args, "--registry")?));
+            }
+            Some("--data") => data = Some(PathBuf::from(next_value(&mut args, "--data")?)),
+            Some("--output") => output = Some(PathBuf::from(next_value(&mut args, "--output")?)),
+            Some(flag) if flag.starts_with('-') => {
+                bail!("unknown derive-material-values option {flag:?}")
+            }
+            _ => positional.push(PathBuf::from(argument)),
+        }
+    }
+    let (Ok([pack]), Some(registry), Some(data), Some(output)) =
+        (<[PathBuf; 1]>::try_from(positional), registry, data, output)
+    else {
+        bail!("{DERIVE_MATERIAL_VALUES_USAGE}");
+    };
+    let report = converter::derive_material_values::run(
+        &converter::derive_material_values::DeriveMaterialValuesOptions {
+            pack,
+            registry,
+            data,
+            output,
+        },
+    )?;
+    println!(
+        "Wrote the values of {} materials of {} meshes ({} with an environment map scale); the pack lists {} meshes",
+        report.materials, report.written_meshes, report.environment_materials, report.meshes
+    );
+    for (path, reason) in report.read_failures.iter().take(CHECK_PROBLEM_LINES) {
+        eprintln!("Warning: not read: {path}: {reason}");
+    }
+    if !report.missing_sources.is_empty() || !report.unreadable.is_empty() {
+        eprintln!(
+            "Warning: left out {} meshes whose recorded source bytes were not found and {} that did not parse",
+            report.missing_sources.len(),
+            report.unreadable.len()
+        );
+        for source in report.missing_sources.iter().take(CHECK_PROBLEM_LINES) {
+            eprintln!("  not found: {source}");
+        }
+        for (source, reason) in report.unreadable.iter().take(CHECK_PROBLEM_LINES) {
+            eprintln!("  not parsed: {source}: {reason}");
+        }
+    }
+    Ok(())
+}
+
+/// Parse `derive-object-lod` options, run it and report what it added and what it skipped.
+fn derive_object_lod(args: &[OsString], command_line: Vec<String>) -> Result<()> {
+    if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h")) {
+        println!("{DERIVE_OBJECT_LOD_USAGE}");
+        return Ok(());
+    }
+    let options = parse_derive_object_lod_options(args, command_line)?;
+    let report = converter::derive_object_lod::run(&options)?;
+    println!(
+        "Derived object LOD: {} chunks, {} triangles, {} vertices from {} retail blocks ({} bytes added, {} ms)",
+        report.chunks,
+        report.triangles,
+        report.vertices,
+        report.blocks_found,
+        report.bytes_added,
+        report.elapsed_ms
+    );
+    for (level, counts) in report.levels.iter().rev() {
+        println!(
+            "  level {level}: {} chunks, {} triangles, {} cell pieces, {} bytes",
+            counts.chunks, counts.triangles, counts.cell_pieces, counts.bytes
+        );
+    }
+    println!("Receipt: {}", report.receipt.display());
+    println!("Shared atlas KTX2: {} bytes", report.atlas_ktx2_bytes);
+    report_skipped_lod_blocks(&report.skipped, &report.skipped_by_class);
+    Ok(())
+}
+
+fn derive_tree_lod(args: &[OsString], command_line: Vec<String>) -> Result<()> {
+    if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h")) {
+        println!("{DERIVE_TREE_LOD_USAGE}");
+        return Ok(());
+    }
+    let options = parse_derive_retail_lod_options(
+        "derive-tree-lod",
+        DERIVE_TREE_LOD_USAGE,
+        args,
+        command_line,
+    )?;
+    let report = converter::derive_tree_lod::run(&options)?;
+    println!(
+        "Derived tree LOD: {} chunks, {} billboards from {} retail blocks ({} bytes added, {} ms)",
+        report.chunks,
+        report.billboards,
+        report.blocks_found,
+        report.bytes_added,
+        report.elapsed_ms
+    );
+    println!("Receipt: {}", report.receipt.display());
+    println!("Shared atlas KTX2: {} bytes", report.atlas_ktx2_bytes);
+    report_skipped_lod_blocks(&report.skipped, &report.skipped_by_class);
+    Ok(())
+}
+
+fn report_skipped_lod_blocks(
+    skipped: &[converter::derive_object_lod::SkippedBlock],
+    skipped_by_class: &std::collections::BTreeMap<&'static str, usize>,
+) {
+    if skipped.is_empty() {
+        println!("Skipped blocks: 0");
+    } else {
+        eprintln!(
+            "Warning: {} blocks were skipped; by reason: {:?}",
+            skipped.len(),
+            skipped_by_class
+        );
+        for block in skipped {
+            eprintln!(
+                "  skipped level-{} block ({}, {}): {}: {}",
+                block.level, block.cell.0, block.cell.1, block.class, block.detail
+            );
+        }
+    }
+}
+
+/// Parse the target and the inputs of `derive-object-lod`.
+fn parse_derive_object_lod_options(
+    args: &[OsString],
+    command_line: Vec<String>,
+) -> Result<converter::derive_object_lod::DeriveObjectLodOptions> {
+    parse_derive_retail_lod_options(
+        "derive-object-lod",
+        DERIVE_OBJECT_LOD_USAGE,
+        args,
+        command_line,
+    )
+}
+
+/// Parse the target and inputs of `derive-object-lod` or `derive-tree-lod`.
+fn parse_derive_retail_lod_options(
+    subcommand: &str,
+    usage: &str,
+    args: &[OsString],
+    command_line: Vec<String>,
+) -> Result<converter::derive_object_lod::DeriveObjectLodOptions> {
+    let mut positional = Vec::new();
+    let (mut registry, mut clone_of, mut data) = (None, None, None);
+    let mut worldspace = String::from("Tamriel");
+    let mut force = false;
+    let mut converter_head = None;
+    let mut args = args.iter().cloned();
+    let utf8 = |value: OsString, flag: &str| {
+        value
+            .into_string()
+            .map_err(|_| color_eyre::eyre::eyre!("{flag} value is not valid UTF-8"))
+    };
+    while let Some(argument) = args.next() {
+        match argument.to_str() {
+            Some("--registry") => {
+                registry = Some(PathBuf::from(next_value(&mut args, "--registry")?))
+            }
+            Some("--data") => data = Some(PathBuf::from(next_value(&mut args, "--data")?)),
+            Some("--clone-of") => {
+                clone_of = Some(utf8(next_value(&mut args, "--clone-of")?, "--clone-of")?);
+            }
+            Some("--worldspace") => {
+                worldspace = utf8(next_value(&mut args, "--worldspace")?, "--worldspace")?;
+            }
+            Some("--converter-head") => {
+                converter_head = Some(utf8(
+                    next_value(&mut args, "--converter-head")?,
+                    "--converter-head",
+                )?);
+            }
+            Some("--force") => force = true,
+            Some(flag) if flag.starts_with('-') => {
+                bail!("unknown {subcommand} option {flag:?}")
+            }
+            _ => {
+                if !positional.is_empty() {
+                    bail!("{usage}");
+                }
+                positional.push(PathBuf::from(argument));
+            }
+        }
+    }
+    let Some(target) = positional.into_iter().next() else {
+        bail!("{usage}");
+    };
+    let Some(registry) = registry else {
+        bail!("{subcommand} requires --registry");
+    };
+    let Some(clone_of) = clone_of else {
+        bail!("{subcommand} requires --clone-of");
+    };
+    let Some(data) = data else {
+        bail!("{subcommand} requires --data");
+    };
+    Ok(converter::derive_object_lod::DeriveObjectLodOptions {
+        target,
+        registry,
+        clone_of,
+        data,
+        worldspace,
+        force,
+        converter_head,
+        command: command_line,
+    })
 }
 
 /// Parse the target and the clone inputs of `derive-outfits`.
@@ -1128,6 +1528,7 @@ fn parse_cli(args: Vec<OsString>) -> Result<Cli> {
     let mut invalidate_cache = false;
     let mut verify_cache = true;
     let mut no_lod = false;
+    let mut terrain_lod_source = TerrainLodSource::default();
     let mut merged_terrain = false;
     let mut terrain_default_texture = TerrainDefaultTexture::default();
     let mut terrain_ini = None;
@@ -1236,6 +1637,14 @@ fn parse_cli(args: Vec<OsString>) -> Result<Cli> {
             Some("--invalidate-cache") => invalidate_cache = true,
             Some("--no-verify-cache") => verify_cache = false,
             Some("--no-lod") => no_lod = true,
+            Some("--terrain-lod") => {
+                let value = next_value(&mut args, "--terrain-lod")?;
+                terrain_lod_source = match value.to_str() {
+                    Some("retail") => TerrainLodSource::Retail,
+                    Some("self-built") => TerrainLodSource::SelfBuilt,
+                    _ => bail!("--terrain-lod must be retail or self-built"),
+                };
+            }
             Some("--merged-terrain") => merged_terrain = true,
             Some("--terrain-default-texture") => {
                 let value = next_value(&mut args, "--terrain-default-texture")?;
@@ -1370,6 +1779,7 @@ fn parse_cli(args: Vec<OsString>) -> Result<Cli> {
         invalidate_cache,
         verify_cache,
         no_lod,
+        terrain_lod_source,
         merged_terrain,
         terrain_default_texture,
         terrain_ini,
@@ -1441,6 +1851,7 @@ fn usage() -> &'static str {
                  [--schema-addon JSON]
                  [--mo2-instance DIR] [--mo2-profile NAME]
                  [--merged-terrain] [--terrain-default-texture white|skyrim-ini]
+                 [--terrain-lod retail|self-built]
                  [--terrain-ini FILE] [--terrain-allow-downscale]
                  [--plugins-file FILE] [--skyrim-ccc-file FILE] [--skyrim-ini-file FILE]
        converter -V | --version
@@ -1448,6 +1859,13 @@ fn usage() -> &'static str {
        converter apply-room-placements <asset directory> (--plugin FILE | --native FILE)
        converter derive-outfits <target> --registry <packs.json> --clone-of <pack> [--replace] [--converter-head <sha>]
        converter derive-grass <target> --registry <packs.json> --clone-of <pack> [--replace] [--converter-head <sha>]
+       converter derive-terrain-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data> [--force] [--converter-head <sha>]
+       converter derive-object-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data>
+                 [--worldspace <EditorID>] [--force] [--converter-head <sha>]
+       converter derive-tree-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data>
+                 [--worldspace <EditorID>] [--force] [--converter-head <sha>]
+       converter derive-material-values <pack> --registry <packs.json> --data <Skyrim Data> --output <new file>
+       converter reconcile <Skyrim Data> <pack> [--json <path>]
        converter repair-failed <Skyrim Data> <output directory> [--mo2-instance DIR]
                  [--mo2-profile NAME] [--no-lod] [--apply]
                  [--texture-encoder cpu|gpu] [--gpu-quality N] [--gpu-batch-mb N]
@@ -1548,11 +1966,47 @@ derive-outfits writes only actor-outfits.json and a receipt into an APFS clone o
 from the records the pack already holds. It reads no game data and never writes into a registered pack.
 
 derive-grass writes only grass_cache.rkyv and a receipt into an APFS clone of a registered pack.
-It never writes into a registered pack."
+It never writes into a registered pack.
+
+derive-terrain-lod replaces the terrain LOD chunks of an APFS clone of a registered pack with chunks
+compiled from the retail .btr meshes, colour maps and normal maps in the Skyrim Data folder. It
+changes only the terrain chunk files, their database rows and lod-manifest.json, writes a receipt,
+skips and counts any block it cannot read, and never writes into a registered pack.
+
+derive-object-lod adds retail object LOD (level-16 .bto blocks and the object atlas, read from <Skyrim Data>)
+to an APFS clone of a registered pack: object chunk files, the lod_object_chunks table, additive lod-manifest.json
+fields and a receipt. It reconverts no NIF or texture, refuses a target that is not an exact clone, refuses a pack
+that already has object chunks unless --force, and reports every skipped block with its reason.
+
+derive-material-values reads a pack's source NIFs from the Skyrim Data folder and writes one new file with the
+exact specular values and environment map scales of their lighting materials. A pack converted before those values
+were published takes them from material-values.json at its root. It changes no pack file, uses a NIF only when its
+bytes match the pack's manifest, reports every mesh it leaves out and never writes into a registered pack.
+
+reconcile reads the Skyrim Data folder and an existing pack, and writes to neither. For every worldspace and
+block level it counts retail terrain LOD meshes, colour maps and normal maps, object LOD blocks and atlases,
+and WRLD RNAM memberships, and compares them with the pack's LOD tables and lod-manifest.json. Every difference
+must be explained by a converter skip class. A count it cannot compute is unknown, never zero. --json writes
+counts and reason classes only; local paths stay on the terminal. The report path must not exist, so the check
+cannot overwrite a pack file through a hard link. Exit code 1: an unexplained difference or an unknown count."
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn terrain_derive_receipt_accepts_non_unicode_arguments() {
+        use std::os::unix::ffi::OsStringExt;
+        let path = OsString::from_vec(b"pack-\xff".to_vec());
+        assert_eq!(super::receipt_command([path.clone()]), [r#""pack-\xFF""#]);
+        assert_eq!(
+            std::path::PathBuf::from(path)
+                .as_os_str()
+                .as_encoded_bytes(),
+            b"pack-\xff"
+        );
+    }
+
     /// Default conversion routes use in-house and explicit legacy survives configuration and resume.
     #[test]
     fn cli_defaults_to_inhouse_and_preserves_explicit_legacy() {
@@ -2198,6 +2652,38 @@ mod tests {
     }
 
     #[test]
+    fn parses_derive_object_lod_options() {
+        let options = parse_derive_object_lod_options(
+            &args(&[
+                "clone",
+                "--registry",
+                "packs.json",
+                "--clone-of",
+                "base",
+                "--data",
+                "Data",
+                "--force",
+            ]),
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(options.target, PathBuf::from("clone"));
+        assert_eq!(options.data, PathBuf::from("Data"));
+        assert_eq!(options.worldspace, "Tamriel");
+        assert!(options.force);
+        let error = |list: &[&str]| {
+            parse_derive_object_lod_options(&args(list), Vec::new())
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(
+            error(&["clone", "--registry", "p", "--clone-of", "b"]).contains("requires --data")
+        );
+        assert!(error(&["--registry", "p"]).contains("usage:"));
+        assert!(error(&["clone", "--bogus"]).contains("unknown"));
+    }
+
+    #[test]
     fn rejects_malformed_derive_outfits_arguments() {
         let error = |list: &[&str]| {
             parse_derive_outfits_options(&args(list), Vec::new())
@@ -2374,6 +2860,7 @@ mod tests {
             invalidate_cache: false,
             verify_cache: true,
             no_lod: false,
+            terrain_lod_source: TerrainLodSource::default(),
             merged_terrain: false,
             terrain_default_texture: TerrainDefaultTexture::SkyrimIni,
             terrain_ini: None,

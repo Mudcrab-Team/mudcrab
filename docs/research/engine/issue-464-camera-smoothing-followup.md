@@ -56,7 +56,7 @@ A `RenderOrigin` rebase does not reset the spring. The streamer shifts the body 
 ## Not implemented
 
 - Open gates, not implemented: RF-CAMW-002 (actor handle at player `+0x1F0` that fades the weight out, medium confidence for its role) and RF-CAMW-003 (FirstPersonState byte `+0x88`, low confidence).
-- The optional running average of the camera clock over N frames (RF-CAM-007) is left out. Its filter length is unverified.
+- The running average of the camera clock (RF-CAM-007) is left out. Retail enables it by default as an 8-sample trimmed mean (corrected in #1120), so this is a known difference from retail.
 - UNVERIFIED: the initial weight. The spring starts with a weight of 0 and ramps up at 1.5 per second. RF-CAMW-003 notes that the retail state reset sets W = 1 (low confidence, callers not traced). That is not enough to choose 1, so 0 stays until the registry resolves it.
 - UNVERIFIED, ordering assumptions: the weight is updated before the lag is evaluated, and the 500 units per second gate reads the velocity of the previous frame. The registry states neither.
 - Horizontal lag follows the registry formula. Its effect on running camera feel is not measured here.

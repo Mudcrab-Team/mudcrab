@@ -96,6 +96,9 @@ cargo build --profile quick --bin engine
 The binary lands in `target/quick/`. Use `--release` for anything you measure (benchmarks,
 acceptance runs), since `quick` frame times are not comparable.
 
+To see which system or render pass makes a frame slow, see the opt-in Tracy build in
+[`docs/contributing/native-profiling.md`](docs/contributing/native-profiling.md).
+
 ## 🛠️ Development Workflow
 
 The full path from idea to merge (checking for overlap, claiming an issue, drafts, review, merging) is in [`docs/contributing/workflow.md`](docs/contributing/workflow.md). Who can review, approve and merge, and how people join, is in [`GOVERNANCE.md`](GOVERNANCE.md). The short version:
@@ -164,6 +167,18 @@ The full path from idea to merge (checking for overlap, claiming an issue, draft
    `try_into()` can fail on a variable-length slice and `single()` fails when zero or several
    entities match. Keep such a drop with a marker that gives the reason.
 
+   CI also requires a labelled, issue-linked marker on every stand-in for retail data. A stand-in
+   is a value or an asset Mudcrab makes where retail ships one. Put
+   `STAND-IN(#NNN): <what it replaces>` in the same comment block or Markdown section. An owner
+   may be added as `STAND-IN(#NNN, @owner): <what it replaces>`. An added comment that admits a
+   stand-in, or an added `PLACEHOLDER`, `GENERATED_*`, `SYNTHETIC`, `DUMMY`, `FAKE` or `LEGACY_`
+   identifier, fails without the marker. A malformed marker fails too. Test code is out of scope.
+   Existing hits are recorded per file in `scripts/stand_in_baseline.json`; the gate fails when a
+   file's count rises. `python3 scripts/check_retail_claims.py --audit` lists them, and
+   `--check-issues` reports a closed issue on a schedule. See
+   [writing PRs](docs/contributing/writing-prs.md#stand-ins-for-retail-data) and
+   [ADR-0015](docs/adr/0015-retail-rule-quirk-defect.md).
+
    CI also gates four Clippy lints that find lossy numeric casts and exact float comparisons
    (`cast_possible_truncation`, `cast_sign_loss`, `cast_possible_wrap`, `float_cmp`) in the
    `converter` and `shared` crates. The gate fails only when one of them fires on a line your pull
@@ -200,6 +215,12 @@ The full path from idea to merge (checking for overlap, claiming an issue, draft
    The record readers also have a scheduled `cargo-mutants` run that lists tests which pass
    without testing a change. [`docs/contributing/mutants.md`](docs/contributing/mutants.md)
    explains the report and how to run one locally.
+
+   Every open issue and pull request also needs a milestone. A pull request inherits the
+   milestone of the issues it links when they agree; anything else gets the `needs milestone`
+   label, and the daily check fails while an open item has none. Contributors cannot set a
+   milestone, so a maintainer assigns one within one working day. See
+   [workflow.md](docs/contributing/workflow.md#milestones).
 5. **Submit a Pull Request:**
    - Target the `main` branch and fill in the PR template; [`docs/contributing/writing-prs.md`](docs/contributing/writing-prs.md) shows how to write it so it is quick to review.
    - Link the issue (`Closes #N`), apply the [labels](docs/contributing/labels.md) that fit (if a label there doesn't exist on the repository yet, use the closest one that does; without triage access, name them in the PR instead), and reference any relevant planning docs in `docs/specs/`.

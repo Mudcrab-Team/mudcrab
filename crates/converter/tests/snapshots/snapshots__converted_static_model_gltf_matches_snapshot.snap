@@ -1,6 +1,5 @@
 ---
 source: crates/converter/tests/snapshots.rs
-assertion_line: 176
 expression: document
 ---
 {
@@ -84,7 +83,7 @@ expression: document
         0.0,
         -0.0
       ],
-      "radius": 1.4142135381698608,
+      "radius": 1.4142136573791504,
       "version": 1
     }
   },
@@ -111,7 +110,17 @@ expression: document
       },
       "extras": {
         "openSkyrim": {
+          "alphaProperty": null,
           "lightingShaderType": "default",
+          "materialValues": {
+            "glossiness": 80.0,
+            "specularColor": [
+              1.0,
+              1.0,
+              1.0
+            ],
+            "specularStrength": 1.0
+          },
           "normalConvention": "directx",
           "shaderBlock": 2,
           "shaderFamily": "lighting",
@@ -144,6 +153,16 @@ expression: document
   ],
   "meshes": [
     {
+      "extras": {
+        "mudcrabDrawableSphere": {
+          "center": [
+            0.0,
+            0.0,
+            0.0
+          ],
+          "radius": 1.4142136573791504
+        }
+      },
       "name": "GeneratedQuad",
       "primitives": [
         {

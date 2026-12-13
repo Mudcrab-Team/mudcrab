@@ -210,7 +210,9 @@ pub struct PipelineCache {
     new_pipelines: Mutex<Vec<CachedPipeline>>,
     global_shader_defs: Vec<ShaderDefVal>,
     /// If `true`, disables asynchronous pipeline compilation.
-    /// This has no effect on macOS, wasm, or without the `multi_threaded` feature.
+    /// On macOS, asynchronous compilation is enabled only for the Metal backend.
+    /// This has no effect on wasm or without the `multi_threaded` feature.
+    // mudcrab: bevyengine/bevy#26151
     pub(crate) synchronous_pipeline_compilation: bool,
     /// If `true`, the shader cache needs to be repopulated from the main world's `Assets<Shader>`.
     needs_shader_reload: bool,
@@ -227,12 +229,26 @@ impl PipelineCache {
         self.waiting_pipelines.iter().copied()
     }
 
+    /// Resolves whether pipeline compilation runs synchronously for the given OS and backend.
+    // mudcrab: bevyengine/bevy#26151
+    pub fn effective_pipeline_sync(requested: bool, macos: bool, backend: wgpu::Backend) -> bool {
+        requested || (macos && backend != wgpu::Backend::Metal)
+    }
+
     /// Create a new pipeline cache associated with the given render device.
     pub fn new(
         device: RenderDevice,
         render_adapter: RenderAdapter,
         synchronous_pipeline_compilation: bool,
     ) -> Self {
+        // mudcrab: bevyengine/bevy#26151
+        // macOS previously forced every backend to compile synchronously. Only Metal opts in;
+        // keep explicit synchronous requests and the old behavior for other macOS backends.
+        let synchronous_pipeline_compilation = Self::effective_pipeline_sync(
+            synchronous_pipeline_compilation,
+            cfg!(target_os = "macos"),
+            render_adapter.get_info().backend,
+        );
         let mut global_shader_defs = Vec::new();
         #[cfg(all(feature = "webgl", target_arch = "wasm32", not(feature = "webgpu")))]
         {
@@ -802,11 +818,48 @@ fn pipeline_error_context(cached_pipeline: &CachedPipeline) -> String {
     }
 }
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(target_os = "macos"),
-    feature = "multi_threaded"
-))]
+#[cfg(test)]
+mod mudcrab_pipeline_sync_tests {
+    use super::PipelineCache;
+    use wgpu::Backend;
+
+    #[test]
+    fn macos_metal_can_compile_async_without_changing_other_backends() {
+        assert!(!PipelineCache::effective_pipeline_sync(
+            false,
+            true,
+            Backend::Metal
+        ));
+        assert!(PipelineCache::effective_pipeline_sync(
+            true,
+            true,
+            Backend::Metal
+        ));
+        assert!(PipelineCache::effective_pipeline_sync(
+            false,
+            true,
+            Backend::Vulkan
+        ));
+        assert!(PipelineCache::effective_pipeline_sync(
+            false,
+            true,
+            Backend::Gl
+        ));
+        assert!(!PipelineCache::effective_pipeline_sync(
+            false,
+            false,
+            Backend::Vulkan
+        ));
+        assert!(PipelineCache::effective_pipeline_sync(
+            true,
+            false,
+            Backend::Vulkan
+        ));
+    }
+}
+
+// mudcrab: bevyengine/bevy#26151
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
 fn create_pipeline_task(
     task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
     sync: bool,
@@ -821,11 +874,8 @@ fn create_pipeline_task(
     }
 }
 
-#[cfg(any(
-    target_arch = "wasm32",
-    target_os = "macos",
-    not(feature = "multi_threaded")
-))]
+// mudcrab: bevyengine/bevy#26151
+#[cfg(any(target_arch = "wasm32", not(feature = "multi_threaded")))]
 fn create_pipeline_task(
     task: impl Future<Output = Result<Pipeline, ShaderCacheError>> + Send + 'static,
     _sync: bool,

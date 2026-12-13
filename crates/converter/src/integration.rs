@@ -3,7 +3,10 @@
 use crate::{
     asset_path::{AssetKind, canonical_asset_path, canonical_literal_asset_path},
     esm::projection_omissions::ProjectionOmissions,
-    mesh::{glb_bounds_from_document, room_bounds::encloses_native_scene},
+    mesh::{
+        drawable_scene_bounds,
+        room_bounds::{encloses_native_scene, native_sphere_eligible},
+    },
 };
 use color_eyre::{
     Result,
@@ -61,24 +64,22 @@ pub struct NativeModelBoundsRefresh {
     pub unbounded_models: BTreeMap<String, String>,
 }
 
-/// Both offline pack editors require a private world database before starting a write transaction.
-pub(crate) fn open_private_world_database(root: &Path) -> Result<Connection> {
-    let database = root.join(crate::check::WORLD_DATABASE_FILE_NAME);
-    let metadata = fs::symlink_metadata(&database)?;
+/// Refuse symlinks and files whose inode is shared with another path.
+pub(crate) fn require_private_file(path: &Path, metadata: &fs::Metadata) -> Result<()> {
     ensure!(
         metadata.is_file(),
         "{} is not a regular file",
-        database.display()
+        path.display()
     );
     #[cfg(unix)]
-    let links = std::os::unix::fs::MetadataExt::nlink(&metadata);
+    let links = std::os::unix::fs::MetadataExt::nlink(metadata);
     #[cfg(windows)]
     let links = {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
             BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
         };
-        let file = fs::File::open(&database)?;
+        let file = fs::File::open(path)?;
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: the file owns a live handle and info is writable for the duration of the call.
         if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
@@ -90,10 +91,37 @@ pub(crate) fn open_private_world_database(root: &Path) -> Result<Connection> {
     #[cfg(any(unix, windows))]
     ensure!(
         links == 1,
-        "the pack needs a private copy of skyrim_world.db"
+        "{} needs a private copy (found {links} links)",
+        path.display()
     );
-    Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .wrap_err_with(|| format!("failed to open {}", database.display()))
+    #[cfg(not(any(unix, windows)))]
+    color_eyre::eyre::bail!("cannot verify the link count of {}", path.display());
+    #[cfg(any(unix, windows))]
+    Ok(())
+}
+
+/// Offline pack editors require a private database and private SQLite sidecar files.
+pub(crate) fn open_private_world_database(root: &Path) -> Result<Connection> {
+    let database = root
+        .canonicalize()?
+        .join(crate::check::WORLD_DATABASE_FILE_NAME);
+    require_private_file(&database, &fs::symlink_metadata(&database)?)?;
+    for extension in ["db-journal", "db-wal", "db-shm"] {
+        let sidecar = database.with_extension(extension);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(metadata) => require_private_file(&sidecar, &metadata)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .wrap_err_with(|| format!("cannot inspect {}", sidecar.display()));
+            }
+        }
+    }
+    Connection::open_with_flags(
+        &database,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .wrap_err_with(|| format!("failed to open {}", database.display()))
 }
 
 /// Refreshes model projections in a private, offline runtime pack after installing or
@@ -105,7 +133,28 @@ pub fn refresh_native_model_bounds(
 ) -> Result<NativeModelBoundsRefresh> {
     ensure!(!changed_paths.is_empty(), "no changed GLB paths provided");
     let root = assets_root.canonicalize()?;
-    let _lock = AssetLock::acquire_exclusive(&root)?;
+    let lock = AssetLock::acquire_exclusive(&root)?;
+    refresh_model_bounds(&lock, changed_paths, ModelBoundsSource::NativeReplacement)
+}
+
+/// Updates only the models regenerated in this exclusive capture session.
+pub fn refresh_converted_model_bounds(
+    lock: &AssetLock,
+    changed_paths: &[String],
+) -> Result<NativeModelBoundsRefresh> {
+    ensure!(
+        lock.mode() == shared::asset_lock::AssetLockMode::Exclusive,
+        "exclusive pack lock required"
+    );
+    refresh_model_bounds(lock, changed_paths, ModelBoundsSource::Converter)
+}
+
+fn refresh_model_bounds(
+    lock: &AssetLock,
+    changed_paths: &[String],
+    source: ModelBoundsSource,
+) -> Result<NativeModelBoundsRefresh> {
+    let root = lock.asset_dir();
     let mut report = NativeModelBoundsRefresh::default();
     let mut models = BTreeMap::new();
     for path in changed_paths {
@@ -116,14 +165,14 @@ pub fn refresh_native_model_bounds(
         );
         models.entry(key).or_insert(None);
     }
-    let paths = installed_glb_paths(&root, models.keys().map(String::as_str))?;
+    let paths = installed_glb_paths(root, models.keys().map(String::as_str))?;
     for (key, bounds) in &mut models {
         let Some(resolved) = paths.get(key) else {
             continue;
         };
         ensure!(resolved.is_file(), "not a GLB file: {key}");
-        match read_glb_bounds(resolved, ModelBoundsSource::NativeReplacement) {
-            Ok(projected) => *bounds = Some(projected),
+        match read_glb_bounds(resolved, source) {
+            Ok(projected) => *bounds = projected,
             Err(error) if error.downcast_ref::<std::io::Error>().is_some() => return Err(error),
             Err(error) => {
                 report
@@ -133,7 +182,7 @@ pub fn refresh_native_model_bounds(
         }
     }
 
-    let mut connection = open_private_world_database(&root)?;
+    let mut connection = open_private_world_database(root)?;
     let transaction = connection.transaction()?;
     let affected = {
         let mut statement =
@@ -154,6 +203,7 @@ pub fn refresh_native_model_bounds(
         return Ok(report);
     }
     transaction.execute(CREATE_MODEL_SPHERES, [])?;
+    let clear_null = statics_bounds_nullable(&transaction)?;
     for (id, bounds) in affected {
         transaction
             .prepare_cached("DELETE FROM room_model_bounds WHERE base_form_id=?1")?
@@ -162,17 +212,31 @@ pub fn refresh_native_model_bounds(
             write_model_bounds(&transaction, id, bounds)?;
             report.updated_base_forms += 1;
         } else {
-            transaction
-                .prepare_cached(
-                    "UPDATE statics SET bounds_valid=0 WHERE id=?1 AND bounds_valid<>0",
-                )?
-                .execute([id])?;
+            let sql = if clear_null {
+                "UPDATE statics SET bounds_min_x=NULL,bounds_min_y=NULL,bounds_min_z=NULL,bounds_max_x=NULL,bounds_max_y=NULL,bounds_max_z=NULL,bounds_valid=0 WHERE id=?1 AND bounds_valid<>0"
+            } else {
+                "UPDATE statics SET bounds_valid=0 WHERE id=?1 AND bounds_valid<>0"
+            };
+            transaction.prepare_cached(sql)?.execute([id])?;
             report.cleared_base_forms += 1;
         }
     }
     crate::esm::rooms::refresh_overlap_rows(&transaction)?;
     transaction.commit()?;
     Ok(report)
+}
+
+/// Returns `true` when every `statics.bounds_*` column accepts `NULL` values (new schema), or
+/// `false` on older schema-9 packs whose bounds columns are declared `NOT NULL`.
+fn statics_bounds_nullable(connection: &Connection) -> Result<bool> {
+    let has_not_null: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('statics') \
+         WHERE name IN ('bounds_min_x','bounds_min_y','bounds_min_z','bounds_max_x','bounds_max_y','bounds_max_z') \
+         AND \"notnull\" <> 0)",
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(!has_not_null)
 }
 
 pub fn finalize_world_database(staging: &Path) -> Result<Option<IntegrationReport>> {
@@ -255,10 +319,12 @@ pub fn finalize_world_database_with_sources(
         |row| row.get(0),
     )?;
     if has_bounds_valid {
-        transaction.execute(
-            "UPDATE statics SET bounds_valid=0 WHERE bounds_valid<>0",
-            [],
-        )?;
+        let sql = if statics_bounds_nullable(&transaction)? {
+            "UPDATE statics SET bounds_min_x=NULL,bounds_min_y=NULL,bounds_min_z=NULL,bounds_max_x=NULL,bounds_max_y=NULL,bounds_max_z=NULL,bounds_valid=0 WHERE bounds_valid<>0"
+        } else {
+            "UPDATE statics SET bounds_valid=0 WHERE bounds_valid<>0"
+        };
+        transaction.execute(sql, [])?;
     }
     for (form_id, model_path, record_type, plugin) in static_models {
         let key = match converted_key(&model_path, "meshes", "glb") {
@@ -308,7 +374,8 @@ pub fn finalize_world_database_with_sources(
                 .map_err(|error| format!("{error:#}"))
         });
         match bounds {
-            Ok(bounds) => {
+            Ok(None) => {}
+            Ok(Some(bounds)) => {
                 write_model_bounds(&transaction, form_id, *bounds)?;
                 report.bounds_updated += 1;
             }
@@ -468,11 +535,16 @@ fn visit_asset_entries(
     Ok(())
 }
 
-fn installed_glb_paths<'a>(
+/// Resolves existing regular GLBs for canonical mesh keys and rejects ambiguous winners.
+/// The root must be the canonical pack directory.
+pub fn installed_glb_paths<'a>(
     root: &Path,
     keys: impl Iterator<Item = &'a str>,
 ) -> Result<BTreeMap<String, PathBuf>> {
     let keys: BTreeSet<_> = keys.collect();
+    if keys.is_empty() {
+        return Ok(BTreeMap::new());
+    }
     let directories: BTreeSet<_> = keys
         .iter()
         .flat_map(|key| key.match_indices('/').map(|(end, _)| &key[..end]))
@@ -523,17 +595,26 @@ fn write_model_bounds(tx: &Transaction<'_>, id: u32, bounds: ModelBounds) -> rus
     Ok(())
 }
 
+#[derive(Clone, Copy)]
 enum ModelBoundsSource {
     Converter,
     NativeReplacement,
 }
 
-fn read_glb_bounds(path: &Path, source: ModelBoundsSource) -> Result<ModelBounds> {
+fn read_glb_bounds(path: &Path, source: ModelBoundsSource) -> Result<Option<ModelBounds>> {
     let mut file =
         fs::File::open(path).wrap_err_with(|| format!("failed to open {}", path.display()))?;
     let file_length = file.metadata()?.len();
-    let mut prefix = read_glb_prefix(&mut file, file_length)
-        .wrap_err_with(|| format!("failed to extract bounds from {}", path.display()))?;
+    read_glb_bounds_from_reader(&mut file, file_length, source)
+        .wrap_err_with(|| format!("failed to extract bounds from {}", path.display()))
+}
+
+fn read_glb_bounds_from_reader(
+    file: &mut impl Read,
+    file_length: u64,
+    source: ModelBoundsSource,
+) -> Result<Option<ModelBounds>> {
+    let mut prefix = read_glb_prefix(file, file_length)?;
     let document: serde_json::Value = serde_json::from_slice(&prefix[20..])?;
     let metadata = &document["extras"]["mudcrabRoomSphere"];
     let mut sphere = (metadata["version"].as_u64() == Some(1))
@@ -542,21 +623,23 @@ fn read_glb_bounds(path: &Path, source: ModelBoundsSource) -> Result<ModelBounds
         .flatten()
         .filter(|sphere| sphere.valid() && sphere.radius > 0.0);
     if let (ModelBoundsSource::NativeReplacement, Some(candidate)) = (source, sphere) {
-        file.read_to_end(&mut prefix)?;
-        sphere = encloses_native_scene(&prefix, &document, candidate).then_some(candidate);
+        sphere = if native_sphere_eligible(&document) {
+            file.read_to_end(&mut prefix)?;
+            encloses_native_scene(&prefix, &document, candidate).then_some(candidate)
+        } else {
+            None
+        };
     }
-    Ok(ModelBounds {
-        render: glb_bounds_from_document(&document)?,
-        room: sphere,
-    })
-}
-
-#[cfg(test)]
-fn read_glb_bounds_from_reader(
-    reader: &mut impl Read,
-    file_length: u64,
-) -> Result<shared::Bounds3> {
-    crate::mesh::glb_bounds_from_bytes(&read_glb_prefix(reader, file_length)?)
+    let scene_index = match source {
+        ModelBoundsSource::Converter => None,
+        ModelBoundsSource::NativeReplacement => Some(0),
+    };
+    Ok(
+        drawable_scene_bounds(&document, scene_index)?.map(|render| ModelBounds {
+            render,
+            room: sphere,
+        }),
+    )
 }
 
 fn read_glb_prefix(reader: &mut impl Read, file_length: u64) -> Result<Vec<u8>> {
@@ -646,6 +729,18 @@ fn recover_invalid_static_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_installed_glb_paths_never_walks_the_pack() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("absent");
+        assert!(
+            installed_glb_paths(&root, std::iter::empty())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(installed_glb_paths(&root, ["meshes/selected.glb"].into_iter()).is_err());
+    }
 
     fn glb_with_json(mut json: Vec<u8>, binary: &[u8]) -> Vec<u8> {
         while !json.len().is_multiple_of(4) {
@@ -770,7 +865,14 @@ mod tests {
         let glb = bounded_glb([-2.0, -3.0, -4.0], [5.0, 6.0, 7.0], [3.0, 4.0, 5.0]);
         let json_length = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
         let mut reader = std::io::Cursor::new(&glb);
-        let bounds = read_glb_bounds_from_reader(&mut reader, glb.len() as u64).unwrap();
+        let bounds = read_glb_bounds_from_reader(
+            &mut reader,
+            glb.len() as u64,
+            ModelBoundsSource::Converter,
+        )
+        .unwrap()
+        .unwrap()
+        .render;
         assert_eq!(bounds.min, [1.0, 1.0, 1.0]);
         assert_eq!(bounds.max, [8.0, 10.0, 12.0]);
         assert_eq!(reader.position(), (20 + json_length) as u64);
@@ -778,12 +880,93 @@ mod tests {
     }
 
     #[test]
+    fn animated_native_sphere_is_rejected_without_reading_the_binary() {
+        let rigid = bounded_glb([0.; 3], [1.; 3], [0.; 3]);
+        let mut json = crate::mesh::glb_json_from_bytes(&rigid).unwrap();
+        json["extras"] =
+            serde_json::json!({"mudcrabRoomSphere":{"version":1,"center":[0,0,0],"radius":2}});
+        let binary = [0; 4096];
+        json["buffers"] = serde_json::json!([{"byteLength": binary.len()}]);
+        assert!(native_sphere_eligible(&json));
+        json["animations"] = serde_json::json!([{}]);
+        let glb = glb_with_json(serde_json::to_vec(&json).unwrap(), &binary);
+        let mut reader = std::io::Cursor::new(&glb);
+        let bounds = read_glb_bounds_from_reader(
+            &mut reader,
+            glb.len() as u64,
+            ModelBoundsSource::NativeReplacement,
+        )
+        .unwrap();
+        assert!(bounds.unwrap().room.is_none());
+        assert_eq!(
+            reader.position(),
+            20 + u64::from(u32::from_le_bytes(glb[12..16].try_into().unwrap()))
+        );
+    }
+
+    #[test]
+    fn native_room_spheres_enclose_the_streamed_scene() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = &directory.path().join("pack");
+        fs::create_dir(root).unwrap();
+        let key = "meshes/wall.glb";
+        let connection = Connection::open(root.join("skyrim_world.db")).unwrap();
+        crate::esm::exporter::create_tables(&connection).unwrap();
+        connection
+            .execute(
+                "INSERT INTO statics(id,model_path,flags) VALUES (10,'wall.nif',0)",
+                [],
+            )
+            .unwrap();
+        let vertices: Vec<_> = [0.0f32, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 2.0, 0.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut document = serde_json::json!({
+            "asset": {"version": "2.0"},
+            "scenes": [{"nodes": [0]}, {"nodes": [1]}],
+            "nodes": [{"mesh": 0}, {"mesh": 0, "translation": [100, 0, 0]}],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+            "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                           "min": [0, 0, 0], "max": [2, 2, 0]}],
+            "bufferViews": [{"buffer": 0, "byteLength": 36}],
+            "buffers": [{"byteLength": 36}],
+        });
+        for default_scene in [None, Some(0), Some(1)] {
+            if let Some(scene) = default_scene {
+                document["scene"] = serde_json::json!(scene);
+            }
+            for (center, expected) in [(1, Some(1.0)), (101, None)] {
+                document["extras"]["mudcrabRoomSphere"] =
+                    serde_json::json!({"version": 1, "center": [center, 1, 0], "radius": 2});
+                let glb = glb_with_json(serde_json::to_vec(&document).unwrap(), &vertices);
+                write_file(root, key, &glb);
+                refresh_native_model_bounds(root, &[key.to_owned()]).unwrap();
+                let projected = connection
+                    .query_row(
+                        "SELECT s.bounds_min_x,b.center_x FROM statics s
+                         LEFT JOIN room_model_bounds b ON b.base_form_id=s.id
+                         WHERE s.id=10 AND s.bounds_valid=1",
+                        [],
+                        |r| Ok((r.get::<_, f64>(0)?, r.get::<_, Option<f64>>(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(projected, (0.0, expected), "{default_scene:?}, {center}");
+            }
+        }
+    }
+
+    #[test]
     fn rejects_invalid_or_truncated_glb_json() {
         let valid = bounded_glb([0.0; 3], [1.0; 3], [0.0; 3]);
         let json_end = 20 + u32::from_le_bytes(valid[12..16].try_into().unwrap()) as usize;
         assert!(
-            read_glb_bounds_from_reader(&mut std::io::Cursor::new(&valid), valid.len() as u64,)
-                .is_ok()
+            read_glb_bounds_from_reader(
+                &mut std::io::Cursor::new(&valid),
+                valid.len() as u64,
+                ModelBoundsSource::Converter
+            )
+            .is_ok()
         );
         let mut bad_magic = valid.clone();
         bad_magic[..4].copy_from_slice(b"nope");
@@ -802,8 +985,12 @@ mod tests {
             impossible_length,
         ] {
             assert!(
-                read_glb_bounds_from_reader(&mut std::io::Cursor::new(&bytes), bytes.len() as u64)
-                    .is_err()
+                read_glb_bounds_from_reader(
+                    &mut std::io::Cursor::new(&bytes),
+                    bytes.len() as u64,
+                    ModelBoundsSource::Converter
+                )
+                .is_err()
             );
         }
     }
@@ -883,6 +1070,56 @@ mod tests {
             .collect::<rusqlite::Result<Vec<_>>>()
             .unwrap();
         assert_eq!(spheres, [(1, 9.0, 6.0), (2, 9.0, 6.0)]);
+    }
+
+    #[test]
+    fn inactive_switch_clears_previous_bounds_and_preserves_invalid_asset_diagnostics() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("skyrim_world.db");
+        let connection = Connection::open(&database).unwrap();
+        crate::esm::exporter::create_tables(&connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO statics(id,model_path,flags,bounds_valid) VALUES
+             (1,'switch.nif',0,1), (2,'unmarked.nif',0,0), (3,'broken.nif',0,0);",
+            )
+            .unwrap();
+        let mut document = serde_json::json!({
+            "asset":{"version":"2.0"}, "scenes":[{"nodes":[1]}], "nodes":[{"mesh":0},{}],
+            "meshes":[{"primitives":[{"attributes":{}}]}],
+            "extras":{"mudcrabInactiveSwitch":true}
+        });
+        let write = |name, document: &serde_json::Value| {
+            write_file(
+                directory.path(),
+                name,
+                &glb_with_json(serde_json::to_vec(document).unwrap(), &[]),
+            );
+        };
+        write("meshes/switch.glb", &document);
+        document["extras"] = serde_json::json!({});
+        write("meshes/unmarked.glb", &document);
+        document["extras"]["mudcrabInactiveSwitch"] = true.into();
+        document["scenes"][0]["nodes"] = serde_json::json!([0]);
+        write("meshes/broken.glb", &document);
+        empty_cache(directory.path());
+        let report = finalize_world_database(directory.path()).unwrap().unwrap();
+        assert_eq!(report.unbounded_model_count, 2);
+        assert_eq!(report.bounds_updated, 0);
+        assert_eq!(
+            connection
+                .query_row("SELECT bounds_valid FROM statics WHERE id=1", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            connection
+                .query_row("SELECT COUNT(*) FROM room_model_bounds", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -1487,5 +1724,87 @@ mod tests {
             crate::esm::rooms::add_overlap_rows(&mut connection).unwrap(),
             0
         );
+    }
+
+    /// Older schema-9 packs declare `statics.bounds_*` as `NOT NULL DEFAULT -64` / `64`. Both
+    /// finalization (used by `repair`) and native bounds refresh must invalidate stale boxes by
+    /// clearing `bounds_valid = 0` without attempting to write `NULL` into `NOT NULL` columns.
+    #[test]
+    fn old_pack_not_null_bounds_columns_clear_bounds_valid_without_constraint_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("skyrim_world.db");
+        let connection = Connection::open(&database).unwrap();
+        crate::esm::exporter::create_tables(&connection).unwrap();
+        connection
+            .execute_batch(
+                "DROP TABLE statics;
+                 CREATE TABLE statics(
+                     id INTEGER PRIMARY KEY,
+                     editor_id TEXT,
+                     model_path TEXT,
+                     flags INTEGER NOT NULL,
+                     full_name TEXT,
+                     bounds_min_x REAL NOT NULL DEFAULT -64,
+                     bounds_min_y REAL NOT NULL DEFAULT -64,
+                     bounds_min_z REAL NOT NULL DEFAULT -64,
+                     bounds_max_x REAL NOT NULL DEFAULT 64,
+                     bounds_max_y REAL NOT NULL DEFAULT 64,
+                     bounds_max_z REAL NOT NULL DEFAULT 64,
+                     bounds_valid INTEGER NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO statics(id,model_path,flags,bounds_valid) VALUES(1,'test/unbounded.nif',0,1);",
+            )
+            .unwrap();
+        drop(connection);
+        empty_cache(directory.path());
+
+        let report = finalize_world_database(directory.path()).unwrap().unwrap();
+        assert!(report.passed);
+        assert_eq!(report.bounds_updated, 0);
+        let connection = Connection::open(&database).unwrap();
+        let (bounds_valid, bounds_min_x): (i32, f32) = connection
+            .query_row(
+                "SELECT bounds_valid, bounds_min_x FROM statics WHERE id=1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bounds_valid, 0);
+        assert_eq!(bounds_min_x.to_bits(), (-64.0f32).to_bits());
+
+        // Mark `bounds_valid = 1` again and write a valid GLB without POSITION bounds so
+        // `refresh_native_model_bounds` enters its `bounds = None` clearing path on the old DDL.
+        connection
+            .execute("UPDATE statics SET bounds_valid=1 WHERE id=1", [])
+            .unwrap();
+        drop(connection);
+        let mesh_path = directory.path().join("meshes/test/unbounded.glb");
+        fs::create_dir_all(mesh_path.parent().unwrap()).unwrap();
+        let mut json = br#"{"asset":{"version":"2.0"}}"#.to_vec();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let total = 20 + json.len();
+        let mut glb = b"glTF".to_vec();
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&u32::try_from(total).unwrap().to_le_bytes());
+        glb.extend_from_slice(&u32::try_from(json.len()).unwrap().to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&json);
+        fs::write(mesh_path, glb).unwrap();
+
+        let refreshed = refresh_native_model_bounds(
+            directory.path(),
+            &[String::from("meshes/test/unbounded.glb")],
+        )
+        .unwrap();
+        assert_eq!(refreshed.cleared_base_forms, 1);
+        let connection = Connection::open(&database).unwrap();
+        let bounds_valid: i32 = connection
+            .query_row("SELECT bounds_valid FROM statics WHERE id=1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(bounds_valid, 0);
     }
 }

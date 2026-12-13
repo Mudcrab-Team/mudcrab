@@ -9,7 +9,8 @@
 //! 2. A hit keeps the walking state. There is no fall state, no fall start height and no landing
 //!    event. The step adds 4 x gravity to the vertical velocity as an acceleration
 //!    (`fUnsupportedGravMult`), and the collision step moves the body. RF-CC-013, RF-CC-014.
-//! 3. A miss starts the air state and stores the fall start height. RF-CC-013.
+//! 3. A miss starts the air state, stores the fall start height, and unconditionally zeroes
+//!    vertical velocity (RF-CC-013).
 //! 4. The first step with support ends the air state and sets the landing flag (0x80).
 //!    RF-CC-015.
 //!
@@ -25,24 +26,32 @@
 //! Mudcrab tunes the step-up probe (`walk_step_rise`, RF-CC-019) and uses a 28-unit capsule
 //! radius (retail uses about 18 units, RF-CC-020). The 900 units/s² gravity setting applies only
 //! to rigid bodies. The player controller uses retail world gravity (686.6 units/s², RF-CC-002).
-//! The glide rule assumes vertical velocity persists between steps (RF-CC-014). That persistence,
-//! the Havok proxy's support tolerance and keep distance (RF-CC-001), and the normal threshold
-//! at `0x141829400` (RF-CC-017) remain unverified in the binary.
+//! On retail's walking path, the character proxy linear velocity persists across substeps while
+//! desired movement exceeds the stationary tolerance, and is zeroed at the start of any stationary
+//! non-airborne substep (RF-CC-014). When a glide step hits a surface inside the proxy integration
+//! solve, contact constraints project velocity onto the contact plane, removing downward velocity
+//! on level treads and keeping only tangential velocity on walkable slopes (RF-CC-014). Neither
+//! walking nor air states apply a terminal fall speed cap (RF-CC-011 notes the fast-fall animation
+//! threshold only). Mudcrab matches this by zeroing carried glide speed when stationary, keeping
+//! glide velocity while moving until the downward drop sweep lands, and then resetting to Supported
+//! (vertical velocity 0; downhill slope wish remains surface-tangent). The Havok proxy's support
+//! tolerance and keep distance (RF-CC-001) and the slope-projection vertical epsilon (RF-CC-017)
+//! remain unverified in the binary.
 
 use super::{MovementTuning, PLAYER_CONTROLLER_OFFSET, carry::UNITS_PER_METRE};
 use bevy::prelude::*;
 use bevy_rapier3d::prelude::*;
 
-/// RF-CC-013: `fUnsupportCastLength:HAVOK`, 1.0 m (record `0x1420d2598`, value `0x1420d25a0`).
+/// RF-CC-013: `fUnsupportCastLength:HAVOK`, 1.0 m.
 pub const UNSUPPORTED_CAST_LENGTH_METRES: f32 = 1.0;
 /// RF-CC-013: the cast length in game units, 69.99.
 pub const UNSUPPORTED_CAST_LENGTH: f32 = UNSUPPORTED_CAST_LENGTH_METRES * UNITS_PER_METRE;
-/// RF-CC-013, RF-CC-014: `fUnsupportedGravMult:HAVOK`, 4.0 (`0x1420d2588`).
+/// RF-CC-013, RF-CC-014: `fUnsupportedGravMult:HAVOK`, 4.0.
 pub const UNSUPPORTED_GRAVITY_MULTIPLIER: f32 = 4.0;
 /// RF-CC-002: world gravity 9.81 m/s^2 in game units per second squared, 686.6. The metre is
 /// `carry::UNITS_PER_METRE` (RF-UNIT-001, 69.99125).
 pub const RETAIL_GRAVITY: f32 = 9.81 * UNITS_PER_METRE;
-/// RF-CC-017: the vertical part of the wish is flattened only above this (`0x141b5bdc4`).
+/// RF-CC-017: the vertical part of the wish is flattened only above this epsilon.
 const UPWARD_VELOCITY_EPSILON: f32 = 0.001;
 
 /// The filter of the controller, without the player's own body.
@@ -82,6 +91,13 @@ pub(super) fn unsupported_cast_hits(
         .is_some()
 }
 
+/// Result of [`drop_straight_down`]: how far the capsule dropped and whether a surface stopped it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct VerticalDrop {
+    pub distance: f32,
+    pub landed: bool,
+}
+
 /// RF-CC-014: how far the capsule can drop straight down, at most `distance`, before it is
 /// `PLAYER_CONTROLLER_OFFSET` above a surface. The 4 x gravity pull of a cast hit moves the body
 /// along the vertical only: a downward move sent through the collision slide would also push the
@@ -94,31 +110,53 @@ pub(super) fn drop_straight_down(
     capsule: &Collider,
     controller: &KinematicCharacterController,
     distance: f32,
-) -> f32 {
+) -> VerticalDrop {
     if distance <= 0.0 {
-        return 0.0;
+        return VerticalDrop {
+            distance: 0.0,
+            landed: false,
+        };
     }
-    context
-        .cast_shape(
-            body.translation,
-            body.rotation,
-            Vec3::NEG_Y,
-            &*capsule.raw,
-            ShapeCastOptions {
-                target_distance: PLAYER_CONTROLLER_OFFSET,
-                stop_at_penetration: false,
-                max_time_of_impact: distance,
-                compute_impact_geometry_on_penetration: true,
-            },
-            controller_filter(controller, entity),
-        )
-        .map_or(distance, |(_, hit)| hit.time_of_impact.clamp(0.0, distance))
+    match context.cast_shape(
+        body.translation,
+        body.rotation,
+        Vec3::NEG_Y,
+        &*capsule.raw,
+        ShapeCastOptions {
+            target_distance: PLAYER_CONTROLLER_OFFSET,
+            stop_at_penetration: false,
+            max_time_of_impact: distance,
+            compute_impact_geometry_on_penetration: true,
+        },
+        controller_filter(controller, entity),
+    ) {
+        Some((_, hit)) => VerticalDrop {
+            distance: hit.time_of_impact.clamp(0.0, distance),
+            landed: true,
+        },
+        None => VerticalDrop {
+            distance,
+            landed: false,
+        },
+    }
 }
 
 /// RF-CC-014: the vertical velocity after one step of an unsupported cast hit. The 4 x gravity is
 /// an acceleration that adds to the velocity of the previous step, which is 0 on the first step.
 pub(super) fn glide_vertical_velocity(previous: f32, dt: f32) -> f32 {
     previous.min(0.0) - UNSUPPORTED_GRAVITY_MULTIPLIER * RETAIL_GRAVITY * dt
+}
+
+/// RF-CC-014: desired step displacement tolerance (game units per axis) below which retail's
+/// character controller treats a walking character as stationary and zeroes carried vertical
+/// velocity at the start of the substep.
+pub const STATIONARY_STEP_TOLERANCE: f32 = 0.05;
+
+/// RF-CC-014: true when the horizontal step displacement (`velocity * dt`) is within
+/// [`STATIONARY_STEP_TOLERANCE`] on both horizontal axes.
+pub(super) fn is_stationary_step(horizontal_velocity: Vec3, dt: f32) -> bool {
+    (horizontal_velocity.x * dt).abs() <= STATIONARY_STEP_TOLERANCE
+        && (horizontal_velocity.z * dt).abs() <= STATIONARY_STEP_TOLERANCE
 }
 
 /// The face normal of the surface under the player, from a ray through the capsule centre. A ray
@@ -156,8 +194,8 @@ pub(super) fn support_normal(
 /// `climb_limit_cos` is the cosine of the controller's walk-up slope limit. A surface steeper than
 /// that is not support the player walks on (a rock edge, a cliff lip), and the projection would
 /// multiply the wish by about 1 / normal.y, so the plain wish is used. The retail normal threshold
-/// (`0x141829400`, RF-CC-017) is unread and the retail walk-up limit is unresolved (RF-CC-007), so
-/// Mudcrab's own limit, `MovementTuning::slope_climb_degrees`, stands in for both.
+/// (RF-CC-017) and the retail walk-up limit (RF-CC-007) are unresolved, so Mudcrab's own limit,
+/// `MovementTuning::slope_climb_degrees`, stands in for both.
 pub(super) fn slope_velocity(wish: Vec3, support_normal: Vec3, climb_limit_cos: f32) -> Vec3 {
     if wish.length_squared() <= f32::EPSILON
         || support_normal.y >= 1.0 - 1.0e-6
@@ -297,5 +335,15 @@ mod tests {
             (velocity - wish).length() < 1.0e-2,
             "a contour wish is unchanged"
         );
+    }
+
+    #[test]
+    fn stationary_step_checks_horizontal_displacement_tolerance() {
+        let dt = 1.0 / 60.0;
+        assert!(is_stationary_step(Vec3::ZERO, dt));
+        assert!(is_stationary_step(Vec3::new(2.99, 0.0, -2.99), dt));
+        assert!(!is_stationary_step(Vec3::new(3.1, 0.0, 0.0), dt));
+        assert!(!is_stationary_step(Vec3::new(80.1, 0.0, 0.0), dt));
+        assert!(!is_stationary_step(Vec3::new(0.0, 0.0, -80.1), dt));
     }
 }

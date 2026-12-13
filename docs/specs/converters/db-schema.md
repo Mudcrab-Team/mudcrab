@@ -367,6 +367,9 @@ CREATE TABLE IF NOT EXISTS worldspaces (
 );
 ```
 
+A `WRLD` without `EDID` gets no `worldspaces` row and no worldspace environment row. The converter
+does not invent an editor id for it. The export reports it as `worldspace_missing_editor_id`.
+
 ---
 
 ### 4. Cell Registry (`cells`)
@@ -407,7 +410,8 @@ text uses Windows-1252. Both record readers publish the same UTF-8 text:
   `DESC`, `RNAM` and others where the subrecord is unambiguous. This changed the legacy
   projection; version 4 introduced language/encoding. Version 5 also publishes every schema-declared
   projectile/hazard placement and its base model (#498). Version 6 adds the STAT MODS alternate-texture
-  table (`base_texture_swaps`). The in-house adapter is version 14.
+  table (`base_texture_swaps`) for `STAT`; version 7 adds its rows for every other base with a world
+  model. The in-house adapter is version 16.
   Version-3 retained proofs are accepted only for their historical English setting; all older
   metadata rebuilds use the configured language. Retained assets keep their independent proof.
 
@@ -445,7 +449,7 @@ CREATE TABLE IF NOT EXISTS cell_environment (  -- one row per CELL
     owner_id INTEGER,            -- XOWN -> FACT, NPC_ or ACHR
     owner_rank INTEGER,          -- XRNK, the faction rank that owns it
     water_id INTEGER,            -- XCWT -> WATR
-    water_height REAL            -- XCLW; NULL when absent or not finite
+    water_height REAL            -- XCLW; NULL when absent, not finite, or abs >= 1e7 (such as FLT_MAX unset)
 );
 CREATE TABLE IF NOT EXISTS cell_regions (      -- XCLR, one row per region
     cell_id INTEGER NOT NULL,
@@ -653,7 +657,7 @@ CREATE TABLE IF NOT EXISTS "references" (
     rot_y REAL NOT NULL,                -- Rotation Y (Radians)
     rot_z REAL NOT NULL,                -- Rotation Z (Radians)
     scale REAL NOT NULL DEFAULT 1.0,    -- Scale multiplier
-    radius_override REAL,               -- XRDS radius in Creation units (NULL when the REFR has none)
+    radius_override REAL,               -- signed XRDS radius offset in Creation units (NULL when absent/invalid)
     header_flags INTEGER NOT NULL DEFAULT 0, -- Winning record header flags, stored raw
     enable_parent_id INTEGER,           -- Remapped XESP parent FormID; NULL when absent
     enable_parent_flags INTEGER,        -- XESP byte 4 (0 through 255); NULL when absent
@@ -675,6 +679,18 @@ unusable `DATA` also removes any prior placement and spatial row, owned link/det
 door transitions involving it, and related room rows. Room graph publication excludes those
 unusable placements before projecting markers or memberships; it cannot recreate an origin
 from their canonical bytes. Incoming authored links may still name the retained canonical record.
+
+The same omission applies to the other required placement fields (#811, section 19). A
+placed record with no four-byte `NAME`, with an `XSCL` that is present but shorter than four
+bytes, or with no parent cell gets no placement row and no spatial row. The converter stores
+no base form 0, no scale 1.0 and no cell 0 for it. An absent `XSCL` is different: it is an
+authored scale of 1.0 and stays so. Each omission is reported as `reference_missing_base`,
+`reference_short_scale` or `reference_missing_cell`, with the form ID and the field.
+
+The typed record reader can retain a first definition without `NAME` as a target for
+package and faction links. Runtime plugin export requires exactly one nonzero base `NAME`.
+It omits the record, its `references` and `exterior_spatial` rows, and resolves incoming
+typed links as it would for an absent target.
 
 The reference flag and enable-parent columns preserve winning raw-record
 metadata for initial spawn filtering (#165) and later object LOD (#106).
@@ -707,9 +723,9 @@ CREATE TABLE IF NOT EXISTS statics (
     model_path TEXT,                           -- MODL (ARMO: MOD2, then MOD4); NULL when absent
     flags INTEGER NOT NULL,                    -- record header flags
     full_name TEXT,                            -- FULL, resolved localized text when available
-    bounds_min_x REAL NOT NULL DEFAULT -64, bounds_min_y REAL NOT NULL DEFAULT -64,
-    bounds_min_z REAL NOT NULL DEFAULT -64, bounds_max_x REAL NOT NULL DEFAULT 64,
-    bounds_max_y REAL NOT NULL DEFAULT 64, bounds_max_z REAL NOT NULL DEFAULT 64,
+    bounds_min_x REAL, bounds_min_y REAL,
+    bounds_min_z REAL, bounds_max_x REAL,
+    bounds_max_y REAL, bounds_max_z REAL,
     bounds_valid INTEGER NOT NULL DEFAULT 0    -- 1 once integration measured the converted GLB
 );
 ```
@@ -719,7 +735,8 @@ Rows come from every placeable base type with a world model: `STAT`, `MSTT`, `FU
 `KEYM`, `SCRL`, `ARMO`, `APPA`, `ADDN`, `ARTO`, `PROJ`, `HAZD`, and `LIGH` when it has a model. `TACT`
 (talking activators), `APPA` (apparatus), `ADDN` (addon nodes) and `ARTO` (art objects) were
 added for #269; before that their references had no row and did not render. The engine still
-skips models under `effects/`, `sky/` or `markers/`
+skips models under `effects/`, `sky/` or `markers/`, with one drawable activator exception for
+`effects/fxcobwebroundwall01.nif`
 (`converted_model_path` in `crates/engine/src/streaming.rs`), which covers many `ADDN` and `ARTO`
 models; that is render policy, not data the table lacks. Marker filenames alone are not excluded:
 the base record's `Is Marker` flag controls editor-marker admission. They are additive
@@ -781,18 +798,34 @@ Rules:
   and `PFLA` (not `ACHR` or `ACRE`). `owner_id` accepts `FACT`, `ACHR` or `NPC_`; `lock_key_id`
   accepts `KEYM`; `XLCN` accepts `LCTN`; `XLRL` accepts `LCRT` or `LCTN`; and `XEZN` accepts
   `ECZN`. A zero ID resolves to NULL. A nonzero hardcoded ID below `0x800` is retained if no
-  plugin record exists; a present winner must be non-deleted and have an allowed type. Other
+  plugin record exists and no accepted deletion removed it; a present winner must be non-deleted and have an allowed type. Other
   targets resolve to NULL. Valid-length `XLKR` and `XAPR` rows are kept in source order with
   contiguous positions among accepted-length entries, even when a target resolves to NULL. This
   makes legacy projection match the in-house reader's invalid-link clearing behavior.
 - Subset exports refresh incoming `XLKR`, `XAPR`, `XATR` and `XOWN` links when a target is
-  added, deleted, restored or changes record type. The exporter reads each surviving source's
-  effective payload to refill compatible links and preserves unrelated columns, including owner rank.
-- A subset export stores the FormID of each deleted non-placement record in
-  `subset_nonplacement_deletions(form_id INTEGER PRIMARY KEY)`. The table persists across
-  exports so a later link edit can recognize a deleted target even if its canonical record
-  still exists. Exporting a live record with the same FormID clears its deletion entry.
-  A full load-order export drops the table when it replaces the snapshot.
+  added, deleted, restored or changes record type. Full runtime exports index authored
+  target IDs, source IDs and slot positions in `reference_authored_targets`, including
+  sources with no detail row. The first restoration on an older pack builds the index in
+  its edit transaction. Later edits reread changed sources and look up incoming slots by
+  target ID. Unrelated columns, including owner rank, retain their values.
+  `reference_authored_changes(reference_id INTEGER PRIMARY KEY)` queues source IDs for
+  reindexing. Placement updates add IDs explicitly or through the trigger on updates to
+  `references.data`. The refresh clears the queue in the same transaction.
+  Placement layers also refresh affected links in the same transaction.
+  For an unedited in-house source, the converter uses the original plugin payload and master
+  list to recover authored IDs that full conversion cleared. A slot stays NULL if surviving
+  occurrences cannot be matched unambiguously. `reference_link_subset_sources` records
+  which source a subset replaced and retains recoverable link fields for typed subsets.
+  Typed subset edits also resolve these recovered fields against targets already present in the pack.
+  A later placement-layer edit removes that entry and supplies the effective source.
+  The provenance table has columns `form_id INTEGER PRIMARY KEY` and `data BLOB`. A subset or
+  placement edit upgrades older FormID-only tables in the edit transaction. Existing rows keep
+  their source markers and have NULL link data. A full export drops this edit history.
+- The exporter stores the FormID of each deleted non-placement record it receives in
+  `subset_nonplacement_deletions(form_id INTEGER PRIMARY KEY)`. A later subset uses the table
+  to recognize deleted targets whose canonical records still exist. A live subset replacement
+  clears the FormID's deletion entry. Full plugin exports also store accepted deletions that
+  have no surviving winner, including placements absent from the canonical archive.
 - A field whose length the in-house schema rejects is skipped for both readers: `XLKR` must be 4
   or 8 bytes, `XAPR` 8, `XAPD` 1, `XOWN`/`XRNK`/`XLCN`/`XLRL`/`XEZN`/`XATR` 4, `FNAM` 1 and `TNAM`
   2.
@@ -849,6 +882,15 @@ CREATE TABLE IF NOT EXISTS land (
 );
 ```
 
+A `LAND` without a `VHGT` field (or with an empty one) gets no `land` row, and the terrain cell
+cache and merged terrain mesh publish no cell for it. The converter stores no empty blob and no
+zero heights (#811). The export reports it as `land_missing_heights`; the cell cache and the mesh
+builder print a counted warning and skip the cell. Retail's behaviour for a height-less `LAND` is
+unverified. `vtex`, `vclr` and `normals` are `NULL` when the record has no `VTEX`, `VCLR` or `VNML`
+(earlier output stored an empty blob). Missing or zero `VNML` vectors are still rebuilt from the
+authored heights in the cell cache: that derivation is not default fill, and the retail rule for a
+zero vector is unverified (open item on #811).
+
 ---
 
 ### 8. Level of Detail (`lod_chunks`, `lod_chunks_spatial`, `lod_build`)
@@ -880,6 +922,69 @@ CREATE TABLE IF NOT EXISTS lod_build (
 The unused pre-schema-6 `lod` blob placeholder is retained. Terrain LOD
 uses `lod_chunks` for indexing and external GLB files for payloads. See
 [ADR-0010](../../adr/0010-lod-chunk-payload-format.md).
+
+#### Object LOD chunks (`lod_object_chunks`, `lod_object_chunks_spatial`)
+
+Additive tables for retail object LOD, one row per retail `.bto` block of level 16, 8 or 4 (tier 16, 8 or 4). They have the columns,
+primary key and R-tree of `lod_chunks` and `lod_chunks_spatial`, and are created only when the
+first object chunk is published, so a pack without object LOD has no extra table and its database
+is unchanged. `payload_path` is `lod/<world>/<tier>/objects_<x>_<y>.glb`, a file beside the terrain
+chunk of the same key. The rows are checked against the same `lod_build` identity as terrain rows
+and do not change it. `WORLD_DATABASE_SCHEMA_VERSION` is unchanged.
+
+`lod-manifest.json` gains three optional fields, absent for a pack without object LOD:
+`object_chunks` (row count), `objects_compiler_version` and `object_chunk_inputs` (payload path to
+the SHA-256 of the compiler revision, key, LOD origin, `.bto` bytes and atlas bytes). Package
+validation fails when a listed chunk is missing, has a different SHA-256, or is not a valid object
+chunk GLB (see [lod-compiler.md](lod-compiler.md#object-lod-chunks)).
+
+The additive table `lod_object_atlases(worldspace_id PRIMARY KEY, payload_path, content_hash)` lists
+the shared atlas of a worldspace (`lod/<world>/objects_atlas.opensky-srgb.ktx2`, KTX2, SHA-256 of the file) that
+its object chunks reference. A worldspace without a row has chunks that embed the atlas. The manifest
+field `object_atlases` maps each atlas path to its SHA-256.
+
+#### Large-reference membership (`large_references`)
+
+This additive projection stores the defining plugin's filtered `WRLD.RNAM` membership.
+The importer remaps each FormID in the supplying plugin's load order and accepts tuples whose
+header and placement cell keys match. It omits and counts malformed or unresolved input.
+The cell coordinates describe the placement bucket, including when the reference's parent
+cell differs. See [reviewed retail facts, G01](https://github.com/Mudcrab-Team/skyrim_decomp/pull/821/files).
+
+```sql
+CREATE TABLE IF NOT EXISTS large_references (
+    worldspace_id INTEGER NOT NULL,
+    grid_x INTEGER NOT NULL,
+    grid_y INTEGER NOT NULL,
+    reference_id INTEGER NOT NULL,
+    PRIMARY KEY (worldspace_id, grid_x, grid_y, reference_id)
+);
+```
+
+The engine uses the first three columns to find exterior buckets. It checks that the winning
+reference has a placement in the matching exterior worldspace and bucket.
+
+`large_reference_omissions` records incomplete input. A row covers one bucket when both
+coordinates are present, or the whole worldspace when both are NULL. The count covers rejected
+RNAM subrecords, unresolved FormIDs, and members without a projected reference or worldspace.
+The separate `confirmed_removed_count` records membership entries with a winning deleted REFR.
+These entries have a known outcome and do not make their bucket incomplete.
+
+```sql
+CREATE TABLE IF NOT EXISTS large_reference_omissions (
+    worldspace_id INTEGER NOT NULL,
+    grid_x INTEGER,
+    grid_y INTEGER,
+    omitted_count INTEGER NOT NULL CHECK(omitted_count >= 0),
+    confirmed_removed_count INTEGER NOT NULL CHECK(confirmed_removed_count >= 0),
+    CHECK(omitted_count > 0 OR confirmed_removed_count > 0),
+    CHECK(confirmed_removed_count = 0 OR grid_x IS NOT NULL),
+    CHECK((grid_x IS NULL) = (grid_y IS NULL))
+);
+```
+
+The engine requires both tables for promotion and preserves marked object LOD for incomplete
+buckets. The schema version is unchanged.
 
 ---
 
@@ -951,6 +1056,7 @@ reference and cell fields, validated against their expected sizes:
 | `XLKR` | placed references | keyword and linked reference (8 bytes), or the linked reference alone (legacy 4 bytes) |
 | `XNDP` | placed references | navmesh (bytes 0-3 of 8) |
 | `XEMI` | placed references | emitted light or region |
+| `XMBR` | placed references | multibound target (one 4-byte FormID) |
 | `XATR` | placed references | attached reference (the in-house reader already remapped it; the legacy reader does since #269) |
 | `SNAM`, `LNAM` | LIGH | sound and lens flare (the in-house reader already remapped them; the legacy reader does since #269) |
 | `XAPR` | placed references | activate-parent reference (one 8-byte subrecord per parent) |
@@ -974,21 +1080,28 @@ For blob remapping, placed references are REFR, ACHR, ACRE, PGRE, PMIS, PHZD,
 PARW, PBAR, PBEA, PCON and PFLA. This does not expand the record types exported
 to the `references` table; the six newly covered types retain their blobs in
 `records` without adding `references` rows.
+For `XMBR`, the legacy reader remaps the four-byte word for every placed type listed above.
+The in-house reader emits a runtime FormID when the record schema declares `XMBR` as a FormID.
+With the built-in `ACRE` schema, `records.data` can retain opaque `XMBR` bytes,
+including a source master index outside the plugin’s master list. The in-house source archive
+(`inhouse_source_records.payload`) keeps the original plugin bytes.
 Fields not covered may still hold plugin-local FormIDs. In particular, do not
 consume `WRLD.RNAM` large-reference lists, `XLOC` lock keys (use `reference_details.lock_key_id`), `XPWR` water
 reflections as resolved IDs. Other
-unconverted fields include `XLIB`, `XMBR`, `XTNM`, `PDTO` and
+unconverted fields include `XLIB`, `XTNM`, `PDTO` and
 `CELL.XILL`. Check the converter's field-specific handling before using
 these payloads; this list is not exhaustive.
 
-The fields in this table validate master indices and light-plugin local IDs.
+When a reader remaps a field in this table, it validates master indices and light-plugin local IDs.
 An out-of-range index or light-plugin local ID wider than 12 bits is an invalid
 optional link: the converter sets that FormID to zero and reports a warning,
 aggregated per source plugin with the count and first record/field diagnostic.
-Other records and valid links continue to convert. Malformed field lengths cause
-the entire subrecord to be dropped and counted in the same per-plugin warning,
-since its FormID offsets cannot be decoded safely. An array with an incomplete
-entry is dropped in full; valid repeated subrecords are retained. Existing
+Other records and valid links continue to convert. The legacy reader warns about malformed
+field lengths, including arrays with an incomplete entry. It normally drops the affected
+occurrence and retains valid siblings. It keeps an empty payload for malformed placed `XMBR`,
+`REFR.XLRM`, `REFR.XPOD`, `REFR.XORD`, and occluder `XESP` fields so room projection can
+recognize an unusable authored value. An empty `XMBR` yields `unknown` assignment. An absent
+`XMBR` can allow automatic assignment. Existing
 validation of record headers and required fields is unchanged. Zero FormIDs
 remain zero. Other bytes in retained subrecords (such as teleport coordinates,
 enable flags, navmesh triangles and activation delays) are preserved. Unlisted fields remain opaque,
@@ -1004,6 +1117,15 @@ were remapped. A future consumer of these fields must account for old packs.
 `export_to_db` without a load order refreshes already-resolved records (for
 example movement annotations), preserving established `formid_map` ownership;
 it neither resolves plugin-local IDs nor upgrades an old pack.
+
+A live sourced placement must match the record type already stored for its FormID.
+A sourced placement deletion checks the owning plugin, local ID and record type
+against the pack before removing the placement and its scripts. The owning
+identity survives deletion. For a low FormID without a stored identity, a subset
+records the deletion in `subset_placement_deletions(form_id INTEGER PRIMARY KEY)`.
+Later subsets leave links to these deleted placements null. A live replacement
+restores the link target, and a full conversion rebuilds the snapshot from its
+source plugins.
 
 ```sql
 CREATE TABLE IF NOT EXISTS formid_map (
@@ -1041,9 +1163,9 @@ the space, and most `LIGH` records in `Skyrim.esm` are invisible. A record whose
 row rather than invented values, and a `LIGH` without a `MODL` gets no `statics`
 row either - there would be no mesh to draw.
 
-A reference that places a light usually carries its own `XRDS` radius, stored in
+A reference that places a light usually carries a signed `XRDS` radius offset, stored in
 `references.radius_override` (10,810 of the 12,148 `LIGH` references in
-`Skyrim.esm`), which overrides the base record's radius for that placement.
+`Skyrim.esm`). Add this signed offset to the base radius for that placement.
 
 ```sql
 CREATE TABLE IF NOT EXISTS lights (
@@ -1074,7 +1196,7 @@ a shorter `DATA` leaves them NULL for both readers, and floats that are not fini
 in-house reader clears links that do not resolve and the legacy reader keeps them), and the legacy
 reader now remaps `LIGH` `SNAM`/`LNAM` as the in-house schema already did. The columns are
 additive and optional, with no `shared::WORLD_DATABASE_SCHEMA_VERSION` bump: `create_tables` adds
-them to an older reused `lights` table. The engine reads radius, colour and flags only.
+them to an older reused `lights` table. The engine reads radius, colour, flags, `fade`, `falloff` and `fade_status`.
 
 ---
 
@@ -1297,7 +1419,7 @@ CREATE TABLE inhouse_unresolved_terrain_textures (      -- LAND layer textures t
 
 ---
 
-### 15. Interior Room Graph (`room_bounds`, `room_portals`, `room_links`, `reference_rooms`, `room_graph_stats`)
+### 15. Interior room graph and occlusion
 
 Skyrim marks the rooms of an interior with `RoomMarker` references (base `0x1F`) and the
 doorways between them with `PortalMarker` references (base `0x20`). The converter decodes both
@@ -1306,7 +1428,7 @@ objects to draw is the engine's policy (design: `docs/research/interior-room-gra
 upstream issue #188). Only interior cells and only box rooms (`XPRM` shape 1) are written;
 exterior markers are skipped silently, and rooms of other shapes, and rooms or portals with a non-finite size or transform, are skipped and counted in the conversion report.
 All FormIDs are in load-order numbering, like `references.id`.
-The two marker base forms are the ones `Skyrim.esm` defines (always load-order slot 0, so the numbers do not change with the load order). A plugin that places rooms with a marker base of its own is not recognised and produces no rows; the conversion report does not count that case.
+These marker base forms, and the occlusion `PlaneMarker` (`0x17`), are the ones `Skyrim.esm` defines (always load-order slot 0, so the numbers do not change with the load order). A plugin that places rooms with a marker base of its own is not recognised and produces no rows; the conversion report does not count that case.
 
 ```sql
 CREATE TABLE IF NOT EXISTS room_bounds (       -- one row per interior RoomMarker with a box XPRM
@@ -1335,6 +1457,26 @@ CREATE TABLE IF NOT EXISTS room_portals (      -- one row per XPOD pair of an in
     PRIMARY KEY (ref_id, pair_index)
 );
 CREATE INDEX IF NOT EXISTS idx_room_portals_cell ON room_portals(cell_id);
+
+CREATE TABLE IF NOT EXISTS room_occluders (
+    ref_id INTEGER PRIMARY KEY, cell_id INTEGER NOT NULL,
+    shape INTEGER NOT NULL CHECK(shape IN (1,3)), -- XPRM box or plane
+    pos_x REAL NOT NULL, pos_y REAL NOT NULL, pos_z REAL NOT NULL,
+    rot_x REAL NOT NULL, rot_y REAL NOT NULL, rot_z REAL NOT NULL,
+    half_x REAL NOT NULL, half_y REAL NOT NULL, half_z REAL NOT NULL,
+    scale REAL NOT NULL,
+    header_flags INTEGER NOT NULL,
+    has_enable_parent INTEGER NOT NULL,
+    has_links INTEGER NOT NULL,
+    target_ref INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_room_occluders_cell ON room_occluders(cell_id);
+CREATE TABLE IF NOT EXISTS room_occluder_links (
+    ref_id INTEGER NOT NULL, link_index INTEGER NOT NULL,
+    linked_ref INTEGER NOT NULL,
+    single_target_verified INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (ref_id, link_index)
+);
 
 CREATE TABLE IF NOT EXISTS room_links (        -- ordered authored room-group links
     room_ref INTEGER NOT NULL,
@@ -1381,9 +1523,59 @@ CREATE TABLE IF NOT EXISTS room_link_anomalies (
 
 Columns and rules:
 
+- **`room_occluders`** stores interior `PlaneMarker` placements, base form `0x17`, including
+  cells with no room markers. Shape 1 is a box. Shape 3 is a local X-Z plane. `DATA` supplies
+  the transform and `XPRM` supplies the unscaled half-extents. The native record loader consumes
+  legacy `XOCP` without retaining its geometry. The converter skips deleted placements.
+  Unusable geometry leaves no row and marks the cell incomplete. An absent `XSCL` gives scale 1. An authored scale must be one finite,
+  positive float. A repeated, malformed, or non-positive scale skips the geometry and records
+  an `occluder_unusable_geometry` omission. Resolved outgoing links are still stored.
+  The runtime also skips invalid scale rows in older packs. For a valid
+  scale it uses the authored extents at scale 1 or higher and shrinks them below 1. This bounds
+  the shadow whether retail uses authored extents or scales them.
+  The row retains disabled-state flags, enable-parent presence, and linked-plane presence for
+  runtime policy. `target_ref` is NULL only when `XMBR` is absent. Zero preserves an unresolved
+  or malformed explicit override. `has_links` remains true for malformed `XORD`, including after
+  remapping.
+  For a plane with one valid nonzero source target, the full converter also writes the
+  corroborating `target` assignment in `room_reference_rules`. The runtime requires both
+  facts to agree with the unique containing room before using a named plane.
+- **`room_occluder_links`** preserves nonzero linked FormIDs from complete 16-byte `XORD`
+  occurrences. Each occurrence holds four 32-bit FormIDs that can name a `REFR` or be null.
+  [xEdit 4.1.5f's TES5 `REFR.XORD` definition](https://github.com/TES5Edit/TES5Edit/blob/xedit-4.1.5f/Core/wbDefinitionsTES5.pas#L12272-L12278)
+
+  `link_index` is `occurrence * 4 + slot` using the original source position, including gaps for
+  earlier malformed occurrences. The converter keeps each remapped nonzero FormID when it skips
+  source geometry or the target is absent. The edge still suppresses the target if a later subset
+  adds it. An unreadable occurrence sets the source cell's `complete` flag to false. In-house
+  exports also clear that flag for unresolved FormIDs and targets without a live `REFR`.
+  A full in-house export publishes `occlusion_version = 1` in `room_graph_stats`.
+  It sets `occlusion_links_verified`
+  to zero when a truncated marker payload or a malformed `XORD` can hide a cross-cell link.
+  Full in-house exports and plugin placement imports also clear the flag when a discarded
+  frame has unknown scope, a `REFR` fails before its links can be read, or a rejected
+  placement has a possible `XORD` target and a `NAME` that can name a PlaneMarker.
+  An unreadable `REFR` can introduce a PlaneMarker even if its predecessor used an ordinary base or
+  the placement is new. A later usable replacement or deletion of the same FormID
+  supersedes that evidence within the conversion or import.
+  These markers let the loader keep unrelated occluders in a complete cell that contains an
+  all-null `XORD`. Subset exports invalidate cells at the other end of cross-cell or unverified
+  links. A verified same-cell edge can be replaced or removed while the engine reloads its
+  endpoints and checks their shared owner.
+  A plugin placement import also clears pack-wide link verification when remapping reports
+  damage on an occlusion marker. It retains each outgoing link it can resolve.
+  Occluder shadows require both markers because an unverified source in another cell can have a
+  missing incoming link to a local occluder. Legacy exports omit both markers.
+  A single complete source `XORD` with exactly one nonzero slot sets `single_target_verified`
+  on its resolved edge. The pack editor checks the original Skyrim fields before remapping, or
+  reads all four runtime FormID slots directly from native JSON. Existing rows default to zero. Isolated one-way and reciprocal pairs of
+  eligible planes with a common owner may each cast independent shadows.
 - **`room_bounds`**: the box is centred on the marker's position and oriented by its rotation
   (the same Euler convention as any reference, `shared::coordinates`). Exactly one 24-byte `DATA`
   supplies the transform. An invalid transform omits the room and marks its cell incomplete.
+  A marker with no `XRMR` authors no flags, so `flags` is `0`. A marker whose `XRMR` header is
+  present but unreadable (short, repeated or unframed) has unknown flags: it gets no row, its
+  cell is incomplete and the export reports `room_marker_unreadable_flags` (#811).
   Exactly one 32-byte box `XPRM` supplies the `half_*` extents in the room’s own frame. `lighting_template_id` (`LNAM`) and `image_space_id`
   (`INAM`) are decoded for the lighting work in #129-#135; nothing in the engine uses them yet.
 - A **`room_portals`** row describes a doorway in the marker's local X-Z plane, with its normal along +Y.
@@ -1412,6 +1604,11 @@ Columns and rules:
   so malformed siblings cannot disappear and establish false uniqueness or authored nulls.
   The typed reader restores flags only from a unique source field containing whole eight-byte
   pairs; its canonical cleared links cannot establish outside connectivity.
+  Private comparison databases may add a nullable integer `retail_visit_index` to this table.
+  It records the portal registration order from one retail load. For a complete visibility-v2
+  cell the engine accepts the order only when there is one row per marker and the indices form
+  a permutation from zero through the portal count minus one. Otherwise it uses FormID order.
+  The ordinary converter has no load-specific order to export.
 - **`room_links`**: one row per distinct `XLRM` target, retaining the last occurrence's
   zero-based `link_index`, with no synthesized mirror rows. Migration adds the column with zero defaults; only a fresh export
   publishes the authored-assignment version. A missing target or a target in another cell marks
@@ -1457,9 +1654,11 @@ Columns and rules:
   `non_box_rooms_skipped`, `portals_without_size_skipped`, `invalid_markers_skipped` (rooms and portals skipped for invalid geometry
   or ambiguous portal fields, including missing, truncated, duplicate or non-finite transforms,
   non-finite sizes, negative room half-extents, nonpositive portal X or Z half-extents, and repeated `XPOD` fields), `objects_in_no_room` and
-  `objects_in_several_rooms` (both by pivot), and `overlap_rows`.
+  `objects_in_several_rooms` (both by pivot), `overlap_rows`, `occluders` (valid geometry rows),
+  and `invalid_occluders_skipped` (unsupported or malformed occlusion primitives).
   `assignment_version = 1` enables authored master/slave resolution and reference ownership,
   together with the three assignment tables, `link_index`, and `visibility_version = 2`.
+  If the pack declares an unsupported assignment version, the engine draws the full cell.
   `visibility_version = 2` additionally marks graphs whose outside endpoints have verified
   source provenance. The typed reader publishes this marker and the flags in the source-data
   transaction. Until that transaction commits, the runtime uses legacy fallback behavior.
@@ -1488,8 +1687,10 @@ Parsing resumes at the next trusted frame boundary.
 
 The tables are derived data: a full load-order export clears and rebuilds them from the winning
 records on every conversion, like the grass tables. Subsets without placed references, including
-movement annotation, leave the graph alone. A subset that replaces a placed reference clears its
-membership and marks its previous and new cells incomplete until a full export rebuilds the graph.
+movement annotation, leave the graph alone. The low-level subset exporter reprojects edited
+occluders. For ordinary placed references it clears membership and marks the previous and new
+cells incomplete. The placement command described below rebuilds room ownership for its supported
+edits in the same transaction.
 A subset that changes or removes an existing base model also deletes that base's source sphere
 and marks every referencing cell incomplete in the same transaction. An unchanged model retains
 its sphere and cell completeness. A full room export restores completeness after rebuilding.
@@ -1513,8 +1714,8 @@ placements from references belonging to other cells or unknown runtime objects.
 Authored assignment metadata:
 
 - **`room_reference_rules`** records ordinary placements independently of geometric overlap rows.
-  A nonzero, remapped `XMBR` is `target`; a Multibound header flag with no `XMBR` is `none`;
-  an ordinary placement is `auto`. Malformed/zero targets and unsupported primitive overrides
+  For a `target` rule, `room_reference_rules.target_ref` is the nonzero runtime FormID projected from `XMBR`.
+  A Multibound header flag with no `XMBR` is `none`. An ordinary placement is `auto`. Malformed/zero targets and unsupported primitive overrides
   are `unknown`. Repeated `XMBR` fields also produce `unknown` with no target, including identical
   repetitions. Both readers preserve malformed `XMBR` presence for every supported placed
   record type, including references carrying the Multibound flag; rejection cannot turn it
@@ -1524,13 +1725,17 @@ Authored assignment metadata:
   metre scaling. Mesh conversion writes GLB root extras `mudcrabRoomSphere` version 1, and model
   integration rebuilds this table transactionally. It merges supported source child spheres in
   native order, ignoring the placed root's source transform. Models with disconnected exported geometry
-  retain no assignment sphere. Skinned/specialized or unsupported
+  retain no assignment sphere. Supported fixed, self-contained skins
+  also receive source bounds. External or unresolved rigs, physics-deformed skins, and unsupported
   trees have no row. Render AABBs are not substituted for missing native assignment bounds.
+  The converter rejects a NIF that ends inside a declared block during parsing, before the skin
+  pose check runs.
   Incremental Skyrim conversion and failed-asset repair project both bounds from the final
   staged GLB winner. Missing or unreadable winners clear the validity flag and prior sphere.
-  For native GLBs installed in a private runtime copy of a pack, close the engine and run
-  `room-model-bounds-refresh <assets-dir> <meshes/path.glb>...` after replacing or removing the
-  files. If the refresh fails, keep the pack offline until it succeeds or you restore the previous GLBs.
+  After a mod update replaces or removes native GLBs in a private runtime copy, the pack maintainer
+  or the mod installation script runs `room-model-bounds-refresh <assets-dir> <meshes/path.glb>...`
+  with the engine closed. The launcher and engine leave this step to the caller. If the refresh
+  fails, keep the pack offline until it succeeds or you restore the previous GLBs.
   List each changed lowercase runtime path. Native GLBs can supply a sphere in the same
   version 1 root extra. The command updates all matching base forms and geometric room overlaps
   in one SQLite transaction. Keep the original conversion pack for manifest verification and
@@ -1539,16 +1744,21 @@ Authored assignment metadata:
   unsupported room shape or invalid/missing marker size makes the cell incomplete. Incomplete
   cells retain full rendering in authored mode.
 
-Initial attachment honors a valid named target directly, including targets whose bounds do not
-contain the object. Later reference-transform changes reclassify supported bounds. Automatic
+Initial attachment honors a valid named target directly, even when the object's center lies outside
+the room bounds. Later reference-transform changes reclassify supported bounds. Automatic
 assignment uses the sphere center, tests the union of each master's bounds, and classifies zero,
 one, or multiple touched physical portals as ordinary-space, portal-shared, or common-node
 ownership. Portal sharing uses the native sphere test, and each child mesh tests the resulting
-volume with its current affine AABB. Ambiguous overlapping masters retain all possible owners;
-native runtime handle/hash order is not reconstructed from FormIDs.
-Automatic assignment keeps unknown bounds visible. A valid initial named target assigns directly
-without requiring a source sphere. `NONE`, unsupported transforms, actors, doors, and activators remain drawn. Named-target neighboring-room
-priority and specialized/forced native assignment paths are not fully reproduced.
+volume with its current affine AABB. Ambiguous overlapping masters retain all possible owners.
+The native runtime's choice depends on handle and hash order. `NONE`, unsupported transforms,
+actors, and doors remain drawn. Activators (`ACTI`), including static webs, stay visible in legacy
+graphs. An initial named target can cull an unskinned mesh without a source sphere. A skinned mesh with
+a valid named target stays drawn if the model lacks a source sphere. A mesh also stays drawn if it
+or one of its ancestors below the reference root carries `AnimatedBy`. Automatic attachment and
+reassignment after movement keep meshes with unknown source bounds visible. Named-target
+neighboring-room priority and specialized/forced native assignment paths are not fully reproduced.
+
+The `switch-value-and-multibound-room-spheres` mesh contract includes the initially selected child of a switch with the active-child bound flag, empty value-node attachment points, and oriented boxes referenced by multibound nodes. The `initial-switch-scene` contract preserves the switch transform and links only the initially selected branch’s geometry into the exported scene. When the switch hides every mesh, the converter marks the GLB with `extras.mudcrabInactiveSwitch`. Pack repair and reuse accept the meshless scene. The static keeps `bounds_valid=0` and has no `room_model_bounds` row. The `skin-ancestor-room-spheres` contract withholds the bind-pose sphere when a transform controller moves a joint through a non-root ancestor. A missing or unsupported bound remains unknown. The [Gallows Rock comparison](../../research/skyrim-culling-rea-parity.md#gallows-rock-west-doorway) checks the resulting room assignments against retail.
 
 Legacy `reference_rooms` rows remain for compatibility. Multibound-flagged references are omitted
 from both pivot and overlap membership; integration removes stale rows. Legacy runtime exemptions
@@ -1577,7 +1787,7 @@ converter apply-room-placements path/to/assets --native decorations.json
 The pack must retain the in-house reader's plugin headers. Masters can come from the original
 conversion or earlier placement imports. Existing FormID slots stay stable. The command reads
 `REFR` adds, full overrides, moves, and deleted headers for existing interiors. The supported
-bases are existing `STAT` and `DOOR` records and Skyrim's room and portal markers. A master-owned
+bases are existing `STAT` and `DOOR` records and Skyrim's room, portal, and occlusion markers. A master-owned
 `CELL` record can identify an existing interior for its children. The import uses only its FormID.
 
 A plugin can declare a new interior with a plugin-owned `CELL`. Give it a nonzero local FormID
@@ -1588,7 +1798,7 @@ and cell-child groups. Its record header supports the compression flag. Its plac
 unused FormIDs owned by the same plugin.
 
 Supported `REFR` fields are `EDID`, `NAME`, `DATA`, `XSCL`, `XESP`, `XMBR`, and the marker fields
-`XPRM`, `XRMR`, `XLRM`, `XPOD`, `LNAM`, and `INAM`. A room marker can carry one 12-byte `XMBO`.
+`XPRM`, `XRMR`, `XLRM`, `XPOD`, `XORD`, `LNAM`, and `INAM`. A room marker can carry one 12-byte `XMBO`.
 On import its three extents must match the first 12 bytes of `XPRM`. A door can also carry a 32-byte
 `XTEL` field. The importer skips the placement and preserves its previous door link if `XTEL`
 occurs more than once, has the wrong width, contains a nonfinite arrival frame, or names a
@@ -1599,15 +1809,25 @@ Static primitives, actor references, scripts, new base records, exterior changes
 The command warns when it skips a damaged record or discards the unread part of a group.
 The parser resumes at a verified record or group boundary, and the command applies the usable
 placements and interiors it reads. A plugin placement needs one finite 24-byte `DATA` transform.
-If present, `XSCL` must occur once and contain a finite positive 32-bit float. A damaged placement leaves its destination and any retained
+If present, `XSCL` must occur once and contain a finite positive 32-bit float. The importer skips a
+non-occluder placement if `XPRM` occurs more than once or exceeds 32 bytes. A damaged
+placement leaves its destination and any retained
 predecessor's cell incomplete. When a discarded tail could hide a placement header or the
 command cannot identify the affected cell, all interiors use the whole-cell fallback. The
 command also warns and skips placements that require a damaged new interior. Usable records
 with unsupported content still roll back the import.
 
+An occluder that passes placement admission can still have an unusable shape, such as a
+malformed `XPRM`. The placement edit report counts projection omissions by category and samples
+FormIDs and reasons. Resolved outgoing `XORD` slots still suppress their targets when the source
+shape is omitted. A placement rejected earlier, for example for a nonfinite `DATA` transform,
+produces a warning and leaves its affected cells incomplete. It contributes no projection
+omission or new link slots. If it could hide outgoing PlaneMarker links, the importer clears
+link verification. Valid neighboring placements still apply.
+
 `--native` accepts a `cells` array for new interiors and an `edits` array for placements.
 Provide at least one cell or edit. A cell declaration takes an `id`, an `editor_id`, and an optional
-`full_name`. `put` adds or replaces a static placement, and `delete` removes a placement by
+`full_name`. `put` adds or replaces a static placement or occluder, and `delete` removes a placement by
 `id`. A native replacement preserves the existing `XESP` and initially-disabled flag. If the
 existing enable state is unavailable or cannot be preserved, the import fails. Use numeric runtime
 FormIDs from the target pack. For a new native interior or placement,
@@ -1648,13 +1868,24 @@ flag on an existing room. A new room defaults to `false`.
 }
 ```
 
+For a PlaneMarker, use base 23 and supply a shape such as
+`{"kind":"plane","half_width":8,"half_height":8}` or
+`{"kind":"box","half_extents":[8,12,16]}`. Optional `links` holds four
+runtime FormIDs in physical XORD order. Use zero for an empty slot. Four zeros have
+the same effect as omitting `links`. Skyrim placement plugins can supply the same
+fields on a PlaneMarker. Occluder edits
+require a pack with a source-verified occluder projection.
+
 One transaction creates the runtime cell rows and updates placements, ownership rules, and the room
 graph. Moves refresh both the source and destination cells. The command uses the model bounds
 already in the pack. It reports how many cells were created and how many affected cells passed
 certification. A fresh interior with complete input retains its certificate even when it has no
-rooms. A later import can add its first room and portal. A cell with no usable rooms or incomplete graph
-evidence uses the whole-cell fallback. An existing cell must have a valid prior certificate to retain certification.
+rooms. A later import can add its first room and portal. Incomplete graph evidence keeps the
+whole-cell fallback. An existing cell must have a valid prior certificate to retain certification.
 Unknown assignments and unverified portal endpoints retain their conservative behavior.
+When an occluder first reaches a roomless interior with no
+certificate, the exporter checks its stored Skyrim placements for earlier room, portal, or
+occlusion markers before establishing a certificate.
 
 The original conversion's canonical `records`, `formid_map`, source history, and reports remain
 available for inspection. `room_placement_layers` retains the exact imported file and checksum.
@@ -1676,7 +1907,7 @@ take precedence over the per-object rules. Other renderer visibility checks stil
 
 | Case | Converter writes | Engine room filter |
 |---|---|---|
-| Interior without room markers | no room rows | retain the cell |
+| Interior without room markers | no room rows | certified standalone occluders can hide fully shadowed meshes in the unbounded space |
 | Old database, tables absent | n/a | feature off, no error |
 | Source-verified outside portal side | NULL with an unbounded-side flag | traverse the explicit unbounded node |
 | Missing, invalid, or foreign portal endpoint | NULL without verified outside provenance | retain the cell |
@@ -1684,7 +1915,7 @@ take precedence over the per-object rules. Other renderer visibility checks stil
 | Object in no room, legacy graph | no `contained = 1` row | always retained |
 | Object without geometric membership in a roomed cell | no `reference_rooms` rows | retain for ordinary view culling |
 | Known object overlapping rooms in a complete versioned graph | overlap rows only | retained when a visible candidate volume passes its mesh-bound test; candidates come from unbounded space, overlap rooms, and portal sharing |
-| Camera outside every room | n/a | retain the cell, including possible gaps between bounds |
+| Lookup point outside every room, geometric membership only | n/a | retain the cell |
 | Non-box room shape in a new conversion | skipped, counted; cell marked incomplete | retain the cell |
 | Exterior markers | not written | out of scope (#106) |
 
@@ -1699,11 +1930,12 @@ The authored-assignment path uses these rules:
 
 | Case | Engine |
 |---|---|
-| Interior without room markers or absent room tables | normal rendering |
+| Absent room tables, or a roomless cell without a usable occluder | normal rendering |
+| Certified roomless interior with a supported occluder | test mesh bounds against its unbounded-space shadow |
 | Verified source NULL endpoint in a versioned graph | unbounded-space traversal |
 | Unknown portal endpoint | whole-cell fallback |
 | Incomplete authored cell or unresolved master | whole-cell fallback |
-| Camera outside every authored room union | whole-cell fallback, including possible gaps between bounds |
+| Lookup point outside every authored room union, complete graph with source-verified endpoints | start in unbounded space and traverse its portals |
 | Reference with no recoverable assignment | keep visible |
 | Exterior markers | outside this feature's scope |
 
@@ -1795,6 +2027,11 @@ is not a placed `DOOR` reference in a stored cell (an exterior cell needs its gr
 record decides: an override that removes `XTEL` removes the link. The `XTEL` flags word is not
 projected; it stays in `records.data`.
 
+The table keeps every placed load door, including references flagged Inaccessible (`REFR` header
+bit 8, `0x100`) and doors whose base `DOOR.FNAM` is Automatic (`0x02`) or Hidden (`0x04`). The engine
+applies those flags at runtime from `references.header_flags` and the base record's `records.data`,
+so a metadata rebuild is not needed to respect them.
+
 A full load-order export clears and rebuilds the table on every conversion, like the grass and
 room tables. Placement edits refresh links to and from edited doors in the same transaction.
 When a plugin placement layer edits a door, the projection reads its effective fields from
@@ -1818,6 +2055,10 @@ it through a `LEFT JOIN` on `references`, only when the table exists with every 
 | Door without `XTEL`, or with a malformed one | no row | scenery |
 | Destination cell has no resolvable record | no row | scenery |
 | Row with a NULL arrival value | n/a | not a load door |
+| Reference flagged Inaccessible (`references.header_flags & 0x100`) | row kept | not a load door |
+| Old database without `references.header_flags` | n/a | door stays usable, logs once |
+| Base `DOOR` flags (`FNAM`) | stay in `records.data` | engine reads them: Automatic crosses on touch, Hidden is carried on `LoadDoor` for local-map visibility |
+| Old database without `records.data`, or an unreadable `DOOR` record | n/a | flags unknown: plain prompt door, logs once |
 
 ---
 
@@ -1847,7 +2088,7 @@ CREATE TABLE IF NOT EXISTS actor_model_parts (
     npc_id INTEGER NOT NULL,
     slot TEXT NOT NULL,              -- 'body' | 'hands' | 'feet'
     model_path TEXT NOT NULL,
-    armature_race_id INTEGER,        -- ARMA/RNAM: the NPC's race or DefaultRace (25)
+    armature_race_id INTEGER,        -- ARMA/RNAM: the NPC's race or DefaultRace (25); NULL when RNAM is absent
     skin_texture_set_id INTEGER,     -- ARMA/NAM0 (male) or NAM1 (female), a TXST
     PRIMARY KEY (npc_id, slot)
 );
@@ -1867,7 +2108,8 @@ targets. The detailed source and evidence boundaries are in
 retail `femalehands_1.nif` has no `_s`, while `NakedHands` (`00000D6C`) gives female hands
 `SkinHandFemale_1` (`0003EDE9`), whose `TX07` is `FemaleHands_1_S.dds`. `skin_texture_set_id`
 stores that FormID (`NULL` when the armature has none for the sex; the other sex's set is not
-used), and `armature_race_id` the armature's own `RNAM`, so `25` marks a part that came from the
+used), and `armature_race_id` the armature's own `RNAM` (`NULL`, never `0`, for an armature with no
+readable `RNAM` that matched through an additional race; `armature_missing_race` reports it), so `25` marks a part that came from the
 shared `DefaultRace` armature. The converter composes the default humanoid body from the
 `DefaultRace` sets: per sex and slot, the set most parts with `armature_race_id = 25` use, applied
 in NIF slot order (`TX00`→0, `TX01`→1, `TX03`→2, `TX04`→3, `TX05`→4, `TX02`→5, `TX06`→6,
@@ -1895,6 +2137,23 @@ template inheritance is not resolved for it, matching `QNAM` and `RNAM`. The col
 the first catalog export without a schema bump (`WORLD_DATABASE_SCHEMA_VERSION` stays 9):
 `create_tables` adds it to an older reused `actor_models`, and the engine probes for it, so a
 database without it still loads.
+
+**Height scale (runtime only).** The game draws a placed actor at its reference scale times the
+race height for its sex times the NPC's own height. The race height is `RACE/DATA` at offset 16
+(male) or 20 (female), a little-endian `f32`. The NPC height is `NPC_/NAM6`. The engine reads both
+from the `records` table when it opens the actor catalog, so no column is published and an existing
+pack with `actor_models` and `records` needs no reconversion. It follows the same Traits chain as
+race and sex, so the race, the sex and the height come from one NPC. Static Ghidra analysis of
+`0x1403c1e30` confirms `Use Traits` (bit 0) copies `height`
+(`docs/research/retail/q10-npc-templates.md`), though no formal `RF-` registry row is published yet.
+A broken, cyclic, or `LVLN` `Use Traits` chain yields no `NAM6` height (`1.0`). A missing race
+defaults only the race height to 1.0, and a missing `NAM6` defaults only the NPC height to 1.0
+(for example, a missing `NAM6` on a 0.65 race gives 0.65); a database without `records` gives a
+factor of 1.0. A non-finite or non-positive NPC product gives 1.0, and a composed scale that falls
+below the transform validation floor (`<= 1e-6` or `|det| <= 1e-8`) or overflows a usable reference
+scale falls back to the reference scale; both guards are engine policy and not retail behaviour.
+The engine also drops the X and Y rotation of an actor reference and keeps Z, as the game does. See
+`crates/engine/src/world/actor_scale.rs`.
 
 **Sex.** `NPC_/ACBS` bit 0 (`1` = female). A base with no `ACBS` defaults to male and records a
 `missing_acbs` diagnostic.
@@ -2045,7 +2304,7 @@ and emittance resolution contribute categories. The category code is
 ```sql
 CREATE TABLE IF NOT EXISTS projection_omission_stats (   -- one row per category with omissions
     category TEXT PRIMARY KEY,     -- stable name, see the table below
-    severity TEXT NOT NULL,        -- 'data_loss' or 'fallback'
+    severity TEXT NOT NULL,        -- 'data_loss', 'fallback' or 'omitted'
     count INTEGER NOT NULL         -- exact number of records left out
 );
 CREATE TABLE IF NOT EXISTS projection_omission_samples ( -- the lowest FormIDs, at most 8 per category
@@ -2062,6 +2321,16 @@ CREATE TABLE IF NOT EXISTS projection_omission_samples ( -- the lowest FormIDs, 
 | `light_short_data` | `LIGH` whose `DATA` is shorter than the 20 bytes the row needs: no `lights` row | data loss |
 | `grass_unusable_data` | `GRAS` with missing or short `DATA`: unavailable scalar columns NULL, readable scalar prefix/model/identity retained | data loss |
 | `reference_unusable_data` | Placed record with missing or short `DATA`: no placement or spatial row; canonical record retained | data loss |
+| `reference_missing_base` | Placed record without a four-byte `NAME`: no placement or spatial row | data loss |
+| `reference_short_scale` | Placed record whose `XSCL` is present but shorter than four bytes: no placement or spatial row | data loss |
+| `reference_missing_cell` | Placed record with no parent cell: no placement or spatial row | data loss |
+| `worldspace_missing_editor_id` | `WRLD` without `EDID`: no `worldspaces` row | omitted |
+| `land_missing_heights` | `LAND` without `VHGT`: no `land` row | omitted |
+| `land_unusable_heights` | `LAND` whose `VHGT` is present but empty: no `land` row | data loss |
+| `armature_missing_race` | `ARMA` without a readable `RNAM`: `actor_model_parts.armature_race_id` is NULL | data loss |
+| `room_marker_unreadable_flags` | Room marker whose `XRMR` header is present but short, repeated or unframed: no `room_bounds` row; its cell is incomplete | data loss |
+| `occluder_unusable_geometry` | PlaneMarker with unusable geometry has no occluder row and leaves its cell incomplete | data loss |
+| `occluder_unusable_links` | PlaneMarker with a malformed `XORD` or unresolved target leaves its cell incomplete | data loss |
 | `lighting_template_unusable_data` | `LGTM` with missing or unsupported-size `DATA`: DATA lighting columns NULL, other fields retained | data loss |
 | `race_unreadable_authoring` | `RACE` with unreadable animation model slots: no `race_animation_sources` row | data loss |
 | `emittance_target_absent` | `XEMI` target not in the load order, or deleted: no `emittance` row | fallback |
@@ -2079,6 +2348,13 @@ incomplete. A reference whose emittance target does not resolve keeps the model'
 (section 16), the documented fallback, so a `fallback` category adds one line to `notices` and the
 output stays complete. A severity the reader does not know is read as `data_loss`, so a category
 added by a newer converter cannot pass as success.
+
+An `omitted` category is an intended omission (#811): the record is in the source, an optional or
+required field is absent, and no value is invented. It adds one line to `notices`, adds a row to
+the report's and manifest's `intended_omissions`, and leaves the output complete. Only an absent
+field of an otherwise sound record qualifies. A field that is present but short or unreadable
+(`reference_short_scale`, `room_marker_unreadable_flags`), a missing placement base or cell, and a
+missing armature race stay `data_loss` until retail evidence shows they are authored absences (unverified).
 
 Placement omission reasons describe the `DATA` available to the runtime projection.
 An in-house typed-field rejection can make it unavailable there even though the original
@@ -2099,7 +2375,11 @@ them.
 
 ### 20. Per-Base Texture Assignments (`base_texture_swaps`)
 
-Optional STAT MODS (alternate texture) projection; world schema version is unchanged.
+Optional alternate-texture projection of every base record with a world model; world schema
+version is unchanged. A record gives its `MODS` entries. `ARMO` gives the `MO2S` entries of its
+male world model, else the `MO4S` entries of its female one. Rows of bases other than `STAT` need
+in-house adapter 16 or legacy projection 7 (a metadata rebuild with `--reuse-assets`). A database
+without them keeps the base's own textures.
 
 ```sql
 CREATE TABLE base_texture_swaps (
@@ -2113,7 +2393,7 @@ CREATE TABLE base_texture_swaps (
 );
 ```
 
-IDs use the reader's resolved load-order numbering. Every MODS entry gets a row, in authored
+IDs use the reader's resolved load-order numbering. Every entry gets a row, in authored
 order (`position`); no entry is dropped or gated. `shape_index` is the signed 3D Index: retail
 keys entries by it, skips -1 and lets a later entry with the same index win (RF-TEX-001), and the
 index counts geometry leaves in a pre-order depth-first walk of the model (RF-TEX-002).
@@ -2127,13 +2407,36 @@ alongside the bases whose appearance they update. All eight existing `texture_se
 columns retain their consumers. See [per-record object appearance](../engine/object-materials.md)
 for selection, instance isolation, retail coverage, diagnostics and the unimplemented MATO limits.
 
+### 21. Authored local-light projections (#264/#364)
+
+Optional additions preserve compatibility with schema 3–9 packages. `lights.fade_status` and
+`references.radius_status` are nullable INTEGER columns: NULL means an older projection, 0 absent,
+1 valid (including zero; signed XRDS is legal), 2 malformed/non-finite (negative FNAM unsupported).
+For a valid LIGH reference the effective radius is base DATA radius plus raw XRDS, not replacement.
+Invalid inputs retain their original bytes in the existing canonical record archive.
+Repeated subrecords read the same way in the legacy and the in-house reader. A repeated `LIGH`
+`FNAM`: the first occurrence decides, so a short one followed by a valid one gives status 2. A repeated
+`REFR` `XRDS`: the first four-byte one wins, and a malformed one counts only when none is well-formed.
+
+`reference_light_data(reference_id INTEGER PRIMARY KEY, data_size INTEGER NOT NULL, fov_offset REAL,
+fade_offset REAL, end_distance_cap REAL, shadow_depth_bias REAL)` projects REFR XLIG without
+evaluating it. Missing XLIG has no row. Only 16/20-byte layouts yield floats; non-finite values are
+NULL. A complete export recreates the table; subset export removes/replaces rows for each exported
+reference. No FormIDs occur within XLIG, so remapping is unnecessary.
+
+See [point-lights.md](../engine/point-lights.md) for pinned layout sources, the bounded backend
+transform, fallback dispositions and unresolved native equations. Reconversion into a new pack is
+required for new columns; registered packs remain immutable.
+
 ## Optional terrain default metadata
 
 `terrain_default_texture` is generated after texture conversion for every pack. Its singleton
 row has `id = 0`, nullable `diffuse_path` and `normal_path` (canonical relative KTX2 paths),
 and nullable `source_diffuse` (the canonical DDS path used by the LOD bake). A null diffuse
-means white and has no normal or source. The engine probes for the table so old databases
-keep their white default. Invalid diffuse metadata warns and falls back to white without a
-normal. Invalid normal metadata warns and disables only the normal, keeping a valid diffuse.
+means white and has no normal or source. A null diffuse is written only for `--terrain-default
+white` (a labelled test option) or when no cell needs the default. The engine probes for the table
+so old databases keep their white default. A `skyrim-ini` default diffuse that cannot be used
+fails the conversion; no generated white texture replaces it (#811). Invalid normal metadata
+warns and disables only the normal, keeping a valid diffuse.
 This additive metadata does not change LAND geometry, the cell-cache format, or texture
 producer versions.

@@ -9,7 +9,7 @@ const GRAVITY_HAVOK: f32 = f32::from_bits(0x411c_f5c3);
 const FALLING_HISTORY_MULTIPLIER: f32 = 1.35;
 
 /// Finite signed effective Creation height. Native launch uses its magnitude.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JumpHeight {
     creation: f32,
     source: String,
@@ -115,18 +115,16 @@ impl VerticalMotion {
                 launched: true,
             };
         } else if !matches!(self.phase, Phase::Airborne { .. }) {
-            // Leaving support uses the same history law. This is the engine's
-            // falling policy; no new native ledge behavior is inferred.
-            let (maximum_y, velocity_havok) = match self.phase {
-                Phase::Supported { y } => (y, 0.0),
-                Phase::Gliding {
-                    y,
-                    velocity_creation,
-                } => (y, velocity_creation * CREATION_TO_HAVOK),
-                _ => (resolved.y, 0.0),
+            // Leaving support uses the same history law. RF-CC-013: an unsupported-cast miss
+            // requests InAir and unconditionally zeroes vertical velocity when leaving the OnGround
+            // state, preventing 4 x gravity glide pull from carrying over into free fall
+            // (RF-CC-003).
+            let maximum_y = match self.phase {
+                Phase::Supported { y } | Phase::Gliding { y, .. } => y,
+                _ => resolved.y,
             };
             self.phase = Phase::Airborne {
-                velocity_havok,
+                velocity_havok: 0.0,
                 maximum_y,
                 launched: false,
             };
@@ -179,6 +177,10 @@ impl VerticalMotion {
         };
     }
 
+    pub(super) fn set_supported(&mut self, y: f32) {
+        self.phase = Phase::Supported { y };
+    }
+
     pub(super) fn just_launched(&self) -> bool {
         self.launched_this_step
     }
@@ -189,5 +191,17 @@ impl VerticalMotion {
 
     pub(super) fn jump_apex(&self) -> f32 {
         self.observation.map_or(0.0, |observation| observation.apex)
+    }
+
+    /// Shifts stored vertical reference heights when the player's capsule resizes with fixed feet.
+    pub(super) fn shift_heights(&mut self, delta_y: f32) {
+        match &mut self.phase {
+            Phase::Uninitialized => {}
+            Phase::Supported { y } | Phase::Gliding { y, .. } => *y += delta_y,
+            Phase::Airborne { maximum_y, .. } => *maximum_y += delta_y,
+        }
+        if let Some(observation) = &mut self.observation {
+            observation.origin_y += delta_y;
+        }
     }
 }

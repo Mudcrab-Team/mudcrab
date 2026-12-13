@@ -2740,7 +2740,10 @@ mod tests {
                         form_id: id,
                         record_type: *b"LAND",
                         flags: 0,
-                        subrecords: vec![(b"BTXT".to_vec(), btxt)],
+                        subrecords: vec![
+                            (b"VHGT".to_vec(), super::super::cell_cache::flat_test_vhgt()),
+                            (b"BTXT".to_vec(), btxt),
+                        ],
                         cell_form_id: Some(cell),
                         worldspace_form_id: Some(if cell == 12 { 2 } else { 1 }),
                         load_order: 0,
@@ -3648,7 +3651,7 @@ mod selection_transform_tests {
         let missing = selection_layers(&land, 0, &links, &|id| id == 30);
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].weights[0], 0.0);
-        let mut cleared = land.clone();
+        let mut cleared = land;
         cleared.layers.truncate(2);
         cleared.layers[1].texture_form_id = 0;
         cleared.layers[1].weights[0].opacity = 0.75;

@@ -145,6 +145,23 @@ async fn legacy_dangling_base_retains_unresolved_identity() {
     dangling_base_publication(converter::config::RecordReader::Legacy, 0x899).await;
 }
 
+/// A used default that cannot be read, converted or resolved fails the rebuild (#811, SI-23).
+/// No generated white texture replaces it, and the source pack stays unchanged.
+fn assert_default_failure(
+    result: &Result<converter::PipelineReport, impl std::fmt::Debug>,
+    what: &str,
+) {
+    let message = format!("{result:?}");
+    assert!(
+        result.is_err(),
+        "{what}: expected a failed rebuild, got {message}"
+    );
+    assert!(
+        message.contains("no white texture replaces it"),
+        "{what}: {message}"
+    );
+}
+
 /// Verify complete publication, white default metadata, and an intact neighboring record.
 fn assert_white_rebuild(report: &converter::PipelineReport, output: &Path, needed: bool) {
     assert!(report.complete, "{report:?}");
@@ -186,16 +203,7 @@ fn assert_white_rebuild(report: &converter::PipelineReport, output: &Path, neede
             vec![(0, 4), (1, 4), (2, 4), (3, 4)]
         }
     );
-    if needed {
-        assert!(
-            report
-                .notices
-                .iter()
-                .any(|notice| notice.contains("falls back to white")),
-            "{:?}",
-            report.notices
-        );
-    } else {
+    if !needed {
         assert!(
             !report
                 .notices
@@ -244,11 +252,15 @@ async fn rebuild_with_unreadable_default(needed: bool) {
     );
     let result = rebuild(&data, &source, &output).await;
     drop(unreadable);
-    assert!(
-        result.is_ok(),
-        "unreadable default aborted metadata rebuild (needed={needed}): {result:?}"
-    );
-    assert_white_rebuild(&result.unwrap(), &output, needed);
+    if needed {
+        assert_default_failure(&result, "unreadable loose default");
+    } else {
+        assert_white_rebuild(
+            result.as_ref().expect("an unused default is never opened"),
+            &output,
+            false,
+        );
+    }
     assert_eq!(
         hash_file(&source.join("conversion-manifest.json")).unwrap(),
         manifest_hash
@@ -262,16 +274,16 @@ async fn metadata_rebuild_default_unused_unreadable_loose_completes() {
     rebuild_with_unreadable_default(false).await;
 }
 
-/// An unreadable used default falls back to white without losing usable neighboring data.
+/// An unreadable used default fails the rebuild; no white texture replaces it (#811).
 #[cfg(any(windows, unix))]
 #[tokio::test]
-async fn metadata_rebuild_default_needed_unreadable_loose_falls_back() {
+async fn metadata_rebuild_default_needed_unreadable_loose_fails() {
     rebuild_with_unreadable_default(true).await;
 }
 
-/// A damaged archive-only default falls back locally without blocking publication.
+/// A damaged archive-only default fails the rebuild; no white texture replaces it (#811).
 #[tokio::test]
-async fn metadata_rebuild_default_changed_archive_falls_back() {
+async fn metadata_rebuild_default_changed_archive_fails() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("Data");
     let source = directory.path().join("source");
@@ -293,11 +305,7 @@ async fn metadata_rebuild_default_changed_archive_falls_back() {
     )
     .unwrap();
     let result = rebuild(&data, &source, &output).await;
-    assert!(
-        result.is_ok(),
-        "changed archive default aborted metadata rebuild: {result:?}"
-    );
-    assert_white_rebuild(&result.unwrap(), &output, true);
+    assert_default_failure(&result, "damaged archive default");
 }
 
 /// Regenerated default images use current loose or archive bytes, unlike retained LTEX assets.
@@ -407,9 +415,9 @@ async fn metadata_rebuild_defaults_use_current_bytes() {
     }
 }
 
-/// A corrupt compressed default entry cannot abort extraction of usable neighboring inputs.
+/// A corrupt compressed default entry fails the rebuild; no white texture replaces it (#811).
 #[tokio::test]
-async fn metadata_rebuild_default_damaged_compressed_archive_falls_back() {
+async fn metadata_rebuild_default_damaged_compressed_archive_fails() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("Data");
     let source = directory.path().join("source");
@@ -437,11 +445,7 @@ async fn metadata_rebuild_default_damaged_compressed_archive_falls_back() {
     fs::write(data.join("Skyrim - Textures.bsa"), archive).unwrap();
     fs::remove_file(default).unwrap();
     let result = rebuild(&data, &source, &output).await;
-    assert!(
-        result.is_ok(),
-        "damaged compressed default aborted metadata rebuild: {result:?}"
-    );
-    assert_white_rebuild(&result.unwrap(), &output, true);
+    assert_default_failure(&result, "damaged compressed default");
 }
 
 /// Default recovery must not relax source identity checks for an LTEX-required diffuse.
@@ -464,6 +468,43 @@ async fn metadata_rebuild_default_recovery_keeps_ordinary_sources_strict() {
         "{error:#}"
     );
     assert!(!output.exists());
+}
+
+#[tokio::test]
+async fn metadata_rebuild_matches_terrain_archive_precedence_used_by_conversion() {
+    let directory = tempfile::tempdir().unwrap();
+    let data = directory.path().join("Data");
+    let source = directory.path().join("source");
+    let output = directory.path().join("rebuilt");
+    generate(&data);
+    let diffuse = layout::GENERATED_DIFFUSE_PATH;
+    let dds = fs::read(data.join(diffuse)).unwrap();
+    fs::remove_file(data.join(diffuse)).unwrap();
+    let archive = |name, member, bytes| {
+        fs::write(
+            data.join(name),
+            bsa::v105(&[Entry::new(member, bytes)], bsa::Compression::None).unwrap(),
+        )
+        .unwrap();
+    };
+    archive("Skyrim - A.bsa", diffuse, b"earlier runtime DDS");
+    archive("Skyrim - B.bsa", diffuse, &dds);
+    archive(
+        "Skyrim - C.bsa",
+        "CalienteTools/Textures/Generated_Color.DDS",
+        b"later authoring DDS",
+    );
+    convert(&data, &source).await;
+
+    let report = rebuild(&data, &source, &output).await.unwrap();
+    assert!(report.complete, "{report:?}");
+    let entry = &ConversionManifest::load(&source.join("conversion-manifest.json"))
+        .unwrap()
+        .entries[diffuse];
+    assert_eq!(
+        hash_file(&output.join(&entry.output)).unwrap(),
+        entry.output_hash
+    );
 }
 
 /// A capability dropped during final refresh must affect both published completeness flags.
@@ -1901,6 +1942,21 @@ async fn metadata_rebuild_resolves_current_packed_settings_and_omits_stale_paylo
     let source = directory.path().join("source");
     let output = directory.path().join("derived");
     generate(&data);
+    let model = layout::GENERATED_MODEL_PATH;
+    let runtime = fs::read(data.join(model)).unwrap();
+    let authoring = format!("CalienteTools/{model}");
+    fs::write(
+        data.join("Skyrim - Meshes.bsa"),
+        bsa::v105(
+            &[
+                Entry::new(model, &runtime),
+                Entry::new(&authoring, b"authoring mesh"),
+            ],
+            bsa::Compression::None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
     convert(&data, &source).await;
     fs::remove_file(data.join("lodsettings/GeneratedWorld.lod")).unwrap();
     fs::write(
@@ -1917,6 +1973,7 @@ async fn metadata_rebuild_resolves_current_packed_settings_and_omits_stale_paylo
     .unwrap();
     fs::write(source.join("lod/stale.glb"), b"obsolete generation").unwrap();
     let report = rebuild(&data, &source, &output).await.unwrap();
+    assert!(report.complete, "{:?}", report.warnings);
     assert!(report.lod_chunks > 0);
     assert!(
         report
@@ -2278,13 +2335,31 @@ async fn metadata_rebuild_replays_volcanic_prunes_with_legacy_and_scoped_source_
     }
 }
 
+/// Rewrites the GLB at `path` without the `materialValues` of its materials, which a package
+/// converted before that field existed does not have.
+fn remove_material_values(path: &Path) {
+    let bytes = fs::read(path).unwrap();
+    let mut container = gltf::binary::Glb::from_slice(&bytes).unwrap();
+    let mut document: serde_json::Value = serde_json::from_slice(&container.json).unwrap();
+    let mut removed = 0;
+    for material in document["materials"].as_array_mut().unwrap() {
+        let extras = material["extras"]["openSkyrim"].as_object_mut().unwrap();
+        removed += usize::from(extras.remove("materialValues").is_some());
+    }
+    assert!(removed > 0, "the fixture has a lighting material");
+    container.json = std::borrow::Cow::Owned(serde_json::to_vec(&document).unwrap());
+    fs::write(path, container.to_vec().unwrap()).unwrap();
+}
+
 #[tokio::test]
 async fn metadata_rebuild_v87_accepts_old_prune_hashes_only_after_exact_source_replay() {
-    for (corrupt, with_skeleton, with_vfs) in [
-        (false, false, true),
-        (true, false, true),
-        (false, true, true),
-        (false, false, false),
+    // The last case is a package converted before materials carried `materialValues`.
+    for (corrupt, with_skeleton, with_vfs, without_values) in [
+        (false, false, true, false),
+        (true, false, true, false),
+        (false, true, true, false),
+        (false, false, false, false),
+        (false, false, true, true),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let data = directory.path().join("Data");
@@ -2322,9 +2397,33 @@ async fn metadata_rebuild_v87_accepts_old_prune_hashes_only_after_exact_source_r
         let candidate = directory.path().join("preprune/meshes/generated.glb");
         converter::mesh::MeshConverter::convert_nif_to_glb(data.join(key), candidate.clone())
             .unwrap();
+        if without_values {
+            remove_material_values(&candidate);
+            remove_material_values(&source.join("meshes/generated.glb"));
+        }
         let entry = manifest.entries.get_mut(key).unwrap();
         entry.output_hash = hash_file(&candidate).unwrap();
         entry.output_size = fs::metadata(&candidate).unwrap().len();
+        if !corrupt && !with_skeleton && with_vfs && !without_values {
+            let mut historical = manifest.clone();
+            historical.entries.get_mut(key).unwrap().output_size += 1;
+            historical
+                .save(&source.join("conversion-manifest.json"))
+                .unwrap();
+            let error = rebuild(&data, &source, &output)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("cannot reproduce original pruned GLB checksum"),
+                "{error}"
+            );
+            assert!(
+                error.contains("Run a normal conversion into a new package"),
+                "{error}"
+            );
+            assert!(!output.exists());
+        }
         manifest
             .save(&source.join("conversion-manifest.json"))
             .unwrap();
@@ -2463,7 +2562,7 @@ fn age_source(
             .unwrap();
     }
     manifest.configuration_hash = combined_hash(&config, &identity, abi);
-    let mut old_abi = config.clone();
+    let mut old_abi = config;
     old_abi.script_abi_version = abi;
     manifest.asset_configuration_hashes.insert(
         "pex".into(),
