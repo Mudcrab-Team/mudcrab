@@ -802,7 +802,7 @@
     "streaming|config|foreign_field_reach|EngineConfig.lights": 1,
     "streaming|config|foreign_field_reach|EngineConfig.max_cell_commits_per_frame": 4,
     "streaming|config|foreign_field_reach|EngineConfig.max_cell_unloads_per_frame": 1,
-    "streaming|config|foreign_field_reach|EngineConfig.max_commit_micros_per_frame": 10,
+    "streaming|config|foreign_field_reach|EngineConfig.max_commit_micros_per_frame": 9,
     "streaming|config|foreign_field_reach|EngineConfig.max_model_spawns_per_frame": 3,
     "streaming|config|foreign_field_reach|EngineConfig.max_scene_loads": 4,
     "streaming|config|foreign_field_reach|EngineConfig.no_object_lod": 1,
@@ -965,5 +965,5 @@
     "world|streaming|non_pub_reach|creation_to_bevy": 2,
     "world|streaming|non_pub_reach|streaming::lod::verify_payload_hash": 2
   },
-  "revision": 8
+  "revision": 9
 }
