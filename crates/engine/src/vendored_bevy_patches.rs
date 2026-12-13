@@ -54,7 +54,7 @@ const EXTENSION_ALPHA_LINKS: [(&str, &str); 2] = [
 /// The links of the retail Lighting path (`RetailSurface`): the file and the code it must hold.
 /// Every link has to hold. A lost link draws the surface with Bevy's light model, whose picture
 /// looks plausible, so only this check fails.
-const RETAIL_SURFACE_LINKS: [(&str, &str); 34] = [
+const RETAIL_SURFACE_LINKS: [(&str, &str); 36] = [
     (
         "src/pbr_material.rs",
         "#[texture(31, dimension = \"cube\")] #[dependency] pub retail_environment_cube: Option<Handle<Image>>,",
@@ -99,6 +99,14 @@ const RETAIL_SURFACE_LINKS: [(&str, &str); 34] = [
     (
         "src/render/pbr_retail.wgsl",
         "STANDARD_MATERIAL_FLAGS_RETAIL_ALPHA_TEST_BIT) != 0u && in.material.base_color.a < in.material.alpha_cutoff { discard;",
+    ),
+    (
+        "src/render/pbr_retail.wgsl",
+        "#ifdef SKYRIM_FIRST_STAGE return 0.0;",
+    ),
+    (
+        "src/render/pbr_prepass_functions.wgsl",
+        "|| (flags & pbr_types::STANDARD_MATERIAL_FLAGS_RETAIL_ALPHA_TEST_BIT) != 0u {",
     ),
     ("src/retail_surface.rs", "pub struct RetailSurface {"),
     ("src/lib.rs", "mod retail_surface;"),
@@ -644,6 +652,7 @@ fn vendored_copy_with_endings(
         ("bevy_pbr", "src/render/mesh_view_types.wgsl"),
         ("bevy_pbr", "src/render/fog.wgsl"),
         ("bevy_pbr", "src/render/pbr_functions.wgsl"),
+        ("bevy_pbr", "src/render/pbr_prepass_functions.wgsl"),
         ("bevy_pbr", PBR_LIGHT),
         ("bevy_pbr", "src/render/pbr_lighting.wgsl"),
         ("bevy_pbr", "src/render/pbr_ambient.wgsl"),
