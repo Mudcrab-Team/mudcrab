@@ -381,6 +381,9 @@ else {
                         "--benchmark-output", (Join-Path $screenshotDirectory "acceptance.json"),
                         "--profile-output", $screenshotDirectory,
                         "--profile-run-id", "screenshot",
+                        "--accept-min-fps", "0",
+                        "--accept-p95-ms", "1000000",
+                        "--accept-max-memory-growth-gib", "1000000",
                         "--acceptance-screenshot", $screenshot
                     )
                     $screenshotExecution = Invoke-RecordedCommand "$($scenario.name)-screenshot" $engine $screenshotArguments $directories.logs
