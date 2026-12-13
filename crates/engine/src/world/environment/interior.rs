@@ -515,13 +515,18 @@ impl CellFog {
     /// - missing `power` or `max` default to `1.0` (short `XCLL` or template; retail behaviour for
     ///   a short block is unverified, `RF-LIGHT-CPU-014` covers a cell without `XCLL` only).
     ///
-    /// Returns `Some` whenever `near.is_finite() && far.is_finite() && near < far && max > 0.0 &&
-    /// power.is_finite() && power > 0.0` (matching [`crate::retail_fog::RetailFogParams::is_drawn`]),
-    /// and `None` when the ramp is empty (`near == far`, `RF-LIGHT-CPU-021`) or disabled
-    /// (`max <= 0.0` or non-positive/non-finite `power`).
+    /// Returns `None` when every fog field is absent (e.g. a cell without `XCLL`, `RF-LIGHT-CPU-014`,
+    /// where every retail getter returns 0), or when the ramp is empty (`near == far`,
+    /// `RF-LIGHT-CPU-021`) or disabled (`max <= 0.0` or non-positive/non-finite `power`).
+    /// Otherwise returns `Some` whenever `near.is_finite() && far.is_finite() && near < far &&
+    /// max > 0.0 && power.is_finite() && power > 0.0` (matching
+    /// [`crate::retail_fog::RetailFogParams::is_drawn`]).
     fn from_lighting(lighting: &Lighting) -> Option<Self> {
-        let (near_color, far_color, near, far, power, max) =
-            FogFields::from_lighting(lighting).resolved();
+        let fields = FogFields::from_lighting(lighting);
+        if fields.is_empty() {
+            return None;
+        }
+        let (near_color, far_color, near, far, power, max) = fields.resolved();
         (near.is_finite()
             && far.is_finite()
             && near < far
@@ -760,6 +765,15 @@ impl FogFields {
             max: lighting.fog_max,
             far_color_blended: false,
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.near_color.is_none()
+            && self.far_color.is_none()
+            && self.near.is_none()
+            && self.far.is_none()
+            && self.power.is_none()
+            && self.max.is_none()
     }
 
     /// The fields with retail's clamps applied (SPEC-1 section 8.2): colour bytes, a stored far
@@ -2785,17 +2799,7 @@ mod tests {
         let render = InteriorRender::new(&no_xcll.lighting, 1.5);
         assert_eq!(render.key_color, [0; 3]);
         assert_eq!(render.ambient_faces, [[0; 3]; 6]);
-        assert_eq!(
-            render.fog,
-            Some(CellFog {
-                near_color: [0; 3],
-                far_color: [0; 3],
-                near: FOG_NEAR_CLAMP_FRACTION * RETAIL_MAX_FOG_FAR,
-                far: RETAIL_MAX_FOG_FAR,
-                power: 1.0,
-                max: 1.0,
-            })
-        );
+        assert_eq!(render.fog, None);
     }
 
     /// The light fade pair travels to the render values (NEEDS 20): the cell's stored pair, with no
@@ -2986,19 +2990,9 @@ mod tests {
             ..default()
         }));
         assert_eq!(short.fog.unwrap().max, 1.0);
-        // Default template replaces the cell's 9000-unit fog with the SPEC-1 §8.2 default ramp;
-        // near equal to far draws no fog (RF-LIGHT-CPU-021).
-        assert_eq!(
-            cell.with_room_template(&template(default())).fog,
-            Some(CellFog {
-                near_color: [0; 3],
-                far_color: [0; 3],
-                near: FOG_NEAR_CLAMP_FRACTION * RETAIL_MAX_FOG_FAR,
-                far: RETAIL_MAX_FOG_FAR,
-                power: 1.0,
-                max: 1.0,
-            })
-        );
+        // A template with no fog fields at all, or near equal to far (RF-LIGHT-CPU-021), replaces
+        // the cell's 9000-unit fog with no fog.
+        assert_eq!(cell.with_room_template(&template(default())).fog, None);
         let equal = template(Lighting {
             fog_near: Some(2000.0),
             fog_far: Some(2000.0),
@@ -3604,6 +3598,9 @@ mod tests {
 
     #[test]
     fn cell_fog_shares_spec1_8_2_normalization_with_retail_fog() {
+        // No fog fields at all (e.g. a cell without XCLL): no fog (RF-LIGHT-CPU-014).
+        assert_eq!(CellFog::from_lighting(&Lighting::default()), None);
+
         // Missing fog_power -> 1.0; missing fog_far_color -> near_color.
         let missing_power_and_far_color = CellFog::from_lighting(&Lighting {
             fog_near_color: Some([12, 34, 56]),
