@@ -204,6 +204,18 @@ pub(crate) fn loader_app(directory: &Path) -> App {
 }
 
 pub(crate) fn loader_app_with_formats(directory: &Path, formats: CompressedImageFormats) -> App {
+    loader_app_with_profile(
+        directory,
+        formats,
+        crate::visual_profile::VisualProfile::default(),
+    )
+}
+
+fn loader_app_with_profile(
+    directory: &Path,
+    formats: CompressedImageFormats,
+    profile: crate::visual_profile::VisualProfile,
+) -> App {
     let mut app = App::new();
     let default_sampler = configured_default_sampler();
     app.add_plugins((
@@ -221,7 +233,9 @@ pub(crate) fn loader_app_with_formats(directory: &Path, formats: CompressedImage
     ))
     .init_asset::<Mesh>()
     .init_asset::<StandardMaterial>()
+    .insert_resource(profile)
     .insert_resource(bevy::image::CompressedImageFormatSupport(formats))
+    .add_plugins(crate::raw_texel::RawTexelPlugin { profile })
     .register_asset_loader(ImageLoader::new(formats));
     app.world_mut()
         .resource_mut::<GltfExtensionHandlers>()
@@ -1147,5 +1161,304 @@ fn palette_scenes_keep_labeled_image_dependencies_alive() {
                 .is_none(),
             "the holder should be released after its material is dropped"
         );
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum PaletteImageChange {
+    Added(Option<TextureFormat>),
+    Modified,
+}
+
+#[derive(Resource, Default)]
+struct PaletteImageChanges(Vec<(AssetId<Image>, PaletteImageChange)>);
+
+fn record_palette_image_changes(
+    mut events: MessageReader<AssetEvent<Image>>,
+    images: Res<Assets<Image>>,
+    mut changes: ResMut<PaletteImageChanges>,
+) {
+    for event in events.read() {
+        match event {
+            AssetEvent::Added { id } => changes.0.push((
+                *id,
+                PaletteImageChange::Added(
+                    images.get(*id).map(|image| image.texture_descriptor.format),
+                ),
+            )),
+            AssetEvent::Modified { id } => changes.0.push((*id, PaletteImageChange::Modified)),
+            _ => {}
+        }
+    }
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let combined = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((combined >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((combined >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((combined >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(combined & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn bc3_unorm_ktx2(size: u32) -> Vec<u8> {
+    let mut dds = ddsfile::Dds::new_dxgi(ddsfile::NewDxgiParams {
+        height: size,
+        width: size,
+        depth: None,
+        format: ddsfile::DxgiFormat::BC3_UNorm,
+        mipmap_levels: Some(2),
+        array_layers: None,
+        caps2: None,
+        is_cubemap: false,
+        resource_dimension: ddsfile::D3D10ResourceDimension::Texture2D,
+        alpha_mode: ddsfile::AlphaMode::Straight,
+    })
+    .unwrap();
+    for (index, byte) in dds.data.iter_mut().enumerate() {
+        *byte = (index * 7 + 3) as u8;
+    }
+    let mut bytes = Vec::new();
+    dds.write(&mut bytes).unwrap();
+    converter::texture::TextureConverter::convert_uncompressed(
+        &bytes,
+        converter::texture::TextureEncoding::ColorSrgb,
+    )
+    .unwrap()
+}
+
+fn write_effect_palette_gltf(
+    directory: &Path,
+    palette_image: serde_json::Value,
+    extra_bin: Option<&[u8]>,
+) {
+    write_model_space_gltf(directory, 0);
+    let mut bin = fs::read(directory.join("body.bin")).unwrap();
+    let extra_offset = bin.len();
+    if let Some(extra) = extra_bin {
+        bin.extend_from_slice(extra);
+        fs::write(directory.join("body.bin"), &bin).unwrap();
+    }
+    let path = directory.join("body.gltf");
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    document["extensionsUsed"] = serde_json::json!(["OPEN_SKYRIM_material"]);
+    document["buffers"] = serde_json::json!([{"uri": "body.bin", "byteLength": bin.len()}]);
+    if let Some(extra) = extra_bin {
+        document["bufferViews"].as_array_mut().unwrap().push(
+            serde_json::json!({"buffer": 0, "byteOffset": extra_offset, "byteLength": extra.len()}),
+        );
+    }
+    document["images"] = serde_json::json!([palette_image]);
+    document["samplers"] = serde_json::json!([{"wrapS": 33071, "wrapT": 33071}]);
+    document["textures"] = serde_json::json!([{"source": 0, "sampler": 0}]);
+    document["materials"] = serde_json::json!([{
+        "extensions": {"OPEN_SKYRIM_material": {
+            "shaderFamily": "effect",
+            "shaderFlags1": 16,
+            "textureSlots": [{"semantic": "greyscale", "texture": 0}]
+        }}
+    }]);
+    fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+}
+
+#[test]
+fn external_effect_palette_follows_profile_colour_space_without_reload() {
+    for (profile, expected_format, expect_srgb) in [
+        (
+            crate::visual_profile::VisualProfile::Skyrim,
+            TextureFormat::Bc3RgbaUnorm,
+            false,
+        ),
+        (
+            crate::visual_profile::VisualProfile::Mudcrab,
+            TextureFormat::Bc3RgbaUnormSrgb,
+            true,
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("palette.ktx2"), bc3_unorm_ktx2(8)).unwrap();
+        write_effect_palette_gltf(
+            directory.path(),
+            serde_json::json!({"uri": "palette.ktx2"}),
+            None,
+        );
+        let mut app =
+            loader_app_with_profile(directory.path(), CompressedImageFormats::all(), profile);
+        app.init_resource::<PaletteImageChanges>()
+            .add_systems(Last, record_palette_image_changes);
+
+        let mut scene = load_scene_world(&mut app);
+        for _ in 0..4 {
+            app.update();
+        }
+        let mut query = scene.query::<&MeshMaterial3d<EffectPaletteMaterial>>();
+        let handle = query.single(&scene).unwrap().0.clone();
+        let material = app
+            .world()
+            .resource::<Assets<EffectPaletteMaterial>>()
+            .get(&handle)
+            .unwrap();
+        let palette = material.extension.palette().unwrap();
+        let images = app.world().resource::<Assets<Image>>();
+        let format = images.get(palette).unwrap().texture_descriptor.format;
+        assert_eq!(format, expected_format);
+        assert_eq!(format.is_srgb(), expect_srgb);
+        let palette_id = palette.id();
+        let changes: Vec<PaletteImageChange> = app
+            .world_mut()
+            .resource_mut::<PaletteImageChanges>()
+            .0
+            .drain(..)
+            .filter(|(id, _)| *id == palette_id)
+            .map(|(_, change)| change)
+            .collect();
+        assert_eq!(
+            changes,
+            vec![PaletteImageChange::Added(Some(expected_format))]
+        );
+    }
+}
+
+#[test]
+fn embedded_effect_palette_loads_as_unorm_under_skyrim() {
+    let ktx2 = bc3_unorm_ktx2(8);
+    let mut png = Vec::new();
+    Image::new_fill(
+        Extent3d {
+            width: 4,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        &[128, 64, 32, 255],
+        TextureFormat::Rgba8UnormSrgb,
+        RenderAssetUsages::MAIN_WORLD,
+    )
+    .try_into_dynamic()
+    .unwrap()
+    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+    .unwrap();
+    let data_uri = format!("data:image/png;base64,{}", encode_base64(&png));
+
+    for (palette_image, extra_bin, expected_format) in [
+        (
+            serde_json::json!({"bufferView": 3, "mimeType": "image/ktx2"}),
+            Some(ktx2.as_slice()),
+            TextureFormat::Bc3RgbaUnorm,
+        ),
+        (
+            serde_json::json!({"uri": data_uri}),
+            None,
+            TextureFormat::Rgba8Unorm,
+        ),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        write_effect_palette_gltf(directory.path(), palette_image, extra_bin);
+        let mut app = loader_app_with_profile(
+            directory.path(),
+            CompressedImageFormats::all(),
+            crate::visual_profile::VisualProfile::Skyrim,
+        );
+        let mut scene = load_scene_world(&mut app);
+        let mut query = scene.query::<&MeshMaterial3d<EffectPaletteMaterial>>();
+        let handle = query.single(&scene).unwrap().0.clone();
+        let material = app
+            .world()
+            .resource::<Assets<EffectPaletteMaterial>>()
+            .get(&handle)
+            .unwrap();
+        let palette = material.extension.palette().unwrap();
+        let images = app.world().resource::<Assets<Image>>();
+        let format = images.get(palette).unwrap().texture_descriptor.format;
+        assert_eq!(format, expected_format);
+        assert!(!format.is_srgb());
+    }
+}
+
+#[test]
+fn shared_greyscale_texture_loads_as_unorm_under_skyrim() {
+    for palette_first in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("palette.ktx2"), bc3_unorm_ktx2(8)).unwrap();
+        write_effect_palette_gltf(
+            directory.path(),
+            serde_json::json!({"uri": "palette.ktx2"}),
+            None,
+        );
+        let path = directory.path().join("body.gltf");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let non_palette = serde_json::json!({
+            "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}},
+            "extensions": {"OPEN_SKYRIM_material": {
+                "shaderFamily": "effect",
+                "shaderFlags1": 0,
+                "textureSlots": [{"semantic": "greyscale", "texture": 0}]
+            }}
+        });
+        let palette = document["materials"][0].clone();
+        document["materials"] = if palette_first {
+            serde_json::json!([palette, non_palette])
+        } else {
+            serde_json::json!([non_palette, palette])
+        };
+        document["meshes"][0]["primitives"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+                "material": 1
+            }));
+        fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+        let mut app = loader_app_with_profile(
+            directory.path(),
+            CompressedImageFormats::all(),
+            crate::visual_profile::VisualProfile::Skyrim,
+        );
+        let mut scene = load_scene_world(&mut app);
+        let mut standard_query = scene.query::<&MeshMaterial3d<StandardMaterial>>();
+        let standard_handle = standard_query.single(&scene).unwrap().0.clone();
+        let mut palette_query = scene.query::<&MeshMaterial3d<EffectPaletteMaterial>>();
+        let palette_handle = palette_query.single(&scene).unwrap().0.clone();
+
+        let world = app.world();
+        let images = world.resource::<Assets<Image>>();
+        let standard_material = world
+            .resource::<Assets<StandardMaterial>>()
+            .get(&standard_handle)
+            .unwrap();
+        let shared_texture = standard_material.base_color_texture.as_ref().unwrap();
+        assert_eq!(
+            images
+                .get(shared_texture)
+                .unwrap()
+                .texture_descriptor
+                .format,
+            TextureFormat::Bc3RgbaUnorm
+        );
+
+        let palette_material = world
+            .resource::<Assets<EffectPaletteMaterial>>()
+            .get(&palette_handle)
+            .unwrap();
+        let palette_texture = palette_material.extension.palette().unwrap();
+        assert_eq!(palette_texture, shared_texture);
     }
 }
