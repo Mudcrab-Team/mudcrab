@@ -188,6 +188,32 @@ class CompareStageReceiptsTests(unittest.TestCase):
         self.assertIn("sunlit-thatch: missing from the candidate", failures)
         self.assertIn("renamed: not in the reference", failures)
 
+    def test_f32_serialization_rounding_in_pose_and_world_position_matches(self):
+        candidate = receipt()
+        candidate["pose"]["position"] = [21750.0, -44530.0, 140.00001525878906]
+        candidate["probes"][0]["world_position"] = [23089.599609375, -44485.0, 301.20001220703125]
+        failures, skipped, passed = run(receipt(), candidate)
+        self.assertEqual(failures, [])
+        self.assertEqual(skipped, [])
+        self.assertEqual(passed, ["sunlit-thatch hdr_pre_tonemap", "sunlit-thatch output"])
+
+    def test_small_real_pose_or_probe_shifts_and_non_finite_identity_still_fail(self):
+        moved_pose = receipt()
+        moved_pose["pose"]["position"] = [21750.0, -44530.0, 136.5]
+        self.assertIn("pose position:", run(receipt(), moved_pose)[0][0])
+
+        moved_probe = receipt()
+        moved_probe["probes"][0]["world_position"] = [23089.7, -44485.0, 301.2]
+        self.assertIn("sunlit-thatch world_position:", run(receipt(), moved_probe)[0][0])
+
+        nan_probe = receipt()
+        nan_probe["probes"][0]["world_position"] = [float("nan"), -44485.0, 301.2]
+        self.assertIn("sunlit-thatch world_position:", run(receipt(), nan_probe)[0][0])
+
+        bool_pose = receipt()
+        bool_pose["pose"]["yaw"] = True
+        self.assertIn("pose yaw:", run(receipt(), bool_pose)[0][0])
+
     def test_the_command_exits_one_on_a_truncated_candidate(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
