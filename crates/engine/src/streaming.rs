@@ -851,6 +851,8 @@ pub struct StreamingMetrics {
     /// Cells whose land fade value is still below 1, so the LOD land lowering rectangle can still
     /// move.
     pub pending_land_fades: usize,
+    /// Cells with visible object LOD pieces still waiting on the post-load hide delay.
+    pub pending_object_lod_hides: usize,
     pub ready_lod_terrain_patches: u64,
     pub visible_lod_terrain_patches: usize,
     pub total_lod_query_micros: u64,
@@ -881,6 +883,11 @@ impl StreamingMetrics {
     /// Cells whose land fade still runs, so the LOD land lowering rectangle can still move.
     pub(crate) fn land_fades_pending(&self) -> usize {
         self.pending_land_fades
+    }
+
+    /// Cells with visible object LOD pieces still waiting on the post-load hide delay.
+    pub(crate) fn object_lod_hides_pending(&self) -> usize {
+        self.pending_object_lod_hides
     }
 }
 

@@ -1136,10 +1136,11 @@ pub(super) fn hide_loaded_object_cells(
     streaming: Res<StreamingWorld>,
     space: Option<Res<ActiveSpace>>,
     config: Option<Res<EngineConfig>>,
-    (time, loading_phase, large): (
+    (time, loading_phase, large, mut metrics): (
         Option<Res<Time>>,
         Option<Res<super::LoadingPhase>>,
         Option<Res<LargeReferences>>,
+        Option<ResMut<StreamingMetrics>>,
     ),
     children: Query<&Children>,
     parents: Query<&ChildOf>,
@@ -1202,6 +1203,13 @@ pub(super) fn hide_loaded_object_cells(
         pieces,
         &mut state,
     );
+    if let Some(metrics) = metrics.as_deref_mut() {
+        metrics.pending_object_lod_hides = state
+            .hide_deadlines
+            .keys()
+            .filter(|key| state.pieces_by_cell.contains_key(key))
+            .count();
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1960,6 +1968,7 @@ mod tests {
     ) -> (App, CellKey, Entity) {
         let mut app = App::new();
         app.init_resource::<StreamingWorld>()
+            .init_resource::<StreamingMetrics>()
             .init_resource::<Time>()
             .insert_resource(loading_phase)
             .add_systems(Update, hide_loaded_object_cells);
@@ -2147,6 +2156,92 @@ mod tests {
             .active = true;
         app.update();
         assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+    }
+
+    #[test]
+    fn pending_object_lod_hides_tracks_waiting_cells_across_expiry_unload_and_loading_phase() {
+        let pending_hides = |app: &App| {
+            app.world()
+                .resource::<StreamingMetrics>()
+                .object_lod_hides_pending()
+        };
+
+        // Waiting cell with a LodObjectCell piece reports 1, then drops to 0 on expiry.
+        let (mut app, key, piece) = ordinary_delay_test_app(super::super::LoadingPhase::default());
+        let no_piece_key = CellKey::Exterior {
+            worldspace_id: 60,
+            grid_x: 6,
+            grid_y: -12,
+        };
+        let root = app.world_mut().spawn_empty().id();
+        let no_piece_root = app.world_mut().spawn_empty().id();
+        {
+            let mut streaming = app.world_mut().resource_mut::<StreamingWorld>();
+            streaming.cells.insert(key, CellStatus::Resident { root });
+            streaming.cells.insert(
+                no_piece_key,
+                CellStatus::Resident {
+                    root: no_piece_root,
+                },
+            );
+        }
+
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+        assert_eq!(pending_hides(&app), 1);
+
+        advance_time_ms(&mut app, 1_201);
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+        assert_eq!(pending_hides(&app), 0);
+
+        // Unloading a cell mid-delay cancels its deadline and drops pending hides to 0.
+        let (mut unload_app, unload_key, unload_piece) =
+            ordinary_delay_test_app(super::super::LoadingPhase::default());
+        let unload_root = unload_app.world_mut().spawn_empty().id();
+        unload_app
+            .world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(unload_key, CellStatus::Resident { root: unload_root });
+        unload_app.update();
+        assert_eq!(pending_hides(&unload_app), 1);
+
+        unload_app
+            .world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .remove(&unload_key);
+        unload_app.world_mut().despawn(unload_root);
+        unload_app.update();
+        assert_eq!(
+            unload_app.world().get(unload_piece),
+            Some(&Visibility::Inherited)
+        );
+        assert_eq!(pending_hides(&unload_app), 0);
+
+        // Activating LoadingPhase flushes the hide delay and drops pending hides to 0.
+        let (mut phase_app, phase_key, phase_piece) =
+            ordinary_delay_test_app(super::super::LoadingPhase::default());
+        let phase_root = phase_app.world_mut().spawn_empty().id();
+        phase_app
+            .world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(phase_key, CellStatus::Resident { root: phase_root });
+        phase_app.update();
+        assert_eq!(pending_hides(&phase_app), 1);
+
+        phase_app
+            .world_mut()
+            .resource_mut::<super::super::LoadingPhase>()
+            .active = true;
+        phase_app.update();
+        assert_eq!(
+            phase_app.world().get(phase_piece),
+            Some(&Visibility::Hidden)
+        );
+        assert_eq!(pending_hides(&phase_app), 0);
     }
 
     // ---- The real `update_lod_objects` system -------------------------------------------------
