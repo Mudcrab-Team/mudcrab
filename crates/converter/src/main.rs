@@ -1451,20 +1451,29 @@ fn parse_derive_grass_options(
     let mut force = false;
     let mut converter_head = None;
     let mut args = args.iter().cloned();
+    let next_option_value = |args: &mut std::iter::Cloned<std::slice::Iter<'_, OsString>>,
+                             option: &str|
+     -> Result<OsString> {
+        let value = next_value(args, option)?;
+        if value.to_string_lossy().starts_with('-') {
+            bail!("{option} requires a value before the next option");
+        }
+        Ok(value)
+    };
     while let Some(argument) = args.next() {
         match argument.to_str() {
             Some("--registry") => {
-                registry = Some(PathBuf::from(next_value(&mut args, "--registry")?))
+                registry = Some(PathBuf::from(next_option_value(&mut args, "--registry")?))
             }
             Some("--clone-of") => {
-                let value = next_value(&mut args, "--clone-of")?;
+                let value = next_option_value(&mut args, "--clone-of")?;
                 clone_of =
                     Some(value.into_string().map_err(|_| {
                         color_eyre::eyre::eyre!("--clone-of value is not valid UTF-8")
                     })?);
             }
             Some("--converter-head") => {
-                let value = next_value(&mut args, "--converter-head")?;
+                let value = next_option_value(&mut args, "--converter-head")?;
                 converter_head = Some(value.into_string().map_err(|_| {
                     color_eyre::eyre::eyre!("--converter-head value is not valid UTF-8")
                 })?);
@@ -1970,9 +1979,11 @@ a registered pack (an APFS clone via `cp -c -R` on macOS, or a full copy on Wind
 from the world database, land cache and models the pack already holds. It reads no game data,
 holds the pack lock, stages output before replacing an existing cache with --force, and never
 writes into a registered pack. It re-bakes grass for the pack's existing world database; it does
-not yet include mods added after conversion or MudCrab-native mods. conversion-manifest.json is
-left unchanged so later derive runs still recognize the clone; if the manifest already lists
-derived/grass-cache, converter check can report a size or hash mismatch on grass_cache.rkyv.
+not yet include mods added after conversion or MudCrab-native mods. If conversion-manifest.json
+does not record cell_cache_preserved.rkyv, derive-grass trusts the clone's validated land cache
+and records its SHA-256 in the receipt. conversion-manifest.json is left unchanged so later derive
+runs still recognize the clone; if the manifest already lists derived/grass-cache, converter check
+can report a size or hash mismatch on grass_cache.rkyv.
 
 derive-terrain-lod replaces the terrain LOD chunks of an APFS clone of a registered pack with chunks
 compiled from the retail .btr meshes, colour maps and normal maps in the Skyrim Data folder. It
@@ -2537,7 +2548,7 @@ mod tests {
             "packs.json",
             "--clone-of",
             "base",
-            "--replace",
+            "--force",
             "--converter-head",
             "abc123",
         ]
@@ -2550,9 +2561,9 @@ mod tests {
                 "packs.json",
                 "--clone-of",
                 "base",
-                "--force",
                 "--converter-head",
                 "abc123",
+                "--force",
             ]),
             command_line.clone(),
         )
@@ -2628,6 +2639,44 @@ mod tests {
             .to_string()
             .contains("unknown derive-grass option")
         );
+        assert!(
+            parse_derive_grass_options(
+                &args(&[
+                    "clone",
+                    "--registry",
+                    "packs.json",
+                    "--clone-of",
+                    "base",
+                    "--replace"
+                ]),
+                Vec::new()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("unknown derive-grass option")
+        );
+        let missing_before_flag: [&[&str]; 3] = [
+            &[
+                "clone",
+                "--registry",
+                "packs.json",
+                "--clone-of",
+                "base",
+                "--converter-head",
+                "--force",
+            ],
+            &["clone", "--registry", "--clone-of", "base"],
+            &["clone", "--registry", "packs.json", "--clone-of", "--force"],
+        ];
+        for malformed in missing_before_flag {
+            let message = parse_derive_grass_options(&args(malformed), Vec::new())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains("requires a value before the next option"),
+                "{malformed:?}: {message}"
+            );
+        }
         let incomplete_sets: [&[&str]; 3] = [
             &["clone", "--registry"],
             &["clone", "--clone-of"],

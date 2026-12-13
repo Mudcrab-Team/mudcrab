@@ -7,22 +7,30 @@
 //!
 //! The command writes only `grass_cache.rkyv` and `grass-overlay-receipt.json` into the clone.
 //! Both files are staged inside a private temporary directory under the target and published
-//! together under the pack's exclusive lock with backup and rollback. If baking, validation,
-//! receipt writing, or publication fails, no partial cache is left behind and any prior cache and
-//! receipt stay intact.
+//! together under the pack's exclusive lock. Any existing cache and receipt are copied into a
+//! private backup (never renamed away or hard-linked) before atomic `fs::rename` replacement, so
+//! the public cache stays live throughout replacement and rollback restores it with a rename.
 //!
 //! `conversion-manifest.json` is left unchanged so later derive commands still recognize the exact
 //! clone. When that manifest already lists `derived/grass-cache` (the `--force` replacement case),
 //! that entry still records the base pack's previous size and hash, so `converter check` can
 //! report a size or hash mismatch on `grass_cache.rkyv`.
 //!
+//! Land cache provenance: if `conversion-manifest.json` records a size and hash for
+//! `cell_cache_preserved.rkyv`, this command checks them and refuses any mismatch. If the manifest
+//! does not record `cell_cache_preserved.rkyv`, this command trusts the clone's land cache after
+//! verifying its archive structure and exterior cell overlap with `skyrim_world.db`, and records
+//! its SHA-256 in the receipt.
+//!
 //! Scope: this command re-bakes grass for the pack's existing world database. It does not yet
 //! include grass from mods added after conversion or from MudCrab-native mods.
 //!
 //! The command fails closed. It refuses a target that is a registered pack, that is inside or
 //! contains one, that is not an exact copy of the named registered pack's manifests, that is
-//! locked by another process, that has hard-linked or symlinked output files, or whose database
-//! or land cache cannot feed the bake. Every refusal names its reason.
+//! locked by another process, that has hard-linked or symlinked output files, that has an
+//! unsettled SQLite WAL or rollback journal, whose database lacks any required grass-bake table
+//! or column, whose land cache does not match, or whose bake produces zero cells. Every refusal
+//! names its reason.
 
 use crate::{
     cache::{CONVERTER_SCHEMA_VERSION, ConversionManifest, hash_file},
@@ -49,6 +57,8 @@ use std::{
 
 /// Name of the grass cache that the engine reads from the asset directory.
 pub const GRASS_CACHE_FILE: &str = "grass_cache.rkyv";
+/// Name of the preserved terrain cache that feeds the grass bake.
+pub const PRESERVED_LAND_CACHE_FILE: &str = "cell_cache_preserved.rkyv";
 /// Name of the receipt written beside the cache.
 pub const RECEIPT_FILE: &str = "grass-overlay-receipt.json";
 /// Receipt format name, so a reader can recognise the file.
@@ -81,10 +91,12 @@ pub struct DeriveGrassReport {
     pub bake: GrassBakeReport,
 }
 
-/// Tables and columns the grass bake reads unconditionally from the world database. Optional
-/// tables and columns (`base_texture_swaps`, `inhouse_terrain_source_order`,
-/// `references.header_flags`, the enable-parent columns, and `landscape_texture_grasses.ordinal`)
-/// are not listed because the bake has a fallback for each.
+/// Tables and columns the grass bake requires for parity with normal conversion.
+///
+/// Only `landscape_texture_grasses.ordinal` stays optional because `links::read_links` recovers
+/// exact `LTEX` `GNAM` order from `records.data` when that column is absent. Every other table
+/// and column used by `write_grass_cache` is required here so missing schema data is refused
+/// instead of silently filled with defaults.
 const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
     (
         "grass_types",
@@ -122,6 +134,9 @@ const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
             "rot_y",
             "rot_z",
             "scale",
+            "header_flags",
+            "enable_parent_id",
+            "enable_parent_flags",
         ],
     ),
     (
@@ -146,6 +161,14 @@ const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
     ("landscape_textures", &["id", "texture_set_id"]),
     ("texture_sets", &["id"]),
     ("landscape_texture_grasses", &["ltex_id", "gras_id"]),
+    (
+        "base_texture_swaps",
+        &["base_id", "position", "shape_index", "disposition"],
+    ),
+    (
+        "inhouse_terrain_source_order",
+        &["form_id", "source_record_offset"],
+    ),
 ];
 
 /// Derive the grass cache into `options.target`. See the module documentation for the rules.
@@ -173,9 +196,10 @@ fn run_with_hooks(
     let (pack, _lock) = check_target(options)?;
     let target = &pack.clone.target;
     let database = target.join("skyrim_world.db");
-    let terrain = target.join("cell_cache_preserved.rkyv");
+    let terrain = target.join(PRESERVED_LAND_CACHE_FILE);
+    require_settled_database(&database)?;
     let connection = open_database_read_only(&database)?;
-    let land = check_world_inputs(&connection, &terrain)?;
+    let land = check_world_inputs(&connection, &terrain, pack.land_cache_proof.as_ref())?;
 
     let protected = protected_files(target)?;
     let before = top_level_names(target)?;
@@ -196,8 +220,14 @@ fn run_with_hooks(
 
     let bake = bake_fn(&connection, target, &terrain, &staged_cache)
         .wrap_err("grass bake failed; the clone was not modified")?;
-    let (cache_bytes, cache_facts) =
-        verify_after_bake(target, &staged_cache, &staging_name, &before, &protected)?;
+    let (cache_bytes, cache_facts) = verify_after_bake(
+        target,
+        &staged_cache,
+        &staging_name,
+        &before,
+        &protected,
+        &bake,
+    )?;
     let cache_sha256 =
         hash_cache_fn(&staged_cache).wrap_err("failed to hash the staged grass cache")?;
 
@@ -243,8 +273,9 @@ fn run_with_hooks(
     })
 }
 
-/// Move any existing cache and receipt into backups, install the staged replacements, and roll
-/// back both files if either install fails.
+/// Copy any existing cache and receipt into private backups (keeping the public files live and
+/// `nlink == 1`), replace each with an atomic rename, and roll back with rename if either install
+/// fails.
 fn publish_staged(
     target: &Path,
     staging: tempfile::TempDir,
@@ -261,12 +292,14 @@ fn publish_staged(
         for name in [GRASS_CACHE_FILE, RECEIPT_FILE] {
             let destination = target.join(name);
             let saved = backup.join(name);
-            let had_previous = match fs::rename(&destination, &saved) {
-                Ok(()) => true,
+            // Copy (never hard-link or rename away) any prior file so the live file remains
+            // readable with `nlink == 1` until `install_fn` replaces it atomically.
+            let had_previous = match fs::copy(&destination, &saved) {
+                Ok(_) => true,
                 Err(error) if error.kind() == ErrorKind::NotFound => false,
                 Err(error) => {
                     return Err(error)
-                        .wrap_err_with(|| format!("cannot save {}", destination.display()));
+                        .wrap_err_with(|| format!("cannot back up {}", destination.display()));
                 }
             };
             moved.push((name, had_previous, false));
@@ -311,40 +344,31 @@ fn restore_entry(
     had_previous: bool,
     installed: bool,
 ) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        if had_previous {
+    if had_previous {
+        if installed {
+            // `fs::rename` atomically replaces an existing file on Unix and Windows.
             fs::rename(backup, destination)
-        } else if installed {
-            fs::remove_file(destination)
         } else {
+            // The prior file was copied, never removed, so `destination` still holds it.
             Ok(())
         }
-    }
-    #[cfg(not(unix))]
-    {
-        if had_previous {
-            if installed {
-                fs::remove_file(destination).and_then(|()| fs::rename(backup, destination))
-            } else {
-                fs::rename(backup, destination)
-            }
-        } else if installed {
-            fs::remove_file(destination)
-        } else {
-            Ok(())
-        }
+    } else if installed {
+        fs::remove_file(destination)
+    } else {
+        Ok(())
     }
 }
 
 /// Check the clone after the bake: the protected files are unchanged, the staging folder is the
-/// only new top-level entry, and the staged cache validates. Returns its size and a summary.
+/// only new top-level entry, the staged cache validates, and the bake produced at least one cell.
+/// Returns its size and a summary.
 fn verify_after_bake(
     target: &Path,
     staged_cache: &Path,
     staging_name: &str,
     before: &BTreeSet<String>,
     protected: &[(PathBuf, u64, std::time::SystemTime)],
+    bake: &GrassBakeReport,
 ) -> Result<(u64, serde_json::Value)> {
     ensure_unchanged(protected)?;
     let after = top_level_names(target)?;
@@ -356,6 +380,12 @@ fn verify_after_bake(
     );
     let map = validate_grass_cache(staged_cache).wrap_err("the new grass cache is invalid")?;
     let archived = rkyv::access::<shared::grass::ArchivedGrassCache, RkyvError>(&map)?;
+    ensure!(
+        bake.baked_cells > 0 && !archived.cells.is_empty(),
+        "refused: grass bake produced 0 cells (skipped {} cells, warnings: {:?}); refusing to publish an empty cache",
+        bake.skipped_cells,
+        bake.warnings()
+    );
     let facts = serde_json::json!({
         "version": archived.version.to_native(),
         "types": archived.types.len(),
@@ -364,11 +394,18 @@ fn verify_after_bake(
     Ok((fs::metadata(staged_cache)?.len(), facts))
 }
 
+/// Manifest-recorded size and SHA-256 for `cell_cache_preserved.rkyv`, when present.
+struct RecordedFileProof {
+    output_size: u64,
+    output_hash: String,
+}
+
 /// Facts about the registered pack that the target copies, recorded in the receipt.
 struct PackFacts {
     clone: CloneFacts,
     schema_version: u32,
     manifest_lists_grass_cache: bool,
+    land_cache_proof: Option<RecordedFileProof>,
     nif_configuration_hash: Option<String>,
 }
 
@@ -377,7 +414,12 @@ struct LandFacts {
     world_database_schema: u32,
     terrain_cells: usize,
     terrain_cells_in_database: usize,
+    land_cache_sha256: String,
+    land_cache_verified_against_manifest: bool,
     grass_types: i64,
+    landscape_textures: i64,
+    texture_sets: i64,
+    bounded_statics: i64,
     exterior_references: i64,
     land_records: i64,
 }
@@ -391,19 +433,29 @@ fn check_target(options: &DeriveGrassOptions) -> Result<(PackFacts, AssetLock)> 
         require_private_output(&clone.target, Path::new(name))?;
     }
 
-    let manifest = ConversionManifest::load(&clone.target.join("conversion-manifest.json"))
+    // Read `conversion-manifest.json` directly instead of `ConversionManifest::load`, which clears
+    // `complete` and drops `derived/grass-cache` on schema-28 metadata-rebuilt packs that retained
+    // meshes from an earlier schema.
+    let manifest_path = clone.target.join("conversion-manifest.json");
+    let manifest_bytes = fs::read(&manifest_path)
         .wrap_err("refused: the target conversion manifest cannot be read")?;
+    let manifest: ConversionManifest = serde_json::from_slice(&manifest_bytes)
+        .wrap_err("refused: the target conversion manifest is not valid")?;
     ensure!(
         manifest.schema_version == CONVERTER_SCHEMA_VERSION,
         "refused: the target manifest has schema {}, this converter writes schema {CONVERTER_SCHEMA_VERSION}",
         manifest.schema_version
     );
-    // `load` clears `complete` for a foreign schema, so test the schema first for a clear reason.
     ensure!(
         manifest.complete,
         "refused: the target conversion manifest is not complete"
     );
-    for name in ["skyrim_world.db", "cell_cache_preserved.rkyv"] {
+    ensure!(
+        manifest.failures.is_empty(),
+        "refused: the target conversion manifest records {} failed assets",
+        manifest.failures.len()
+    );
+    for name in ["skyrim_world.db", PRESERVED_LAND_CACHE_FILE] {
         ensure!(
             clone.target.join(name).is_file(),
             "refused: the target has no {name}, which the grass bake needs"
@@ -432,15 +484,63 @@ fn check_target(options: &DeriveGrassOptions) -> Result<(PackFacts, AssetLock)> 
             .entries
             .values()
             .any(|entry| entry.output == GRASS_CACHE_FILE);
+    let land_cache_proof = recorded_land_cache_proof(&manifest);
     Ok((
         PackFacts {
             clone,
             schema_version: manifest.schema_version,
             manifest_lists_grass_cache,
+            land_cache_proof,
             nif_configuration_hash: manifest.asset_configuration_hashes.get("nif").cloned(),
         },
         lock,
     ))
+}
+
+/// Find a manifest-recorded size and hash for `cell_cache_preserved.rkyv`, if one exists.
+fn recorded_land_cache_proof(manifest: &ConversionManifest) -> Option<RecordedFileProof> {
+    if let Some(entry) = manifest
+        .entries
+        .values()
+        .find(|entry| entry.output == PRESERVED_LAND_CACHE_FILE)
+    {
+        return Some(RecordedFileProof {
+            output_size: entry.output_size,
+            output_hash: entry.output_hash.clone(),
+        });
+    }
+    manifest
+        .derived_outputs
+        .get(PRESERVED_LAND_CACHE_FILE)
+        .map(|entry| RecordedFileProof {
+            output_size: entry.output_size,
+            output_hash: entry.output_hash.clone(),
+        })
+}
+
+/// Refuse a database that still has an active SQLite WAL or rollback journal. Opening with
+/// `?immutable=1` skips recovery, so an unsettled database would silently read stale pages.
+fn require_settled_database(database: &Path) -> Result<()> {
+    for (suffix, name) in [("-wal", "WAL"), ("-journal", "rollback journal")] {
+        let mut sidecar = database.as_os_str().to_owned();
+        sidecar.push(suffix);
+        let sidecar_path = Path::new(&sidecar);
+        match fs::symlink_metadata(sidecar_path) {
+            Ok(metadata) => ensure!(
+                metadata.is_file() && metadata.len() == 0,
+                "refused: {} has an unsettled {name} ({}); settle the database before deriving grass",
+                database.display(),
+                sidecar_path.display()
+            ),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).wrap_err_with(|| {
+                    format!("refused: cannot inspect {}", sidecar_path.display())
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Build an immutable SQLite `file:` URI for `path`, percent-encoding URI delimiters and
@@ -449,16 +549,38 @@ fn read_only_database_uri(path: &Path) -> Result<String> {
     let text = path
         .to_str()
         .ok_or_else(|| color_eyre::eyre::eyre!("refused: database path is not UTF-8"))?;
+    Ok(format_database_uri(text, cfg!(windows)))
+}
+
+fn format_database_uri(text: &str, windows_paths: bool) -> String {
     let mut uri = String::from("file:");
-    #[cfg(windows)]
-    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
-    #[cfg(windows)]
-    if text.as_bytes().get(1) == Some(&b':') {
-        uri.push_str("///");
-    }
-    for byte in text.bytes() {
-        #[cfg(windows)]
-        let byte = if byte == b'\\' { b'/' } else { byte };
+    let body = if windows_paths {
+        if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+            uri.push_str("//");
+            unc
+        } else if let Some(stripped) = text.strip_prefix(r"\\?\") {
+            if stripped.as_bytes().get(1) == Some(&b':') {
+                uri.push_str("///");
+            }
+            stripped
+        } else if let Some(unc) = text.strip_prefix(r"\\") {
+            uri.push_str("//");
+            unc
+        } else {
+            if text.as_bytes().get(1) == Some(&b':') {
+                uri.push_str("///");
+            }
+            text
+        }
+    } else {
+        text
+    };
+    for byte in body.bytes() {
+        let byte = if windows_paths && byte == b'\\' {
+            b'/'
+        } else {
+            byte
+        };
         match byte {
             b'%' | b'?' | b'#' | b' ' | 0x00..=0x1F | 0x7F..=0xFF => {
                 uri.push_str(&format!("%{byte:02X}"));
@@ -467,7 +589,7 @@ fn read_only_database_uri(path: &Path) -> Result<String> {
         }
     }
     uri.push_str("?immutable=1");
-    Ok(uri)
+    uri
 }
 
 /// Open the database without any chance to write, or to create `-wal`, `-shm` or journal files.
@@ -481,7 +603,11 @@ fn open_database_read_only(path: &Path) -> Result<Connection> {
 }
 
 /// Refuse a database or land cache that cannot feed the grass bake. Each failure names its cause.
-fn check_world_inputs(connection: &Connection, terrain: &Path) -> Result<LandFacts> {
+fn check_world_inputs(
+    connection: &Connection,
+    terrain: &Path,
+    land_cache_proof: Option<&RecordedFileProof>,
+) -> Result<LandFacts> {
     let world_database_schema: u32 = connection
         .query_row("SELECT version FROM schema_info LIMIT 1", [], |row| {
             row.get(0)
@@ -500,7 +626,7 @@ fn check_world_inputs(connection: &Connection, terrain: &Path) -> Result<LandFac
             .collect::<rusqlite::Result<_>>()?;
         ensure!(
             !present.is_empty(),
-            "refused: the world database has no `{table}` table, which the grass bake reads"
+            "refused: the world database has no `{table}` table, which the grass bake needs; this pack needs a metadata rebuild (--reuse-assets)"
         );
         let missing: Vec<_> = columns
             .iter()
@@ -508,7 +634,7 @@ fn check_world_inputs(connection: &Connection, terrain: &Path) -> Result<LandFac
             .collect();
         ensure!(
             missing.is_empty(),
-            "refused: world database table `{table}` lacks columns {missing:?}, which the grass bake reads"
+            "refused: world database table `{table}` lacks columns {missing:?}, which the grass bake needs; this pack needs a metadata rebuild (--reuse-assets)"
         );
     }
     let count = |sql: &str| -> Result<i64> { Ok(connection.query_row(sql, [], |row| row.get(0))?) };
@@ -519,10 +645,25 @@ fn check_world_inputs(connection: &Connection, terrain: &Path) -> Result<LandFac
         grass_types > 0,
         "refused: the world database has no grass type with a model, so no grass can be placed"
     );
+    let landscape_textures = count("SELECT count(*) FROM landscape_textures")?;
+    ensure!(
+        landscape_textures > 0,
+        "refused: the world database has no landscape_textures rows"
+    );
+    let texture_sets = count("SELECT count(*) FROM texture_sets")?;
+    ensure!(
+        texture_sets > 0,
+        "refused: the world database has no texture_sets rows"
+    );
     let links = count("SELECT count(*) FROM landscape_texture_grasses")?;
     ensure!(
         links > 0,
         "refused: the world database has no landscape texture to grass links"
+    );
+    let bounded_statics = count("SELECT count(*) FROM statics WHERE bounds_valid = 1")?;
+    ensure!(
+        bounded_statics > 0,
+        "refused: the world database has no statics with validated bounds (bounds_valid = 1)"
     );
     let exterior_references = count("SELECT count(*) FROM \"references\" WHERE is_exterior=1")?;
     ensure!(
@@ -534,6 +675,29 @@ fn check_world_inputs(connection: &Connection, terrain: &Path) -> Result<LandFac
         land_records > 0,
         "refused: the world database has no LAND records"
     );
+
+    let land_cache_sha256 = hash_file(terrain).wrap_err_with(|| {
+        format!(
+            "refused: cannot read land input {} for hashing",
+            terrain.display()
+        )
+    })?;
+    let land_cache_verified_against_manifest = if let Some(proof) = land_cache_proof {
+        let actual_size = fs::metadata(terrain)?.len();
+        ensure!(
+            actual_size == proof.output_size,
+            "refused: {PRESERVED_LAND_CACHE_FILE} size {actual_size} differs from conversion-manifest.json ({})",
+            proof.output_size
+        );
+        ensure!(
+            land_cache_sha256 == proof.output_hash,
+            "refused: {PRESERVED_LAND_CACHE_FILE} hash {land_cache_sha256} differs from conversion-manifest.json ({})",
+            proof.output_hash
+        );
+        true
+    } else {
+        false
+    };
 
     let map = validate_cell_cache(terrain).wrap_err_with(|| {
         format!(
@@ -571,7 +735,12 @@ fn check_world_inputs(connection: &Connection, terrain: &Path) -> Result<LandFac
         world_database_schema,
         terrain_cells,
         terrain_cells_in_database,
+        land_cache_sha256,
+        land_cache_verified_against_manifest,
         grass_types,
+        landscape_textures,
+        texture_sets,
+        bounded_statics,
         exterior_references,
         land_records,
     })
@@ -584,7 +753,7 @@ fn protected_files(target: &Path) -> Result<Vec<(PathBuf, u64, std::time::System
     let mut files = Vec::new();
     for name in [
         "skyrim_world.db",
-        "cell_cache_preserved.rkyv",
+        PRESERVED_LAND_CACHE_FILE,
         "conversion-manifest.json",
         "integration-report.json",
         GRASS_CACHE_FILE,
@@ -639,6 +808,11 @@ fn receipt_document(
     } else {
         "conversion-manifest.json is not changed and does not list grass_cache.rkyv."
     };
+    let land_cache_note = if land.land_cache_verified_against_manifest {
+        "cell_cache_preserved.rkyv matched the size and hash recorded in conversion-manifest.json."
+    } else {
+        "conversion-manifest.json does not record cell_cache_preserved.rkyv; derive-grass trusted the clone's validated land cache and recorded its SHA-256 in inputs."
+    };
     serde_json::json!({
         "format": RECEIPT_FORMAT,
         "command": options.command,
@@ -659,7 +833,12 @@ fn receipt_document(
             "world_database_schema": land.world_database_schema,
             "terrain_cells": land.terrain_cells,
             "terrain_cells_in_database": land.terrain_cells_in_database,
+            "cell_cache_preserved_sha256": land.land_cache_sha256,
+            "land_cache_verified_against_manifest": land.land_cache_verified_against_manifest,
             "grass_types_with_model": land.grass_types,
+            "landscape_textures": land.landscape_textures,
+            "texture_sets": land.texture_sets,
+            "bounded_statics": land.bounded_statics,
             "exterior_references": land.exterior_references,
             "land_records": land.land_records,
         },
@@ -689,6 +868,7 @@ fn receipt_document(
         "scope": [
             "Re-bakes grass placement inputs from the pack's existing world database, land cache and models. It does not yet include mods added after conversion or MudCrab-native mods.",
             "The clone keeps the base pack's models and textures unchanged.",
+            land_cache_note,
             manifest_note,
             "This is a derived overlay. It is not a conversion and it is not a registered pack.",
         ],
@@ -722,7 +902,7 @@ mod tests {
             fs::copy(registered.join(name), clone.join(name)).unwrap();
         }
         fs::write(clone.join("skyrim_world.db"), b"").unwrap();
-        fs::write(clone.join("cell_cache_preserved.rkyv"), b"").unwrap();
+        fs::write(clone.join(PRESERVED_LAND_CACHE_FILE), b"").unwrap();
         let registry = root.path().join("packs.json");
         record_hashes(&registry, &registered, &registered);
         let options = DeriveGrassOptions {
@@ -828,7 +1008,19 @@ mod tests {
         crate::esm::exporter::create_tables(&connection).unwrap();
         connection
             .execute_batch(
-                "INSERT INTO cells(id,worldspace_id,grid_x,grid_y,flags)
+                "CREATE TABLE IF NOT EXISTS base_texture_swaps (
+                     base_id INTEGER NOT NULL,
+                     position INTEGER NOT NULL,
+                     shape_name TEXT NOT NULL,
+                     shape_index INTEGER,
+                     texture_set_id INTEGER,
+                     disposition TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS inhouse_terrain_source_order (
+                     form_id INTEGER PRIMARY KEY,
+                     source_record_offset INTEGER NOT NULL
+                 );
+                 INSERT INTO cells(id,worldspace_id,grid_x,grid_y,flags)
                      VALUES (10,1,0,0,0), (11,1,1,0,0);
                  INSERT INTO grass_types(id,model_path,density,min_slope,max_slope,units_from_water,water_comparison,position_range,height_range,color_range,wave_period,flags,load_order)
                      VALUES (21,'meshes/grass.glb',50,0,60,0,0,4,0.2,0.1,1.2,1,0);
@@ -841,8 +1033,8 @@ mod tests {
                             (40,'STAT',NULL,0,x'00');
                  INSERT INTO statics(id,model_path,flags,bounds_min_x,bounds_min_y,bounds_min_z,bounds_max_x,bounds_max_y,bounds_max_z,bounds_valid)
                      VALUES (40,'meshes/blocker.glb',0,-64,-64,-16,64,64,16,1);
-                 INSERT INTO \"references\"(id,cell_id,worldspace_id,base_form_id,is_exterior,pos_x,pos_y,pos_z,rot_x,rot_y,rot_z,scale)
-                     VALUES (50,10,1,40,1,2048,2048,0,0,0,0,1);",
+                 INSERT INTO \"references\"(id,cell_id,worldspace_id,base_form_id,is_exterior,pos_x,pos_y,pos_z,rot_x,rot_y,rot_z,scale,header_flags,enable_parent_id,enable_parent_flags)
+                     VALUES (50,10,1,40,1,2048,2048,0,0,0,0,1,0,NULL,0);",
             )
             .unwrap();
         for (form_id, cell_id) in [(100u32, 10u32), (101, 11)] {
@@ -850,6 +1042,12 @@ mod tests {
                 .execute(
                     "INSERT INTO records(form_id,record_type,cell_id,load_order,data) VALUES (?1,'LAND',?2,0,?3)",
                     rusqlite::params![form_id, cell_id, &land_blob],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO inhouse_terrain_source_order(form_id,source_record_offset) VALUES (?1,?2)",
+                    rusqlite::params![form_id, form_id],
                 )
                 .unwrap();
         }
@@ -874,7 +1072,7 @@ mod tests {
             .collect();
         crate::esm::cell_cache::write_cell_cache(
             &records,
-            &pack_dir.join("cell_cache_preserved.rkyv"),
+            &pack_dir.join(PRESERVED_LAND_CACHE_FILE),
         )
         .unwrap();
     }
@@ -915,8 +1113,12 @@ mod tests {
     }
 
     /// Refusal reason of `check_world_inputs`, or a panic when the inputs were accepted.
-    fn world_refusal(connection: &Connection, terrain: &Path) -> String {
-        match check_world_inputs(connection, terrain) {
+    fn world_refusal(
+        connection: &Connection,
+        terrain: &Path,
+        proof: Option<&RecordedFileProof>,
+    ) -> String {
+        match check_world_inputs(connection, terrain, proof) {
             Ok(_) => panic!("check_world_inputs accepted inputs that it must refuse"),
             Err(error) => format!("{error:#}"),
         }
@@ -939,11 +1141,81 @@ mod tests {
         connection
     }
 
+    /// Populate minimal non-empty rows for all preflight row-count checks except `cells`.
+    fn populate_minimal_rows(connection: &Connection) {
+        connection
+            .execute_batch(
+                "INSERT INTO grass_types(id, model_path) VALUES (1, 'x');
+                 INSERT INTO texture_sets(id) VALUES (2);
+                 INSERT INTO landscape_textures(id, texture_set_id) VALUES (30, 2);
+                 INSERT INTO landscape_texture_grasses(ltex_id, gras_id) VALUES (30, 1);
+                 INSERT INTO statics(id, model_path, bounds_valid) VALUES (40, 'm', 1);
+                 INSERT INTO \"references\"(id, is_exterior) VALUES (1, 1);
+                 INSERT INTO records(form_id, record_type, load_order) VALUES (1, 'LAND', 0);",
+            )
+            .unwrap();
+    }
+
     #[test]
     fn accepts_an_exact_clone() {
         let (_root, options) = fixture();
         let (facts, _lock) = check_target(&options).expect("the exact clone was refused");
         assert_eq!(facts.clone.name, "base");
+    }
+
+    #[test]
+    fn accepts_complete_metadata_rebuilt_pack_with_older_retained_mesh_schema() {
+        let (root, options) = fixture();
+        let registered = root.path().join("registered");
+        let mut manifest = ConversionManifest {
+            schema_version: CONVERTER_SCHEMA_VERSION,
+            retained_mesh_schema_version: Some(CONVERTER_SCHEMA_VERSION.saturating_sub(1)),
+            complete: true,
+            ..Default::default()
+        };
+        manifest.entries.insert(
+            "derived/grass-cache".to_string(),
+            CacheEntry {
+                source_hash: format!("grass-producer:{}", shared::grass::GRASS_CACHE_VERSION),
+                output: GRASS_CACHE_FILE.to_string(),
+                output_size: 16,
+                output_hash: "a".repeat(64),
+            },
+        );
+        for dir in [&registered, &options.target] {
+            manifest
+                .save(&dir.join("conversion-manifest.json"))
+                .unwrap();
+            fs::write(dir.join("metadata-rebuild.json"), b"{\"rebuilt\":true}\n").unwrap();
+        }
+        record_hashes(&options.registry, &registered, &registered);
+
+        let (facts, _lock) =
+            check_target(&options).expect("complete metadata-rebuilt pack was refused");
+        assert!(facts.manifest_lists_grass_cache);
+    }
+
+    #[test]
+    fn manifest_with_recorded_failures_is_refused() {
+        let (root, options) = fixture();
+        let registered = root.path().join("registered");
+        let mut manifest = ConversionManifest {
+            schema_version: CONVERTER_SCHEMA_VERSION,
+            complete: true,
+            ..Default::default()
+        };
+        manifest
+            .failures
+            .insert("meshes/broken.nif".to_string(), "parse error".to_string());
+        for dir in [&registered, &options.target] {
+            manifest
+                .save(&dir.join("conversion-manifest.json"))
+                .unwrap();
+        }
+        record_hashes(&options.registry, &registered, &registered);
+
+        let error = refusal(&options);
+        assert!(error.contains("failed assets"), "{error}");
     }
 
     #[test]
@@ -1135,9 +1407,42 @@ mod tests {
     }
 
     #[test]
+    fn unsettled_wal_or_journal_sidecar_is_refused() {
+        let (_root, _registered, options) = runnable_fixture("clone", false);
+        let wal = options.target.join("skyrim_world.db-wal");
+        let journal = options.target.join("skyrim_world.db-journal");
+
+        fs::write(&wal, b"uncheckpointed").unwrap();
+        let error = run(&options).expect_err("non-empty WAL was accepted");
+        assert!(format!("{error:#}").contains("unsettled WAL"), "{error:#}");
+        assert!(!options.target.join(GRASS_CACHE_FILE).exists());
+
+        // An empty regular WAL file is settled and allowed.
+        fs::write(&wal, b"").unwrap();
+        require_settled_database(&options.target.join("skyrim_world.db"))
+            .expect("empty WAL was refused");
+        fs::remove_file(&wal).unwrap();
+
+        fs::write(&journal, b"hot-journal").unwrap();
+        let error = run(&options).expect_err("non-empty rollback journal was accepted");
+        assert!(
+            format!("{error:#}").contains("unsettled rollback journal"),
+            "{error:#}"
+        );
+        assert!(!options.target.join(GRASS_CACHE_FILE).exists());
+    }
+
+    #[test]
     fn read_only_database_opens_non_ascii_utf8_and_reserved_uri_paths() {
         let dir = tempfile::tempdir().unwrap();
-        let nested = dir.path().join("café ü #1? 50%");
+        // Windows forbids `?` in directory names; `?` encoding is also verified below via the
+        // pure URI formatter on all platforms.
+        let folder = if cfg!(windows) {
+            "café ü #1 50%"
+        } else {
+            "café ü #1? 50%"
+        };
+        let nested = dir.path().join(folder);
         fs::create_dir_all(&nested).unwrap();
         let db_path = nested.join("skyrim_world.db");
         let setup = Connection::open(&db_path).unwrap();
@@ -1161,6 +1466,32 @@ mod tests {
             })
             .unwrap();
         assert_eq!(version, 9);
+
+        // Unconditionally verify `?`, `#`, `%`, space, and UTF-8 encoding without creating `?`.
+        assert_eq!(
+            format_database_uri("/tmp/café ü #1? 50%/skyrim_world.db", false),
+            "file:/tmp/caf%C3%A9%20%C3%BC%20%231%3F%2050%25/skyrim_world.db?immutable=1"
+        );
+    }
+
+    #[test]
+    fn database_uri_formats_windows_drive_and_unc_paths() {
+        assert_eq!(
+            format_database_uri(r"\\?\C:\packs\café ü\skyrim_world.db", true),
+            "file:///C:/packs/caf%C3%A9%20%C3%BC/skyrim_world.db?immutable=1"
+        );
+        assert_eq!(
+            format_database_uri(r"C:\packs\clone #1\skyrim_world.db", true),
+            "file:///C:/packs/clone%20%231/skyrim_world.db?immutable=1"
+        );
+        assert_eq!(
+            format_database_uri(r"\\?\UNC\server\share\clone\skyrim_world.db", true),
+            "file://server/share/clone/skyrim_world.db?immutable=1"
+        );
+        assert_eq!(
+            format_database_uri(r"\\server\share\café ü\skyrim_world.db", true),
+            "file://server/share/caf%C3%A9%20%C3%BC/skyrim_world.db?immutable=1"
+        );
     }
 
     #[test]
@@ -1171,11 +1502,12 @@ mod tests {
             shared::WORLD_DATABASE_SCHEMA_VERSION
         ))
         .unwrap();
-        let error = world_refusal(&bare, Path::new("unused"));
+        let error = world_refusal(&bare, Path::new("unused"), None);
         assert!(error.contains("has no `grass_types` table"), "{error}");
+        assert!(error.contains("metadata rebuild"), "{error}");
 
         let unversioned = Connection::open_in_memory().unwrap();
-        let error = world_refusal(&unversioned, Path::new("unused"));
+        let error = world_refusal(&unversioned, Path::new("unused"), None);
         assert!(error.contains("no schema_info version"), "{error}");
 
         let future = Connection::open_in_memory().unwrap();
@@ -1185,7 +1517,7 @@ mod tests {
                 shared::WORLD_DATABASE_SCHEMA_VERSION + 1
             ))
             .unwrap();
-        let error = world_refusal(&future, Path::new("unused"));
+        let error = world_refusal(&future, Path::new("unused"), None);
         assert!(error.contains("outside the runtime range"), "{error}");
     }
 
@@ -1208,33 +1540,115 @@ mod tests {
                 .execute_batch(&format!("CREATE TABLE \"{table}\"({sql_columns})"))
                 .unwrap();
         }
-        let error = world_refusal(&connection, Path::new("unused"));
+        let error = world_refusal(&connection, Path::new("unused"), None);
         assert!(error.contains("lacks columns"), "{error}");
+        assert!(error.contains("metadata rebuild"), "{error}");
     }
 
     #[test]
-    fn world_database_without_grass_types() {
+    fn world_database_refuses_missing_strict_parity_tables_and_columns() {
+        for missing_table in ["base_texture_swaps", "inhouse_terrain_source_order"] {
+            let connection = world_database();
+            connection
+                .execute_batch(&format!("DROP TABLE \"{missing_table}\";"))
+                .unwrap();
+            let error = world_refusal(&connection, Path::new("unused"), None);
+            assert!(
+                error.contains(missing_table) && error.contains("metadata rebuild"),
+                "{error}"
+            );
+        }
+
+        for missing_column in ["header_flags", "enable_parent_id", "enable_parent_flags"] {
+            let connection = Connection::open_in_memory().unwrap();
+            connection
+                .execute_batch(&format!(
+                    "CREATE TABLE schema_info(version INTEGER); INSERT INTO schema_info VALUES ({});",
+                    shared::WORLD_DATABASE_SCHEMA_VERSION
+                ))
+                .unwrap();
+            for (table, columns) in REQUIRED_COLUMNS {
+                let kept: Vec<&str> = columns
+                    .iter()
+                    .copied()
+                    .filter(|col| !(*table == "references" && *col == missing_column))
+                    .collect();
+                connection
+                    .execute_batch(&format!("CREATE TABLE \"{table}\"({})", kept.join(",")))
+                    .unwrap();
+            }
+            let error = world_refusal(&connection, Path::new("unused"), None);
+            assert!(
+                error.contains(missing_column) && error.contains("metadata rebuild"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn world_database_refuses_empty_required_tables() {
         let connection = world_database();
-        let error = world_refusal(&connection, Path::new("unused"));
+        let error = world_refusal(&connection, Path::new("unused"), None);
         assert!(error.contains("has no grass type with a model"), "{error}");
+
+        let cases = [
+            ("DELETE FROM landscape_textures;", "landscape_textures"),
+            ("DELETE FROM texture_sets;", "texture_sets"),
+            (
+                "UPDATE statics SET bounds_valid = 0;",
+                "statics with validated bounds",
+            ),
+        ];
+        for (sql, expected) in cases {
+            let connection = world_database();
+            populate_minimal_rows(&connection);
+            connection.execute_batch(sql).unwrap();
+            let error = world_refusal(&connection, Path::new("unused"), None);
+            assert!(error.contains(expected), "{sql}: {error}");
+        }
     }
 
     #[test]
     fn land_cache_invalid() {
         let connection = world_database();
-        connection
-            .execute_batch(
-                "INSERT INTO grass_types(id, model_path) VALUES (1, 'x');
-                 INSERT INTO landscape_texture_grasses(ltex_id, gras_id) VALUES (1, 1);
-                 INSERT INTO \"references\"(id, is_exterior) VALUES (1, 1);
-                 INSERT INTO records(form_id, record_type, load_order) VALUES (1, 'LAND', 0);",
-            )
-            .unwrap();
+        populate_minimal_rows(&connection);
         let terrain = tempfile::tempdir().unwrap();
-        let path = terrain.path().join("cell_cache_preserved.rkyv");
+        let path = terrain.path().join(PRESERVED_LAND_CACHE_FILE);
         fs::write(&path, b"junk").unwrap();
-        let error = world_refusal(&connection, &path);
+        let error = world_refusal(&connection, &path, None);
         assert!(error.contains("is not a valid cell cache"), "{error}");
+    }
+
+    #[test]
+    fn land_cache_manifest_proof_is_enforced_when_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let terrain = land_cache(dir.path(), 2);
+        let connection = database_with_cell_rows(2);
+        let actual_size = fs::metadata(&terrain).unwrap().len();
+        let actual_hash = hash_file(&terrain).unwrap();
+
+        let matching = RecordedFileProof {
+            output_size: actual_size,
+            output_hash: actual_hash.clone(),
+        };
+        let facts = check_world_inputs(&connection, &terrain, Some(&matching))
+            .expect("matching manifest proof was refused");
+        assert!(facts.land_cache_verified_against_manifest);
+        assert_eq!(facts.land_cache_sha256, actual_hash);
+
+        let wrong_size = RecordedFileProof {
+            output_size: actual_size + 1,
+            output_hash: actual_hash,
+        };
+        let error = world_refusal(&connection, &terrain, Some(&wrong_size));
+        assert!(error.contains("size"), "{error}");
+
+        let wrong_hash = RecordedFileProof {
+            output_size: actual_size,
+            output_hash: "f".repeat(64),
+        };
+        let error = world_refusal(&connection, &terrain, Some(&wrong_hash));
+        assert!(error.contains("hash"), "{error}");
     }
 
     /// Write a land cache of `count` cells whose cell FormIDs are 1000 and up.
@@ -1261,7 +1675,7 @@ mod tests {
                 )
             })
             .collect();
-        let path = dir.join("cell_cache_preserved.rkyv");
+        let path = dir.join(PRESERVED_LAND_CACHE_FILE);
         crate::esm::cell_cache::write_cell_cache(&records, &path).unwrap();
         path
     }
@@ -1270,14 +1684,7 @@ mod tests {
     /// for the first land cells.
     fn database_with_cell_rows(rows: u32) -> Connection {
         let connection = world_database();
-        connection
-            .execute_batch(
-                "INSERT INTO grass_types(id, model_path) VALUES (1, 'x');
-                 INSERT INTO landscape_texture_grasses(ltex_id, gras_id) VALUES (1, 1);
-                 INSERT INTO \"references\"(id, is_exterior) VALUES (1, 1);
-                 INSERT INTO records(form_id, record_type, load_order) VALUES (1, 'LAND', 0);",
-            )
-            .unwrap();
+        populate_minimal_rows(&connection);
         for index in 0..rows {
             connection
                 .execute(
@@ -1293,7 +1700,7 @@ mod tests {
     fn land_cache_below_ninety_percent_match_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let terrain = land_cache(dir.path(), 10);
-        let error = world_refusal(&database_with_cell_rows(8), &terrain);
+        let error = world_refusal(&database_with_cell_rows(8), &terrain, None);
         assert!(error.contains("only 8 of 10 land cache cells"), "{error}");
     }
 
@@ -1301,7 +1708,7 @@ mod tests {
     fn land_cache_without_any_match_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let terrain = land_cache(dir.path(), 3);
-        let error = world_refusal(&database_with_cell_rows(0), &terrain);
+        let error = world_refusal(&database_with_cell_rows(0), &terrain, None);
         assert!(error.contains("none of the 3 land cache cells"), "{error}");
     }
 
@@ -1309,12 +1716,14 @@ mod tests {
     fn land_cache_at_ninety_percent_match_is_accepted() {
         let dir = tempfile::tempdir().unwrap();
         let terrain = land_cache(dir.path(), 10);
-        let facts = check_world_inputs(&database_with_cell_rows(9), &terrain)
+        let facts = check_world_inputs(&database_with_cell_rows(9), &terrain, None)
             .expect("a 9 of 10 match was refused");
         assert_eq!(
             (facts.terrain_cells, facts.terrain_cells_in_database),
             (10, 9)
         );
+        assert!(!facts.land_cache_verified_against_manifest);
+        assert_eq!(facts.land_cache_sha256, hash_file(&terrain).unwrap());
     }
 
     struct BakeTarget {
@@ -1330,7 +1739,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for name in [
             "skyrim_world.db",
-            "cell_cache_preserved.rkyv",
+            PRESERVED_LAND_CACHE_FILE,
             "conversion-manifest.json",
         ] {
             fs::write(dir.path().join(name), b"data").unwrap();
@@ -1349,6 +1758,12 @@ mod tests {
         }
     }
 
+    fn one_cell_report() -> GrassBakeReport {
+        let mut report = GrassBakeReport::default();
+        report.baked_cells = 1;
+        report
+    }
+
     #[test]
     fn post_bake_check_refuses_a_stray_new_file() {
         let target = bake_target();
@@ -1361,6 +1776,7 @@ mod tests {
             &target.staging_name,
             &target.before,
             &target.protected,
+            &one_cell_report(),
         )
         .expect_err("a stray file was accepted");
         let text = format!("{error:#}");
@@ -1382,6 +1798,7 @@ mod tests {
                 &target.staging_name,
                 &target.before,
                 &target.protected,
+                &one_cell_report(),
             )
             .expect_err("a changed database was accepted")
         );
@@ -1404,6 +1821,7 @@ mod tests {
                 &target.staging_name,
                 &target.before,
                 &target.protected,
+                &one_cell_report(),
             )
             .expect_err("an invalid cache was accepted")
         );
@@ -1411,7 +1829,7 @@ mod tests {
     }
 
     #[test]
-    fn post_bake_check_accepts_a_valid_cache_and_only_that() {
+    fn post_bake_check_refuses_a_zero_cell_cache() {
         let target = bake_target();
         let cache = target.staging_dir.join(GRASS_CACHE_FILE);
         let bytes = rkyv::to_bytes::<RkyvError>(&shared::grass::GrassCache {
@@ -1421,16 +1839,71 @@ mod tests {
         })
         .unwrap();
         fs::write(&cache, &bytes).unwrap();
+        let mut report = GrassBakeReport::default();
+        report.skipped_cells = 2;
+        report.first_invalid_cell = Some(10);
+        let text = format!(
+            "{:#}",
+            verify_after_bake(
+                target.dir.path(),
+                &cache,
+                &target.staging_name,
+                &target.before,
+                &target.protected,
+                &report,
+            )
+            .expect_err("a zero-cell bake was accepted")
+        );
+        assert!(text.contains("produced 0 cells"), "{text}");
+    }
+
+    #[test]
+    fn post_bake_check_accepts_a_valid_non_empty_cache() {
+        let target = bake_target();
+        let cache = target.staging_dir.join(GRASS_CACHE_FILE);
+        let bytes = rkyv::to_bytes::<RkyvError>(&shared::grass::GrassCache {
+            version: shared::grass::GRASS_CACHE_VERSION,
+            types: Vec::new(),
+            cells: vec![shared::grass::GrassCell {
+                cell_id: 10,
+                worldspace_id: 1,
+                grid_x: 0,
+                grid_y: 0,
+                input_hash: [0; 32],
+                heights: vec![0.0; 33 * 33],
+                normals: Vec::new(),
+                vertex_colors: Vec::new(),
+                water_height: None,
+                quadrants: (0..4u8)
+                    .map(|quadrant| shared::grass::GrassQuadrant {
+                        quadrant,
+                        layers: Vec::new(),
+                        exclusion: vec![
+                            0;
+                            shared::grass::GRASS_EXCLUSION_SIDE
+                                * shared::grass::GRASS_EXCLUSION_SIDE
+                                / 8
+                        ],
+                    })
+                    .collect(),
+                obstruction_failures: Vec::new(),
+                expanded_sampling: 0,
+            }],
+        })
+        .unwrap();
+        fs::write(&cache, &bytes).unwrap();
         let (length, facts) = verify_after_bake(
             target.dir.path(),
             &cache,
             &target.staging_name,
             &target.before,
             &target.protected,
+            &one_cell_report(),
         )
         .expect("a valid cache was refused");
         assert_eq!(length, u64::try_from(bytes.len()).unwrap());
         assert_eq!(facts["version"], shared::grass::GRASS_CACHE_VERSION);
+        assert_eq!(facts["cells"], 1);
     }
 
     #[test]
@@ -1440,6 +1913,7 @@ mod tests {
         let registered_before = top_level_names(&registered).unwrap();
         let manifest_hash_before =
             hash_file(&options.target.join("conversion-manifest.json")).unwrap();
+        let land_cache_hash = hash_file(&options.target.join(PRESERVED_LAND_CACHE_FILE)).unwrap();
 
         let report = run(&options).expect("end-to-end derive-grass run failed");
         assert_eq!(report.bake.baked_cells, 2);
@@ -1475,7 +1949,7 @@ mod tests {
         assert_eq!(archived.cells.len(), 2);
         drop(map);
 
-        // Receipt fields reflect the inputs, outputs, and manifest state.
+        // Receipt fields reflect the inputs, outputs, land cache hash, and manifest state.
         let receipt: serde_json::Value =
             serde_json::from_slice(&fs::read(&report.receipt).unwrap()).unwrap();
         assert_eq!(receipt["format"], RECEIPT_FORMAT);
@@ -1488,6 +1962,14 @@ mod tests {
         assert_eq!(receipt["game_data_read"], false);
         assert_eq!(receipt["clone_of"]["name"], "base");
         assert_eq!(receipt["clone_of"]["manifest_lists_grass_cache"], false);
+        assert_eq!(
+            receipt["inputs"]["cell_cache_preserved_sha256"],
+            land_cache_hash
+        );
+        assert_eq!(
+            receipt["inputs"]["land_cache_verified_against_manifest"],
+            false
+        );
         assert_eq!(
             receipt["grass_cache"]["sha256"],
             hash_file(&report.cache).unwrap()
@@ -1510,6 +1992,35 @@ mod tests {
         let second = run(&options).expect("second run with --force failed");
         assert_eq!(second.bake.baked_cells, 2);
         assert_eq!(top_level_names(&options.target).unwrap(), after);
+    }
+
+    #[test]
+    fn run_refuses_zero_cell_bake_and_preserves_existing_cache_under_force() {
+        let (_root, _registered, mut options) = runnable_fixture("clone", false);
+        let first = run(&options).expect("initial bake failed");
+        let previous_cache = fs::read(&first.cache).unwrap();
+        let previous_receipt = fs::read(&first.receipt).unwrap();
+        let entries_before = top_level_names(&options.target).unwrap();
+
+        // Corrupt every LAND record payload so preflight passes row/ID checks while
+        // `write_grass_cache` skips every cell and produces a 0-cell archive.
+        let conn = Connection::open(options.target.join("skyrim_world.db")).unwrap();
+        conn.execute(
+            "UPDATE records SET data = x'00' WHERE record_type = 'LAND'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        options.force = true;
+        let error = run(&options).expect_err("zero-cell bake overwrote existing cache");
+        assert!(
+            format!("{error:#}").contains("produced 0 cells"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&first.cache).unwrap(), previous_cache);
+        assert_eq!(fs::read(&first.receipt).unwrap(), previous_receipt);
+        assert_eq!(top_level_names(&options.target).unwrap(), entries_before);
     }
 
     #[test]
@@ -1542,6 +2053,38 @@ mod tests {
         let (_root, _registered, options) = runnable_fixture("clone-café-ü", false);
         let report = run(&options).expect("derive-grass failed on non-ASCII clone path");
         assert_eq!(report.bake.baked_cells, 2);
+        assert!(report.cache.is_file());
+        assert!(report.receipt.is_file());
+    }
+
+    #[test]
+    fn old_cache_remains_live_and_private_at_the_moment_of_install() {
+        let (_root, _registered, mut options) = runnable_fixture("clone-live", false);
+        let first = run(&options).unwrap();
+        let previous_cache = fs::read(&first.cache).unwrap();
+        options.force = true;
+
+        let mut saw_live_cache_at_install = false;
+        let report = run_with_hooks(
+            &options,
+            |conn, target, terrain, staged_cache| {
+                write_grass_cache(conn, target, terrain, None, staged_cache)
+            },
+            hash_file,
+            |src, dst| {
+                if dst.file_name().and_then(|name| name.to_str()) == Some(GRASS_CACHE_FILE) {
+                    // The previous public cache must still exist with its old bytes and nlink == 1
+                    // right when the atomic replacement rename runs.
+                    let metadata = fs::symlink_metadata(dst)?;
+                    crate::integration::require_private_file(dst, &metadata)?;
+                    assert_eq!(fs::read(dst)?, previous_cache);
+                    saw_live_cache_at_install = true;
+                }
+                fs::rename(src, dst).wrap_err_with(|| format!("cannot install {}", dst.display()))
+            },
+        )
+        .expect("forced replacement failed");
+        assert!(saw_live_cache_at_install);
         assert!(report.cache.is_file());
         assert!(report.receipt.is_file());
     }

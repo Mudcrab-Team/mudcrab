@@ -162,6 +162,12 @@ async fn derive_grass_matches_normal_conversion_output_byte_for_byte() {
         command: vec!["converter".to_string(), "derive-grass".to_string()],
     })
     .unwrap();
+    assert_eq!(fresh_report.bake.baked_cells, 1);
+    assert!(
+        fresh_report.bake.warnings().is_empty(),
+        "{:?}",
+        fresh_report.bake.warnings()
+    );
     assert_eq!(fs::read(&fresh_report.cache).unwrap(), converted_cache);
     assert!(fresh_clone.join(RECEIPT_FILE).is_file());
     let fresh_check = check_output(&fresh_clone, CheckMode::Full, |_, _| {}).unwrap();
@@ -187,6 +193,12 @@ async fn derive_grass_matches_normal_conversion_output_byte_for_byte() {
         ],
     })
     .unwrap();
+    assert_eq!(replace_report.bake.baked_cells, 1);
+    assert!(
+        replace_report.bake.warnings().is_empty(),
+        "{:?}",
+        replace_report.bake.warnings()
+    );
     assert_eq!(fs::read(&replace_report.cache).unwrap(), converted_cache);
     let receipt: serde_json::Value =
         serde_json::from_slice(&fs::read(&replace_report.receipt).unwrap()).unwrap();
