@@ -1160,9 +1160,11 @@ mod tests {
         connection
             .execute_batch(
                 "CREATE TABLE worldspaces(id INTEGER PRIMARY KEY, editor_id TEXT, full_name TEXT);
-                 CREATE TABLE cells(id INTEGER PRIMARY KEY, worldspace_id INTEGER, grid_x INTEGER, grid_y INTEGER, interior_name TEXT);
+                 CREATE TABLE cells(id INTEGER PRIMARY KEY, worldspace_id INTEGER, grid_x INTEGER, grid_y INTEGER, interior_name TEXT, full_name TEXT);
+                 CREATE TABLE land(cell_id INTEGER PRIMARY KEY);
                  INSERT INTO worldspaces VALUES(60, 'Tamriel', 'Skyrim');
-                 INSERT INTO cells VALUES(777, 60, 5, -2, 'WhiterunOutskirts');",
+                 INSERT INTO cells VALUES(777, 60, 5, -2, 'WhiterunOutskirts', NULL);
+                 INSERT INTO land VALUES(777);",
             )
             .unwrap();
         drop(connection);

@@ -146,13 +146,8 @@ fn truncate(text: &str, maximum: usize) -> String {
 
 #[derive(Clone, Copy)]
 enum ActiveSpaceKind {
-    Exterior {
-        worldspace_id: u32,
-    },
-    Interior {
-        cell_id: u32,
-        worldspace_id: Option<u32>,
-    },
+    Exterior { worldspace_id: u32 },
+    Interior { cell_id: u32 },
 }
 
 fn resolve_active_space(
@@ -163,10 +158,7 @@ fn resolve_active_space(
         return Err("ActiveSpace resource absent; launch worldspace is not current-scene proof");
     };
     if let Some(cell_id) = space.interior {
-        return Ok(ActiveSpaceKind::Interior {
-            cell_id,
-            worldspace_id: space.worldspace_id,
-        });
+        return Ok(ActiveSpaceKind::Interior { cell_id });
     }
     match space
         .worldspace_id
@@ -246,16 +238,12 @@ pub(super) fn capture(world: &mut World) -> Value {
                 "name": format!("worldspace 0x{worldspace_id:08X}"),
             }),
         ),
-        Ok(ActiveSpaceKind::Interior {
-            cell_id,
-            worldspace_id,
-        }) => session.set(
+        Ok(ActiveSpaceKind::Interior { cell_id, .. }) => session.set(
             "active_space",
             json!({
                 "kind": "interior",
                 "cell_id": cell_id,
                 "cell_hex": format!("0x{cell_id:08X}"),
-                "worldspace_id": worldspace_id,
                 "name": format!("interior 0x{cell_id:08X}"),
             }),
         ),
@@ -327,7 +315,7 @@ pub(super) fn capture(world: &mut World) -> Value {
         if let Some(transform) = entity_transform(world, camera) {
             pose.set(
                 "camera",
-                space_position_snapshot(&transform, origin, space_state.ok()),
+                space_position_snapshot(&transform, origin, space_state),
             );
             camera_transform = Some(transform);
         } else {
@@ -392,7 +380,7 @@ pub(super) fn capture(world: &mut World) -> Value {
     if let Some(transform) = &player_transform {
         pose.set(
             "player",
-            space_position_snapshot(transform, origin, space_state.ok()),
+            space_position_snapshot(transform, origin, space_state),
         );
     } else {
         pose.unknown(
@@ -438,6 +426,10 @@ pub(super) fn capture(world: &mut World) -> Value {
                                 "worldspace_id": worldspace_id,
                                 "grid": grid,
                                 "source": source,
+                                "cell_id": Value::Null,
+                                "unavailable": {
+                                    "cell_id": "exterior cell ID awaiting read-only database lookup"
+                                },
                                 "name": format!("cell ({}, {})", grid[0], grid[1]),
                             }),
                         );
@@ -630,10 +622,10 @@ fn configured_rendering(config: Option<&EngineConfig>) -> Value {
 fn space_position_snapshot(
     transform: &Transform,
     origin: Option<IVec2>,
-    space: Option<ActiveSpaceKind>,
+    space: Result<ActiveSpaceKind, &'static str>,
 ) -> Value {
     match space {
-        Some(ActiveSpaceKind::Interior { .. }) => interior_position_snapshot(transform),
+        Ok(ActiveSpaceKind::Interior { .. }) => interior_position_snapshot(transform),
         _ => position_snapshot(transform, origin),
     }
 }
@@ -647,16 +639,16 @@ fn exterior_absolute_and_grid(
     }
     let creation =
         shared::coordinates::runtime_to_creation_vector(transform.translation.to_array());
-    // Use f64 for the grid addition so distant and negative origins do not overflow i32
-    // or discard the local offset before export.
+    // Compute grid coordinates from the integer render origin plus the floored local cell offset so
+    // distant origins cannot lose cell-border precision during float multiplication/addition.
     let absolute = [
         f64::from(creation[0]) + f64::from(origin.x) * f64::from(CELL_SIZE),
         f64::from(creation[1]) + f64::from(origin.y) * f64::from(CELL_SIZE),
         f64::from(creation[2]),
     ];
     let grid = [
-        (absolute[0] / f64::from(CELL_SIZE)).floor(),
-        (absolute[1] / f64::from(CELL_SIZE)).floor(),
+        f64::from(origin.x) + (f64::from(creation[0]) / f64::from(CELL_SIZE)).floor(),
+        f64::from(origin.y) + (f64::from(creation[1]) / f64::from(CELL_SIZE)).floor(),
     ];
     Some((absolute, grid))
 }
@@ -871,111 +863,130 @@ fn streaming_snapshot(metrics: &StreamingMetrics) -> Value {
     })
 }
 
-fn open_readonly_world_db(assets: &Path) -> Option<rusqlite::Connection> {
+fn open_readonly_world_db(assets: &Path) -> Result<rusqlite::Connection, &'static str> {
     let path = assets.join("skyrim_world.db");
-    if !fs::symlink_metadata(&path)
-        .is_ok_and(|metadata| metadata.is_file() && !metadata.is_symlink())
-    {
-        return None;
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && !metadata.is_symlink() => {}
+        Ok(_) => return Err("world database nonregular or symlinked"),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err("world database absent");
+        }
+        Err(_) => return Err("world database metadata unreadable"),
     }
     let connection = rusqlite::Connection::open_with_flags(
         &path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .ok()?;
-    let _ = connection.busy_timeout(Duration::from_millis(250));
-    Some(connection)
+    .map_err(|_| "read-only database open failed")?;
+    connection
+        .busy_timeout(Duration::from_millis(250))
+        .map_err(|_| "read-only database busy timeout failed")?;
+    Ok(connection)
 }
 
-fn table_has_column(connection: &rusqlite::Connection, table: &str, column: &str) -> bool {
-    let mut stmt = match table {
-        "worldspaces" => connection.prepare("PRAGMA table_info(worldspaces)"),
-        "cells" => connection.prepare("PRAGMA table_info(cells)"),
-        "land" => connection.prepare("PRAGMA table_info(land)"),
-        _ => return false,
-    };
-    let Ok(ref mut stmt) = stmt else {
-        return false;
-    };
-    let Ok(mut rows) = stmt.query([]) else {
-        return false;
-    };
-    while let Ok(Some(row)) = rows.next() {
-        if row.get::<_, String>(1).is_ok_and(|name| name == column) {
-            return true;
-        }
-    }
-    false
+#[derive(Clone, Default)]
+struct LocationNames {
+    editor_id: Option<String>,
+    full_name: Option<String>,
 }
 
 fn query_worldspace_names(
     connection: &rusqlite::Connection,
     worldspace_id: u32,
-) -> Option<(Option<String>, Option<String>)> {
-    if !table_has_column(connection, "worldspaces", "editor_id") {
-        return None;
-    }
-    let map_row = |row: &rusqlite::Row<'_>| {
-        Ok((
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<String>>(1)?,
-        ))
-    };
-    if table_has_column(connection, "worldspaces", "full_name") {
-        connection
-            .query_row(
-                "SELECT editor_id, full_name FROM worldspaces WHERE id=?1 LIMIT 1",
-                [worldspace_id],
-                map_row,
-            )
-            .ok()
-    } else {
-        connection
-            .query_row(
-                "SELECT editor_id, NULL FROM worldspaces WHERE id=?1 LIMIT 1",
-                [worldspace_id],
-                map_row,
-            )
-            .ok()
-    }
+) -> Result<Option<LocationNames>, &'static str> {
+    use rusqlite::OptionalExtension as _;
+    connection
+        .query_row(
+            "SELECT editor_id, full_name FROM worldspaces WHERE id=?1 LIMIT 1",
+            [worldspace_id],
+            |row| {
+                Ok(LocationNames {
+                    editor_id: row.get::<_, Option<String>>(0)?,
+                    full_name: row.get::<_, Option<String>>(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| "world database worldspace query failed")
 }
 
 fn query_cell_names(
     connection: &rusqlite::Connection,
     cell_id: u32,
-) -> Option<(Option<String>, Option<String>)> {
-    let has_edid = table_has_column(connection, "cells", "interior_name");
-    let has_full = table_has_column(connection, "cells", "full_name");
-    let map_row = |row: &rusqlite::Row<'_>| {
-        Ok((
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<String>>(1)?,
-        ))
-    };
-    match (has_edid, has_full) {
-        (true, true) => connection
-            .query_row(
-                "SELECT interior_name, full_name FROM cells WHERE id=?1 LIMIT 1",
-                [cell_id],
-                map_row,
-            )
-            .ok(),
-        (true, false) => connection
-            .query_row(
-                "SELECT interior_name, NULL FROM cells WHERE id=?1 LIMIT 1",
-                [cell_id],
-                map_row,
-            )
-            .ok(),
-        (false, true) => connection
-            .query_row(
-                "SELECT NULL, full_name FROM cells WHERE id=?1 LIMIT 1",
-                [cell_id],
-                map_row,
-            )
-            .ok(),
-        (false, false) => None,
+) -> Result<Option<LocationNames>, &'static str> {
+    use rusqlite::OptionalExtension as _;
+    connection
+        .query_row(
+            "SELECT interior_name, full_name FROM cells WHERE id=?1 LIMIT 1",
+            [cell_id],
+            |row| {
+                Ok(LocationNames {
+                    editor_id: row.get::<_, Option<String>>(0)?,
+                    full_name: row.get::<_, Option<String>>(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|_| "world database cell query failed")
+}
+
+fn set_object_unknown(object: &mut Map<String, Value>, key: &str, reason: &str) {
+    object.insert(key.to_owned(), Value::Null);
+    let unavailable = object
+        .entry("unavailable")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(map) = unavailable.as_object_mut() {
+        map.insert(key.to_owned(), Value::String(reason.to_owned()));
     }
+}
+
+fn clear_object_unknown(object: &mut Map<String, Value>, key: &str) {
+    let empty = object
+        .get_mut("unavailable")
+        .and_then(Value::as_object_mut)
+        .is_some_and(|map| {
+            map.remove(key);
+            map.is_empty()
+        });
+    if empty {
+        object.remove("unavailable");
+    }
+}
+
+fn record_truncated(object: &mut Map<String, Value>, key: &str) {
+    let list = object
+        .entry("truncated_fields")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Some(array) = list.as_array_mut()
+        && !array.iter().any(|existing| existing.as_str() == Some(key))
+    {
+        array.push(Value::String(key.to_owned()));
+    }
+}
+
+fn insert_bounded_text(object: &mut Map<String, Value>, key: &str, value: &str) {
+    clear_object_unknown(object, key);
+    if value.len() > MAX_FIELD_BYTES {
+        record_truncated(object, key);
+    }
+    object.insert(
+        key.to_owned(),
+        Value::String(truncate(value, MAX_FIELD_BYTES)),
+    );
+}
+
+fn json_u32(value: Option<&Value>) -> Result<u32, &'static str> {
+    let raw = value
+        .and_then(Value::as_u64)
+        .ok_or("snapshot location identifier missing or non-integer")?;
+    u32::try_from(raw).map_err(|_| "snapshot location identifier out of 32-bit range")
+}
+
+fn json_i32(value: Option<&Value>) -> Result<i32, &'static str> {
+    let raw = value
+        .and_then(Value::as_i64)
+        .ok_or("snapshot cell grid coordinate missing or non-integer")?;
+    i32::try_from(raw).map_err(|_| "snapshot cell grid coordinate out of 32-bit range")
 }
 
 fn format_named_id(full_name: Option<&str>, editor_id: Option<&str>, fallback: &str) -> String {
@@ -988,74 +999,89 @@ fn format_named_id(full_name: Option<&str>, editor_id: Option<&str>, fallback: &
     }
 }
 
-fn apply_names(
-    object: &mut Map<String, Value>,
-    names: Option<(Option<String>, Option<String>)>,
-    fallback: &str,
-) {
-    let Some((editor_id, full_name)) = names else {
-        return;
-    };
-    let clean_edid = editor_id
+fn apply_names(object: &mut Map<String, Value>, names: &LocationNames, fallback: &str) {
+    let clean_edid = names
+        .editor_id
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate(s, MAX_FIELD_BYTES));
-    let clean_full = full_name
+        .filter(|s| !s.is_empty());
+    let clean_full = names
+        .full_name
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| truncate(s, MAX_FIELD_BYTES));
-    let label = format_named_id(clean_full.as_deref(), clean_edid.as_deref(), fallback);
+        .filter(|s| !s.is_empty());
+    let label = format_named_id(clean_full, clean_edid, fallback);
     if let Some(edid) = clean_edid {
-        object.insert("editor_id".into(), Value::String(edid));
+        insert_bounded_text(object, "editor_id", edid);
     }
     if let Some(full) = clean_full {
-        object.insert("full_name".into(), Value::String(full));
+        insert_bounded_text(object, "full_name", full);
     }
-    object.insert(
-        "name".into(),
-        Value::String(truncate(&label, MAX_FIELD_BYTES)),
-    );
+    insert_bounded_text(object, "name", &label);
 }
 
 /// Resolve worldspace and cell names/IDs on the packaging worker from the read-only world database.
 pub(super) fn enrich_location(snapshot: &mut Value, assets: &Path) {
-    let Some(connection) = open_readonly_world_db(assets) else {
-        return;
+    let connection = match open_readonly_world_db(assets) {
+        Ok(connection) => connection,
+        Err(reason) => {
+            if let Some(cell) = snapshot
+                .pointer_mut("/session/cell_identity")
+                .and_then(Value::as_object_mut)
+                && cell.get("kind").and_then(Value::as_str) == Some("exterior")
+            {
+                set_object_unknown(cell, "cell_id", reason);
+            }
+            return;
+        }
     };
     let mut resolved_worldspace_names = None;
     let mut resolved_cell_id: Option<u32> = None;
-    let mut resolved_cell_names = None;
+    let mut resolved_cell_names: Option<Result<Option<LocationNames>, &'static str>> = None;
 
     if let Some(space) = snapshot
         .pointer_mut("/session/active_space")
         .and_then(Value::as_object_mut)
     {
         match space.get("kind").and_then(Value::as_str) {
-            Some("exterior") => {
-                if let Some(worldspace_id) = space
-                    .get("worldspace_id")
-                    .and_then(Value::as_u64)
-                    .and_then(|id| u32::try_from(id).ok())
-                {
-                    let names = query_worldspace_names(&connection, worldspace_id);
-                    apply_names(space, names.clone(), &format!("0x{worldspace_id:08X}"));
-                    resolved_worldspace_names = names;
-                }
-            }
-            Some("interior") => {
-                if let Some(cell_id) = space
-                    .get("cell_id")
-                    .and_then(Value::as_u64)
-                    .and_then(|id| u32::try_from(id).ok())
-                {
-                    let names = query_cell_names(&connection, cell_id);
-                    apply_names(space, names.clone(), &format!("0x{cell_id:08X}"));
-                    resolved_cell_names = names;
+            Some("exterior") => match json_u32(space.get("worldspace_id")) {
+                Ok(worldspace_id) => match query_worldspace_names(&connection, worldspace_id) {
+                    Ok(Some(names)) => {
+                        apply_names(space, &names, &format!("0x{worldspace_id:08X}"));
+                        resolved_worldspace_names = Some(names);
+                    }
+                    Ok(None) => {
+                        set_object_unknown(
+                            space,
+                            "editor_id",
+                            "worldspace row not found in world database",
+                        );
+                    }
+                    Err(reason) => set_object_unknown(space, "editor_id", reason),
+                },
+                Err(reason) => set_object_unknown(space, "editor_id", reason),
+            },
+            Some("interior") => match json_u32(space.get("cell_id")) {
+                Ok(cell_id) => {
+                    let result = query_cell_names(&connection, cell_id);
+                    match &result {
+                        Ok(Some(names)) => {
+                            apply_names(space, names, &format!("0x{cell_id:08X}"));
+                        }
+                        Ok(None) => {
+                            set_object_unknown(
+                                space,
+                                "editor_id",
+                                "interior cell row not found in world database",
+                            );
+                        }
+                        Err(reason) => set_object_unknown(space, "editor_id", reason),
+                    }
+                    resolved_cell_names = Some(result);
                     resolved_cell_id = Some(cell_id);
                 }
-            }
+                Err(reason) => set_object_unknown(space, "editor_id", reason),
+            },
             _ => {}
         }
     }
@@ -1066,79 +1092,89 @@ pub(super) fn enrich_location(snapshot: &mut Value, assets: &Path) {
     {
         match cell.get("kind").and_then(Value::as_str) {
             Some("exterior") => {
-                let worldspace_id = cell
-                    .get("worldspace_id")
-                    .and_then(Value::as_u64)
-                    .and_then(|id| u32::try_from(id).ok());
-                let grid = cell.get("grid").and_then(Value::as_array).and_then(|arr| {
-                    let gx = arr.first()?.as_i64().and_then(|v| i32::try_from(v).ok())?;
-                    let gy = arr.get(1)?.as_i64().and_then(|v| i32::try_from(v).ok())?;
-                    Some([gx, gy])
-                });
-                if let (Some(worldspace_id), Some([gx, gy])) = (worldspace_id, grid) {
-                    let cell_id = if table_has_column(&connection, "land", "cell_id") {
-                        exterior_cell_id_at(&connection, worldspace_id, gx, gy)
-                            .ok()
-                            .flatten()
-                    } else {
-                        connection
-                            .query_row(
-                                "SELECT id FROM cells WHERE worldspace_id=?1 AND grid_x=?2 AND grid_y=?3 ORDER BY id DESC LIMIT 1",
-                                rusqlite::params![worldspace_id, gx, gy],
-                                |row| row.get::<_, u32>(0),
-                            )
-                            .ok()
-                    };
-                    if let Some(cell_id) = cell_id {
-                        cell.insert("cell_id".into(), json!(cell_id));
-                        cell.insert("cell_hex".into(), json!(format!("0x{cell_id:08X}")));
-                        let names = query_cell_names(&connection, cell_id);
-                        apply_names(
+                let coords = (|| -> Result<(u32, [i32; 2]), &'static str> {
+                    let worldspace_id = json_u32(cell.get("worldspace_id"))?;
+                    let arr = cell
+                        .get("grid")
+                        .and_then(Value::as_array)
+                        .ok_or("snapshot cell grid coordinate missing or non-array")?;
+                    let gx = json_i32(arr.first())?;
+                    let gy = json_i32(arr.get(1))?;
+                    Ok((worldspace_id, [gx, gy]))
+                })();
+                match coords {
+                    Ok((worldspace_id, [gx, gy])) => {
+                        match exterior_cell_id_at(&connection, worldspace_id, gx, gy) {
+                            Ok(Some(cell_id)) => {
+                                clear_object_unknown(cell, "cell_id");
+                                cell.insert("cell_id".into(), json!(cell_id));
+                                cell.insert("cell_hex".into(), json!(format!("0x{cell_id:08X}")));
+                                let fallback = format!("{gx}, {gy}, 0x{cell_id:08X}");
+                                match query_cell_names(&connection, cell_id) {
+                                    Ok(Some(names)) => apply_names(cell, &names, &fallback),
+                                    Ok(None) => {
+                                        apply_names(cell, &LocationNames::default(), &fallback);
+                                    }
+                                    Err(reason) => {
+                                        apply_names(cell, &LocationNames::default(), &fallback);
+                                        set_object_unknown(cell, "editor_id", reason);
+                                    }
+                                }
+                                resolved_cell_id = Some(cell_id);
+                            }
+                            Ok(None) => set_object_unknown(
+                                cell,
+                                "cell_id",
+                                "exterior cell not found in world database",
+                            ),
+                            Err(_) => set_object_unknown(
+                                cell,
+                                "cell_id",
+                                "world database exterior cell lookup failed",
+                            ),
+                        }
+                    }
+                    Err(reason) => set_object_unknown(cell, "cell_id", reason),
+                }
+            }
+            Some("interior") => match json_u32(cell.get("cell_id")) {
+                Ok(cell_id) => {
+                    let result = resolved_cell_names
+                        .take()
+                        .unwrap_or_else(|| query_cell_names(&connection, cell_id));
+                    match result {
+                        Ok(Some(names)) => apply_names(cell, &names, &format!("0x{cell_id:08X}")),
+                        Ok(None) => set_object_unknown(
                             cell,
-                            names.or(Some((None, None))),
-                            &format!("{gx}, {gy}, 0x{cell_id:08X}"),
-                        );
-                        resolved_cell_id = Some(cell_id);
+                            "editor_id",
+                            "interior cell row not found in world database",
+                        ),
+                        Err(reason) => set_object_unknown(cell, "editor_id", reason),
                     }
                 }
-            }
-            Some("interior") => {
-                if let Some(cell_id) = cell
-                    .get("cell_id")
-                    .and_then(Value::as_u64)
-                    .and_then(|id| u32::try_from(id).ok())
-                {
-                    let names = resolved_cell_names
-                        .take()
-                        .or_else(|| query_cell_names(&connection, cell_id));
-                    apply_names(cell, names, &format!("0x{cell_id:08X}"));
-                }
-            }
+                Err(reason) => set_object_unknown(cell, "editor_id", reason),
+            },
             _ => {}
         }
     }
 
     if let Some(pose) = snapshot.get_mut("pose").and_then(Value::as_object_mut) {
-        if let Some((editor_id, full_name)) = resolved_worldspace_names {
-            if let Some(edid) = editor_id
+        if let Some(names) = resolved_worldspace_names {
+            if let Some(edid) = names
+                .editor_id
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                pose.insert(
-                    "worldspace_editor_id".into(),
-                    Value::String(truncate(edid, MAX_FIELD_BYTES)),
-                );
+                insert_bounded_text(pose, "worldspace_editor_id", edid);
             }
-            if let Some(full) = full_name
+            if let Some(full) = names
+                .full_name
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                pose.insert(
-                    "worldspace_name".into(),
-                    Value::String(truncate(full, MAX_FIELD_BYTES)),
-                );
+                insert_bounded_text(pose, "worldspace_name", full);
             }
         }
         if let Some(cell_id) = resolved_cell_id {
@@ -1177,41 +1213,35 @@ pub(super) fn content_metadata(assets: &Path) -> Value {
         false,
     );
     let mut database = Section::default();
-    let path = assets.join("skyrim_world.db");
-    if let Some(connection) = open_readonly_world_db(assets) {
-        match connection.query_row("SELECT version FROM schema_info LIMIT 1", [], |row| {
-            row.get::<_, u32>(0)
-        }) {
-            Ok(version) => database.set("schema_version", version),
-            Err(_) => database.unknown(
-                "schema_version",
-                "read-only database schema query unavailable",
-            ),
-        }
-        match connection.query_row(
-            "SELECT substr(build_identity,1,129) FROM lod_build WHERE id=1 LIMIT 1",
-            [],
-            |row| row.get::<_, String>(0),
-        ) {
-            Ok(identity) if canonical_hash(&identity) => {
-                database.set("lod_build_identity", identity)
+    match open_readonly_world_db(assets) {
+        Ok(connection) => {
+            match connection.query_row("SELECT version FROM schema_info LIMIT 1", [], |row| {
+                row.get::<_, u32>(0)
+            }) {
+                Ok(version) => database.set("schema_version", version),
+                Err(_) => database.unknown(
+                    "schema_version",
+                    "read-only database schema query unavailable",
+                ),
             }
-            _ => database.unknown(
-                "lod_build_identity",
-                "no valid bounded database LOD identity",
-            ),
+            match connection.query_row(
+                "SELECT substr(build_identity,1,129) FROM lod_build WHERE id=1 LIMIT 1",
+                [],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(identity) if canonical_hash(&identity) => {
+                    database.set("lod_build_identity", identity)
+                }
+                _ => database.unknown(
+                    "lod_build_identity",
+                    "no valid bounded database LOD identity",
+                ),
+            }
         }
-    } else if fs::symlink_metadata(&path)
-        .is_ok_and(|metadata| metadata.is_file() && !metadata.is_symlink())
-    {
-        database.unknown("schema_version", "read-only database open failed");
-        database.unknown("lod_build_identity", "database unavailable");
-    } else {
-        database.unknown(
-            "schema_version",
-            "world database absent, nonregular, or symlinked",
-        );
-        database.unknown("lod_build_identity", "database unavailable");
+        Err(reason) => {
+            database.unknown("schema_version", reason);
+            database.unknown("lod_build_identity", "database unavailable");
+        }
     }
     json!({"conversion": conversion, "lod": lod, "integration": integration, "database": database.finish(),
         "hash_scope": "converter configuration hashes identify producer settings; LOD build identities identify compiled LOD metadata, not every asset",
@@ -1699,6 +1729,11 @@ mod tests {
         let report = capture(&mut world);
         assert_eq!(report["session"]["active_space"]["kind"], "interior");
         assert_eq!(report["session"]["active_space"]["cell_id"], 0x1234);
+        assert!(
+            report["session"]["active_space"]
+                .get("worldspace_id")
+                .is_none()
+        );
         assert_eq!(report["session"]["cell_identity"]["kind"], "interior");
         assert_eq!(report["session"]["cell_identity"]["cell_id"], 0x1234);
         assert_eq!(report["pose"]["interior_cell_id"], 0x1234);
@@ -1740,15 +1775,156 @@ mod tests {
         ));
 
         let mut report = capture(&mut world);
+        assert!(report["session"]["cell_identity"]["cell_id"].is_null());
+        assert!(
+            report["session"]["cell_identity"]["unavailable"]["cell_id"].is_string(),
+            "unresolved exterior cell_id must explain why before enrichment"
+        );
         enrich_location(&mut report, assets.path());
         assert_eq!(report["session"]["active_space"]["editor_id"], "Tamriel");
         assert_eq!(report["session"]["active_space"]["full_name"], "Skyrim");
         assert_eq!(report["session"]["cell_identity"]["cell_id"], 999);
+        assert!(
+            report["session"]["cell_identity"]
+                .get("unavailable")
+                .is_none()
+        );
         assert_eq!(
             report["session"]["cell_identity"]["editor_id"],
             "WhiterunExterior01"
         );
         assert_eq!(report["pose"]["worldspace_editor_id"], "Tamriel");
         assert_eq!(report["pose"]["cell_id"], 999);
+    }
+
+    #[test]
+    fn enrich_location_records_reasons_for_missing_corrupt_and_missing_row_databases() {
+        let mut world = World::new();
+        world.insert_resource(EngineConfig {
+            worldspace_id: 60,
+            ..default()
+        });
+        world.insert_resource(ActiveSpace::default());
+        world.insert_resource(RenderOrigin(IVec2::new(-3, -4)));
+        world.spawn((
+            Camera3d::default(),
+            StreamingCamera,
+            Transform::from_xyz(-64.0, 0.0, 128.0),
+        ));
+        let base_report = capture(&mut world);
+
+        // Missing database sets cell_id=null with fixed non-path reason.
+        let missing_assets = tempfile::tempdir().unwrap();
+        let mut missing_report = base_report.clone();
+        enrich_location(&mut missing_report, missing_assets.path());
+        assert!(missing_report["session"]["cell_identity"]["cell_id"].is_null());
+        assert_eq!(
+            missing_report["session"]["cell_identity"]["unavailable"]["cell_id"],
+            "world database absent"
+        );
+        assert!(
+            !serde_json::to_string(&missing_report)
+                .unwrap()
+                .contains(&missing_assets.path().to_string_lossy().to_string())
+        );
+
+        // Unreadable/corrupt DB query error records fixed reason without second query fallback.
+        let bad_schema_assets = tempfile::tempdir().unwrap();
+        let conn =
+            rusqlite::Connection::open(bad_schema_assets.path().join("skyrim_world.db")).unwrap();
+        conn.execute_batch("CREATE TABLE schema_info(version INTEGER);")
+            .unwrap();
+        drop(conn);
+        let mut bad_report = base_report.clone();
+        enrich_location(&mut bad_report, bad_schema_assets.path());
+        assert!(bad_report["session"]["cell_identity"]["cell_id"].is_null());
+        assert_eq!(
+            bad_report["session"]["cell_identity"]["unavailable"]["cell_id"],
+            "world database exterior cell lookup failed"
+        );
+
+        // Valid empty tables (no matching cell row) explain missing cell_id.
+        let empty_assets = tempfile::tempdir().unwrap();
+        let conn = rusqlite::Connection::open(empty_assets.path().join("skyrim_world.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE worldspaces(id INTEGER PRIMARY KEY, editor_id TEXT, full_name TEXT);
+             CREATE TABLE cells(id INTEGER PRIMARY KEY, worldspace_id INTEGER, grid_x INTEGER, grid_y INTEGER, interior_name TEXT, full_name TEXT);
+             CREATE TABLE land(cell_id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        drop(conn);
+        let mut empty_report = base_report;
+        enrich_location(&mut empty_report, empty_assets.path());
+        assert!(empty_report["session"]["cell_identity"]["cell_id"].is_null());
+        assert_eq!(
+            empty_report["session"]["cell_identity"]["unavailable"]["cell_id"],
+            "exterior cell not found in world database"
+        );
+    }
+
+    #[test]
+    fn noclip_camera_wins_over_parked_player_with_negative_coords_and_truncated_names() {
+        let long_name = "W".repeat(MAX_FIELD_BYTES + 25);
+        let assets = tempfile::tempdir().unwrap();
+        let connection = rusqlite::Connection::open(assets.path().join("skyrim_world.db")).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE worldspaces(id INTEGER PRIMARY KEY, editor_id TEXT, full_name TEXT);
+                 CREATE TABLE cells(id INTEGER PRIMARY KEY, worldspace_id INTEGER, grid_x INTEGER, grid_y INTEGER, interior_name TEXT, full_name TEXT);
+                 CREATE TABLE land(cell_id INTEGER PRIMARY KEY);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO worldspaces VALUES(60, ?1, ?2)",
+                rusqlite::params![&long_name, &long_name],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO cells VALUES(777, 60, -4, -3, ?1, ?2)",
+                rusqlite::params![&long_name, &long_name],
+            )
+            .unwrap();
+        connection
+            .execute("INSERT INTO land VALUES(777)", [])
+            .unwrap();
+        drop(connection);
+
+        let mut world = World::new();
+        world.insert_resource(EngineConfig {
+            worldspace_id: 60,
+            ..default()
+        });
+        world.insert_resource(ActiveSpace::default());
+        world.insert_resource(MoveMode::Noclip);
+        world.insert_resource(RenderOrigin(IVec2::new(-3, -4)));
+        world.spawn((PlayerBody, Transform::from_xyz(0.0, 0.0, 0.0)));
+        // Creation X = -64 -> -1 local cell (-3 + -1 = -4); Creation Y = +4100 (-Bevy Z) -> +1 local cell (-4 + 1 = -3).
+        world.spawn((
+            Camera3d::default(),
+            StreamingCamera,
+            Transform::from_xyz(-64.0, 10.0, -4100.0),
+        ));
+
+        let mut report = capture(&mut world);
+        assert_eq!(report["session"]["cell_identity"]["source"], "camera");
+        assert_eq!(report["session"]["cell_identity"]["grid"], json!([-4, -3]));
+        assert_eq!(report["pose"]["cell_grid"], json!([-4, -3]));
+
+        enrich_location(&mut report, assets.path());
+        assert_eq!(report["session"]["cell_identity"]["cell_id"], 777);
+        assert_eq!(
+            report["session"]["active_space"]["truncated_fields"],
+            json!(["editor_id", "full_name", "name"])
+        );
+        assert_eq!(
+            report["session"]["cell_identity"]["truncated_fields"],
+            json!(["editor_id", "full_name", "name"])
+        );
+        assert_eq!(
+            report["pose"]["truncated_fields"],
+            json!(["worldspace_editor_id", "worldspace_name"])
+        );
     }
 }
