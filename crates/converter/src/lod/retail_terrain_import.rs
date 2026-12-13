@@ -355,10 +355,7 @@ pub(crate) fn stage_world(
             id,
             Skipped {
                 class: "no_runtime_tier",
-                detail: format!(
-                    "level {} has no runtime tier; the runtime draws tier 16 there",
-                    id.1
-                ),
+                detail: format!("level {} has no runtime tier", id.1),
             },
         );
     }
