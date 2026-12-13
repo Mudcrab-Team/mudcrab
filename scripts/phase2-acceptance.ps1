@@ -300,21 +300,22 @@ else {
             }
             foreach ($scenario in $scenarios) {
                 $runs = @()
+                $baseArguments = @("--no-grass") + $scenario.arguments + @(
+                    "--benchmark-duration", "$($scenario.seconds)",
+                    "--profile-scenario", $scenario.name,
+                    "--profile-commit", $commit, "--profile-hardware", $hardware,
+                    "--accept-min-fps", "$MinimumFps", "--accept-p95-ms", "$MaximumP95Ms",
+                    "--accept-max-memory-growth-gib", "$MaximumMemoryGrowthGiB"
+                )
+                if ($dirty) { $baseArguments += "--profile-dirty-worktree" }
                 for ($run = 1; $run -le $Repetitions; $run++) {
                     $runDirectory = Join-Path $directories.profiling "$($scenario.name)\run-$run"
                     New-Item -ItemType Directory -Force -Path $runDirectory | Out-Null
-                    $screenshot = Join-Path $directories.screenshots "$($scenario.name).png"
-                    $arguments = @("--no-grass") + $scenario.arguments + @(
-                        "--benchmark-duration", "$($scenario.seconds)", "--benchmark-output", (Join-Path $runDirectory "acceptance.json"),
-                        "--profile-output", $runDirectory, "--profile-scenario", $scenario.name, "--profile-run-id", "run-$run",
-                        "--profile-commit", $commit, "--profile-hardware", $hardware,
-                        "--accept-min-fps", "$MinimumFps", "--accept-p95-ms", "$MaximumP95Ms",
-                        "--accept-max-memory-growth-gib", "$MaximumMemoryGrowthGiB"
+                    $arguments = $baseArguments + @(
+                        "--benchmark-output", (Join-Path $runDirectory "acceptance.json"),
+                        "--profile-output", $runDirectory,
+                        "--profile-run-id", "run-$run"
                     )
-                    if ($dirty) { $arguments += "--profile-dirty-worktree" }
-                    # Pass --acceptance-screenshot on every repetition so shadow range and streaming settings match across runs.
-                    $runScreenshot = if ($run -eq 1) { $screenshot } else { Join-Path $runDirectory "acceptance.png" }
-                    $arguments += @("--acceptance-screenshot", $runScreenshot)
                     $execution = Invoke-RecordedCommand "$($scenario.name)-run-$run" $engine $arguments $directories.logs
                     $runtimeLogLines = if (Test-Path -LiteralPath $execution.log) { @(Get-Content -LiteralPath $execution.log) } else { @() }
                     $relevantLogLines = @($runtimeLogLines | Where-Object {
@@ -363,6 +364,21 @@ else {
                     } else {
                         $functional += [ordered]@{ scenario = $scenario.name; run = $run; engine_exit_code = $execution.exit_code; report_present = $false; streaming_failures = $null; runtime_log_clean = $runtimeLogClean; bundle_complete = $bundleComplete; passed = $false }
                     }
+                }
+                # Capture the scenario screenshot in one extra untimed run so timed runs keep their normal
+                # streaming origin, camera pose, and baseline comparability.
+                $screenshotDirectory = Join-Path $directories.profiling "$($scenario.name)\screenshot"
+                New-Item -ItemType Directory -Force -Path $screenshotDirectory | Out-Null
+                $screenshot = Join-Path $directories.screenshots "$($scenario.name).png"
+                $screenshotArguments = $baseArguments + @(
+                    "--benchmark-output", (Join-Path $screenshotDirectory "acceptance.json"),
+                    "--profile-output", $screenshotDirectory,
+                    "--profile-run-id", "screenshot",
+                    "--acceptance-screenshot", $screenshot
+                )
+                $screenshotExecution = Invoke-RecordedCommand "$($scenario.name)-screenshot" $engine $screenshotArguments $directories.logs
+                if ($screenshotExecution.exit_code -ne 0) {
+                    [void]$failures.Add("screenshot run failed for scenario $($scenario.name) (exit $($screenshotExecution.exit_code))")
                 }
                 if ($runs.Count -gt 0) {
                     $performance[$scenario.name] = [ordered]@{
