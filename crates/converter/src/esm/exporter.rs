@@ -6916,8 +6916,8 @@ mod tests {
         create_tables(&conn).unwrap();
         let clamped = crate::esm::cell_cache::normalize_water_height(-1.0e12).unwrap();
         assert_eq!(
-            clamped,
-            -crate::esm::cell_cache::WATER_HEIGHT_SENTINEL_BOUND
+            clamped.to_bits(),
+            (-crate::esm::cell_cache::WATER_HEIGHT_SENTINEL_BOUND).to_bits()
         );
         conn.execute(
             "INSERT INTO cells(id, worldspace_id, grid_x, grid_y, flags, data) VALUES (10, NULL, NULL, NULL, 0, X'')",
