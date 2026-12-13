@@ -1196,8 +1196,8 @@ pub(crate) fn prune_stale_reader_packs(
             {
                 continue;
             }
-            // Any recipe the current converter no longer accepts is retired (#1212).
-            let retired_recipe = !ArchiveSelection::RuntimeEnglishV1.accepts_recipe(recipe);
+            // Any recipe no current selection accepts is retired (#1212).
+            let retired_recipe = !ArchiveSelection::any_accepts_recipe(recipe);
             for entry in fs::read_dir(&recipe_dir)? {
                 let entry = entry?;
                 if !entry.file_type()?.is_file()
@@ -1339,7 +1339,7 @@ fn restore_pack_inventory(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::archive::{ArchiveExtractor, BSA_READER_VERSION};
     use std::sync::{Barrier, atomic::AtomicBool};
@@ -1889,7 +1889,10 @@ mod tests {
         )
         .unwrap();
         for (recipe, stale, current, future) in retired {
-            assert!(!stale.exists(), "stale reader {recipe} pack should be pruned");
+            assert!(
+                !stale.exists(),
+                "stale reader {recipe} pack should be pruned"
+            );
             assert!(
                 !current.exists(),
                 "retired {recipe} pack at current reader should be pruned"
@@ -1899,7 +1902,10 @@ mod tests {
                 "future reader {recipe} pack should remain untouched"
             );
         }
-        assert!(!retired_ba2.exists(), "retired BA2 v2 pack should be pruned");
+        assert!(
+            !retired_ba2.exists(),
+            "retired BA2 v2 pack should be pruned"
+        );
         assert!(v4_runtime.is_file(), "accepted v4 pack must remain");
         assert!(v4_ba2.is_file(), "accepted BA2 v4 pack must remain");
     }
@@ -1988,7 +1994,7 @@ mod tests {
         assert!(current_recipe_live.is_file());
     }
 
-    fn legacy_recipe_pack(
+    pub(crate) fn legacy_recipe_pack(
         root: &Path,
         source: &str,
         recipe: &str,
