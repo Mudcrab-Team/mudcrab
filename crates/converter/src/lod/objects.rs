@@ -83,9 +83,12 @@ pub fn chunk_key_for_block(
 ) -> Result<ChunkKey> {
     let side = i32::try_from(level)
         .wrap_err_with(|| format!("object LOD level {level} is out of range"))?;
-    let tier = LodTier::from_side_cells(side).ok_or_else(|| {
-        color_eyre::eyre::eyre!("object LOD level {level} is not a compiled tier")
-    })?;
+    // Level 32 is a terrain tier only, so object LOD has no tier for it.
+    let tier = LodTier::from_side_cells(side)
+        .filter(|tier| LodTier::SELF_BUILT.contains(tier))
+        .ok_or_else(|| {
+            color_eyre::eyre::eyre!("object LOD level {level} is not a compiled tier")
+        })?;
     let anchor = origin.chunk_for_cell(tier, x, y);
     let key = ChunkKey::new(worldspace_id, tier, anchor);
     ensure!(

@@ -3807,6 +3807,30 @@ mod tests {
     #[test]
     fn a_level_without_a_runtime_tier_is_explained() {
         let data = tempfile::tempdir().unwrap();
+        terrain_block(data.path(), "w", 64, (0, 0), true, true, true);
+        write_plugin(data.path());
+        let pack = pack_dir();
+        add_plugin(pack.path());
+        let mut manifest = retail_manifest(&["w"]);
+        manifest["reconciliation"]["terrain_skips"] = json!({
+            "w": { "64": { "no_runtime_tier": {
+                "blocks": 1, "mesh": 1, "colour": 1, "normal": 1, "cells": [[0, 0, 7]]
+            }}}
+        });
+        write_manifest(pack.path(), &manifest);
+
+        let report = check(data.path(), pack.path());
+        assert!(report.passed(), "{:#?}", report.categories);
+        let mesh = row(&report, "terrain_mesh", "W", Some(64));
+        assert_eq!(mesh.status, Status::Balanced);
+        assert_eq!(mesh.explained_by_class["no_runtime_tier"], 1);
+    }
+
+    /// A pack that skipped level 32 before that level had a runtime tier is stale: the old
+    /// record no longer explains the missing block, and a terrain LOD derive imports it.
+    #[test]
+    fn an_old_level_32_skip_no_longer_explains_the_block() {
+        let data = tempfile::tempdir().unwrap();
         terrain_block(data.path(), "w", 32, (0, 0), true, true, true);
         write_plugin(data.path());
         let pack = pack_dir();
@@ -3820,10 +3844,9 @@ mod tests {
         write_manifest(pack.path(), &manifest);
 
         let report = check(data.path(), pack.path());
-        assert!(report.passed(), "{:#?}", report.categories);
+        assert!(!report.passed(), "{:#?}", report.categories);
         let mesh = row(&report, "terrain_mesh", "W", Some(32));
-        assert_eq!(mesh.status, Status::Balanced);
-        assert_eq!(mesh.explained_by_class["no_runtime_tier"], 1);
+        assert_eq!(mesh.unexplained, Some(1));
     }
 
     #[test]

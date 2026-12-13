@@ -127,7 +127,7 @@ pub(crate) fn terrain_jobs(
     cells: &[TerrainCellInput],
 ) -> Vec<TerrainChunkInput<'_>> {
     let mut jobs = Vec::new();
-    for tier in LodTier::ALL {
+    for tier in LodTier::SELF_BUILT {
         let mut by_anchor: BTreeMap<(i32, i32), Vec<&TerrainCellInput>> = BTreeMap::new();
         for cell in cells {
             let anchor = origin.chunk_for_cell(tier, cell.grid_x, cell.grid_y);
@@ -1666,7 +1666,7 @@ mod tests {
         let chunks = compile_world_terrain(0x3c, LodOrigin::new(0, 0), &cells).unwrap();
         let mut reference_edges = None;
 
-        for tier in LodTier::ALL {
+        for tier in LodTier::SELF_BUILT {
             let chunk = chunks.iter().find(|chunk| chunk.key.tier == tier).unwrap();
             let json_len = read_u32(&chunk.glb, 12).unwrap() as usize;
             let json: serde_json::Value =
