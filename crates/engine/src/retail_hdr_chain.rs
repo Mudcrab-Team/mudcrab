@@ -51,7 +51,7 @@ impl FrameTimer {
         }
         let step_seconds = match u16::try_from(config.fps_clamp) {
             Ok(fps @ 1..=199) => 1.0 / f32::from(fps),
-            _ => seconds,
+            _ => frame_sample(seconds),
         };
         self.record(step_seconds);
         if paused {
@@ -60,7 +60,7 @@ impl FrameTimer {
         let step = if config.compensate_unstable_frame_time {
             self.trimmed_mean()
         } else {
-            frame_sample(step_seconds)
+            step_seconds
         };
         step * multiplier
     }
@@ -69,12 +69,11 @@ impl FrameTimer {
     /// or is negative counts as 0.
     #[cfg(test)]
     pub fn push(&mut self, seconds: f32) -> f32 {
-        self.record(seconds);
+        self.record(frame_sample(seconds));
         self.trimmed_mean()
     }
 
     fn record(&mut self, seconds: f32) {
-        let seconds = frame_sample(seconds);
         if self.next == self.history.len() {
             self.history.push(seconds);
         } else {
@@ -578,7 +577,7 @@ mod tests {
             "settled clamped step",
         );
 
-        // With smoothing disabled, the clamped step applies immediately.
+        // With smoothing disabled, the clamped step applies immediately (even above MAX_FRAME_SECONDS for 1..=5 FPS).
         config.compensate_unstable_frame_time = false;
         let mut unsmoothed = FrameTimer::default();
         close(
@@ -586,8 +585,26 @@ mod tests {
             clamped,
             "unsmoothed clamped step",
         );
+        config.fps_clamp = 2;
+        let mut low_fps_unsmoothed = FrameTimer::default();
+        close(
+            low_fps_unsmoothed.adaptation_time(0.016, 1.0, false, &config),
+            0.5,
+            "low fps clamp preserves 1 / 2 without 1/6s clamp",
+        );
+        config.compensate_unstable_frame_time = true;
+        let mut low_fps_smoothed = FrameTimer::default();
+        for _ in 0..8 {
+            low_fps_smoothed.adaptation_time(0.016, 1.0, false, &config);
+        }
+        close(
+            low_fps_smoothed.adaptation_time(0.016, 1.0, false, &config),
+            (6.0 * 0.5 + (0.5 - REMOVED_MAXIMUM_CAP)) / 6.0,
+            "low fps clamp preserves 0.5s samples in history",
+        );
 
         // Negative and out-of-range clamp values leave clamping disabled.
+        config.compensate_unstable_frame_time = false;
         for disabled in [-60, 0, 200] {
             config.fps_clamp = disabled;
             let mut raw = FrameTimer::default();

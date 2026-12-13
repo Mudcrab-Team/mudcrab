@@ -155,7 +155,7 @@ fn expected_range(section: &str, key: &str) -> Option<String> {
         | ("display", "bsaoenable")
         | ("display", "bsaoapplyfog")
         | ("general", "bcompensateunstableframetime") => Some("0 or 1".into()),
-        ("general", "ifpsclamp") => Some("a whole number from 0 to 65535".into()),
+        ("general", "ifpsclamp") => Some("a whole number".into()),
         ("general", "iunstableframetimehistorysize") => Some("a whole number of at least 3".into()),
         ("display", "freinhardwhitescale")
         | ("display", "ffilmicwhitescale")
@@ -213,7 +213,7 @@ fn is_usable(section: &str, key: &str, raw: &str) -> Option<bool> {
         | ("display", "bsaoenable")
         | ("display", "bsaoapplyfog")
         | ("general", "bcompensateunstableframetime") => Some(parse_flag(raw).is_some()),
-        ("general", "ifpsclamp") => Some(raw.parse::<u16>().is_ok()),
+        ("general", "ifpsclamp") => Some(raw.parse::<i32>().is_ok()),
         ("general", "iunstableframetimehistorysize") => {
             Some(raw.parse::<usize>().is_ok_and(|value| value >= 3))
         }
@@ -1134,6 +1134,17 @@ Display bUseMultipleLuminanceReferences 1 - -
         for valid in [1, 60, 199] {
             let clamped = apply(&format!("[General]\niFPSClamp={valid}\n")).retail_hdr;
             assert_eq!(clamped.fps_clamp, valid);
+        }
+        for override_raw in ["-1", "-60", "70000"] {
+            let mut merged = SkyrimIni::default();
+            merged.merge_str("[General]\niFPSClamp=60\n");
+            merged.merge_str(&format!("[General]\niFPSClamp={override_raw}\n"));
+            let mut config = EngineConfig::default();
+            merged.apply_retail_hdr(&mut config);
+            assert_eq!(
+                config.retail_hdr.fps_clamp, 0,
+                "later iFPSClamp={override_raw} must override earlier 60 cleanly"
+            );
         }
     }
 
