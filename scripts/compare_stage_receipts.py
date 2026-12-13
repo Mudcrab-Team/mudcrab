@@ -60,7 +60,10 @@ def identity_matches(key, reference_value, candidate_value):
         a, b = _as_finite_float(reference_value), _as_finite_float(candidate_value)
         if a is None or b is None:
             return False
-        delta = abs(math.remainder(a - b, 360.0))
+        diff = a - b
+        if not math.isfinite(diff):
+            return False
+        delta = abs(math.remainder(diff, 360.0))
         return delta <= max(_f32_ulp(a, b), ANGLE_ABS_TOL)
     if key == "pitch":
         a, b = _as_finite_float(reference_value), _as_finite_float(candidate_value)

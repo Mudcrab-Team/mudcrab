@@ -224,10 +224,15 @@ class CompareStageReceiptsTests(unittest.TestCase):
         short_cand["pose"]["position"] = [1.0]
         self.assertIn("pose position:", run(short_ref, short_cand)[0][0])
 
-        # Oversized JSON integer (10**309) produces a normal mismatch instead of OverflowError.
+        # Oversized JSON integer (10**309) and yaw subtraction overflow produce normal mismatches.
         huge = receipt()
         huge["pose"]["position"] = [10**309, -44530.0, 140.0]
         self.assertIn("pose position:", run(receipt(), huge)[0][0])
+
+        yaw_ref, yaw_cand = receipt(), receipt()
+        yaw_ref["pose"]["yaw"] = 1e308
+        yaw_cand["pose"]["yaw"] = -1e308
+        self.assertIn("pose yaw:", run(yaw_ref, yaw_cand)[0][0])
 
         nan_probe = receipt()
         nan_probe["probes"][0]["world_position"] = [float("nan"), -44485.0, 301.2]

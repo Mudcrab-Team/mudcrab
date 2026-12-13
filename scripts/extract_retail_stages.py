@@ -458,7 +458,7 @@ def solve_sao_factor(
 
 def build_stage_receipt(
     *,
-    build_id: str,
+    build_id: str | None,
     capture_sha256: str,
     image_path: str,
     viewport: list[int],
@@ -611,14 +611,15 @@ def extract_capture(
     *,
     renderdoc_mcp: Path = DEFAULT_RENDERDOC_MCP,
     exe_sha256: str | None = None,
-    ref_height: int = 720,
+    ref_height: int | None = None,
     tail_draws: int = 120,
+    expected_dalc_faces: list[list[int]] | None = None,
 ) -> tuple[dict, dict | None, dict]:
     """Run live RenderDoc extraction and return (main_receipt, pre_vl_receipt, gates_report)."""
     if tail_draws <= 0:
         raise ValueError("tail_draws must be positive")
     capture_hash = sha256_file(capture_path)
-    build_id = exe_sha256 or capture_hash
+    build_id = exe_sha256
     client = RdocMcpClient(renderdoc_mcp)
     try:
         client.tool("open_capture", {"path": str(capture_path)}, timeout=240.0)
@@ -736,7 +737,11 @@ def extract_capture(
             name = spec_probe["name"]
             world_pos = list(spec_probe["position"])
             spec_patch = int(spec_probe.get("patch_px", DEFAULT_PATCH_PX))
-            scaled_patch = scale_patch_px(spec_patch, ref_height, height)
+            scaled_patch = (
+                scale_patch_px(spec_patch, ref_height, height)
+                if ref_height is not None
+                else spec_patch
+            )
             proj_pt = project_world_point(
                 camera["view_proj_unjittered"], camera["position"], world_pos, width, height
             )
@@ -803,6 +808,22 @@ def extract_capture(
                         gate_info["f_gamma"] = ps_cb12[42][0]
                     if len(vs_cb2) >= 3:
                         gate_info["world_3x3"] = [vs_cb2[i][:3] for i in range(3)]
+                    if (
+                        expected_dalc_faces is not None
+                        and "dalc_rows" in gate_info
+                        and "world_3x3" in gate_info
+                    ):
+                        gate_info["dalc_check"] = verify_dalc_matrix(
+                            gate_info["dalc_rows"], gate_info["world_3x3"], expected_dalc_faces
+                        )
+                    else:
+                        gate_info["dalc_check"] = {
+                            "unavailable": (
+                                "expected DALC faces not supplied"
+                                if expected_dalc_faces is None
+                                else "DALC or world matrix missing from draw"
+                            )
+                        }
                     seen_lighting_eids[le] = gate_info
                 lighting_gates[name] = seen_lighting_eids[le]
 
@@ -934,13 +955,38 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True, help="Output stages.json path (Stage 3 = pre-tonemap)")
     parser.add_argument("--pre-vl-out", type=Path, help="Optional output stages.json with Stage 3 = pre-VL composite")
     parser.add_argument("--gates-out", type=Path, help="Optional output JSON for Open Gates 1/2/4 and closure")
-    parser.add_argument("--exe-sha256", help="Pinned SkyrimSE.exe SHA-256 to record as receipt build")
+    parser.add_argument(
+        "--exe-sha256",
+        required=True,
+        help="Pinned SkyrimSE.exe SHA-256 to record as the receipt build identity",
+    )
     parser.add_argument("--renderdoc-mcp", type=Path, default=DEFAULT_RENDERDOC_MCP)
-    parser.add_argument("--ref-height", type=int, default=720, help="Reference viewport height for probe patch_px")
+    parser.add_argument(
+        "--ref-height",
+        type=int,
+        default=None,
+        help="Optional reference viewport height (e.g. 720) to scale probe patch_px angularly",
+    )
     parser.add_argument("--tail-draws", type=int, default=120, help="How many tail draws to scan backwards")
+    parser.add_argument(
+        "--dalc-faces",
+        help="Optional JSON array of 6 [r,g,b] u8 DALC faces (F0..F5) for Gate 2 rotation check",
+    )
     args = parser.parse_args()
     if args.tail_draws <= 0:
         parser.error("--tail-draws must be positive")
+    if args.ref_height is not None and args.ref_height <= 0:
+        parser.error("--ref-height must be positive")
+    expected_dalc_faces = None
+    if args.dalc_faces:
+        parsed_faces = json.loads(args.dalc_faces)
+        if not (
+            isinstance(parsed_faces, list)
+            and len(parsed_faces) == 6
+            and all(isinstance(face, list) and len(face) == 3 for face in parsed_faces)
+        ):
+            parser.error("--dalc-faces must be a JSON array of six [r, g, b] triples")
+        expected_dalc_faces = parsed_faces
 
     spec_doc = json.loads(args.shot_spec.read_text())
     shot = spec_doc["shots"][0] if "shots" in spec_doc else spec_doc
@@ -951,6 +997,7 @@ def main() -> None:
         exe_sha256=args.exe_sha256,
         ref_height=args.ref_height,
         tail_draws=args.tail_draws,
+        expected_dalc_faces=expected_dalc_faces,
     )
     if args.pre_vl_out and prevl_receipt is None:
         sys.exit("error: --pre-vl-out requested, but no SAO+Fog composite draw was found in capture")
