@@ -1992,7 +1992,11 @@ fn setup_terrain_water_fixture(
                     .with_water_multiplier(
                         crate::sky::SkyPalette::SKYRIM_CLEAR_DAY_WATER_MULTIPLIER,
                     )
-                    .with_sun_color(crate::sky::WeatherLighting::SKYRIM_CLEAR_DAY.sunlight)
+                    .with_sun_color(
+                        crate::sky::WeatherLighting::SKYRIM_CLEAR_DAY
+                            .sunlight
+                            .to_color(crate::retail_lighting::LightUnits::Mudcrab),
+                    )
                     .with_reflection_color(DEFAULT_WATER_REFLECTION_COLOR)
                     .with_body(
                         DEFAULT_WATER_SHALLOW_COLOR,
@@ -2772,7 +2776,10 @@ fn setup_world(
     let (sun_colour, ambient_colour) = if units.is_retail() {
         weather_lighting.retail_flat_colours()
     } else {
-        (weather_lighting.sunlight, weather_lighting.mean_ambient())
+        (
+            weather_lighting.sunlight.to_color(units),
+            weather_lighting.mean_ambient(),
+        )
     };
     commands.spawn((
         DirectionalLight {

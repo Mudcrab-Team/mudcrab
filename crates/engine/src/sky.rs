@@ -16,6 +16,7 @@
 //! open at the horizon. The palette, the distances and their blend by time of day come from the weather
 //! record (`weather_sky.rs`).
 
+use crate::retail_lighting::{LightUnits, RawRecordRgb};
 use crate::world::database::CellKey;
 use bevy::{
     asset::{RenderAssetUsages, embedded_asset},
@@ -141,7 +142,7 @@ pub fn dome_mask(elevation_degrees: f32) -> DomeMaskRow {
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct WeatherLighting {
     /// `NAM0`'s Sunlight colour.
-    pub sunlight: Color,
+    pub sunlight: RawRecordRgb,
     /// `DALC`'s six faces in stored order: +X, -X, +Y, -Y, +Z, -Z (the converter schema's
     /// `positive_x` ... `negative_z`).
     ///
@@ -151,21 +152,21 @@ pub struct WeatherLighting {
     /// (Zminus - Zplus)/2 * N.z + mean`, so a stored positive face lights the opposite normal: the
     /// bright sixth face, "Z-", is what an upward normal reads. The record agrees - at sunset the
     /// sixth carries the sunset tint (146,132,131) while the fifth stays a neutral grey (80,83,90).
-    pub ambient_cube: [Color; 6],
+    pub ambient_cube: [RawRecordRgb; 6],
 }
 
 impl WeatherLighting {
     /// `SkyrimClear` (`WTHR` 0x0000081A, as left by Update.esm), day column: `NAM0` Sunlight
     /// 190,181,171 and `DALC` row 2 of 4 (sunrise, day, sunset, night).
     pub const SKYRIM_CLEAR_DAY: Self = Self {
-        sunlight: Color::srgb_u8(190, 181, 171),
+        sunlight: RawRecordRgb::from_bytes([190, 181, 171]),
         ambient_cube: [
-            Color::srgb_u8(108, 146, 164),
-            Color::srgb_u8(94, 134, 142),
-            Color::srgb_u8(101, 145, 154),
-            Color::srgb_u8(100, 135, 155),
-            Color::srgb_u8(77, 129, 136),
-            Color::srgb_u8(191, 214, 221),
+            RawRecordRgb::from_bytes([108, 146, 164]),
+            RawRecordRgb::from_bytes([94, 134, 142]),
+            RawRecordRgb::from_bytes([101, 145, 154]),
+            RawRecordRgb::from_bytes([100, 135, 155]),
+            RawRecordRgb::from_bytes([77, 129, 136]),
+            RawRecordRgb::from_bytes([191, 214, 221]),
         ],
     };
 
@@ -177,7 +178,8 @@ impl WeatherLighting {
     /// sRGB decode; the faces are decoded here because the engine composes in linear light.
     pub fn ambient_toward(&self, normal: Vec3) -> LinearRgba {
         let [x_plus, x_minus, y_plus, y_minus, z_plus, z_minus] =
-            self.ambient_cube.map(|face| face.to_linear());
+            // colour-space: mudcrab-only because Mudcrab profile decodes sRGB record colours
+            self.ambient_cube.map(|face| face.to_linear(LightUnits::Mudcrab));
         let mean = (x_plus + x_minus + y_plus + y_minus + z_plus + z_minus) * (1.0 / 6.0);
         let dx = (x_minus - x_plus) * 0.5;
         let dy = (y_minus - y_plus) * 0.5;
@@ -202,7 +204,7 @@ impl WeatherLighting {
     pub fn retail_flat_colours(&self) -> (Color, Color) {
         let mean = self.directional_ambient().mean;
         (
-            crate::retail_lighting::raw_colour(self.sunlight),
+            self.sunlight.to_color(LightUnits::Retail),
             Color::linear_rgb(mean.x, mean.y, mean.z),
         )
     }
@@ -224,10 +226,7 @@ impl WeatherLighting {
     pub fn directional_ambient(&self) -> DirectionalAmbientCube {
         // F0 to F5 in file order. Their record names are labels: the first of each pair is the
         // negative-side colour (NEEDS 41, reviewed), so the slopes follow the formula.
-        let [f0, f1, f2, f3, f4, f5] = self.ambient_cube.map(|face| {
-            let raw = face.to_srgba();
-            Vec3::new(raw.red, raw.green, raw.blue)
-        });
+        let [f0, f1, f2, f3, f4, f5] = self.ambient_cube.map(RawRecordRgb::raw_vec3);
         DirectionalAmbientCube {
             enabled: true,
             mean: (f0 + f1 + f2 + f3 + f4 + f5) * (1.0 / 6.0),
@@ -247,12 +246,12 @@ impl Default for WeatherLighting {
 /// The colours one weather gives the sky at one time of day.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct SkyPalette {
-    pub upper: Color,
-    pub lower: Color,
-    pub horizon: Color,
+    pub upper: RawRecordRgb,
+    pub lower: RawRecordRgb,
+    pub horizon: RawRecordRgb,
     /// `NAM0`'s Fog Near colour: the colour vanilla's fog starts from at the camera.
-    pub fog_near: Color,
-    pub fog_far: Color,
+    pub fog_near: RawRecordRgb,
+    pub fog_far: RawRecordRgb,
     /// The weather's fog distances. `None` when the record omitted a fog field: no fog is drawn.
     pub fog_ramp: Option<FogRamp>,
     /// Mudcrab uses this to scale the look: the fog distances are divided by it, so a larger value is a denser fog.
@@ -276,11 +275,11 @@ impl SkyPalette {
     /// colours are 8-bit sRGB values. A world database run reads the record instead
     /// (`weather_sky.rs`); this constant serves the fixtures that have no database.
     pub const SKYRIM_CLEAR_DAY: Self = Self {
-        upper: Color::srgb_u8(21, 77, 117),
-        lower: Color::srgb_u8(60, 135, 183),
-        horizon: Color::srgb_u8(125, 163, 183),
-        fog_near: Color::srgb_u8(35, 98, 124),
-        fog_far: Color::srgb_u8(116, 168, 203),
+        upper: RawRecordRgb::from_bytes([21, 77, 117]),
+        lower: RawRecordRgb::from_bytes([60, 135, 183]),
+        horizon: RawRecordRgb::from_bytes([125, 163, 183]),
+        fog_near: RawRecordRgb::from_bytes([35, 98, 124]),
+        fog_far: RawRecordRgb::from_bytes([116, 168, 203]),
         // The day column of the record's `FNAM`: near 0, far 80,000, power 0.4, max 0.85.
         fog_ramp: Some(FogRamp {
             near: 0.0,
@@ -301,20 +300,23 @@ impl SkyPalette {
 
     /// The Fog Near colour with the same brightness scale as the clear colour, linear.
     pub fn fog_near_colour(&self) -> Color {
-        self.scaled(self.fog_near.to_linear())
+        // colour-space: mudcrab-only because Mudcrab profile decodes sRGB record colours
+        self.scaled(self.fog_near.to_linear(LightUnits::Mudcrab))
     }
 
     /// The Fog Near and Fog Far colours a fog look draws, with the brightness scale: decoded from
     /// sRGB under [`FogLook::Mudcrab`], and the record's bytes / 255 under [`FogLook::Retail`]
     /// (SPEC-1 section 2.1).
     fn fog_colours(&self, look: FogLook) -> (Color, Color) {
-        let linear = |colour: Color| match look {
-            FogLook::Mudcrab => colour.to_linear(),
-            FogLook::Retail => crate::retail_lighting::raw_colour(colour).to_linear(),
+        let units = match look {
+            FogLook::Mudcrab => LightUnits::Mudcrab,
+            FogLook::Retail => LightUnits::Retail,
         };
         (
-            self.scaled(linear(self.fog_near)),
-            self.scaled(linear(self.fog_far)),
+            // colour-space: [near-lighting.md](../../../docs/specs/engine/near-lighting.md) (`LightUnits::Retail` keeps raw byte/255; `LightUnits::Mudcrab` decodes sRGB)
+            self.scaled(self.fog_near.to_linear(units)),
+            // colour-space: [near-lighting.md](../../../docs/specs/engine/near-lighting.md) (`LightUnits::Retail` keeps raw byte/255; `LightUnits::Mudcrab` decodes sRGB)
+            self.scaled(self.fog_far.to_linear(units)),
         )
     }
 
@@ -329,7 +331,10 @@ impl SkyPalette {
     /// The colour the camera clears to: Fog Far outside, black inside an interior cell.
     pub fn clear_colour(&self, space: CameraSpace) -> Color {
         match space {
-            CameraSpace::Exterior => self.scaled(self.fog_far.to_linear()),
+            CameraSpace::Exterior => {
+                // colour-space: mudcrab-only because Mudcrab profile decodes sRGB record colours
+                self.scaled(self.fog_far.to_linear(LightUnits::Mudcrab))
+            }
             CameraSpace::Interior => Color::BLACK,
         }
     }
@@ -342,14 +347,14 @@ impl Default for SkyPalette {
 }
 
 fn mix_row(palette: &SkyPalette, mask: DomeMaskRow) -> Srgba {
-    let horizon = palette.horizon.to_srgba();
-    let lower = palette.lower.to_srgba();
-    let upper = palette.upper.to_srgba();
+    let [hr, hg, hb] = palette.horizon.raw_array();
+    let [lr, lg, lb] = palette.lower.raw_array();
+    let [ur, ug, ub] = palette.upper.raw_array();
     let mix = |h: f32, l: f32, u: f32| mask.horizon * h + mask.lower * l + mask.upper * u;
     Srgba::new(
-        mix(horizon.red, lower.red, upper.red),
-        mix(horizon.green, lower.green, upper.green),
-        mix(horizon.blue, lower.blue, upper.blue),
+        mix(hr, lr, ur),
+        mix(hg, lg, ug),
+        mix(hb, lb, ub),
         mask.alpha,
     )
 }
@@ -790,7 +795,11 @@ fn apply_sky(
         .is_none_or(|settings| settings.fog)
         .then(|| underwater.fog())
         .flatten();
-    let clear = below.map_or(sky_clear, |fog| fog.color);
+    let units = match look {
+        FogLook::Mudcrab => LightUnits::Mudcrab,
+        FogLook::Retail => LightUnits::Retail,
+    };
+    let clear = below.map_or(sky_clear, |fog| fog.color.to_color(units));
     for mut camera in &mut cameras {
         let current = match camera.clear_color {
             ClearColorConfig::Custom(colour) => Some(colour),
@@ -989,7 +998,7 @@ pub(crate) fn drive_exterior_lighting(
     } else {
         0.0
     };
-    let colour = crate::retail_lighting::raw_colour(lighting.sunlight);
+    let colour = lighting.sunlight.to_color(LightUnits::Retail);
     for mut sun in &mut suns {
         if sun.color != colour || sun.illuminance != illuminance {
             sun.color = colour;
@@ -1334,11 +1343,11 @@ mod tests {
     #[test]
     fn skyrim_clear_day_matches_the_weather_record() {
         let palette = SkyPalette::SKYRIM_CLEAR_DAY;
-        assert_eq!(palette.upper, Color::srgb_u8(21, 77, 117));
-        assert_eq!(palette.lower, Color::srgb_u8(60, 135, 183));
-        assert_eq!(palette.horizon, Color::srgb_u8(125, 163, 183));
-        assert_eq!(palette.fog_near, Color::srgb_u8(35, 98, 124));
-        assert_eq!(palette.fog_far, Color::srgb_u8(116, 168, 203));
+        assert_eq!(palette.upper, RawRecordRgb::from_bytes([21, 77, 117]));
+        assert_eq!(palette.lower, RawRecordRgb::from_bytes([60, 135, 183]));
+        assert_eq!(palette.horizon, RawRecordRgb::from_bytes([125, 163, 183]));
+        assert_eq!(palette.fog_near, RawRecordRgb::from_bytes([35, 98, 124]));
+        assert_eq!(palette.fog_far, RawRecordRgb::from_bytes([116, 168, 203]));
         assert_eq!(palette.brightness, 1.0);
         assert_eq!(SkyPalette::default(), palette);
     }
@@ -1492,16 +1501,23 @@ mod tests {
         };
         let above = clear(&app);
         let fog = UnderwaterFog {
-            color: Color::srgb(0.1, 0.2, 0.05),
+            color: RawRecordRgb::from_rgb(0.1, 0.2, 0.05),
             near: -500.0,
             far: 1600.0,
             source: crate::underwater::UnderwaterFogSource::NoRecord,
         };
         app.insert_resource(UnderwaterState::below(fog));
         app.update();
-        assert_eq!(clear(&app), fog.color);
+        assert_eq!(clear(&app), fog.color.to_color(LightUnits::Mudcrab));
         let (_, _, _, visibility) = only_dome(&mut app);
         assert_eq!(visibility, Visibility::Hidden);
+        // Under `skyrim`, the underwater clear colour keeps the raw channels with no sRGB decode.
+        app.insert_resource(crate::visual_profile::VisualProfile::Skyrim);
+        app.update();
+        assert_eq!(clear(&app), fog.color.to_color(LightUnits::Retail));
+        assert_ne!(clear(&app), fog.color.to_color(LightUnits::Mudcrab));
+        app.world_mut()
+            .remove_resource::<crate::visual_profile::VisualProfile>();
         // Out of the water the sky comes back.
         app.insert_resource(UnderwaterState::default());
         app.update();
@@ -1908,11 +1924,8 @@ mod tests {
     /// The sunlight is the record's warm white, not pure white: it is what tints sunlit surfaces.
     #[test]
     fn clear_day_sunlight_is_the_records_warm_white() {
-        let sun = WeatherLighting::default().sunlight.to_srgba();
-        assert_eq!(
-            [sun.red, sun.green, sun.blue].map(|c| (c * 255.0).round() as u8),
-            [190, 181, 171]
-        );
+        let sun = WeatherLighting::default().sunlight.raw_array();
+        assert_eq!(sun.map(|c| (c * 255.0).round() as u8), [190, 181, 171]);
     }
 
     /// The fog is the weather's power ramp: near, far and power from the record, the cap from its
@@ -2036,7 +2049,7 @@ mod tests {
         );
         assert_eq!(retail.directional_light_color, Color::NONE);
         // The ramp is the same; the colours are the record's bytes / 255, with no sRGB decode.
-        let far = crate::retail_lighting::raw_colour(palette.fog_far).to_linear();
+        let far = palette.fog_far.to_linear(LightUnits::Retail);
         assert_eq!(retail.color.to_linear().red, far.red);
         assert_ne!(retail.color, mudcrab.color);
         assert!(same_falloff(&retail, &mudcrab));
@@ -2312,8 +2325,8 @@ mod tests {
         let pass = app.world().get::<RetailFogPass>(camera).unwrap();
         assert_eq!((pass.near(), pass.far()), (50.0, 450.0));
         assert_eq!((pass.power(), pass.max()), (0.5, 0.6));
-        let near = crate::retail_lighting::raw_colour(palette.fog_near).to_linear();
-        let far = crate::retail_lighting::raw_colour(palette.fog_far).to_linear();
+        let near = palette.fog_near.to_linear(LightUnits::Retail);
+        let far = palette.fog_far.to_linear(LightUnits::Retail);
         assert_eq!(pass.near_rgb(), [near.red, near.green, near.blue]);
         assert_eq!(pass.far_rgb(), [far.red, far.green, far.blue]);
         // It is the same ramp the camera fog holds for the blended draws.
@@ -2573,7 +2586,9 @@ mod tests {
             .world_mut()
             .spawn((
                 DirectionalLight {
-                    color: WeatherLighting::default().sunlight,
+                    color: WeatherLighting::default()
+                        .sunlight
+                        .to_color(LightUnits::Mudcrab),
                     illuminance: crate::lights::SUN_ILLUMINANCE,
                     ..default()
                 },
@@ -2641,7 +2656,9 @@ mod tests {
         app.update();
         assert_eq!(
             app.world().get::<DirectionalLight>(sun).unwrap().color,
-            WeatherLighting::default().sunlight
+            WeatherLighting::default()
+                .sunlight
+                .to_color(LightUnits::Mudcrab)
         );
         assert_eq!(
             app.world().resource::<GlobalAmbientLight>().color,
@@ -2655,7 +2672,9 @@ mod tests {
         app.update();
         assert_eq!(
             app.world().get::<DirectionalLight>(sun).unwrap().color,
-            WeatherLighting::default().sunlight
+            WeatherLighting::default()
+                .sunlight
+                .to_color(LightUnits::Mudcrab)
         );
     }
 
@@ -2750,14 +2769,14 @@ mod tests {
     }
 
     /// Six faces with a different value on every face and channel, so a swapped face, axis or sign
-    /// shows. Values are raw colour values (a `Color::srgb` colour is not decoded by the cube). Worked by hand:
+    /// shows. Values are raw colour values (a `RawRecordRgb` colour is not decoded by the cube). Worked by hand:
     /// the mean is (2.5, 2.0, 3.1) / 6 = (0.416667, 0.333333, 0.516667), slope X is
     /// (face 1 - face 0) / 2 = (-0.2, 0.3, -0.3), slope Y is (face 3 - face 2) / 2 =
     /// (0.3, -0.2, -0.2) and slope Z is (face 5 - face 4) / 2 = (0.25, -0.1, 0.15).
     fn six_known_faces() -> WeatherLighting {
-        let face = |r, g, b| Color::srgb(r, g, b);
+        let face = RawRecordRgb::from_rgb;
         WeatherLighting {
-            sunlight: Color::BLACK,
+            sunlight: RawRecordRgb::BLACK,
             ambient_cube: [
                 face(0.6, 0.1, 0.8),
                 face(0.2, 0.7, 0.2),
@@ -2824,8 +2843,8 @@ mod tests {
     #[test]
     fn the_cube_applies_f0_to_f5_on_the_axes_needs_41_names() {
         let lighting = WeatherLighting {
-            sunlight: Color::BLACK,
-            ambient_cube: [0.0, 0.6, 0.1, 0.9, 0.2, 0.3].map(|g| Color::srgb(g, g, g)),
+            sunlight: RawRecordRgb::BLACK,
+            ambient_cube: [0.0, 0.6, 0.1, 0.9, 0.2, 0.3].map(|g| RawRecordRgb::from_rgb(g, g, g)),
         };
         let cube = lighting.directional_ambient();
         // (Creation normal, expected grey). Engine normal = (cx, cz, -cy).
@@ -2865,8 +2884,8 @@ mod tests {
             [128, 77, 230],
         ];
         let lighting = WeatherLighting {
-            sunlight: Color::BLACK,
-            ambient_cube: colors.map(|[r, g, b]| Color::srgb_u8(r, g, b)),
+            sunlight: RawRecordRgb::BLACK,
+            ambient_cube: colors.map(RawRecordRgb::from_bytes),
         };
         let near = lighting.directional_ambient();
         let lod = AmbientCube::from_dalc(&DirectionalAmbient {

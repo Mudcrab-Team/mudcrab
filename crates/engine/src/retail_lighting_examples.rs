@@ -254,7 +254,7 @@ fn check_exterior(expected: &ExteriorExpected) {
     near(block.sunlight_scale, expected.sun_scale, "SunlightScale");
 
     let lighting = sky.lighting_at(hour).unwrap();
-    let sun_colour = linear(raw_colour(lighting.sunlight)) * block.sunlight_scale;
+    let sun_colour = linear(lighting.sunlight.to_color(LightUnits::Retail)) * block.sunlight_scale;
     close(sun_colour, expected.cb2_1, "cb2[1]");
     let toward = sun_direction(hour, TIMING, EXE_SUN_DEFAULTS).unwrap();
     let toward = Vec3::new(toward.x, -toward.z, toward.y);
@@ -285,8 +285,8 @@ fn check_exterior(expected: &ExteriorExpected) {
         far: ramp.far,
         power: ramp.power,
         max: ramp.max,
-        near_colour: linear(raw_colour(palette.fog_near)),
-        far_colour: linear(raw_colour(palette.fog_far)),
+        near_colour: linear(palette.fog_near.to_color(LightUnits::Retail)),
+        far_colour: linear(palette.fog_far.to_color(LightUnits::Retail)),
     };
     let f = fog.factor(5000.0);
     near(f, expected.vertex_f, "vertex F");

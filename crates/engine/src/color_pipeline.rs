@@ -247,7 +247,7 @@ impl ApprovedLook {
     /// `fog_density_scale` (0.25 draws the weather's fog four times as far out). The fog
     /// distances and the Fog Near colour stay the weather's.
     fn sky_palette_over(&self, base: SkyPalette) -> SkyPalette {
-        let rgb = |[r, g, b]: [u8; 3]| Color::srgb_u8(r, g, b);
+        let rgb = crate::retail_lighting::RawRecordRgb::from_bytes;
         SkyPalette {
             upper: rgb(self.sky.upper_srgb_u8),
             lower: rgb(self.sky.lower_srgb_u8),
@@ -1043,10 +1043,10 @@ mod tests {
         assert_eq!(
             source.sky_palette(SceneVisualPreset::CoolGray, 12.0),
             SkyPalette {
-                upper: Color::srgb_u8(178, 187, 198),
-                lower: Color::srgb_u8(194, 202, 209),
-                horizon: Color::srgb_u8(207, 214, 220),
-                fog_far: Color::srgb_u8(210, 222, 235),
+                upper: crate::retail_lighting::RawRecordRgb::from_bytes([178, 187, 198]),
+                lower: crate::retail_lighting::RawRecordRgb::from_bytes([194, 202, 209]),
+                horizon: crate::retail_lighting::RawRecordRgb::from_bytes([207, 214, 220]),
+                fog_far: crate::retail_lighting::RawRecordRgb::from_bytes([210, 222, 235]),
                 fog_density_scale: 0.25,
                 ..SkyPalette::SKYRIM_CLEAR_DAY
             }
@@ -1658,10 +1658,16 @@ mod tests {
         }
         // Nothing of the approved snapshot's grey, density or the built-in constant is left.
         let palette = source.sky_palette(SceneVisualPreset::CoolGray, 12.0);
-        assert_ne!(palette.fog_far, Color::srgb_u8(210, 222, 235));
+        assert_ne!(
+            palette.fog_far,
+            crate::retail_lighting::RawRecordRgb::from_bytes([210, 222, 235])
+        );
         assert_eq!(palette.fog_density_scale, 1.0);
         assert_eq!(palette.fog_ramp.unwrap().far, 90_000.0);
-        assert_eq!(palette.fog_far, Color::srgb_u8(60, 61, 62));
+        assert_eq!(
+            palette.fog_far,
+            crate::retail_lighting::RawRecordRgb::from_bytes([60, 61, 62])
+        );
     }
 
     /// `vivid` starts from the weather and changes nothing. `cool-gray` changes the sky colours,
@@ -1676,7 +1682,10 @@ mod tests {
         let weather = source.weather.as_ref().unwrap().palette_at(12.0);
         assert_eq!(source.sky_palette(SceneVisualPreset::Vivid, 12.0), weather);
         let gray = source.sky_palette(SceneVisualPreset::CoolGray, 12.0);
-        assert_eq!(gray.fog_far, Color::srgb_u8(210, 222, 235));
+        assert_eq!(
+            gray.fog_far,
+            crate::retail_lighting::RawRecordRgb::from_bytes([210, 222, 235])
+        );
         assert_eq!(gray.fog_density_scale, 0.25);
         assert_eq!(gray.fog_ramp, weather.fog_ramp);
         assert_eq!(gray.fog_near, weather.fog_near);

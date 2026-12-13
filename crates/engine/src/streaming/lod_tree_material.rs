@@ -7,7 +7,7 @@ use super::lod_object_material::{
 use crate::{
     config::EngineConfig,
     lights::AMBIENT_ILLUMINANCE,
-    retail_lighting::raw_colour,
+    retail_lighting::LightUnits,
     sky::WeatherLighting,
     sun::GameClock,
     visual_profile::VisualProfile,
@@ -273,7 +273,10 @@ fn retail_tree_lighting(
         .worldspace_climate(world)
         .and_then(|id| catalog.sun_timing(id))?;
     let (sun, ambient) = match distant_tree_light(weather, timing, hour) {
-        Ok(light) => (raw_colour(light.sunlight), raw_colour(light.ambient)),
+        Ok(light) => (
+            light.sunlight.to_color(LightUnits::Retail),
+            light.ambient.to_color(LightUnits::Retail),
+        ),
         Err(missing) => {
             gaps.extend(missing);
             // STAND-IN(#1007): the near objects' fixed day light replaces the record at every

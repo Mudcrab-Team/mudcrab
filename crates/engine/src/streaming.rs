@@ -6213,7 +6213,12 @@ fn water_material(
                     .as_ref(),
             )
             .with_interior(interior)
-            .with_sun_color(crate::sky::WeatherLighting::SKYRIM_CLEAR_DAY.sunlight)
+            .with_sun_color(
+                // STAND-IN(#1087): initial water sun colour before the live weather driver syncs.
+                crate::sky::WeatherLighting::SKYRIM_CLEAR_DAY
+                    .sunlight
+                    .to_color(crate::retail_lighting::LightUnits::Mudcrab),
+            )
             .with_reflection_magnitude(
                 colors
                     .and_then(|colors| colors.reflection_magnitude)
@@ -6595,7 +6600,7 @@ mod tests {
         // The sun colour is the weather's sunlight, and an exterior is not an interior.
         let sunlight = crate::sky::WeatherLighting::SKYRIM_CLEAR_DAY
             .sunlight
-            .to_linear();
+            .to_linear(crate::retail_lighting::LightUnits::Mudcrab);
         assert!((sun.x - sunlight.red).abs() < 1.0e-6);
         assert_eq!(interior, 0.0);
         let indoors = water_material(

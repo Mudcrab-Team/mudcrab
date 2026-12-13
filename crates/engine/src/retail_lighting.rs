@@ -132,6 +132,56 @@ pub fn raw_bytes(bytes: [u8; 3]) -> Color {
     raw_colour(Color::srgb_u8(bytes[0], bytes[1], bytes[2]))
 }
 
+/// An authored record RGB colour stored as raw `[0, 1]` channels (`byte / 255.0`), before any
+/// profile-specific colour-space interpretation.
+///
+/// Under `skyrim` (`LightUnits::Retail`), channels are read directly as linear values (`byte / 255`,
+/// [near-lighting.md](../../../docs/specs/engine/near-lighting.md)). Under `mudcrab`
+/// (`LightUnits::Mudcrab`), they are decoded from sRGB.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RawRecordRgb([f32; 3]);
+
+impl RawRecordRgb {
+    pub const BLACK: Self = Self([0.0; 3]);
+    pub const WHITE: Self = Self([1.0; 3]);
+
+    pub const fn from_bytes(rgb: [u8; 3]) -> Self {
+        Self([
+            rgb[0] as f32 / 255.0,
+            rgb[1] as f32 / 255.0,
+            rgb[2] as f32 / 255.0,
+        ])
+    }
+
+    pub const fn from_rgb(r: f32, g: f32, b: f32) -> Self {
+        Self([r, g, b])
+    }
+
+    pub const fn raw_array(self) -> [f32; 3] {
+        self.0
+    }
+
+    pub fn raw_vec3(self) -> Vec3 {
+        Vec3::from_array(self.0)
+    }
+
+    pub fn to_color(self, units: LightUnits) -> Color {
+        match units {
+            LightUnits::Retail => Color::linear_rgb(self.0[0], self.0[1], self.0[2]),
+            // colour-space: mudcrab-only because Mudcrab profile decodes sRGB record colours
+            LightUnits::Mudcrab => Color::srgb(self.0[0], self.0[1], self.0[2]),
+        }
+    }
+
+    pub fn to_linear(self, units: LightUnits) -> LinearRgba {
+        match units {
+            LightUnits::Retail => LinearRgba::rgb(self.0[0], self.0[1], self.0[2]),
+            // colour-space: mudcrab-only because Mudcrab profile decodes sRGB record colours
+            LightUnits::Mudcrab => Color::srgb(self.0[0], self.0[1], self.0[2]).to_linear(),
+        }
+    }
+}
+
 /// The Bevy illuminance of the sun or the interior key light: `cb2[1] = colour x fade x
 /// SunlightScale` (section 2.3). The colour stays on the light and the fade is 1.
 pub fn sun_illuminance(sunlight_scale: f32) -> f32 {
@@ -288,3 +338,44 @@ mod examples;
 #[cfg(test)]
 #[path = "retail_output_examples.rs"]
 mod output_examples;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_record_rgb_decodes_only_under_mudcrab() {
+        let rgb = RawRecordRgb::from_bytes([128, 64, 255]);
+        assert_eq!(rgb.raw_array(), [128.0 / 255.0, 64.0 / 255.0, 1.0]);
+        assert_eq!(rgb.raw_vec3(), Vec3::new(128.0 / 255.0, 64.0 / 255.0, 1.0));
+        assert_eq!(RawRecordRgb::BLACK, RawRecordRgb::from_bytes([0, 0, 0]));
+        assert_eq!(
+            RawRecordRgb::WHITE,
+            RawRecordRgb::from_bytes([255, 255, 255])
+        );
+        assert_eq!(
+            RawRecordRgb::from_rgb(0.5, 0.25, 0.75).raw_array(),
+            [0.5, 0.25, 0.75]
+        );
+
+        assert_eq!(
+            rgb.to_color(LightUnits::Retail),
+            Color::linear_rgb(128.0 / 255.0, 64.0 / 255.0, 1.0)
+        );
+        assert_eq!(
+            rgb.to_linear(LightUnits::Retail),
+            LinearRgba::rgb(128.0 / 255.0, 64.0 / 255.0, 1.0)
+        );
+
+        let expected_srgb = Color::srgb(128.0 / 255.0, 64.0 / 255.0, 1.0);
+        assert_eq!(rgb.to_color(LightUnits::Mudcrab), expected_srgb);
+        assert_eq!(
+            rgb.to_linear(LightUnits::Mudcrab),
+            expected_srgb.to_linear()
+        );
+        assert_ne!(
+            rgb.to_linear(LightUnits::Retail),
+            rgb.to_linear(LightUnits::Mudcrab)
+        );
+    }
+}
