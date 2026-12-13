@@ -49,14 +49,18 @@ impl FrameTimer {
             self.capacity = capacity;
             self.next = 0;
         }
-        self.record(seconds);
+        let step_seconds = match u16::try_from(config.fps_clamp) {
+            Ok(fps @ 1..=199) => 1.0 / f32::from(fps),
+            _ => seconds,
+        };
+        self.record(step_seconds);
         if paused {
             return config.menu_adapt_timer;
         }
-        let step = match config.fps_clamp {
-            1..=199 => 1.0 / f32::from(config.fps_clamp),
-            _ if config.compensate_unstable_frame_time => self.trimmed_mean(),
-            _ => frame_sample(seconds),
+        let step = if config.compensate_unstable_frame_time {
+            self.trimmed_mean()
+        } else {
+            frame_sample(step_seconds)
         };
         step * multiplier
     }
@@ -541,5 +545,57 @@ mod tests {
         let mut timer = FrameTimer::default();
         assert!(timer.push(f32::NAN) >= 0.0);
         assert!(timer.push(-1.0) >= 0.0);
+    }
+
+    #[test]
+    fn clamped_frame_time_blends_through_smoothing_when_enabled() {
+        let mut config = super::super::retail_hdr::RetailHdrConfig {
+            fps_clamp: 30,
+            compensate_unstable_frame_time: true,
+            ..Default::default()
+        };
+        let mut timer = FrameTimer::default();
+        let clamped = 1.0 / 30.0;
+        // Frame 1 removes the new 1/30 max and the 0.016 min, leaving 0.016 from prefill.
+        close(
+            timer.adaptation_time(0.2, 1.0, false, &config),
+            0.016,
+            "frame 1",
+        );
+        // Frame 2 keeps one 1/30 sample in the remaining 6 slots: blends toward 1/30.
+        let expected_frame_2 = (5.0 * HISTORY_PREFILL + clamped) / 6.0;
+        close(
+            timer.adaptation_time(0.2, 1.0, false, &config),
+            expected_frame_2,
+            "frame 2",
+        );
+        for _ in 0..8 {
+            timer.adaptation_time(0.2, 1.0, false, &config);
+        }
+        close(
+            timer.adaptation_time(0.2, 1.0, false, &config),
+            clamped,
+            "settled clamped step",
+        );
+
+        // With smoothing disabled, the clamped step applies immediately.
+        config.compensate_unstable_frame_time = false;
+        let mut unsmoothed = FrameTimer::default();
+        close(
+            unsmoothed.adaptation_time(0.2, 1.0, false, &config),
+            clamped,
+            "unsmoothed clamped step",
+        );
+
+        // Negative and out-of-range clamp values leave clamping disabled.
+        for disabled in [-60, 0, 200] {
+            config.fps_clamp = disabled;
+            let mut raw = FrameTimer::default();
+            close(
+                raw.adaptation_time(0.05, 1.0, false, &config),
+                0.05,
+                "disabled clamp uses measured time",
+            );
+        }
     }
 }

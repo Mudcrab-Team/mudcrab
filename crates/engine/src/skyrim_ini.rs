@@ -405,7 +405,7 @@ impl SkyrimIni {
             }
         }
         if let Some(raw) = self.get("General", "iFPSClamp") {
-            match raw.parse::<u16>() {
+            match raw.parse::<i32>() {
                 Ok(value @ 1..=199) => hdr.fps_clamp = value,
                 Ok(_) => hdr.fps_clamp = 0,
                 Err(_) => eprintln!("warning: ignoring iFPSClamp={raw:?}; expected a whole number"),
@@ -1126,6 +1126,15 @@ Display bUseMultipleLuminanceReferences 1 - -
         let reversed = apply("[Display]\nfGammaMin=1.5\nfGammaMax=0.7\n").retail_hdr;
         assert_eq!(reversed.gamma_min, 0.6);
         assert_eq!(reversed.gamma_max, 1.4);
+
+        for raw in ["-60", "-1", "0", "200", "70000"] {
+            let clamped = apply(&format!("[General]\niFPSClamp={raw}\n")).retail_hdr;
+            assert_eq!(clamped.fps_clamp, 0, "iFPSClamp={raw}");
+        }
+        for valid in [1, 60, 199] {
+            let clamped = apply(&format!("[General]\niFPSClamp={valid}\n")).retail_hdr;
+            assert_eq!(clamped.fps_clamp, valid);
+        }
     }
 
     #[test]

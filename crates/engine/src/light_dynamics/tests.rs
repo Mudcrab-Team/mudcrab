@@ -403,7 +403,7 @@ mod system {
     /// clamp (`iFPSClamp`) sets its step too: the measured frame time then has no effect.
     #[test]
     fn the_skyrim_flicker_takes_the_engine_frame_clamp() {
-        let phase_after = |fps_clamp: u16, millis: u64| {
+        let phase_after = |fps_clamp: i32, millis: u64| {
             let mut config = EngineConfig::default();
             config.retail_hdr.fps_clamp = fps_clamp;
             let mut app = app_with(config, Vec3::ZERO);
