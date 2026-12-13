@@ -282,8 +282,11 @@ struct ResolvedRaceSpeeds {
 }
 
 /// Checks movement-speed table prerequisites and loads `default_objects`.
-pub(crate) fn check_movement_prerequisites(connection: &Connection) -> Option<DefaultObjects> {
-    let has = |table: &str| -> bool {
+pub(crate) fn check_movement_prerequisites(
+    connection: &Connection,
+    mut diagnostics: Option<&mut crate::world::startup_diagnostics::StartupDiagnostics>,
+) -> Option<DefaultObjects> {
+    let mut has = |table: &str| -> bool {
         match connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
             [table],
@@ -291,21 +294,31 @@ pub(crate) fn check_movement_prerequisites(connection: &Connection) -> Option<De
         ) {
             Ok(exists) => exists,
             Err(error) => {
-                warn!("actors: cannot check `{table}` table ({error}); treating as absent");
+                crate::world::startup_diagnostics::record_or_emit(
+                    diagnostics.as_deref_mut(),
+                    crate::world::startup_diagnostics::StartupLogLevel::Warn,
+                    format!("actors: cannot check `{table}` table ({error}); treating as absent"),
+                );
                 false
             }
         }
     };
     if !(has("movement_types") && has("race_movement_links") && has("records")) {
-        info!(
-            "actors: the world database has no movement tables; actors keep the stand-in gait thresholds"
+        crate::world::startup_diagnostics::record_or_emit(
+            diagnostics,
+            crate::world::startup_diagnostics::StartupLogLevel::Info,
+            "actors: the world database has no movement tables; actors keep the stand-in gait thresholds",
         );
         return None;
     }
     match DefaultObjects::read(connection) {
         Ok(defaults) => Some(defaults),
         Err(error) => {
-            info!("actors: default objects are unreadable ({error:#}); no record speeds");
+            crate::world::startup_diagnostics::record_or_emit(
+                diagnostics,
+                crate::world::startup_diagnostics::StartupLogLevel::Info,
+                format!("actors: default objects are unreadable ({error:#}); no record speeds"),
+            );
             None
         }
     }
@@ -331,7 +344,7 @@ impl ActorMovementCatalog {
         if actors.is_empty() {
             return Self::default();
         }
-        let Some(defaults) = check_movement_prerequisites(connection) else {
+        let Some(defaults) = check_movement_prerequisites(connection, None) else {
             return Self::default();
         };
         let npcs = match NpcSpeedTable::read(connection) {
@@ -343,7 +356,7 @@ impl ActorMovementCatalog {
                 return Self::default();
             }
         };
-        Self::resolve_with_table(connection, &actors, &defaults, &npcs)
+        Self::resolve_with_table(connection, &actors, &defaults, &npcs, None)
     }
 
     /// Resolves actor movement speeds using a pre-scanned [`NpcSpeedTable`].
@@ -352,6 +365,7 @@ impl ActorMovementCatalog {
         actors: &[(u32, u32)],
         defaults: &DefaultObjects,
         npcs: &NpcSpeedTable,
+        mut diagnostics: Option<&mut crate::world::startup_diagnostics::StartupDiagnostics>,
     ) -> Self {
         let mut catalog = Self::default();
         if actors.is_empty() {
@@ -371,7 +385,11 @@ impl ActorMovementCatalog {
                             default_objects_absent = true;
                         }
                         for warning in &resolved.warnings {
-                            warn!(race_id = format_args!("{race:08X}"), "actors: {warning}");
+                            crate::world::startup_diagnostics::record_or_emit(
+                                diagnostics.as_deref_mut(),
+                                crate::world::startup_diagnostics::StartupLogLevel::Warn,
+                                format!("actors: {warning} (race {race:08X})"),
+                            );
                         }
                     }
                     result
@@ -380,10 +398,12 @@ impl ActorMovementCatalog {
             let resolved = race_speeds.and_then(|race_speeds| {
                 npcs.resolve_speed_multiplier(*base).map(|multiplier| {
                     if multiplier.percent() == 0 {
-                        warn!(
-                            npc_id = format_args!("{base:08X}"),
-                            race_id = format_args!("{race:08X}"),
-                            "actors: NPC_ ACBS speed multiplier is 0%; actor speeds scale to 0"
+                        crate::world::startup_diagnostics::record_or_emit(
+                            diagnostics.as_deref_mut(),
+                            crate::world::startup_diagnostics::StartupLogLevel::Warn,
+                            format!(
+                                "actors: NPC_ {base:08X} (race {race:08X}) ACBS speed multiplier is 0%; actor speeds scale to 0"
+                            ),
                         );
                     }
                     ActorMovementSpeeds::new(race_speeds.walk, race_speeds.run, multiplier)
@@ -397,18 +417,21 @@ impl ActorMovementCatalog {
             }
         }
         if default_objects_absent {
-            warn!(
-                "actors: package has no default_objects table (converted before default movement types were exported): unset actor WKMV or RNMV slots use NPC_Default_MT 0003580D by the earlier project rule. Run a metadata rebuild (--reuse-assets) to publish the table"
+            crate::world::startup_diagnostics::record_or_emit(
+                diagnostics.as_deref_mut(),
+                crate::world::startup_diagnostics::StartupLogLevel::Warn,
+                "actors: package has no default_objects table (converted before default movement types were exported): unset actor WKMV or RNMV slots use NPC_Default_MT 0003580D by the earlier project rule. Run a metadata rebuild (--reuse-assets) to publish the table",
             );
         }
         if let Some((reason, _)) = catalog.unresolved.iter().next() {
-            warn!(
-                resolved = catalog.speeds.len(),
-                unresolved = catalog.unresolved_count(),
-                reasons = catalog.unresolved.len(),
-                "actors: {} of {} actor bases have no record movement speeds and keep the stand-in gait thresholds; first reason: {reason}. A metadata rebuild (--reuse-assets) publishes the movement types",
-                catalog.unresolved_count(),
-                actors.len()
+            crate::world::startup_diagnostics::record_or_emit(
+                diagnostics,
+                crate::world::startup_diagnostics::StartupLogLevel::Warn,
+                format!(
+                    "actors: {} of {} actor bases have no record movement speeds and keep the stand-in gait thresholds; first reason: {reason}. A metadata rebuild (--reuse-assets) publishes the movement types",
+                    catalog.unresolved_count(),
+                    actors.len()
+                ),
             );
         }
         catalog

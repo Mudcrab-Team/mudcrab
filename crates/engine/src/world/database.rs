@@ -650,6 +650,7 @@ pub struct AssetCatalog {
     /// The cells whose pack holds a per-cell flow map (RF-WATER-036), read from the pack's
     /// `textures/water/<plugin>/` folder when the catalog opens.
     water_flow_maps: std::collections::HashSet<(i32, i32)>,
+    startup_diagnostics: super::startup_diagnostics::StartupDiagnostics,
 }
 
 /// The plugin folder the retail game reads a cell's flow map from: it formats the cell's own
@@ -747,13 +748,14 @@ impl AssetCatalog {
         .all(&has_column);
         let has_opacity_column = has_column("opacity");
         let record_column = if has_column("data") { "data" } else { "NULL" };
+        let mut startup_diagnostics = super::startup_diagnostics::StartupDiagnostics::default();
         let mut water_colors = std::collections::HashMap::new();
         let mut water_noise = std::collections::HashMap::new();
         let mut partial_waters = std::collections::HashSet::new();
         if has_color_columns {
             if !has_opacity_column {
-                bevy::log::warn!(
-                    "World database `waters` table lacks `opacity` column (legacy schema); using DefaultWater opacity"
+                startup_diagnostics.warn(
+                    "World database `waters` table lacks `opacity` column (legacy schema); using DefaultWater opacity",
                 );
             }
             let opacity_column = if has_opacity_column {
@@ -782,10 +784,9 @@ impl AssetCatalog {
                     match row_result {
                         Ok(row) => row,
                         Err(error) => {
-                            bevy::log::warn!(
-                                %error,
-                                "Skipping unreadable `waters` row in world database"
-                            );
+                            startup_diagnostics.warn(format!(
+                                "Skipping unreadable `waters` row in world database: {error}"
+                            ));
                             continue;
                         }
                     };
@@ -811,10 +812,9 @@ impl AssetCatalog {
                     effective_opacity,
                 )
                 else {
-                    bevy::log::warn!(
-                        form_id = format_args!("{id:08X}"),
-                        "Partial `waters` row is missing colour, factor, or opacity data; omitting row from `water_colors` (callers fall back to DefaultWater styling)"
-                    );
+                    startup_diagnostics.warn(format!(
+                        "Partial `waters` row {id:08X} is missing colour, factor, or opacity data; omitting row from `water_colors` (callers fall back to DefaultWater styling)"
+                    ));
                     partial_waters.insert(id);
                     continue;
                 };
@@ -851,8 +851,8 @@ impl AssetCatalog {
                 }
             }
         } else {
-            bevy::log::warn!(
-                "World database `waters` table lacks water colour columns (legacy schema); falling back to DefaultWater styling"
+            startup_diagnostics.warn(
+                "World database `waters` table lacks water colour columns (legacy schema); falling back to DefaultWater styling",
             );
         }
         let has_default_land: bool = connection.query_row(
@@ -872,24 +872,27 @@ impl AssetCatalog {
                 },
             ) {
                 Ok((diffuse, normal)) => {
-                    let valid = |path: String| {
+                    let mut valid = |path: String| {
                         if !is_safe_relative_asset_path(&path)
                             || path.contains([':', '\\'])
                             || path.split('/').any(|part| matches!(part, "" | "." | ".."))
                             || path != path.to_ascii_lowercase()
                             || !path.ends_with(".ktx2")
                         {
-                            bevy::log::warn!("Invalid default land path; using white: {path}");
+                            startup_diagnostics
+                                .warn(format!("Invalid default land path; using white: {path}"));
                             return None;
                         }
                         Some(path)
                     };
-                    let diffuse = diffuse.and_then(valid);
-                    let normal = diffuse.as_ref().and(normal).and_then(valid);
+                    let diffuse = diffuse.and_then(&mut valid);
+                    let normal = diffuse.as_ref().and(normal).and_then(&mut valid);
                     (diffuse, normal)
                 }
                 Err(error) => {
-                    bevy::log::warn!("Invalid default land metadata; using white: {error}");
+                    startup_diagnostics.warn(format!(
+                        "Invalid default land metadata; using white: {error}"
+                    ));
                     (None, None)
                 }
             }
@@ -908,6 +911,7 @@ impl AssetCatalog {
             water_colors_schema_present: has_color_columns,
             partial_waters,
             water_flow_maps: path.parent().map(read_flow_map_cells).unwrap_or_default(),
+            startup_diagnostics,
         })
     }
 
@@ -960,6 +964,15 @@ impl AssetCatalog {
 
     pub fn is_partial_water(&self, form_id: u32) -> bool {
         self.partial_waters.contains(&form_id)
+    }
+
+    pub fn take_startup_diagnostics(&mut self) -> super::startup_diagnostics::StartupDiagnostics {
+        std::mem::take(&mut self.startup_diagnostics)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn startup_diagnostics(&self) -> &super::startup_diagnostics::StartupDiagnostics {
+        &self.startup_diagnostics
     }
 }
 
