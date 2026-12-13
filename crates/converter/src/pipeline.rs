@@ -6111,12 +6111,13 @@ fn prune_stale_ingestion_blobs(cache_root: &Path, manifest: &ConversionManifest)
     }
     let mut live = BTreeSet::new();
     let mut live_sources = BTreeSet::new();
-    let mut live_reader_sources = BTreeMap::new();
+    let mut live_reader_sources: BTreeMap<String, u32> = BTreeMap::new();
     for entry in manifest.archives.values() {
         live_sources.insert(entry.source_hash.clone());
-        if entry.reader_version > 0 {
-            live_reader_sources.insert(entry.source_hash.clone(), entry.reader_version);
-        }
+        live_reader_sources
+            .entry(entry.source_hash.clone())
+            .and_modify(|version| *version = (*version).max(entry.reader_version))
+            .or_insert(entry.reader_version);
         for file in &entry.files {
             live.insert(file.hash.clone());
         }
@@ -16270,6 +16271,21 @@ mod tests {
         fs::create_dir_all(&dead_packs).unwrap();
         fs::write(live_packs.join(format!("{dead}.pack")), b"live pack").unwrap();
         fs::write(dead_packs.join(format!("{dead}.pack")), b"stale pack").unwrap();
+        let cache_root = directory.path().join(".ingestion-cache");
+        let retired_ba2_v2 = crate::archive::legacy_recipe_pack(
+            &cache_root,
+            &"00".repeat(32),
+            "runtime-english-v2",
+            0,
+            b"retired ba2 pack",
+        );
+        let current_ba2_v4 = crate::archive::legacy_recipe_pack(
+            &cache_root,
+            &"00".repeat(32),
+            IngestionSelection::RuntimeEnglishV1.recipe(),
+            0,
+            b"current ba2 pack",
+        );
 
         let mut manifest = ConversionManifest::default();
         manifest.archives.insert(
@@ -16286,11 +16302,7 @@ mod tests {
                 reader_version: 0,
             },
         );
-        prune_stale_ingestion_blobs(
-            directory.path().join(".ingestion-cache").as_path(),
-            &manifest,
-        )
-        .unwrap();
+        prune_stale_ingestion_blobs(cache_root.as_path(), &manifest).unwrap();
 
         assert!(cache.join(&live).is_file());
         assert!(cache.join(format!("{live}.1")).is_file());
@@ -16299,6 +16311,14 @@ mod tests {
         assert!(cache.join("probe.tmp").is_file());
         assert!(live_packs.join(format!("{dead}.pack")).is_file());
         assert!(!dead_packs.parent().unwrap().exists());
+        assert!(
+            !retired_ba2_v2.exists(),
+            "retired BA2 v2 pack should be pruned for live reader_version == 0"
+        );
+        assert!(
+            current_ba2_v4.is_file(),
+            "current BA2 v4 pack should be kept"
+        );
     }
 
     #[tokio::test]

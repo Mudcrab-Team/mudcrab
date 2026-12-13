@@ -708,8 +708,9 @@ jobs:
               || (github.event_name == 'pull_request'
                   && github.event.pull_request.head.repo.full_name == github.repository))
           && 'mudcrab-homelab' || 'ubuntu-latest' }}
-    # Cold test builds can take 26 minutes; the partition jobs reuse this build.
-    timeout-minutes: 45
+    # A cold archive build took 43 minutes on 2026-12-13, and the inventory extraction follows it.
+    # The partition jobs reuse this build.
+    timeout-minutes: 75
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
