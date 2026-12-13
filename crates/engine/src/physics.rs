@@ -1220,72 +1220,72 @@ impl Plugin for PlayerControlsPlugin {
             .init_resource::<WalkEntryStatus>()
             .init_resource::<WalkSpawnHold>()
             .init_resource::<WalkCameraFollowState>()
-            .init_resource::<crate::retail_hdr_chain::RetailFrameClock>()
             .init_resource::<CursorCapture>()
             .add_message::<TeleportPlayer>()
-            .add_console_command(toggle_collision_command())
-            .add_systems(
-                Update,
-                (
-                    cursor_lifecycle_system,
-                    apply_teleport_player,
-                    // The latch must settle before the look system reads it in the same update.
-                    // Not gated by a door crossing: the look system is not gated either, so a
-                    // frozen latch would turn the mouse at the wrong rate after the crossing.
-                    sprint_latch_system,
-                    look_input_system,
-                    noclip_flight_system.run_if(crate::door_crossing::no_door_crossing),
-                    // No player wishes during a crossing; safe landing physics settles below.
-                    walk_intent_system.run_if(crate::door_crossing::no_door_crossing),
-                    toggle_mode_system.run_if(console_closed),
-                    sync_player_capsule_to_tuning,
-                    walk_camera_follow_system,
-                    overlay_system,
-                )
-                    .chain()
-                    .after(crate::settings_ui::SettingsUiSet)
-                    .in_set(PlayerControlsSystems),
+            .add_console_command(toggle_collision_command());
+        crate::retail_hdr_chain::register_retail_frame_clock(app);
+        app.add_systems(
+            Update,
+            (
+                cursor_lifecycle_system,
+                apply_teleport_player,
+                // The latch must settle before the look system reads it in the same update.
+                // Not gated by a door crossing: the look system is not gated either, so a
+                // frozen latch would turn the mouse at the wrong rate after the crossing.
+                sprint_latch_system,
+                look_input_system,
+                noclip_flight_system.run_if(crate::door_crossing::no_door_crossing),
+                // No player wishes during a crossing; safe landing physics settles below.
+                walk_intent_system.run_if(crate::door_crossing::no_door_crossing),
+                toggle_mode_system.run_if(console_closed),
+                sync_player_capsule_to_tuning,
+                walk_camera_follow_system,
+                overlay_system,
             )
-            .add_systems(
-                FixedUpdate,
-                // Input stays paused throughout a crossing. Placement and gravity settle behind
-                // black once destination assets are ready, before the crossing may fade in.
-                (
-                    neutralize_blocked_walk_input,
-                    release_walk_spawn_hold,
-                    sync_player_capsule_to_tuning,
-                    walk_movement_system,
-                )
-                    .chain()
-                    .run_if(crate::door_crossing::walk_physics_allowed)
-                    .before(PhysicsSet::SyncBackend),
+                .chain()
+                .after(crate::settings_ui::SettingsUiSet)
+                .in_set(PlayerControlsSystems),
+        )
+        .add_systems(
+            FixedUpdate,
+            // Input stays paused throughout a crossing. Placement and gravity settle behind
+            // black once destination assets are ready, before the crossing may fade in.
+            (
+                neutralize_blocked_walk_input,
+                release_walk_spawn_hold,
+                sync_player_capsule_to_tuning,
+                walk_movement_system,
             )
-            // Not gated: the blend must follow the body through pauses, crossings and the console.
-            .add_systems(
-                FixedUpdate,
-                (
-                    // After the safe placement: a body moved by `release_walk_spawn_hold` must snap the
-                    // view pose, not be blended from the blocked pose.
-                    walk_view_begin_tick
-                        .after(release_walk_spawn_hold)
-                        .before(walk_movement_system),
-                    walk_view_end_tick.after(PhysicsSet::Writeback),
-                ),
-            )
-            // `--walk-camera-trace`: off unless the option names a file.
-            .add_systems(Startup, camera_trace::start_walk_camera_trace)
-            .add_systems(
-                FixedUpdate,
-                camera_trace::count_walk_camera_trace_tick
-                    .after(walk_view_end_tick)
-                    .run_if(resource_exists::<camera_trace::WalkCameraTrace>),
-            )
-            .add_systems(
-                Update,
-                camera_trace::write_walk_camera_trace_row
-                    .after(walk_camera_follow_system)
-                    .run_if(resource_exists::<camera_trace::WalkCameraTrace>),
-            );
+                .chain()
+                .run_if(crate::door_crossing::walk_physics_allowed)
+                .before(PhysicsSet::SyncBackend),
+        )
+        // Not gated: the blend must follow the body through pauses, crossings and the console.
+        .add_systems(
+            FixedUpdate,
+            (
+                // After the safe placement: a body moved by `release_walk_spawn_hold` must snap the
+                // view pose, not be blended from the blocked pose.
+                walk_view_begin_tick
+                    .after(release_walk_spawn_hold)
+                    .before(walk_movement_system),
+                walk_view_end_tick.after(PhysicsSet::Writeback),
+            ),
+        )
+        // `--walk-camera-trace`: off unless the option names a file.
+        .add_systems(Startup, camera_trace::start_walk_camera_trace)
+        .add_systems(
+            FixedUpdate,
+            camera_trace::count_walk_camera_trace_tick
+                .after(walk_view_end_tick)
+                .run_if(resource_exists::<camera_trace::WalkCameraTrace>),
+        )
+        .add_systems(
+            Update,
+            camera_trace::write_walk_camera_trace_row
+                .after(walk_camera_follow_system)
+                .run_if(resource_exists::<camera_trace::WalkCameraTrace>),
+        );
     }
 }
 
@@ -3992,6 +3992,42 @@ struct WalkCameraFollowState {
     previous_origin: Option<IVec2>,
 }
 
+/// Reads the frame delta for [`walk_camera_follow_system`], preferring [`RetailFrameClock`].
+#[derive(SystemParam)]
+struct CameraClock<'w, 's> {
+    retail_clock: Option<Res<'w, crate::retail_hdr_chain::RetailFrameClock>>,
+    real: Option<Res<'w, Time<bevy::time::Real>>>,
+    config: Option<Res<'w, crate::config::EngineConfig>>,
+    fallback_timer: Local<'s, crate::retail_hdr_chain::FrameTimer>,
+}
+
+impl CameraClock<'_, '_> {
+    /// RF-CAM-007 / RF-TIME-001: reads the shared frame clock (`1 / iFPSClamp` when active,
+    /// trimmed mean when `bCompensateUnstableFrameTime` is on, or clamped raw delta when off),
+    /// scaled by the global slow-time factor (`Time<Virtual>::effective_speed`).
+    fn step(&mut self, virtual_time: &Time<Virtual>, time: &Time) -> f32 {
+        let unscaled_step = self.retail_clock.as_deref().map_or_else(
+            || {
+                let raw_seconds = self
+                    .real
+                    .as_deref()
+                    .map(Time::delta_secs)
+                    .filter(|&dt| dt > 0.0)
+                    .unwrap_or_else(|| time.delta_secs());
+                let hdr_config = self
+                    .config
+                    .as_deref()
+                    .map_or_else(crate::retail_hdr::RetailHdrConfig::default, |cfg| {
+                        cfg.retail_hdr
+                    });
+                self.fallback_timer.unscaled_step(raw_seconds, &hdr_config)
+            },
+            crate::retail_hdr_chain::RetailFrameClock::unscaled_step,
+        );
+        unscaled_step * virtual_time.effective_speed()
+    }
+}
+
 /// Camera follows the capsule at eye height; yaw on body, pitch on view (V9).
 ///
 /// The view position is the eye node plus the retail follow spring's lag (RF-CAM-001 to
@@ -4002,41 +4038,6 @@ struct WalkCameraFollowState {
 ///
 /// Pause also holds a door-staged camera pose until its queued body placement can commit. The
 /// spring state is kept unchanged while it holds.
-#[derive(SystemParam)]
-struct CameraClock<'w, 's> {
-    real: Option<Res<'w, Time<bevy::time::Real>>>,
-    frame: Option<Res<'w, bevy::diagnostic::FrameCount>>,
-    config: Option<Res<'w, crate::config::EngineConfig>>,
-    retail_clock: Option<ResMut<'w, crate::retail_hdr_chain::RetailFrameClock>>,
-    fallback_timer: Local<'s, crate::retail_hdr_chain::FrameTimer>,
-}
-
-impl CameraClock<'_, '_> {
-    /// RF-CAM-007 / RF-TIME-001: reads the shared frame timer (trimmed mean when
-    /// `bCompensateUnstableFrameTime` is on, clamped raw delta when off), scaled by the global
-    /// slow-time factor (`Time<Virtual>::effective_speed`).
-    fn step(&mut self, virtual_time: &Time<Virtual>, time: &Time) -> f32 {
-        let raw_seconds = self
-            .real
-            .as_deref()
-            .map(Time::delta_secs)
-            .filter(|&dt| dt > 0.0)
-            .unwrap_or_else(|| time.delta_secs());
-        let hdr_config = self
-            .config
-            .as_deref()
-            .map_or_else(crate::retail_hdr::RetailHdrConfig::default, |cfg| {
-                cfg.retail_hdr
-            });
-        let frame_index = self.frame.as_deref().map(|f| f.0);
-        let unscaled_step = self.retail_clock.as_deref_mut().map_or_else(
-            || self.fallback_timer.unscaled_step(raw_seconds, &hdr_config),
-            |clock| clock.step(frame_index, raw_seconds, &hdr_config),
-        );
-        unscaled_step * virtual_time.effective_speed()
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn walk_camera_follow_system(
     virtual_time: Res<Time<Virtual>>,
@@ -4231,6 +4232,12 @@ mod walk_camera_presentation_tests {
             (body, cameras.single(app.world()).unwrap())
         };
         app.insert_resource(MoveMode::Walk);
+        {
+            use bevy::ecs::system::RunSystemOnce as _;
+            app.world_mut()
+                .run_system_once(crate::retail_hdr_chain::advance_retail_frame_clock)
+                .unwrap();
+        }
         app.world_mut().run_schedule(Update);
         for case in 0..4 {
             {
@@ -4256,6 +4263,12 @@ mod walk_camera_presentation_tests {
                 }
                 2 => {
                     app.insert_resource(MoveMode::Noclip);
+                    {
+                        use bevy::ecs::system::RunSystemOnce as _;
+                        app.world_mut()
+                            .run_system_once(crate::retail_hdr_chain::advance_retail_frame_clock)
+                            .unwrap();
+                    }
                     app.world_mut().run_schedule(Update);
                     app.insert_resource(MoveMode::Walk);
                 }
@@ -4263,6 +4276,12 @@ mod walk_camera_presentation_tests {
                     // Engine plumbing: the safe-placement hold places the body without control.
                     app.world_mut().resource_mut::<WalkSpawnHold>().active = true;
                 }
+            }
+            {
+                use bevy::ecs::system::RunSystemOnce as _;
+                app.world_mut()
+                    .run_system_once(crate::retail_hdr_chain::advance_retail_frame_clock)
+                    .unwrap();
             }
             app.world_mut().run_schedule(Update);
             let position = app.world().get::<Transform>(body).unwrap().translation;
@@ -4298,6 +4317,12 @@ mod walk_camera_presentation_tests {
         let eye = Vec3::Y * MovementTuning::default().eye_height;
         app.insert_resource(MoveMode::Walk);
         app.insert_resource(crate::streaming::RenderOrigin(IVec2::ZERO));
+        {
+            use bevy::ecs::system::RunSystemOnce as _;
+            app.world_mut()
+                .run_system_once(crate::retail_hdr_chain::advance_retail_frame_clock)
+                .unwrap();
+        }
         app.world_mut().run_schedule(Update);
         let feet = Vec3::new(1_000.0, 300.0, -500.0);
         app.world_mut()
@@ -4319,6 +4344,12 @@ mod walk_camera_presentation_tests {
             app.world_mut()
                 .resource_mut::<Time>()
                 .advance_by(std::time::Duration::ZERO);
+            {
+                use bevy::ecs::system::RunSystemOnce as _;
+                app.world_mut()
+                    .run_system_once(crate::retail_hdr_chain::advance_retail_frame_clock)
+                    .unwrap();
+            }
             app.world_mut().run_schedule(Update);
         }
         let follow = app.world().resource::<WalkCameraFollowState>();
@@ -4352,6 +4383,12 @@ mod walk_camera_presentation_tests {
         let eye = Vec3::Y * MovementTuning::default().eye_height;
         app.insert_resource(MoveMode::Walk);
         app.insert_resource(crate::streaming::RenderOrigin(IVec2::ZERO));
+        {
+            use bevy::ecs::system::RunSystemOnce as _;
+            app.world_mut()
+                .run_system_once(crate::retail_hdr_chain::advance_retail_frame_clock)
+                .unwrap();
+        }
         app.world_mut().run_schedule(Update);
         let feet = Vec3::new(1_000.0, 300.0, -500.0);
         app.world_mut()
@@ -4407,6 +4444,12 @@ mod walk_camera_presentation_tests {
                 .get_mut::<Transform>(entity)
                 .unwrap()
                 .translation -= displacement;
+        }
+        {
+            use bevy::ecs::system::RunSystemOnce as _;
+            app.world_mut()
+                .run_system_once(crate::retail_hdr_chain::advance_retail_frame_clock)
+                .unwrap();
         }
         app.world_mut().run_schedule(Update);
         let view = app.world().get::<Transform>(camera).unwrap().translation;
@@ -4521,104 +4564,6 @@ mod walk_camera_presentation_tests {
         assert!(
             (compensated.smoothed - raw.smoothed).length() > 1.0,
             "trimmed mean and raw spike should produce distinct camera positions"
-        );
-    }
-
-    /// RF-TIME-001 / RF-CAM-007: camera follow and HDR eye adaptation share one `RetailFrameClock`,
-    /// recording each frame once so running both in the same frame does not double-advance history.
-    #[test]
-    fn camera_and_hdr_share_one_frame_timer() {
-        let mut shared_app = headless::fixture_app_with(|app| {
-            app.init_resource::<crate::retail_hdr::RetailImageSpace>()
-                .init_resource::<crate::retail_image_space::RetailImageSpaceInputs>()
-                .add_systems(PostUpdate, crate::retail_hdr::drive_retail_hdr);
-        });
-        shared_app.insert_resource(crate::config::EngineConfig::default());
-        let (body, camera) = {
-            let mut bodies = shared_app
-                .world_mut()
-                .query_filtered::<Entity, With<PlayerBody>>();
-            let body = bodies.single(shared_app.world()).unwrap();
-            let mut cameras = shared_app
-                .world_mut()
-                .query_filtered::<Entity, With<StreamingCamera>>();
-            (body, cameras.single(shared_app.world()).unwrap())
-        };
-        shared_app
-            .world_mut()
-            .entity_mut(camera)
-            .insert(crate::retail_hdr::RetailHdr::default());
-        let feet = Vec3::new(1_000.0, 300.0, -500.0);
-        shared_app.insert_resource(MoveMode::Walk);
-        shared_app
-            .world_mut()
-            .get_mut::<Transform>(body)
-            .unwrap()
-            .translation = feet;
-
-        // Control app running only `drive_retail_hdr` over the exact same frame sequence.
-        let mut solo_hdr_app = App::new();
-        solo_hdr_app
-            .add_plugins(MinimalPlugins)
-            .init_resource::<crate::retail_hdr_chain::RetailFrameClock>()
-            .init_resource::<crate::retail_hdr::RetailImageSpace>()
-            .init_resource::<crate::retail_image_space::RetailImageSpaceInputs>()
-            .insert_resource(crate::config::EngineConfig::default())
-            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-                std::time::Duration::from_secs_f32(PHYSICS_TIMESTEP),
-            ))
-            .add_systems(PostUpdate, crate::retail_hdr::drive_retail_hdr);
-        let solo_camera = solo_hdr_app
-            .world_mut()
-            .spawn(crate::retail_hdr::RetailHdr::default())
-            .id();
-        solo_hdr_app.update();
-
-        for _ in 0..8 {
-            shared_app.update();
-            solo_hdr_app.update();
-        }
-
-        let running = camera_follow::FollowSpring {
-            smoothed: feet - Vec3::new(20.0, 0.0, 0.0),
-            velocity: Vec3::new(370.0, 0.0, 0.0),
-            weight: 1.0,
-        };
-        {
-            let mut follow = shared_app
-                .world_mut()
-                .resource_mut::<WalkCameraFollowState>();
-            follow.initialized = true;
-            follow.spring = Some(running);
-        }
-        shared_app
-            .world_mut()
-            .get_mut::<Transform>(body)
-            .unwrap()
-            .translation = feet;
-
-        shared_app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-            std::time::Duration::from_millis(100),
-        ));
-        solo_hdr_app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
-            std::time::Duration::from_millis(100),
-        ));
-        shared_app.update();
-        solo_hdr_app.update();
-
-        let shared_hdr = shared_app
-            .world()
-            .get::<crate::retail_hdr::RetailHdr>(camera)
-            .unwrap()
-            .adapt;
-        let solo_hdr = solo_hdr_app
-            .world()
-            .get::<crate::retail_hdr::RetailHdr>(solo_camera)
-            .unwrap()
-            .adapt;
-        assert_eq!(
-            shared_hdr, solo_hdr,
-            "sharing RetailFrameClock with camera follow must record each frame once for HDR"
         );
     }
 }

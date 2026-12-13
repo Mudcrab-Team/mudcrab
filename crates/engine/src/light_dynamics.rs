@@ -310,8 +310,7 @@ pub(crate) fn update_light_dynamics(
     time: Res<Time>,
     real: Option<Res<Time<Real>>>,
     game: Option<Res<Time<Virtual>>>,
-    frame: Option<Res<bevy::diagnostic::FrameCount>>,
-    mut retail_clock: Option<ResMut<RetailFrameClock>>,
+    retail_clock: Option<Res<RetailFrameClock>>,
     mut fallback_timer: Local<FrameTimer>,
     config: Option<Res<EngineConfig>>,
     scene: Option<Res<SceneEnvironment>>,
@@ -339,10 +338,9 @@ pub(crate) fn update_light_dynamics(
     let hdr_config = config
         .as_deref()
         .map_or_else(RetailHdrConfig::default, |config| config.retail_hdr);
-    let frame_index = frame.as_deref().map(|f| f.0);
-    let retail_dt = retail_clock.as_deref_mut().map_or_else(
+    let retail_dt = retail_clock.as_deref().map_or_else(
         || fallback_timer.adaptation_time(raw_seconds, multiplier, false, &hdr_config),
-        |clock| clock.adaptation_time(frame_index, raw_seconds, multiplier, false, &hdr_config),
+        |clock| clock.adaptation_time(multiplier, false, &hdr_config),
     );
     let Ok(camera) = camera.single() else {
         return;

@@ -903,10 +903,9 @@ pub(crate) fn drive_retail_hdr(
     image_space: Option<Res<RetailImageSpace>>,
     time: Res<Time<Real>>,
     virtual_time: Option<Res<Time<Virtual>>>,
-    frame: Option<Res<bevy::diagnostic::FrameCount>>,
     rendering: Option<Res<crate::settings::RenderingSettings>>,
     inputs: Option<Res<RetailImageSpaceInputs>>,
-    mut clock: Option<ResMut<RetailFrameClock>>,
+    clock: Option<Res<RetailFrameClock>>,
     mut fallback_timer: Local<FrameTimer>,
     mut cameras: Query<&mut RetailHdr>,
 ) {
@@ -916,10 +915,9 @@ pub(crate) fn drive_retail_hdr(
         .map_or_else(RetailHdrConfig::default, |config| config.retail_hdr);
     let multiplier = virtual_time.as_deref().map_or(1.0, Time::relative_speed);
     let paused = virtual_time.as_deref().is_some_and(Time::is_paused);
-    let frame_index = frame.as_deref().map(|f| f.0);
-    let seconds = clock.as_deref_mut().map_or_else(
+    let seconds = clock.as_deref().map_or_else(
         || fallback_timer.adaptation_time(time.delta_secs(), multiplier, paused, &config),
-        |clock| clock.adaptation_time(frame_index, time.delta_secs(), multiplier, paused, &config),
+        |clock| clock.adaptation_time(multiplier, paused, &config),
     );
     if cameras.is_empty() {
         return;
@@ -1024,11 +1022,11 @@ impl Plugin for RetailHdrPlugin {
         embedded_asset!(app, "shaders/retail_hdr_tonemap.wgsl");
         embedded_asset!(app, "shaders/retail_hdr_saturate.wgsl");
         bevy::shader::load_shader_library!(app, "shaders/retail_hdr.wgsl");
+        crate::retail_hdr_chain::register_retail_frame_clock(app);
         app.add_plugins((
             ExtractComponentPlugin::<RetailHdr>::default(),
             UniformComponentPlugin::<RetailHdr>::default(),
         ))
-        .init_resource::<RetailFrameClock>()
         .init_resource::<RetailImageSpace>()
         .init_resource::<RetailImageSpaceInputs>()
         .add_console_command(set_gamma_command())
@@ -1042,6 +1040,12 @@ impl Plugin for RetailHdrPlugin {
         );
         crate::retail_hdr_render::build(app);
     }
+}
+
+/// Registers `drive_retail_hdr` in `PostUpdate` for headless tests without a render device.
+#[cfg(test)]
+pub fn add_headless_retail_hdr(app: &mut App) {
+    app.add_systems(PostUpdate, drive_retail_hdr);
 }
 
 #[cfg(test)]

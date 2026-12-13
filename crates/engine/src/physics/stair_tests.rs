@@ -139,11 +139,8 @@ fn rendered_frame_follows_the_spring(
         .resource::<crate::retail_hdr_chain::RetailFrameClock>()
         .clone();
     app.update();
-    let clock_delta = expected_clock.step(
-        None,
-        delta_secs,
-        &crate::retail_hdr::RetailHdrConfig::default(),
-    );
+    let clock_delta =
+        expected_clock.advance(delta_secs, &crate::retail_hdr::RetailHdrConfig::default());
     let feet = blended_feet(app);
     let expected = camera_follow::follow_spring_step(
         previous,
@@ -450,7 +447,7 @@ fn traverse_flight(
         app.update();
         let world = app.world();
         let raw_delta = world.resource::<Time>().delta_secs();
-        let clock_delta = expected_clock.step(None, raw_delta, &hdr_config);
+        let clock_delta = expected_clock.advance(raw_delta, &hdr_config);
         let body = world.get::<Transform>(body).unwrap().translation;
         let camera = world.get::<Transform>(camera).unwrap().translation;
         frames.push(ClimbFrame {
@@ -1001,7 +998,7 @@ fn walk_real_stairs(
         app.update();
         let world = app.world();
         let raw_delta = world.resource::<Time>().delta_secs();
-        let clock_delta = expected_clock.step(None, raw_delta, &hdr_config);
+        let clock_delta = expected_clock.advance(raw_delta, &hdr_config);
         let position = world.get::<Transform>(body).unwrap().translation;
         frames.push(ClimbFrame {
             time: world.resource::<Time<Virtual>>().elapsed_secs_f64(),
