@@ -370,7 +370,7 @@ class Workspace:
         cache.mkdir(exist_ok=True)
         wrapped = {"SCCACHE_DIR": str(cache),
                    "SCCACHE_CACHE_SIZE": env.get("SCCACHE_CACHE_SIZE")
-                   or os.environ.get("MUDCRAB_SCCACHE_SIZE", "30G"),
+                   or os.environ.get("MUDCRAB_SCCACHE_SIZE", "15G"),
                    "SCCACHE_BASEDIRS": str(self.repo)}
         # sccache runs one background server, and the server keeps the cache directory it started
         # with. A server that another command started with other settings would ignore ours, so
@@ -410,11 +410,12 @@ class Workspace:
         if not low:
             print(f"workspace: cargo {args[0]} runs at normal priority", file=sys.stderr, flush=True)
         return self.run_task(["cargo", *args], label, needed_gib, retire=self.retires_on_success(args),
-                             keep=keep, keep_days=keep_days, low_priority=low)
+                             keep=keep, keep_days=keep_days, low_priority=low,
+                             normal_priority=normal_priority)
 
     def run_task(self, command: list[str], label: str | None, needed_gib: float,
                  retire: bool = False, keep: bool = False, keep_days: float = KEEP_DAYS,
-                 low_priority: bool = False) -> int:
+                 low_priority: bool = False, normal_priority: bool = False) -> int:
         if not command:
             raise ValueError("Missing command")
         if keep and not label:
@@ -494,8 +495,19 @@ class Workspace:
             env["CARGO_BUILD_BUILD_DIR"] = env["CARGO_TARGET_DIR"]
             env["MUDCRAB_BUILD_LEASE"] = str(path)
             env["MUDCRAB_STORAGE"] = str(self.root)
-            if label and command[:1] == ["cargo"]:
-                self.share_compile_cache(env)
+            if command[:1] == ["cargo"]:
+                if normal_priority:
+                    if env.get("RUSTC_WRAPPER"):
+                        print(f"workspace: --normal-priority keeps caller RUSTC_WRAPPER={env['RUSTC_WRAPPER']}; "
+                              "compiler priority depends on that wrapper", file=sys.stderr, flush=True)
+                    else:
+                        # Clear Cargo's build.rustc-wrapper (e.g. a low-priority sccache server or nice wrapper).
+                        env["RUSTC_WRAPPER"] = ""
+                        if label:
+                            print("workspace: --normal-priority builds without sccache so compiler processes "
+                                  "keep normal priority", file=sys.stderr, flush=True)
+                elif label:
+                    self.share_compile_cache(env)
             print(f"CARGO_TARGET_DIR={env['CARGO_TARGET_DIR']}", file=sys.stderr, flush=True)
             launched = [*self.low_priority_prefix(), *command] if low_priority else command
             result = subprocess.run(launched, cwd=self.repo, env=env).returncode

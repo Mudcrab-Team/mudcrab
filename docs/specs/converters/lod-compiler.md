@@ -34,11 +34,13 @@ not an implemented output or a new default.
 
 Terrain LOD chunks come from the game's own files by default
 (`PipelineConfig::terrain_lod_source = retail`, CLI `--terrain-lod retail`). The importer reads
-the `.btr` meshes, the colour map and the normal map of each block of levels 4, 8 and 16
+the `.btr` meshes, the colour map and the normal map of each block of levels 4, 8, 16 and 32
 (`lod::retail_terrain`, `lod::retail_terrain_source`). Each block becomes the chunk of the same
 tier and anchor. The `land` mesh is cut along the quadrant boundaries so the runtime keeps its
 per-quadrant handoff. A cut interpolates the retail positions and UVs along retail edges. A
-quadrant that no retail triangle reaches gets no node. Source:
+quadrant that no retail triangle reaches gets no node. A level-32 block is the exception: it is
+drawn whole, so its chunk is one `terrain_block` node with one uncut mesh (importer revision 3;
+the cut would turn one block into 4,096 primitives). Source:
 <https://github.com/Mudcrab-Team/skyrim_decomp/pull/822> (static, reviewed; unverified live).
 
 - The `.btr` vertex holds position and UV0 only. The importer computes no normal from geometry.
