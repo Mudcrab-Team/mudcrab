@@ -24326,7 +24326,7 @@
     "IMGS.HNAM.sky_scale": {
       "disposition": "partial",
       "owner": "Mudcrab maintainers",
-      "reason": "Used on skyrim sky dome only; clamped to [0,1] in sky.wgsl (SPEC-1 2.4-e; SPEC-4 9.1-g), omitted from water reflection sky uniform (SPEC-4 11-c), absent for clouds/stars/sun disc (SPEC-4 9.2-a), ignored in mudcrab profile, and omits weather transitions/IMAD.",
+      "reason": "Used on skyrim sky dome and water reflection sky uniform; clamped to [0,1] in sky.wgsl and water.wgsl (SPEC-1 2.4-e; SPEC-4 9.1-g, 11-c), absent for clouds/stars/sun disc (SPEC-4 9.2-a), ignored in mudcrab profile, and omits weather transitions/IMAD.",
       "evidence": [
         {
           "path": "crates/converter/src/esm/environment.rs",
@@ -24350,7 +24350,7 @@
         },
         {
           "path": "crates/engine/src/sky.rs",
-          "anchor": "let sky = SkyUniform::new(&scaled_palette(&palette, settings.as_deref()));"
+          "anchor": "let mut sky = SkyUniform::new(&scaled_palette(&palette, settings.as_deref()));"
         },
         {
           "path": "crates/engine/src/shaders/sky.wgsl",

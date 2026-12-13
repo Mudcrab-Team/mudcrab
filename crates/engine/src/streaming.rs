@@ -2345,6 +2345,7 @@ fn spawn_cell(
                     flow_neighbours.clone(),
                     noise.map(|noise| (noise, noise_textures.clone())),
                     matches!(payload.key, CellKey::Interior(_)),
+                    crate::retail_lighting::LightUnits::of_colour_space(colour_srgb),
                 ));
                 let mut water = parent.spawn((
                     Name::new("Water"),
@@ -6178,6 +6179,7 @@ fn flow_neighbour_paths(
 
 /// The material for a cell's water from its catalog row: the record's colours, reflectivity factors,
 /// opacity and above-water fog, with Skyrim's DefaultWater for whatever the database does not carry.
+#[allow(clippy::too_many_arguments)]
 fn water_material(
     colors: Option<WaterColors>,
     reflection: Handle<Image>,
@@ -6186,6 +6188,7 @@ fn water_material(
     flow_neighbours: [Option<Handle<Image>>; 3],
     noise: Option<(&WaterNoise, [Option<Handle<Image>>; 3])>,
     interior: bool,
+    units: crate::retail_lighting::LightUnits,
 ) -> WaterMaterial {
     // Skyrim's DefaultWater deep colour after Update.esm, used when this water has no
     // decoded colours yet (a database converted before the WATR colour export). The
@@ -6195,7 +6198,7 @@ fn water_material(
         colors.deep
     });
     let multiplier = crate::sky::SkyPalette::SKYRIM_CLEAR_DAY_WATER_MULTIPLIER;
-    let base_color = crate::render::water_deep_color([r, g, b], multiplier);
+    let base_color = crate::render::water_deep_color([r, g, b], multiplier, units);
     let (fresnel, reflectivity) = colors.map_or(
         (
             crate::render::DEFAULT_WATER_FRESNEL,
@@ -6203,15 +6206,19 @@ fn water_material(
         ),
         |colors| (colors.fresnel, colors.reflectivity),
     );
-    // The Water Multiplier is applied first: the colour setters that follow read it.
+    let initial_sky = (!interior).then(|| {
+        let mut sky = crate::sky::SkyUniform::new(&crate::sky::SkyPalette::default());
+        if units.is_retail() {
+            sky = sky.with_default_retail_sky_scale();
+        }
+        sky
+    });
+    // The Water Multiplier and light units are applied first: the colour setters that follow read them.
     let mut extension =
         WaterExtension::with_reflection_and_factors(reflection, flow_normal, fresnel, reflectivity)
+            .with_light_units(units)
             .with_water_multiplier(multiplier)
-            .with_sky(
-                (!interior)
-                    .then(|| crate::sky::SkyUniform::new(&crate::sky::SkyPalette::default()))
-                    .as_ref(),
-            )
+            .with_sky(initial_sky.as_ref())
             .with_interior(interior)
             .with_sun_color(crate::sky::WeatherLighting::SKYRIM_CLEAR_DAY.sunlight)
             .with_reflection_magnitude(
@@ -6408,6 +6415,7 @@ mod tests {
                 [None, None, None],
                 None,
                 false,
+                crate::retail_lighting::LightUnits::Mudcrab,
             )
             .extension
             .body()
@@ -6572,6 +6580,7 @@ mod tests {
             [None, None, None],
             None,
             false,
+            crate::retail_lighting::LightUnits::Mudcrab,
         );
         // The water is drawn in Bevy's transmissive phase so it can refract the scene copy
         // (RF-WATER-049): an opaque alpha mode and a material that reads the transmission texture.
@@ -6606,8 +6615,31 @@ mod tests {
             [None, None, None],
             None,
             true,
+            crate::retail_lighting::LightUnits::Mudcrab,
         );
         assert_eq!(indoors.extension.colours().3, 1.0);
+
+        let retail = water_material(
+            Some(colors),
+            Handle::default(),
+            None,
+            None,
+            [None, None, None],
+            None,
+            false,
+            crate::retail_lighting::LightUnits::Retail,
+        );
+        let raw_channel = |c: u8, m: u8| f32::from(c) / 255.0 * f32::from(m) / 255.0;
+        let (r_shallow, r_reflection, r_sun, _) = retail.extension.colours();
+        assert!((r_shallow.x - raw_channel(colors.shallow[0], multiplier[0])).abs() < 1.0e-6);
+        assert!((r_reflection.y - raw_channel(colors.reflection[1], multiplier[1])).abs() < 1.0e-6);
+        let r_deep = retail.base.base_color.to_linear();
+        assert!((r_deep.blue - raw_channel(colors.deep[2], multiplier[2])).abs() < 1.0e-6);
+        let r_sun_expected = crate::retail_lighting::raw_colour(
+            crate::sky::WeatherLighting::SKYRIM_CLEAR_DAY.sunlight,
+        )
+        .to_linear();
+        assert!((r_sun.x - r_sun_expected.red).abs() < 1.0e-6);
     }
 
     #[test]
