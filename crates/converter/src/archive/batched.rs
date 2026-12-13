@@ -1171,7 +1171,7 @@ pub(crate) fn prune_stale_reader_packs(
         return Ok(());
     }
     for (source_hash, current_reader) in live_sources {
-        if *current_reader != super::BSA_READER_VERSION {
+        if *current_reader > super::BSA_READER_VERSION {
             continue;
         }
         let source_dir = batches.join(source_hash);
@@ -1196,6 +1196,8 @@ pub(crate) fn prune_stale_reader_packs(
             {
                 continue;
             }
+            // Any recipe no current selection accepts is retired (#1212).
+            let retired_recipe = !ArchiveSelection::any_accepts_recipe(recipe);
             for entry in fs::read_dir(&recipe_dir)? {
                 let entry = entry?;
                 if !entry.file_type()?.is_file()
@@ -1210,9 +1212,8 @@ pub(crate) fn prune_stale_reader_packs(
                 else {
                     continue;
                 };
-                let retired_recipe = matches!(recipe, "runtime-english-v1" | "converter-inputs-v1");
-                if reader_version == 0
-                    || (retired_recipe && reader_version <= super::BSA_READER_VERSION)
+                if reader_version < *current_reader
+                    || (retired_recipe && reader_version <= *current_reader)
                 {
                     fs::remove_file(entry.path())?;
                 }
@@ -1338,7 +1339,7 @@ fn restore_pack_inventory(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::archive::{ArchiveExtractor, BSA_READER_VERSION};
     use std::sync::{Barrier, atomic::AtomicBool};
@@ -1831,10 +1832,11 @@ mod tests {
     }
 
     #[test]
-    fn pruning_preserves_v2_reader_policy_after_coverage_advances() {
+    fn pruning_removes_retired_v2_and_v3_packs_and_keeps_v4() {
         let directory = tempfile::tempdir().unwrap();
         let source = "ab".repeat(32);
-        let pairs = [
+        let ba2_source = "cd".repeat(32);
+        let retired = [
             "runtime-english-v2",
             "converter-inputs-v2",
             "runtime-english-v3",
@@ -1842,6 +1844,7 @@ mod tests {
         ]
         .map(|recipe| {
             (
+                recipe,
                 legacy_recipe_pack(directory.path(), &source, recipe, 0, b"stale reader"),
                 legacy_recipe_pack(
                     directory.path(),
@@ -1850,20 +1853,61 @@ mod tests {
                     BSA_READER_VERSION,
                     b"current reader",
                 ),
+                legacy_recipe_pack(
+                    directory.path(),
+                    &source,
+                    recipe,
+                    BSA_READER_VERSION + 1,
+                    b"future reader",
+                ),
             )
         });
+        let retired_ba2 = legacy_recipe_pack(
+            directory.path(),
+            &ba2_source,
+            "runtime-english-v2",
+            0,
+            b"retired ba2 v2",
+        );
+        let v4_runtime = legacy_recipe_pack(
+            directory.path(),
+            &source,
+            ArchiveSelection::RuntimeEnglishV1.recipe(),
+            BSA_READER_VERSION,
+            b"v4 runtime",
+        );
+        let v4_ba2 = legacy_recipe_pack(
+            directory.path(),
+            &ba2_source,
+            ArchiveSelection::RuntimeEnglishV1.recipe(),
+            0,
+            b"v4 ba2",
+        );
         prune_stale_reader_packs(
             directory.path(),
-            &BTreeMap::from([(source, BSA_READER_VERSION)]),
+            &BTreeMap::from([(source, BSA_READER_VERSION), (ba2_source, 0)]),
         )
         .unwrap();
-        for (stale, current) in pairs {
-            assert!(!stale.exists(), "pre-reader-version v2 packs still retire");
+        for (recipe, stale, current, future) in retired {
             assert!(
-                current.is_file(),
-                "v4 coverage does not authorize deleting current-reader packs"
+                !stale.exists(),
+                "stale reader {recipe} pack should be pruned"
+            );
+            assert!(
+                !current.exists(),
+                "retired {recipe} pack at current reader should be pruned"
+            );
+            assert!(
+                future.is_file(),
+                "future reader {recipe} pack should remain untouched"
             );
         }
+        assert!(
+            !retired_ba2.exists(),
+            "retired BA2 v2 pack should be pruned"
+        );
+        assert!(v4_runtime.is_file(), "accepted v4 pack must remain");
+        assert!(v4_ba2.is_file(), "accepted BA2 v4 pack must remain");
     }
 
     #[test]
@@ -1950,7 +1994,7 @@ mod tests {
         assert!(current_recipe_live.is_file());
     }
 
-    fn legacy_recipe_pack(
+    pub(crate) fn legacy_recipe_pack(
         root: &Path,
         source: &str,
         recipe: &str,
