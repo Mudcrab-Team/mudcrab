@@ -62,10 +62,10 @@ Mudcrab/
 | **`mo2`**           | Library             | Read-only Mod Organizer 2 instance and profile resolution. |
 | **`dummy-content`** | Library             | Synthetic test fixtures, isolated from the shipped crates. |
 
-The engine crate is not split yet. A layered target layout (Bevy-free rules crates, a world
-data foundation crate, one crate per engine system, a thin `engine` app crate) is **proposed** and not final
-in [ADR-0016](../../adr/0016-modular-engine-systems.md), with the phases in
-[modular-migration.md](modular-migration.md). In that proposal the first new crates are
+The engine crate is not split yet. [ADR-0016](../../adr/0016-modular-engine-systems.md)
+(**accepted in part**, 2026-12-04) sets the system API rules, the five crate layers, and the
+direction rules. The full crate list beyond phase 3 stays **proposed** and not final, with the
+phases in [modular-migration.md](modular-migration.md). The accepted phase 3 crates are
 `script-api` and `scripting`, for a pure-Rust Papyrus VM. No Luau code moves into them.
 
 ---
@@ -75,7 +75,7 @@ in [ADR-0016](../../adr/0016-modular-engine-systems.md), with the phases in
 Mudcrab prioritizes a modern, developer-friendly modding ecosystem:
 
 - **Isolated Scripting Crate (`crates/scripting`):** Prevents script runtime changes from forcing full game engine recompilations.
-- **Phase boundary:** `crates/scripting` does not exist yet. The Papyrus host and Luau runtime remain inside `engine`. The script runtime decision (Taylor, 2026-12-02) is a pure-Rust port of the Papyrus VM, and ADR-0016 (proposed) creates `scripting` as a new crate for it. The Lua items in this section describe the existing code, not the target.
+- **Phase boundary:** `crates/scripting` does not exist yet. The Papyrus host and Luau runtime remain inside `engine`. The script runtime decision (Taylor, 2026-12-02) is a pure-Rust port of the Papyrus VM, and ADR-0016 (accepted in part; phase 3 crates `script-api` and `scripting` accepted on 2026-12-04) creates `scripting` as a new crate for it. The Lua items in this section describe the existing code, not the target.
 - **Type Definitions (`.d.lua` / EmmyLua / LuaLS):** Generates static type definitions for IDEs (VS Code, Zed, Neovim, Cursor), providing instant autocompletion, inline API docs, and static type checking.
 - **Luarocks Package Distribution:** Enables distribution of type defs and community mod libraries via standard Lua package management tools.
 
@@ -86,7 +86,7 @@ Mudcrab prioritizes a modern, developer-friendly modding ecosystem:
 - **Language:** Rust (2024 Edition)
 - **Engine Framework:** [Bevy](https://bevyengine.org/) (v0.19+)
 - **Graphics Backend:** `wgpu` (Vulkan / Metal / DirectX 12 / WebGPU)
-- **Scripting Engine:** Luau via the `mlua` crate with the `luau-jit` feature. It runs in the Papyrus host inside `engine` today. The decided target is a pure-Rust Papyrus VM in a new `scripting` crate (ADR-0016, proposed).
+- **Scripting Engine:** Luau via the `mlua` crate with the `luau-jit` feature. It runs in the Papyrus host inside `engine` today. The decided target is a pure-Rust Papyrus VM in a new `scripting` crate (ADR-0016; phase 3 crates accepted on 2026-12-04).
 - **Modder Tooling:** EmmyLua / LuaLS `.d.lua` type definitions + Luarocks package manager
 - **3D Exporter:** `mesh_tools` (`GltfBuilder`)
 - **Texture Encoder:** `basis-universal` + `ddsfile`

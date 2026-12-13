@@ -178,18 +178,20 @@ Rejected:
 ### 2. Crate layout target
 
 Five layers. A crate may depend only on crates in its own layer or lower layers, and never in a
-cycle. The target is **proposed**. Only `shared`, `retail-rules`, `engine`, `converter`,
-`launcher`, `mo2` and `dummy-content` exist today. The last four are not engine runtime layers
-and are not in the tables.
+cycle. The five layers, the direction rules, and the phase 3 crates (`script-api`, `scripting`)
+were accepted on 2026-12-04. Every other crate in the target list stays **proposed**. Only
+`shared`, `retail-rules`, `engine`, `converter`, `launcher`, `mo2` and `dummy-content` exist
+today. The last four are not engine runtime layers and are not in the tables.
 
-**The crate list and the tables below are not final.** They are generated from an architecture
-manifest: one file that holds the crates, their dependencies, the state owners and the contract
-owners. A checker tests that file ([section 10](#10-formal-checks)). The manifest is not in the
-repository yet. It moves there in phase 1 of the migration plan. The tables use the retail
-subsystem map and the contract designs of section 9. The map had one independent review, and its
-corrections are applied. An entry marked *p* waits for review. In the Status column, `existing`
-is a crate on `main`, `extract` is a crate that takes code out of `engine`, and `new` is a crate
-for new code.
+**The crate list and the tables below are not final (except the accepted layers, direction rules,
+and phase 3 crates).** They are generated from the architecture manifest
+(`tools/architecture_manifest/architecture.toml`, merged in #1220): one file that holds the
+crates, their dependencies, the state owners and the contract owners. A checker
+(`tools/architecture_manifest/check_manifest.py`) tests that file in CI
+([section 10](#10-formal-checks)). The tables use the retail subsystem map and the contract
+designs of section 9. The map had one independent review, and its corrections are applied. An
+entry marked *p* waits for review. In the Status column, `existing` is a crate on `main`,
+`extract` is a crate that takes code out of `engine`, and `new` is a crate for new code.
 
 <!-- crate tables: generated from the architecture manifest. Do not edit by hand. -->
 
@@ -296,7 +298,7 @@ A crate may name only the `api` of the L2 crates in its row. Every row may also 
 
 #### Ownership decisions behind the tables
 
-Decided in the design review of 2026-12-02. All of them stay proposed until this ADR is accepted.
+Decided in the design review of 2026-12-02. All of them stay proposed until accepted.
 
 - `forms` is an L1 crate: the record store, the form directory, the created-form allocator, the
   32-bit view pool and the base-form overlays, including globals. `world-data` (cells,
@@ -420,18 +422,23 @@ app.insert_resource(grass).add_plugins(GrassPlugin);
 
 ### 5. Boundary enforcement
 
-1. **A Python ratchet** in `tools/boundary_ratchet/`. It follows the existing ratchets
-   (`unwrap_ratchet`, `defaults_ratchet` and others): a `config.json`, a committed
-   `baseline.json`, a `--base` check that rejects a raised baseline, and a unit test suite.
-   - `config.json` is generated from the architecture manifest (section 2), so the two cannot
-     drift. It maps each system to its layer, the systems it may name and the writer of each
-     published state item. Paths (module paths now, crate paths later), `api` items and owners
-     are added to the manifest as they exist.
-   - **Name rule.** The scanner counts `crate::<module>` paths (and, after extraction,
-     `<crate>::` paths) per file, with grouped `use` lists expanded. `super::` and `self::`
-     paths stay inside one module and are ignored. A glob import (`use crate::x::*`) counts as
-     access to all of `x`. A `pub use` of a non-API item outside the `api` module counts as an
-     edge to the original module, so a re-export cannot hide a private reach.
+1. **A Python ratchet** in `tools/boundary_ratchet/` (merged in #1171, live in CI). It follows
+   the existing ratchets (`unwrap_ratchet`, `defaults_ratchet` and others): a `config.json`, a
+   committed `baseline.json`, a `--base` check that rejects a raised baseline, and a unit test
+   suite.
+   - `tools/boundary_ratchet/config.json` is currently hand-written for 22 current systems
+     (20 `engine` module groups plus `shared` and `retail-rules`) and is the truth for the CI
+     ratchet. The manifest generator writes `tools/architecture_manifest/generated/boundary-config.json`
+     for the 59 target crates, without module paths, `api` items or Rust type names yet, so the
+     two files do not agree. Issue #1219 tracks generating `tools/boundary_ratchet/config.json`
+     from `architecture.toml` once the manifest holds those mappings.
+   - **Name rule.** The scanner resolves `crate::`, `super::`, `self::` and `<crate>::` paths
+     (in `use` and `pub use` statements, grouped `use` lists, and inline paths) to their target
+     module before counting cross-system edges. A `super::` or `self::` path that reaches another
+     system is counted like `crate::...`; only paths that resolve inside the same system are
+     ignored. A glob import (`use crate::x::*`) counts as access to all of `x`. A `pub use` of a
+     non-API item outside the `api` module counts as an edge to the original module, so a
+     re-export cannot hide a private reach.
    - **Write rule.** The scanner counts writes to another system's published types:
      `ResMut<T>`, `Query<&mut T>`, `resource_mut::<T>`, `get_mut::<T>`, `insert_resource(T`,
      `remove_resource::<T>` and `insert(T` or `remove::<T>` on entities. An entry in
@@ -443,8 +450,14 @@ app.insert_resource(grass).add_plugins(GrassPlugin);
    compile error. **Cargo cannot enforce the write rule.** Any crate that can name a public
    `Component` or `Resource` can declare `ResMut<T>` or `Query<&mut T>`. The ratchet keeps the
    write rule for as long as the engine exists. It also checks the layer direction between
-   crates and that L0 crates name no Bevy, Rapier or wgpu dependency in `Cargo.toml`.
-3. Add `cargo-deny` with a `[bans]` rule only if the `Cargo.toml` check misses cases in
+   crates and checks each L0 crate's `Cargo.toml` directly for `bevy`, `bevy_*`, `rapier*`,
+   `wgpu` and `wgpu_*`. (`architecture.toml` lists `bevy`, `bevy_*`, `bevy_rapier3d`, `rapier3d`,
+   `wgpu` and `naga` instead; #1219 tracks reconciling the two lists.) Because this check reads
+   direct `Cargo.toml` entries only, it does not catch a transitive dependency pulled in by an
+   external crate.
+3. Whether to require a resolved dependency-graph check (`cargo metadata` or `cargo-deny`
+   `[bans]`) for L0 crates before phase 3 waits for Taylor's decision. In this proposal, adding
+   `cargo-deny` with a `[bans]` rule is deferred unless the `Cargo.toml` check misses cases in
    practice. The repository has no `cargo-deny` setup today.
 
 Rejected: `cargo-deny` alone (it sees crates, not modules or ECS writes). `cargo modules` (it
@@ -503,18 +516,26 @@ pub fn place<R: PlacementRules>(rules: &R, cell: &GrassCell, out: &mut Vec<Place
 The phases, gains, risks and gates are in
 [modular-migration.md](../specs/engine/modular-migration.md). Phases 0, 1 and 2 do not depend
 on the crate tables of section 2 or on the contracts of section 9. They move no system across a
-crate boundary and fix no final crate list, so they can start now. Phase 3 and later phases wait
-until those tables, which use the reviewed retail subsystem map, are accepted.
+crate boundary and fix no final crate list. Phase 3 (`script-api` and `scripting`) was accepted
+on 2026-12-04. Phase 4 and later phases wait until the tables for their crates, which use the
+reviewed retail subsystem map, are accepted.
 
-Timing (Taylor, 2026-12-01): the plan is not tied to a release or a release freeze. Phases 0
-and 1 start now, as small separate PRs. Phase 2 waits only until the open streaming PRs #1166,
-#1167 and #1168 are decided (merged or closed). Summary:
+Timing: on 2026-12-01, Taylor decided the plan is not tied to a release or a release freeze, and
+scheduled phase 2 to wait for #1166, #1167 and #1168 to be decided (merged or closed). On
+2026-12-04, Taylor set the active order: phase 1 runs now, phases 2 and 5 step 1 run together
+after retail LOD is on by default (#716), and phase 3 lands before the Rust Papyrus VM lane
+starts. Whether the #716 gate replaces or combines with waiting on #1166, #1167 and #1168 awaits
+Taylor's clarification. Summary:
 
-0. Remove the five back-edges into `app`.
-1. Boundary ratchet with a baseline, and the build-time baseline (no code moves).
-2. Split `streaming.rs` into submodules by concern, after #1166, #1167 and #1168 are decided.
+0. Remove the five back-edges into `app`. **Done** (merged in #1170, 2026-12-03; SCC reduced
+   from 74 to 59 modules).
+1. Boundary ratchet with a baseline, architecture manifest and checker, and the build-time
+   baseline (no code moves). **In progress** (#1171 and #1220 merged; #1219 and #1227 remain).
+2. Split `streaming.rs` into submodules by concern. Scheduled with phase 5 step 1 after retail
+   LOD is on by default (#716); clarification on the earlier #1166/#1167/#1168 gate stays open.
 3. First new crates: `script-api` and `scripting`, Bevy-free, for the pure-Rust Papyrus VM
-   (section 9). No Luau code moves.
+   (section 9). No Luau code moves. **Accepted** (2026-12-04); lands before the Rust Papyrus VM
+   lane starts.
 4. Streaming API module; grass leaves `streaming.rs` (#890 step 3); foreign writers move to
    requests.
 5. Per-area config structs (#851), then `config-core`.
@@ -591,7 +612,8 @@ wait. Move a system when its owner next touches it. A move changes no behaviour.
   give little build gain for streaming or grass changes, because those modules stay in
   `engine`. This is an estimate.
 - **Build times are unverified.** The survey's build timing section was pending when this ADR
-  was written. Phase 1 records the baseline.
+  was written. Recording the phase 1 baseline in a quiet window remains open in #1227 (the
+  2026-12-04 attempt ran alongside concurrent builds and yielded no valid baseline).
 - **Stop or change course if:**
   - the boundary baseline does not fall over two milestones, or
   - after the first L2 crate extraction, an incremental `cargo test -p <that crate>` after a
@@ -1106,24 +1128,34 @@ use, and lists those without a provider. It converts nothing.
 ### 10. Formal checks
 
 Two sets of checks support this ADR. **Both check models, not code.** Neither is evidence about
-retail behaviour, which stays **unverified** by them. Neither runs in CI today, and neither is
-in the repository yet.
+retail behaviour, which stays **unverified** by them. The architecture manifest and its checker
+merged in #1220 (`tools/architecture_manifest/`) and run in CI (`architecture_manifest` job in
+`.github/workflows/run_tests.yml`, required by `tests_pass`). The TLA+ models remain outside the
+repository and outside CI.
 
-**Architecture manifest checker.** The checker enumerates every entry of the manifest and tests
-19 invariants. They include: the crate graph is acyclic; a dependency never points to a higher
-layer; L2 edges follow the direction table; no L0 crate depends on Bevy; only `script-host`
-reaches the VM below L3; each state item has one writer and one state class; each persistent
-item has exactly one save contributor; the save load order is acyclic; the retail save importer
-writes only L0 types and covers the 30 retail global data types; each native, event family and
-condition function has one owner or is listed without one; and each recorded decision that has a
-graph form still rejects the shape that it rejected. A pass proves these properties of the
-manifest. It does not prove that the code matches the manifest, that an owner choice matches
-retail, or that a declared list of reads is complete.
+**Architecture manifest checker.** The checker enumerates every entry of
+`tools/architecture_manifest/architecture.toml` and defines 19 invariants. They include: the
+crate graph is acyclic; a dependency never points to a higher layer; L2 edges follow the
+direction table; no L0 crate depends on Bevy; only `script-host` reaches the VM below L3; each
+state item has one writer and one state class; each persistent item has exactly one save
+contributor; the save load order is acyclic; the retail save importer writes only L0 types and
+covers the 30 retail global data types; each native, event family and condition function has one
+owner or is listed without one; and each recorded decision that has a graph form still rejects
+the shape that it rejected. A pass proves these properties of the manifest. It does not prove
+that the code matches the manifest, that an owner choice matches retail, or that a declared list
+of reads is complete.
 
-Result on 2026-12-02: the 19 invariants hold, with 41 tests that include seeded violations. The
-manifest holds 59 runtime crates, 97 state items (48 persistent) and 16 save contributors. It
-has no open conflict between design documents. 2 of 686 script natives and 31 of 402 condition
-functions have no owner yet. All 66 event families have a raiser.
+Current state on `main` (after #1220): `test_check_manifest.py` runs **62** tests (including
+seeded violations), and CI runs `check_manifest.py --public-only` and
+`generate_tables.py --check`. Under `--public-only`, 15 invariants pass in full, 3 run in part
+(`I1`, `I12`, `I13`), and 1 is skipped (`I15`), because `papyrus_natives.csv`,
+`event_sources.csv` and `ownership.toml` stay private outside the repository
+(`tools/architecture_manifest/README.md`). Whether keeping those three lists private with
+`--public-only` in CI is the permanent policy waits for Taylor's confirmation. The earlier
+2026-12-02 local run with all three private lists checked all 19 invariants. The manifest holds
+59 runtime crates, 97 state items (48 persistent) and 16 save contributors. It has no open
+conflict between design documents. 2 of 686 script natives and 31 of 402 condition functions
+have no owner yet. All 66 event families have a raiser.
 
 **TLA+ models.** The TLC model checker explored abstract models of the protocols between
 systems. Each model also has runs with a weaker rule, which must fail, and runs that show that
@@ -1153,8 +1185,8 @@ view pool and the conditions are not modelled.
 
 ## Consequences
 
-- New cross-system access goes through `api` modules. The ratchet blocks new private edges and
-  new foreign writes from the day it lands.
+- New cross-system access goes through `api` modules. The boundary ratchet (#1171) blocks new
+  private edges and new foreign writes.
 - Systems become crates one at a time, when their owners next touch them. No phase is a
   repository-wide rewrite.
 - Every component and resource has a state class: persistent, derived or transient. Each L2
@@ -1164,5 +1196,5 @@ view pool and the conditions are not modelled.
 - New script runtime work targets the pure-Rust Papyrus VM.
 - Each system owns its config, settings and providers. `EngineConfig` shrinks phase by phase.
 - Build-time gains appear late. The first phases buy fewer conflicts and enforced boundaries.
-- `docs/specs/engine/architecture.md` lists the crates on `main` and marks this layout as
-  proposed.
+- `docs/specs/engine/architecture.md` lists the crates on `main` and records ADR-0016's partial
+  acceptance (with the crate list beyond phase 3 still proposed).
