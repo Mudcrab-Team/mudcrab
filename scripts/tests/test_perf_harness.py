@@ -866,13 +866,26 @@ class ScenarioFileTest(unittest.TestCase):
     def test_phase2_acceptance_keeps_screenshot_flag_out_of_timed_runs(self):
         script = (REPO / "scripts" / "phase2-acceptance.ps1").read_text(encoding="utf-8")
         self.assertIn('"--acceptance-screenshot"', script)
-        timed_loop = re.search(
-            r'for\s*\(\s*\$run\s*=\s*1\b.*?\n\s*#\s*Capture the scenario screenshot',
-            script,
+        before_screenshot_block, screenshot_block = script.split("# Capture the scenario screenshot", 1)
+        self.assertNotIn("--acceptance-screenshot", before_screenshot_block)
+        # Only the untimed screenshot run itself should carry --acceptance-screenshot, skip
+        # streaming, use a short duration, and omit the --accept-* gate arguments.
+        screenshot_run = re.search(
+            r'if\s*\(\s*\$scenario\.name\s*-ne\s*"streaming"\s*\)\s*\{(?P<body>.*?\n                \})',
+            screenshot_block,
             re.DOTALL,
         )
-        self.assertIsNotNone(timed_loop)
-        self.assertNotIn("--acceptance-screenshot", timed_loop.group(0))
+        self.assertIsNotNone(screenshot_run)
+        body = screenshot_run.group("body")
+        self.assertIn("$commonArguments", body)
+        self.assertNotIn("$baseArguments", body)
+        self.assertIn('"--acceptance-screenshot"', body)
+        for forbidden in ("--accept-min-fps", "--accept-p95-ms", "--accept-max-memory-growth-gib"):
+            self.assertNotIn(forbidden, body)
+        self.assertRegex(
+            screenshot_block,
+            r'\$performance\.Keys\s*\|\s*Where-Object\s*\{\s*\$_\s*-ne\s*"streaming"\s*\}',
+        )
 
     def test_route_scenarios_point_at_route_files_and_get_long_enough_windows(self):
         for name in ("travel", "check"):
