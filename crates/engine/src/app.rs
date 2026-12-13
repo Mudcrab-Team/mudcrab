@@ -974,6 +974,9 @@ fn run_inner(mut config: EngineConfig) -> std::result::Result<CompletedRun, Earl
 /// Process exit code Bevy's `TerminalCtrlCHandlerPlugin` emits on Ctrl+C / SIGINT.
 const EXIT_SIGINT: u8 = 130;
 
+const REASON_CLOSE_REQUESTED: &str = "window close requested";
+const REASON_ALL_CLOSED: &str = "all windows closed";
+
 fn install_exit_reason_tracking(app: &mut App) {
     app.init_resource::<ExitReason>()
         .add_systems(Last, record_exit_reason.after(bevy::window::ExitSystems));
@@ -990,6 +993,12 @@ fn run_app_with_exit_reason(
     let exit = app.run();
     let reason = exit_reason
         .and_then(|recorded| recorded.get())
+        // A closed window does not explain a failed run: an error can arrive in the same frame,
+        // after the window reason is recorded.
+        .filter(|reason| {
+            exit.is_success()
+                || ![REASON_CLOSE_REQUESTED, REASON_ALL_CLOSED].contains(&reason.as_str())
+        })
         .unwrap_or_else(|| default_exit_reason(&exit, shots_active, benchmark_active));
     (exit, reason)
 }
@@ -1067,9 +1076,9 @@ fn record_exit_reason(
         || state.all_closed_after_request
         || (no_open_windows && !state.pending_close_requests.is_empty())
     {
-        reason.set("window close requested");
+        reason.set(REASON_CLOSE_REQUESTED);
     } else if (any_window_closed_now && no_open_windows) || state.all_closed {
-        reason.set("all windows closed");
+        reason.set(REASON_ALL_CLOSED);
     }
 }
 
@@ -4344,6 +4353,37 @@ mod tests {
         );
         assert!(default_exit_reason(&AppExit::error(), true, false).contains("shots run failed"));
         assert!(default_exit_reason(&AppExit::error(), false, true).contains("benchmark failed"));
+    }
+
+    #[test]
+    fn an_error_in_the_window_close_frame_keeps_the_error_reason() {
+        let frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut app = App::new();
+        app.add_message::<WindowCloseRequested>()
+            .add_message::<WindowClosed>();
+        install_exit_reason_tracking(&mut app);
+        app.add_systems(
+            Update,
+            |mut close: MessageWriter<WindowCloseRequested>, mut exit: MessageWriter<AppExit>| {
+                close.write(WindowCloseRequested {
+                    window: Entity::PLACEHOLDER,
+                });
+                exit.write(AppExit::Success);
+            },
+        )
+        // The error arrives after the window reason is recorded.
+        .add_systems(
+            Last,
+            (|mut exit: MessageWriter<AppExit>| {
+                exit.write(AppExit::error());
+            })
+            .after(record_exit_reason),
+        );
+        app.set_runner(bounded_test_runner(frames));
+
+        let (exit, reason) = run_app_with_exit_reason(&mut app, false, true);
+        assert!(exit.is_error());
+        assert!(reason.contains("benchmark failed"), "{reason}");
     }
 
     #[test]
