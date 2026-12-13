@@ -390,7 +390,7 @@ impl SkyrimIni {
                 &mut hdr.use_64_bit_hdr_targets,
             ),
             (
-                "General",
+                "Display",
                 "bCompensateUnstableFrameTime",
                 &mut hdr.compensate_unstable_frame_time,
             ),
@@ -411,7 +411,7 @@ impl SkyrimIni {
                 Err(_) => eprintln!("warning: ignoring iFPSClamp={raw:?}; expected a whole number"),
             }
         }
-        if let Some(raw) = self.get("General", "iUnstableFrameTimeHistorySize") {
+        if let Some(raw) = self.get("Display", "iUnstableFrameTimeHistorySize") {
             match raw.parse::<usize>() {
                 Ok(value) if value >= 3 => {
                     let max = crate::retail_hdr_chain::MAX_FRAME_TIME_HISTORY;
@@ -899,8 +899,8 @@ Display fGlobalMapContrastBoost -0.3 - -
 Display fGlobalMapBloomThresholdBoost 0.25 - -
 Display fConstHDRAdaptTimerForMenu 0.3 - -
 General iFPSClamp 0 - -
-General bCompensateUnstableFrameTime 1 - -
-General iUnstableFrameTimeHistorySize 8 - -
+Display bCompensateUnstableFrameTime 1 - -
+Display iUnstableFrameTimeHistorySize 8 - -
 Display bUse64bitsHDRRenderTarget 0 - 1
 Display bSAOEnable 1 - 1
 Display bSAOApplyFog 1 - -
@@ -1087,7 +1087,7 @@ Display bUseMultipleLuminanceReferences 1 - -
 
     #[test]
     fn oversized_hdr_history_is_capped_at_import() {
-        let config = apply("[General]\niUnstableFrameTimeHistorySize=1000000\n");
+        let config = apply("[Display]\niUnstableFrameTimeHistorySize=1000000\n");
         assert_eq!(
             config.retail_hdr.frame_time_history_size,
             crate::retail_hdr_chain::MAX_FRAME_TIME_HISTORY
@@ -1096,10 +1096,17 @@ Display bUseMultipleLuminanceReferences 1 - -
 
     #[test]
     fn hdr_formats_timers_gamma_bounds_and_map_boosts_take_the_ini() {
+        let ignored_general = apply(
+            "[General]\nbCompensateUnstableFrameTime=0\niUnstableFrameTimeHistorySize=5\n",
+        )
+        .retail_hdr;
+        assert!(ignored_general.compensate_unstable_frame_time);
+        assert_eq!(ignored_general.frame_time_history_size, 8);
+
         let config = apply(
-            "[General]\niFPSClamp=60\nbCompensateUnstableFrameTime=0\n\
-             iUnstableFrameTimeHistorySize=5\n\
-             [Display]\nbUse64bitsHDRRenderTarget=0\nfConstHDRAdaptTimerForMenu=0.2\n\
+            "[General]\niFPSClamp=60\n\
+             [Display]\nbCompensateUnstableFrameTime=0\niUnstableFrameTimeHistorySize=5\n\
+             bUse64bitsHDRRenderTarget=0\nfConstHDRAdaptTimerForMenu=0.2\n\
              fGammaMin=0.7\nfGammaMax=1.5\nfGlobalMapBrightnessBoost=0.5\n\
              fGlobalMapContrastBoost=-0.2\nfGlobalMapBloomThresholdBoost=0.4\n\
              bSAOEnable=0\nbSAOApplyFog=0\n",
