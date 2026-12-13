@@ -650,6 +650,7 @@ pub struct AssetCatalog {
     /// The cells whose pack holds a per-cell flow map (RF-WATER-036), read from the pack's
     /// `textures/water/<plugin>/` folder when the catalog opens.
     water_flow_maps: std::collections::HashSet<(i32, i32)>,
+    startup_diagnostics: super::startup_diagnostics::StartupDiagnostics,
 }
 
 /// The plugin folder the retail game reads a cell's flow map from: it formats the cell's own
@@ -747,13 +748,14 @@ impl AssetCatalog {
         .all(&has_column);
         let has_opacity_column = has_column("opacity");
         let record_column = if has_column("data") { "data" } else { "NULL" };
+        let mut startup_diagnostics = super::startup_diagnostics::StartupDiagnostics::default();
         let mut water_colors = std::collections::HashMap::new();
         let mut water_noise = std::collections::HashMap::new();
         let mut partial_waters = std::collections::HashSet::new();
         if has_color_columns {
             if !has_opacity_column {
-                bevy::log::warn!(
-                    "World database `waters` table lacks `opacity` column (legacy schema); using DefaultWater opacity"
+                startup_diagnostics.warn(
+                    "World database `waters` table lacks `opacity` column (legacy schema); using DefaultWater opacity",
                 );
             }
             let opacity_column = if has_opacity_column {
@@ -782,10 +784,9 @@ impl AssetCatalog {
                     match row_result {
                         Ok(row) => row,
                         Err(error) => {
-                            bevy::log::warn!(
-                                %error,
-                                "Skipping unreadable `waters` row in world database"
-                            );
+                            startup_diagnostics.warn(format!(
+                                "Skipping unreadable `waters` row in world database: {error}"
+                            ));
                             continue;
                         }
                     };
@@ -811,10 +812,9 @@ impl AssetCatalog {
                     effective_opacity,
                 )
                 else {
-                    bevy::log::warn!(
-                        form_id = format_args!("{id:08X}"),
-                        "Partial `waters` row is missing colour, factor, or opacity data; omitting row from `water_colors` (callers fall back to DefaultWater styling)"
-                    );
+                    startup_diagnostics.warn(format!(
+                        "Partial `waters` row {id:08X} is missing colour, factor, or opacity data; omitting row from `water_colors` (callers fall back to DefaultWater styling)"
+                    ));
                     partial_waters.insert(id);
                     continue;
                 };
@@ -851,8 +851,8 @@ impl AssetCatalog {
                 }
             }
         } else {
-            bevy::log::warn!(
-                "World database `waters` table lacks water colour columns (legacy schema); falling back to DefaultWater styling"
+            startup_diagnostics.warn(
+                "World database `waters` table lacks water colour columns (legacy schema); falling back to DefaultWater styling",
             );
         }
         let has_default_land: bool = connection.query_row(
@@ -872,32 +872,36 @@ impl AssetCatalog {
                 },
             ) {
                 Ok((diffuse, normal)) => {
-                    let valid = |path: String| {
+                    let mut valid = |path: String| {
                         if !is_safe_relative_asset_path(&path)
                             || path.contains([':', '\\'])
                             || path.split('/').any(|part| matches!(part, "" | "." | ".."))
                             || path != path.to_ascii_lowercase()
                             || !path.ends_with(".ktx2")
                         {
-                            bevy::log::warn!("Invalid default land path; using white: {path}");
+                            startup_diagnostics
+                                .warn(format!("Invalid default land path; using white: {path}"));
                             return None;
                         }
                         Some(path)
                     };
-                    let diffuse = diffuse.and_then(valid);
-                    let normal = diffuse.as_ref().and(normal).and_then(valid);
+                    let diffuse = diffuse.and_then(&mut valid);
+                    let normal = diffuse.as_ref().and(normal).and_then(&mut valid);
                     (diffuse, normal)
                 }
                 Err(error) => {
-                    bevy::log::warn!("Invalid default land metadata; using white: {error}");
+                    startup_diagnostics.warn(format!(
+                        "Invalid default land metadata; using white: {error}"
+                    ));
                     (None, None)
                 }
             }
         } else {
             (None, None)
         };
+        let large_references = large_reference_index(&connection, Some(&mut startup_diagnostics))?;
         Ok(Self {
-            large_references: large_reference_index(&connection)?,
+            large_references,
             default_land,
             object_texture_swaps: crate::object_materials::ObjectTextureCatalog::read(&connection)?,
             landscape_diffuse,
@@ -908,6 +912,7 @@ impl AssetCatalog {
             water_colors_schema_present: has_color_columns,
             partial_waters,
             water_flow_maps: path.parent().map(read_flow_map_cells).unwrap_or_default(),
+            startup_diagnostics,
         })
     }
 
@@ -960,6 +965,15 @@ impl AssetCatalog {
 
     pub fn is_partial_water(&self, form_id: u32) -> bool {
         self.partial_waters.contains(&form_id)
+    }
+
+    pub fn take_startup_diagnostics(&mut self) -> super::startup_diagnostics::StartupDiagnostics {
+        std::mem::take(&mut self.startup_diagnostics)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn startup_diagnostics(&self) -> &super::startup_diagnostics::StartupDiagnostics {
+        &self.startup_diagnostics
     }
 }
 
@@ -2647,7 +2661,10 @@ fn rnam_cell(worldspace_id: u32, grid_x: i16, grid_y: i16) -> CellKey {
     }
 }
 
-fn large_reference_index(connection: &Connection) -> Result<LargeReferenceIndex> {
+fn large_reference_index(
+    connection: &Connection,
+    mut diagnostics: Option<&mut super::startup_diagnostics::StartupDiagnostics>,
+) -> Result<LargeReferenceIndex> {
     let mut index = LargeReferenceIndex::default();
     let (membership, omissions, world_flags): (bool, bool, bool) = connection.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='large_references'),
@@ -2658,8 +2675,10 @@ fn large_reference_index(connection: &Connection) -> Result<LargeReferenceIndex>
     )?;
     if !(membership && omissions && world_flags) {
         if membership || omissions {
-            bevy::log::warn!(
-                "large-reference membership has no completeness or worldspace data; keeping object LOD"
+            super::startup_diagnostics::record_or_emit(
+                diagnostics.as_deref_mut(),
+                super::startup_diagnostics::StartupLogLevel::Warn,
+                "large-reference membership has no completeness or worldspace data; keeping object LOD",
             );
         }
         return Ok(index);
@@ -2757,11 +2776,12 @@ fn large_reference_index(connection: &Connection) -> Result<LargeReferenceIndex>
             .fold(index.unlocated_omissions, |sum, count| {
                 sum.saturating_add(*count)
             });
-        bevy::log::warn!(
-            malformed,
-            omitted,
-            ?unknown_flags,
-            "large-reference catalog has incomplete inputs"
+        super::startup_diagnostics::record_or_emit(
+            diagnostics,
+            super::startup_diagnostics::StartupLogLevel::Warn,
+            format!(
+                "large-reference catalog has incomplete inputs (malformed={malformed}, omitted={omitted}, unknown_flags={unknown_flags:?})"
+            ),
         );
     }
     Ok(index)
@@ -3407,7 +3427,7 @@ pub(crate) mod tests {
     fn large_reference_fixture(connection: &Connection) -> CellKey {
         fixture(connection);
         assert!(
-            large_reference_index(connection)
+            large_reference_index(connection, None)
                 .unwrap()
                 .members
                 .is_empty()
@@ -3425,7 +3445,7 @@ pub(crate) mod tests {
     }
 
     fn large_reference_rows(connection: &Connection, key: CellKey) -> LargeReferenceRows {
-        let index = large_reference_index(connection).unwrap();
+        let index = large_reference_index(connection, None).unwrap();
         let mut query =
             ReferenceQuery::for_connection(connection, WorldDatabaseFeatures::default()).unwrap();
         load_large_references(connection, &mut query, key, index.omissions(key)).unwrap()
@@ -3436,7 +3456,7 @@ pub(crate) mod tests {
         let connection = Connection::open_in_memory().unwrap();
         let key = large_reference_fixture(&connection);
         assert_eq!(
-            large_reference_index(&connection).unwrap().members,
+            large_reference_index(&connection, None).unwrap().members,
             HashMap::from([(key, HashSet::from([31]))])
         );
         connection
@@ -3470,7 +3490,14 @@ pub(crate) mod tests {
              INSERT INTO large_reference_omissions VALUES(60,2,-3,2),(60,NULL,NULL,3),(60,3,-3,5);",
             )
             .unwrap();
-        let index = AssetCatalog::open(&path).unwrap().large_references;
+        let catalog = AssetCatalog::open(&path).unwrap();
+        assert!(catalog.startup_diagnostics().entries().iter().any(|entry| {
+            entry.level == super::super::startup_diagnostics::StartupLogLevel::Warn
+                && entry
+                    .message
+                    .contains("large-reference catalog has incomplete inputs")
+        }));
+        let index = catalog.large_references;
         assert_eq!(index.members[&key], HashSet::from([31]));
         assert_eq!(index.omissions(key), 7);
         assert_eq!(index.omissions(rnam_cell(60, 3, -3)), 9);
@@ -3495,7 +3522,7 @@ pub(crate) mod tests {
              VALUES(60,2,-3,0,1),(60,3,-3,2,1),(60,4,-3,0,'bad'),(60,5,-3,0,0);",
             )
             .unwrap();
-        let index = large_reference_index(&connection).unwrap();
+        let index = large_reference_index(&connection, None).unwrap();
         assert_eq!(index.members[&key], HashSet::from([31]));
         assert_eq!(index.omissions(key), 0);
         assert_eq!(index.omissions(rnam_cell(60, 3, -3)), 2);

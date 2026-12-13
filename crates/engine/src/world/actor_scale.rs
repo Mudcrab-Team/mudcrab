@@ -98,6 +98,7 @@ pub(crate) fn reference_form_type(base_record_type: Option<&str>) -> u8 {
 /// gives the default heights, whose NPC scale is exactly 1.0. This guard is engine policy, not
 /// retail behaviour, and `retail_rules::scale::npc_scale` has none. No vanilla race or NPC
 /// reaches it.
+#[cfg(test)]
 pub(crate) fn guarded_heights(
     npc_id: u32,
     race_id: u32,
@@ -105,8 +106,19 @@ pub(crate) fn guarded_heights(
     female: bool,
     npc_height: Option<f32>,
 ) -> NpcHeights {
+    guarded_heights_with_diagnostics(npc_id, race_id, race_data, female, npc_height, None)
+}
+
+pub(super) fn guarded_heights_with_diagnostics(
+    npc_id: u32,
+    race_id: u32,
+    race_data: Option<&[u8]>,
+    female: bool,
+    npc_height: Option<f32>,
+    mut diagnostics: Option<&mut super::startup_diagnostics::StartupDiagnostics>,
+) -> NpcHeights {
     let heights = NpcHeights {
-        race: race_data.and_then(|data| race_heights(race_id, data)),
+        race: race_data.and_then(|data| race_heights(race_id, data, diagnostics.as_deref_mut())),
         sex_index: npc_sex_index(female),
         npc_height,
     };
@@ -114,13 +126,12 @@ pub(crate) fn guarded_heights(
     if factor.is_finite() && factor > 0.0 {
         heights
     } else {
-        bevy::log::warn!(
-            npc_id = format_args!("{npc_id:08X}"),
-            race_id = format_args!("{race_id:08X}"),
-            female,
-            ?npc_height,
-            factor,
-            "actor NPC height factor is non-finite or non-positive; falling back to default height 1.0"
+        super::startup_diagnostics::record_or_emit(
+            diagnostics,
+            super::startup_diagnostics::StartupLogLevel::Warn,
+            format!(
+                "actor NPC height factor is non-finite or non-positive for NPC_ {npc_id:08X} (race {race_id:08X}, female={female}, npc_height={npc_height:?}, factor={factor}); falling back to default height 1.0"
+            ),
         );
         NpcHeights::default()
     }
@@ -180,13 +191,19 @@ pub(crate) fn race_heights_at_offsets(data: &[u8]) -> RaceHeights {
 }
 
 /// Parses the male and female heights from `RACE/DATA` (RF-NPC-004).
-fn race_heights(race_id: u32, data: &[u8]) -> Option<RaceHeights> {
+fn race_heights(
+    race_id: u32,
+    data: &[u8],
+    diagnostics: Option<&mut super::startup_diagnostics::StartupDiagnostics>,
+) -> Option<RaceHeights> {
     if data.len() < RACE_DATA_HEIGHT_END {
-        bevy::log::warn!(
-            race_id = format_args!("{race_id:08X}"),
-            len = data.len(),
-            expected = RACE_DATA_HEIGHT_END,
-            "RACE/DATA payload too short to hold male/female heights; omitting race height"
+        super::startup_diagnostics::record_or_emit(
+            diagnostics,
+            super::startup_diagnostics::StartupLogLevel::Warn,
+            format!(
+                "RACE/DATA payload too short for RACE {race_id:08X} (len={}, expected={RACE_DATA_HEIGHT_END}); omitting race height",
+                data.len()
+            ),
         );
         return None;
     }
@@ -240,11 +257,16 @@ impl NpcHeightSource {
 /// Follows "Use Traits" templates from `npc_id` to the NPC whose traits apply, the same chain the
 /// converter follows for race and sex. Returns `None` on a missing record, a broken or `LVLN`
 /// template target, or a cycle so no mid-chain `NAM6` leaks through.
-fn traits_root(npc_id: u32, npcs: &HashMap<u32, NpcHeightSource>) -> Option<NpcHeightSource> {
+fn traits_root(
+    npc_id: u32,
+    npcs: &HashMap<u32, NpcHeightSource>,
+    diagnostics: Option<&mut super::startup_diagnostics::StartupDiagnostics>,
+) -> Option<NpcHeightSource> {
     let Some(mut current) = npcs.get(&npc_id).copied() else {
-        bevy::log::debug!(
-            npc_id = format_args!("{npc_id:08X}"),
-            "actors: missing NPC_ record while resolving height"
+        super::startup_diagnostics::record_or_emit(
+            diagnostics,
+            super::startup_diagnostics::StartupLogLevel::Debug,
+            format!("actors: missing NPC_ {npc_id:08X} record while resolving height"),
         );
         return None;
     };
@@ -252,26 +274,32 @@ fn traits_root(npc_id: u32, npcs: &HashMap<u32, NpcHeightSource>) -> Option<NpcH
     let mut current_id = npc_id;
     while current.uses_traits {
         let Some(template_id) = current.template else {
-            bevy::log::debug!(
-                npc_id = format_args!("{npc_id:08X}"),
-                at = format_args!("{current_id:08X}"),
-                "actors: Use Traits NPC_ template chain has no valid TPLT; omitting NAM6 height"
+            super::startup_diagnostics::record_or_emit(
+                diagnostics,
+                super::startup_diagnostics::StartupLogLevel::Debug,
+                format!(
+                    "actors: Use Traits NPC_ {npc_id:08X} template chain at {current_id:08X} has no valid TPLT; omitting NAM6 height"
+                ),
             );
             return None;
         };
         let Some(template) = npcs.get(&template_id).copied() else {
-            bevy::log::debug!(
-                npc_id = format_args!("{npc_id:08X}"),
-                template_id = format_args!("{template_id:08X}"),
-                "actors: Use Traits template target is missing or not an NPC_ (e.g. LVLN); omitting NAM6 height"
+            super::startup_diagnostics::record_or_emit(
+                diagnostics,
+                super::startup_diagnostics::StartupLogLevel::Debug,
+                format!(
+                    "actors: Use Traits NPC_ {npc_id:08X} template target {template_id:08X} is missing or not an NPC_ (e.g. LVLN); omitting NAM6 height"
+                ),
             );
             return None;
         };
         if !visited.insert(template_id) {
-            bevy::log::debug!(
-                npc_id = format_args!("{npc_id:08X}"),
-                template_id = format_args!("{template_id:08X}"),
-                "actors: Use Traits NPC_ template chain has a cycle; omitting NAM6 height"
+            super::startup_diagnostics::record_or_emit(
+                diagnostics,
+                super::startup_diagnostics::StartupLogLevel::Debug,
+                format!(
+                    "actors: Use Traits NPC_ {npc_id:08X} template chain has a cycle at {template_id:08X}; omitting NAM6 height"
+                ),
             );
             return None;
         }
@@ -290,7 +318,10 @@ pub(super) struct ActorHeightQuery {
 }
 
 /// Checks whether the world database has a `records` table.
-pub(super) fn has_records_table(connection: &Connection) -> bool {
+pub(super) fn has_records_table(
+    connection: &Connection,
+    diagnostics: Option<&mut super::startup_diagnostics::StartupDiagnostics>,
+) -> bool {
     match connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='records')",
         [],
@@ -298,13 +329,21 @@ pub(super) fn has_records_table(connection: &Connection) -> bool {
     ) {
         Ok(exists) => {
             if !exists {
-                bevy::log::info!("actors: no `records` table; actors keep their reference scale");
+                super::startup_diagnostics::record_or_emit(
+                    diagnostics,
+                    super::startup_diagnostics::StartupLogLevel::Info,
+                    "actors: no `records` table; actors keep their reference scale",
+                );
             }
             exists
         }
         Err(error) => {
-            bevy::log::info!(
-                "actors: cannot check `records` table ({error}); actors keep their reference scale"
+            super::startup_diagnostics::record_or_emit(
+                diagnostics,
+                super::startup_diagnostics::StartupLogLevel::Info,
+                format!(
+                    "actors: cannot check `records` table ({error}); actors keep their reference scale"
+                ),
             );
             false
         }
@@ -328,30 +367,54 @@ impl NpcHeightInputs {
             .insert(form_id, NpcHeightSource::from_subrecords(fields));
     }
 
-    pub(super) fn insert_race(&mut self, form_id: u32, record: &ArchivedRecordData) {
+    pub(super) fn insert_race(
+        &mut self,
+        form_id: u32,
+        record: &ArchivedRecordData,
+        diagnostics: Option<&mut super::startup_diagnostics::StartupDiagnostics>,
+    ) {
         if let Some(sub) = record.subrecords.iter().find(|sub| sub.tag == *b"DATA") {
             self.races.insert(form_id, sub.data.as_slice().to_vec());
         } else {
-            bevy::log::debug!("actors: RACE {form_id:08X} has no DATA subrecord");
+            super::startup_diagnostics::record_or_emit(
+                diagnostics,
+                super::startup_diagnostics::StartupLogLevel::Debug,
+                format!("actors: RACE {form_id:08X} has no DATA subrecord"),
+            );
         }
     }
 
-    pub(super) fn resolve(&self, actors: &[ActorHeightQuery]) -> HashMap<u32, NpcHeights> {
+    pub(super) fn resolve(
+        &self,
+        actors: &[ActorHeightQuery],
+        mut diagnostics: Option<&mut super::startup_diagnostics::StartupDiagnostics>,
+    ) -> HashMap<u32, NpcHeights> {
         actors
             .iter()
             .map(|actor| {
-                let height = traits_root(actor.npc_id, &self.npcs).and_then(|root| root.height);
+                let height = traits_root(actor.npc_id, &self.npcs, diagnostics.as_deref_mut())
+                    .and_then(|root| root.height);
                 let race = self.races.get(&actor.race_id).map(Vec::as_slice);
                 if race.is_none() && actor.race_id != 0 {
-                    bevy::log::debug!(
-                        npc_id = format_args!("{:08X}", actor.npc_id),
-                        race_id = format_args!("{:08X}", actor.race_id),
-                        "actors: missing RACE/DATA record for actor height"
+                    super::startup_diagnostics::record_or_emit(
+                        diagnostics.as_deref_mut(),
+                        super::startup_diagnostics::StartupLogLevel::Debug,
+                        format!(
+                            "actors: missing RACE/DATA record {:08X} for NPC_ {:08X} actor height",
+                            actor.race_id, actor.npc_id
+                        ),
                     );
                 }
                 (
                     actor.npc_id,
-                    guarded_heights(actor.npc_id, actor.race_id, race, actor.female, height),
+                    guarded_heights_with_diagnostics(
+                        actor.npc_id,
+                        actor.race_id,
+                        race,
+                        actor.female,
+                        height,
+                        diagnostics.as_deref_mut(),
+                    ),
                 )
             })
             .collect()
@@ -367,7 +430,7 @@ pub(super) fn read_npc_heights(
     connection: &Connection,
     actors: &[ActorHeightQuery],
 ) -> HashMap<u32, NpcHeights> {
-    if !has_records_table(connection) {
+    if !has_records_table(connection, None) {
         return HashMap::new();
     }
     let mut inputs = NpcHeightInputs::default();
@@ -416,10 +479,10 @@ pub(super) fn read_npc_heights(
         if record_type == NPC_RECORD_TYPE {
             inputs.insert_npc(form_id, &record);
         } else {
-            inputs.insert_race(form_id, &record);
+            inputs.insert_race(form_id, &record, None);
         }
     }
-    inputs.resolve(actors)
+    inputs.resolve(actors, None)
 }
 
 #[cfg(test)]

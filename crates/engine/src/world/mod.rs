@@ -7,4 +7,5 @@ pub(crate) mod enable_state;
 pub mod environment;
 pub mod grass_cache;
 pub mod imagespace;
+pub mod startup_diagnostics;
 pub mod water;

@@ -326,6 +326,19 @@ fn open_world_catalogs_serial(
     }
 }
 
+#[derive(Resource, Default)]
+struct StartupCatalogLogs(Vec<crate::world::startup_diagnostics::StartupDiagnostics>);
+
+/// Flushes catalog warnings and notices collected before `DefaultPlugins` installs `LogPlugin`.
+fn emit_startup_catalog_diagnostics(logs: Option<ResMut<StartupCatalogLogs>>) {
+    let Some(mut logs) = logs else {
+        return;
+    };
+    for batch in logs.0.drain(..) {
+        batch.emit();
+    }
+}
+
 /// Prepare the selected world or fixture and run the engine with its available optional resources.
 pub fn run(mut config: EngineConfig) -> Result<()> {
     validate_fixture_selection(&config)?;
@@ -736,6 +749,7 @@ pub fn run(mut config: EngineConfig) -> Result<()> {
                     ..default()
                 }),
         )
+        .add_systems(Startup, emit_startup_catalog_diagnostics)
         .add_plugins(crate::raw_texel::RawTexelPlugin {
             profile: visual_profile,
         })
@@ -822,15 +836,22 @@ pub fn run(mut config: EngineConfig) -> Result<()> {
         app.init_resource::<StreamingBenchmarkRoute>()
             .add_systems(PreUpdate, drive_streaming_benchmark_route);
     }
-    if let Some((database, catalog, cache, ground_height, spawn_ground_height)) = runtime_data {
-        if let Some(environment) = environment {
+    if let Some((database, mut catalog, cache, ground_height, spawn_ground_height)) = runtime_data {
+        let mut startup_logs = StartupCatalogLogs::default();
+        startup_logs.0.push(catalog.take_startup_diagnostics());
+        if let Some(mut environment) = environment {
+            startup_logs.0.push(environment.take_startup_diagnostics());
             app.insert_resource(environment)
                 .add_plugins(crate::world::environment::interior::InteriorEnvironmentPlugin);
         }
-        if let Some(actor_catalog) = actor_catalog {
+        if let Some(mut actor_catalog) = actor_catalog {
+            startup_logs
+                .0
+                .push(actor_catalog.take_startup_diagnostics());
             app.insert_resource(actor_catalog);
         }
-        app.insert_resource(database)
+        app.insert_resource(startup_logs)
+            .insert_resource(database)
             .insert_resource(catalog)
             .insert_resource(cache)
             .insert_resource(ground_height)
@@ -5956,5 +5977,93 @@ mod tests {
             finish_optional_grass_cache(&mut disabled, true, None, parallel_grass_opened).is_none()
         );
         assert!(!disabled.grass);
+    }
+
+    #[test]
+    fn startup_catalog_diagnostics_reach_log_after_log_plugin_starts() {
+        use crate::bug_report::logging::{RecentLogs, report_log_layer};
+        use bevy::{
+            ecs::system::RunSystemOnce,
+            log::tracing_subscriber::{Registry, prelude::*},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let database_path = directory.path().join("skyrim_world.db");
+        let connection = rusqlite::Connection::open(&database_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE landscape_textures(id INTEGER PRIMARY KEY, texture_set_id INTEGER);
+                 CREATE TABLE texture_sets(id INTEGER PRIMARY KEY, diffuse_path TEXT);
+                 CREATE TABLE waters(id INTEGER PRIMARY KEY, flow_normal_path TEXT);
+                 CREATE TABLE terrain_default_texture(id INTEGER PRIMARY KEY, diffuse_path TEXT, normal_path TEXT);
+                 INSERT INTO terrain_default_texture VALUES (0, '../bad.ktx2', NULL);",
+            )
+            .unwrap();
+        drop(connection);
+
+        // Write invalid actor outfit JSON so ActorCatalog::open records a warning alongside
+        // missing table info logs.
+        let outfit_path = directory.path().join(shared::actor_outfits::PATH);
+        if let Some(parent) = outfit_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&outfit_path, b"{not json").unwrap();
+
+        let mut assets = AssetCatalog::open(&database_path).unwrap();
+        let mut environment =
+            crate::world::environment::EnvironmentCatalog::open(&database_path).unwrap();
+        let mut actors = ActorCatalog::open(&database_path);
+        assert!(!assets.startup_diagnostics().entries().is_empty());
+        assert!(!environment.startup_diagnostics().entries().is_empty());
+        assert!(!actors.startup_diagnostics().entries().is_empty());
+
+        let mut app = App::new();
+        let subscriber = Registry::default().with(report_log_layer(&mut app));
+        let _guard = bevy::log::tracing::subscriber::set_default(subscriber);
+
+        let startup_logs = StartupCatalogLogs(vec![
+            assets.take_startup_diagnostics(),
+            environment.take_startup_diagnostics(),
+            actors.take_startup_diagnostics(),
+        ]);
+        app.insert_resource(startup_logs)
+            .insert_resource(assets)
+            .insert_resource(environment)
+            .insert_resource(actors);
+        app.world_mut()
+            .run_system_once(emit_startup_catalog_diagnostics)
+            .unwrap();
+
+        let snapshot = app.world().resource::<RecentLogs>().snapshot();
+        assert!(
+            snapshot.contains("World database `waters` table lacks water colour columns"),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains("Invalid default land path; using white: ../bad.ktx2"),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains("environment: no usable `cell_lighting` table"),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains("actors: cannot read outfit catalog")
+                || snapshot.contains("actors: invalid outfit catalog"),
+            "{snapshot}"
+        );
+        assert!(
+            snapshot.contains("actors: no usable `actor_models` table"),
+            "{snapshot}"
+        );
+
+        let before_second = app.world().resource::<RecentLogs>().snapshot();
+        app.world_mut()
+            .run_system_once(emit_startup_catalog_diagnostics)
+            .unwrap();
+        assert_eq!(
+            app.world().resource::<RecentLogs>().snapshot().len(),
+            before_second.len()
+        );
     }
 }

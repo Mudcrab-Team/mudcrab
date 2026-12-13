@@ -120,6 +120,7 @@ pub struct ActorCatalog {
     idle_catalog: shared::actor_idle_catalog::ActorIdleCatalog,
     outfits: shared::actor_outfits::ActorOutfitCatalog,
     movement: ActorMovementCatalog,
+    startup_diagnostics: super::startup_diagnostics::StartupDiagnostics,
 }
 
 impl ActorCatalog {
@@ -129,8 +130,11 @@ impl ActorCatalog {
         let connection = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
             Ok(connection) => connection,
             Err(error) => {
-                info!("actors: cannot open the world database ({error}); no actors spawn");
-                return Self::default();
+                let mut catalog = Self::default();
+                catalog.startup_diagnostics.info(format!(
+                    "actors: cannot open the world database ({error}); no actors spawn"
+                ));
+                return catalog;
             }
         };
         let assets_root = path.parent().unwrap_or_else(|| Path::new(""));
@@ -152,6 +156,7 @@ impl ActorCatalog {
     }
 
     fn read(connection: &Connection, assets_root: Option<PathBuf>) -> Self {
+        let mut startup_diagnostics = super::startup_diagnostics::StartupDiagnostics::default();
         let mut idle_catalog = assets_root
             .as_ref()
             .and_then(|root| {
@@ -160,7 +165,8 @@ impl ActorCatalog {
                     Ok(bytes) => bytes,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
                     Err(error) => {
-                        warn!("actors: cannot read idle catalog: {error}");
+                        startup_diagnostics
+                            .warn(format!("actors: cannot read idle catalog: {error}"));
                         return None;
                     }
                 };
@@ -170,12 +176,13 @@ impl ActorCatalog {
                     Ok(catalog) => match catalog.validate() {
                         Ok(()) => Some(catalog),
                         Err(error) => {
-                            warn!("actors: invalid idle catalog: {error}");
+                            startup_diagnostics
+                                .warn(format!("actors: invalid idle catalog: {error}"));
                             None
                         }
                     },
                     Err(error) => {
-                        warn!("actors: invalid idle catalog: {error}");
+                        startup_diagnostics.warn(format!("actors: invalid idle catalog: {error}"));
                         None
                     }
                 }
@@ -183,7 +190,7 @@ impl ActorCatalog {
             .unwrap_or_default();
         let outfits = assets_root
             .as_deref()
-            .map(Self::read_outfits)
+            .map(|root| Self::read_outfits(root, &mut startup_diagnostics))
             .unwrap_or_default();
         let mut race_sources = HashMap::new();
         if let Ok(mut statement) = connection
@@ -204,7 +211,12 @@ impl ActorCatalog {
         idle_catalog.bindings.retain(|row| {
             let valid = race_sources.get(&(row.race_id,row.sex.clone()))
                 .is_some_and(|(skeleton,project)| skeleton == &row.race_skeleton_nif && project == &row.project);
-            if !valid { warn!(race_id=row.race_id, body=%row.body_scene, "actors: idle catalog disagrees with current race authoring; binding omitted"); }
+            if !valid {
+                startup_diagnostics.warn(format!(
+                    "actors: idle catalog disagrees with current race authoring for race {:08X} ({}); binding omitted",
+                    row.race_id, row.body_scene
+                ));
+            }
             valid
         });
         let mut models = HashMap::new();
@@ -259,12 +271,9 @@ impl ActorCatalog {
                 let (Some(sex), Some(resolution)) =
                     (ActorSex::parse(&sex), ActorResolution::parse(&resolution))
                 else {
-                    debug!(
-                        "actors: skipping NPC_ {base_form_id:08X} with unknown sex or resolution"
-                    );
-                    return Ok(None);
+                    return Ok((None, Some(format!("actors: skipping NPC_ {base_form_id:08X} with unknown sex or resolution"))));
                 };
-                Ok(Some(ActorModel {
+                Ok((Some(ActorModel {
                     base_form_id,
                     race_id,
                     sex,
@@ -276,19 +285,28 @@ impl ActorCatalog {
                     skin_tone,
                     weight,
                     heights: NpcHeights::default(),
-                }))
+                }), None))
             }) {
                 Ok(rows) => {
-                    for model in rows.flatten().flatten() {
-                        models.insert(model.base_form_id, model);
+                    for (model, message) in rows.flatten() {
+                        if let Some(message) = message {
+                            startup_diagnostics.debug(message);
+                        }
+                        if let Some(model) = model {
+                            models.insert(model.base_form_id, model);
+                        }
                     }
                 }
                 Err(error) => {
-                    info!("actors: no usable `actor_models` table ({error}); no actors spawn");
+                    startup_diagnostics.info(format!(
+                        "actors: no usable `actor_models` table ({error}); no actors spawn"
+                    ));
                 }
             },
             Err(error) => {
-                info!("actors: no usable `actor_models` table ({error}); no actors spawn");
+                startup_diagnostics.info(format!(
+                    "actors: no usable `actor_models` table ({error}); no actors spawn"
+                ));
             }
         }
 
@@ -303,9 +321,9 @@ impl ActorCatalog {
                 Ok(rows) => {
                     for (base_form_id, slot, model_path) in rows.flatten() {
                         let Some(slot) = ActorSlot::parse(&slot) else {
-                            debug!(
+                            startup_diagnostics.debug(format!(
                                 "actors: skipping unknown part slot `{slot}` for NPC_ {base_form_id:08X}"
-                            );
+                            ));
                             continue;
                         };
                         let Some(model) = models.get_mut(&base_form_id) else {
@@ -317,24 +335,30 @@ impl ActorCatalog {
                     }
                 }
                 Err(error) => {
-                    info!("actors: no usable `actor_model_parts` table ({error}); no actors spawn");
+                    startup_diagnostics.info(format!(
+                        "actors: no usable `actor_model_parts` table ({error}); no actors spawn"
+                    ));
                     return Self {
                         models: HashMap::new(),
                         assets_root,
                         idle_catalog,
                         outfits,
                         movement: ActorMovementCatalog::default(),
+                        startup_diagnostics,
                     };
                 }
             },
             Err(error) => {
-                info!("actors: no usable `actor_model_parts` table ({error}); no actors spawn");
+                startup_diagnostics.info(format!(
+                    "actors: no usable `actor_model_parts` table ({error}); no actors spawn"
+                ));
                 return Self {
                     models: HashMap::new(),
                     assets_root,
                     idle_catalog,
                     outfits,
                     movement: ActorMovementCatalog::default(),
+                    startup_diagnostics,
                 };
             }
         }
@@ -343,7 +367,7 @@ impl ActorCatalog {
             model.parts.sort_by_key(|part| part.slot.index());
         }
 
-        let queries: Vec<_> = models
+        let mut queries: Vec<_> = models
             .values()
             .map(|model| ActorHeightQuery {
                 npc_id: model.base_form_id,
@@ -351,13 +375,19 @@ impl ActorCatalog {
                 female: model.sex == ActorSex::Female,
             })
             .collect();
-        let resolved_actors: Vec<_> = models
+        queries.sort_by_key(|query| query.npc_id);
+        let mut resolved_actors: Vec<_> = models
             .values()
             .filter(|model| model.resolution.is_resolved())
             .map(|model| (model.base_form_id, model.race_id))
             .collect();
-        let (heights, movement) =
-            read_actor_heights_and_movement(connection, &queries, &resolved_actors);
+        resolved_actors.sort_by_key(|(id, _)| *id);
+        let (heights, movement) = read_actor_heights_and_movement(
+            connection,
+            &queries,
+            &resolved_actors,
+            &mut startup_diagnostics,
+        );
         for model in models.values_mut() {
             if let Some(heights) = heights.get(&model.base_form_id) {
                 model.heights = *heights;
@@ -370,12 +400,25 @@ impl ActorCatalog {
             idle_catalog,
             outfits,
             movement,
+            startup_diagnostics,
         }
+    }
+
+    pub fn take_startup_diagnostics(&mut self) -> super::startup_diagnostics::StartupDiagnostics {
+        std::mem::take(&mut self.startup_diagnostics)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn startup_diagnostics(&self) -> &super::startup_diagnostics::StartupDiagnostics {
+        &self.startup_diagnostics
     }
 
     /// The optional worn-outfit sidecar. A pack without it, or with an unreadable or invalid one,
     /// spawns actors in their skin exactly as before.
-    fn read_outfits(root: &Path) -> shared::actor_outfits::ActorOutfitCatalog {
+    fn read_outfits(
+        root: &Path,
+        diagnostics: &mut super::startup_diagnostics::StartupDiagnostics,
+    ) -> shared::actor_outfits::ActorOutfitCatalog {
         let path = root.join(shared::actor_outfits::PATH);
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
@@ -383,7 +426,7 @@ impl ActorCatalog {
                 return Default::default();
             }
             Err(error) => {
-                warn!("actors: cannot read outfit catalog: {error}");
+                diagnostics.warn(format!("actors: cannot read outfit catalog: {error}"));
                 return Default::default();
             }
         };
@@ -391,12 +434,12 @@ impl ActorCatalog {
             Ok(catalog) => match catalog.validate() {
                 Ok(()) => catalog,
                 Err(error) => {
-                    warn!("actors: invalid outfit catalog: {error}");
+                    diagnostics.warn(format!("actors: invalid outfit catalog: {error}"));
                     Default::default()
                 }
             },
             Err(error) => {
-                warn!("actors: invalid outfit catalog: {error}");
+                diagnostics.warn(format!("actors: invalid outfit catalog: {error}"));
                 Default::default()
             }
         }
@@ -540,15 +583,16 @@ fn read_actor_heights_and_movement(
     connection: &Connection,
     queries: &[ActorHeightQuery],
     resolved_actors: &[(u32, u32)],
+    diagnostics: &mut super::startup_diagnostics::StartupDiagnostics,
 ) -> (HashMap<u32, NpcHeights>, ActorMovementCatalog) {
     if queries.is_empty() && resolved_actors.is_empty() {
         return (HashMap::new(), ActorMovementCatalog::default());
     }
-    let has_records = has_records_table(connection);
+    let has_records = has_records_table(connection, Some(diagnostics));
     let movement_defaults = if resolved_actors.is_empty() {
         None
     } else {
-        check_movement_prerequisites(connection)
+        check_movement_prerequisites(connection, Some(diagnostics))
     };
     if !has_records {
         return (HashMap::new(), ActorMovementCatalog::default());
@@ -558,11 +602,13 @@ fn read_actor_heights_and_movement(
     ) {
         Ok(statement) => statement,
         Err(error) => {
-            debug!("actors: cannot read NPC_ and RACE records ({error}); no height scale");
+            diagnostics.debug(format!(
+                "actors: cannot read NPC_ and RACE records ({error}); no height scale"
+            ));
             if movement_defaults.is_some() {
-                warn!(
+                diagnostics.warn(format!(
                     "actors: cannot read NPC_ records for movement speeds ({error:#}); no record speeds"
-                );
+                ));
             }
             return (HashMap::new(), ActorMovementCatalog::default());
         }
@@ -576,11 +622,13 @@ fn read_actor_heights_and_movement(
     }) {
         Ok(rows) => rows,
         Err(error) => {
-            warn!("actors: failed to query NPC_ and RACE records ({error}); no height scale");
+            diagnostics.warn(format!(
+                "actors: failed to query NPC_ and RACE records ({error}); no height scale"
+            ));
             if movement_defaults.is_some() {
-                warn!(
+                diagnostics.warn(format!(
                     "actors: cannot read NPC_ records for movement speeds ({error:#}); no record speeds"
-                );
+                ));
             }
             return (HashMap::new(), ActorMovementCatalog::default());
         }
@@ -592,11 +640,13 @@ fn read_actor_heights_and_movement(
         let (form_id, record_type, data) = match row {
             Ok(row) => row,
             Err(error) => {
-                warn!("actors: failed reading NPC_/RACE row ({error}); skipping");
+                diagnostics.warn(format!(
+                    "actors: failed reading NPC_/RACE row ({error}); skipping"
+                ));
                 if movement_defaults.is_some() {
-                    warn!(
+                    diagnostics.warn(format!(
                         "actors: failed reading NPC_ row for movement speeds ({error}); skipping"
-                    );
+                    ));
                 }
                 continue;
             }
@@ -608,24 +658,29 @@ fn read_actor_heights_and_movement(
         if record_type == "NPC_" {
             match &parsed {
                 Ok(record) => height_inputs.insert_npc(form_id, record),
-                Err(_) => debug!("actors: {record_type} {form_id:08X} has an unreadable payload"),
+                Err(_) => diagnostics.debug(format!(
+                    "actors: {record_type} {form_id:08X} has an unreadable payload"
+                )),
             }
             if movement_defaults.is_some() {
                 speed_table.insert_record(form_id, parsed.as_ref());
             }
         } else if let Ok(record) = &parsed {
-            height_inputs.insert_race(form_id, record);
+            height_inputs.insert_race(form_id, record, Some(diagnostics));
         } else {
-            debug!("actors: {record_type} {form_id:08X} has an unreadable payload");
+            diagnostics.debug(format!(
+                "actors: {record_type} {form_id:08X} has an unreadable payload"
+            ));
         }
     }
-    let heights = height_inputs.resolve(queries);
+    let heights = height_inputs.resolve(queries, Some(diagnostics));
     let movement = match movement_defaults {
         Some(defaults) => ActorMovementCatalog::resolve_with_table(
             connection,
             resolved_actors,
             &defaults,
             &speed_table,
+            Some(diagnostics),
         ),
         None => ActorMovementCatalog::default(),
     };
