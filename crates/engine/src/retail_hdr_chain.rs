@@ -33,12 +33,75 @@ impl Default for FrameTimer {
     }
 }
 
-impl FrameTimer {
+/// Shared retail frame clock (`RF-TIME-001`, `RF-CAM-007`). One resource feeds the camera clock,
+/// HDR eye adaptation, and flickering lights so a frame records its delta at most once.
+#[derive(bevy::prelude::Resource, Clone, Debug, Default, PartialEq)]
+pub struct RetailFrameClock {
+    timer: FrameTimer,
+    last_frame: Option<RecordedFrame>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RecordedFrame {
+    frame: u32,
+    raw_sample_bits: u32,
+    step_bits: u32,
+}
+
+impl RetailFrameClock {
+    /// Returns the unscaled frame step `T` in seconds (before the global slow-time multiplier)
+    /// for `frame`. Repeated calls in the same frame with the same raw delta return the cached
+    /// step without pushing duplicate samples into the history ring.
+    pub fn step(
+        &mut self,
+        frame: Option<u32>,
+        seconds: f32,
+        config: &super::retail_hdr::RetailHdrConfig,
+    ) -> f32 {
+        let raw_sample_bits = frame_sample(seconds).to_bits();
+        if let Some(frame) = frame
+            && let Some(recorded) = self.last_frame
+            && recorded.frame == frame
+            && recorded.raw_sample_bits == raw_sample_bits
+        {
+            return f32::from_bits(recorded.step_bits);
+        }
+        let step = self.timer.unscaled_step(seconds, config);
+        if let Some(frame) = frame {
+            self.last_frame = Some(RecordedFrame {
+                frame,
+                raw_sample_bits,
+                step_bits: step.to_bits(),
+            });
+        }
+        step
+    }
+
+    /// Reads the shared timer for HDR / light adaptation, applying pause and slow-time scaling.
     pub fn adaptation_time(
         &mut self,
+        frame: Option<u32>,
         seconds: f32,
         multiplier: f32,
         paused: bool,
+        config: &super::retail_hdr::RetailHdrConfig,
+    ) -> f32 {
+        let step = self.step(frame, seconds, config);
+        if paused {
+            config.menu_adapt_timer
+        } else {
+            step * multiplier
+        }
+    }
+}
+
+impl FrameTimer {
+    /// Records `seconds` into the history ring and returns the unscaled frame step `T` in seconds
+    /// (`1 / iFPSClamp`, trimmed mean when `bCompensateUnstableFrameTime` is set, or the clamped
+    /// raw sample).
+    pub fn unscaled_step(
+        &mut self,
+        seconds: f32,
         config: &super::retail_hdr::RetailHdrConfig,
     ) -> f32 {
         let capacity = config
@@ -50,14 +113,24 @@ impl FrameTimer {
             self.next = 0;
         }
         self.record(seconds);
-        if paused {
-            return config.menu_adapt_timer;
-        }
-        let step = match config.fps_clamp {
+        match config.fps_clamp {
             1..=199 => 1.0 / f32::from(config.fps_clamp),
             _ if config.compensate_unstable_frame_time => self.trimmed_mean(),
             _ => frame_sample(seconds),
-        };
+        }
+    }
+
+    pub fn adaptation_time(
+        &mut self,
+        seconds: f32,
+        multiplier: f32,
+        paused: bool,
+        config: &super::retail_hdr::RetailHdrConfig,
+    ) -> f32 {
+        let step = self.unscaled_step(seconds, config);
+        if paused {
+            return config.menu_adapt_timer;
+        }
         step * multiplier
     }
 

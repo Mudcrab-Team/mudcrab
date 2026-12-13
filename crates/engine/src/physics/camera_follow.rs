@@ -20,8 +20,8 @@
 //! of the rendered frame, so view interpolation between physics ticks can feed it later.
 //!
 //! Not implemented (open): RF-CAMW-002 (actor handle at player `+0x1F0`, medium confidence) and
-//! RF-CAMW-003 (FirstPersonState byte `+0x88`, low confidence). Also not
-//! implemented: the optional N-frame average of the camera clock (RF-CAM-007).
+//! RF-CAMW-003 (FirstPersonState byte `+0x88`, low confidence). The caller applies RF-CAM-007's
+//! N-frame trimmed mean via `crate::retail_hdr_chain::RetailFrameClock`.
 
 use bevy::prelude::*;
 

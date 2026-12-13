@@ -134,13 +134,22 @@ fn rendered_frame_follows_the_spring(
         .resource::<WalkCameraFollowState>()
         .spring
         .expect("the spring is seeded in WALK");
+    let mut expected_clock = app
+        .world()
+        .resource::<crate::retail_hdr_chain::RetailFrameClock>()
+        .clone();
     app.update();
+    let clock_delta = expected_clock.step(
+        None,
+        delta_secs,
+        &crate::retail_hdr::RetailHdrConfig::default(),
+    );
     let feet = blended_feet(app);
     let expected = camera_follow::follow_spring_step(
         previous,
         camera_follow::FollowInput {
             feet,
-            delta_secs,
+            delta_secs: clock_delta,
             controls_driven: true,
             is_on_mount: false,
             view: camera_follow::FollowView::FirstPerson,
@@ -312,7 +321,8 @@ fn stair_flight_app() -> App {
 struct ClimbFrame {
     /// Time at the end of the frame, in seconds since the climb started.
     time: f64,
-    delta: f32,
+    /// RF-CAM-007 camera clock `T` after retail frame-time smoothing.
+    clock_delta: f32,
     /// The body at the latest tick.
     body: Vec3,
     /// The spring input of the frame: the body blended between the last two ticks.
@@ -427,18 +437,25 @@ fn traverse_flight(
         jump_pressed: false,
     });
     app.world_mut().resource_mut::<TickLog>().0.clear();
+    let hdr_config = crate::retail_hdr::RetailHdrConfig::default();
     let mut frames = Vec::new();
     for &delta in deltas {
+        let mut expected_clock = app
+            .world()
+            .resource::<crate::retail_hdr_chain::RetailFrameClock>()
+            .clone();
         app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_secs_f32(delta),
         ));
         app.update();
         let world = app.world();
+        let raw_delta = world.resource::<Time>().delta_secs();
+        let clock_delta = expected_clock.step(None, raw_delta, &hdr_config);
         let body = world.get::<Transform>(body).unwrap().translation;
         let camera = world.get::<Transform>(camera).unwrap().translation;
         frames.push(ClimbFrame {
             time: world.resource::<Time<Virtual>>().elapsed_secs_f64(),
-            delta: world.resource::<Time>().delta_secs(),
+            clock_delta,
             body,
             feet: blended_feet(&app),
             camera,
@@ -525,7 +542,7 @@ fn replay_spring(frames: &[ClimbFrame], feet: impl Fn(&ClimbFrame) -> Vec3) -> V
                 state,
                 camera_follow::FollowInput {
                     feet: position,
-                    delta_secs: frame.delta,
+                    delta_secs: frame.clock_delta,
                     controls_driven: true,
                     is_on_mount: false,
                     view: camera_follow::FollowView::FirstPerson,
@@ -970,18 +987,25 @@ fn walk_real_stairs(
         jump_pressed: false,
     });
     app.world_mut().resource_mut::<WalkTickLog>().0.clear();
+    let hdr_config = crate::retail_hdr::RetailHdrConfig::default();
     let mut frames = Vec::new();
     let mut reached = false;
     for &delta in deltas {
+        let mut expected_clock = app
+            .world()
+            .resource::<crate::retail_hdr_chain::RetailFrameClock>()
+            .clone();
         app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
             std::time::Duration::from_secs_f32(delta),
         ));
         app.update();
         let world = app.world();
+        let raw_delta = world.resource::<Time>().delta_secs();
+        let clock_delta = expected_clock.step(None, raw_delta, &hdr_config);
         let position = world.get::<Transform>(body).unwrap().translation;
         frames.push(ClimbFrame {
             time: world.resource::<Time<Virtual>>().elapsed_secs_f64(),
-            delta: world.resource::<Time>().delta_secs(),
+            clock_delta,
             body: position,
             feet: blended_feet(&app),
             camera: world.get::<Transform>(camera).unwrap().translation,
