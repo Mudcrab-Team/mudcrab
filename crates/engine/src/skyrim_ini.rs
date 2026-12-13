@@ -154,9 +154,9 @@ fn expected_range(section: &str, key: &str) -> Option<String> {
         | ("display", "busemultipleluminancereferences")
         | ("display", "bsaoenable")
         | ("display", "bsaoapplyfog")
-        | ("general", "bcompensateunstableframetime") => Some("0 or 1".into()),
+        | ("display", "bcompensateunstableframetime") => Some("0 or 1".into()),
         ("general", "ifpsclamp") => Some("a whole number from 0 to 65535".into()),
-        ("general", "iunstableframetimehistorysize") => Some("a whole number of at least 3".into()),
+        ("display", "iunstableframetimehistorysize") => Some("a whole number of at least 3".into()),
         ("display", "freinhardwhitescale")
         | ("display", "ffilmicwhitescale")
         | ("display", "fglobaleyeadaptspeedscale")
@@ -212,9 +212,9 @@ fn is_usable(section: &str, key: &str, raw: &str) -> Option<bool> {
         | ("display", "busemultipleluminancereferences")
         | ("display", "bsaoenable")
         | ("display", "bsaoapplyfog")
-        | ("general", "bcompensateunstableframetime") => Some(parse_flag(raw).is_some()),
+        | ("display", "bcompensateunstableframetime") => Some(parse_flag(raw).is_some()),
         ("general", "ifpsclamp") => Some(raw.parse::<u16>().is_ok()),
-        ("general", "iunstableframetimehistorysize") => {
+        ("display", "iunstableframetimehistorysize") => {
             Some(raw.parse::<usize>().is_ok_and(|value| value >= 3))
         }
         ("display", "freinhardwhitescale")
@@ -1096,10 +1096,9 @@ Display bUseMultipleLuminanceReferences 1 - -
 
     #[test]
     fn hdr_formats_timers_gamma_bounds_and_map_boosts_take_the_ini() {
-        let ignored_general = apply(
-            "[General]\nbCompensateUnstableFrameTime=0\niUnstableFrameTimeHistorySize=5\n",
-        )
-        .retail_hdr;
+        let ignored_general =
+            apply("[General]\nbCompensateUnstableFrameTime=0\niUnstableFrameTimeHistorySize=5\n")
+                .retail_hdr;
         assert!(ignored_general.compensate_unstable_frame_time);
         assert_eq!(ignored_general.frame_time_history_size, 8);
 
@@ -1133,6 +1132,18 @@ Display bUseMultipleLuminanceReferences 1 - -
         let reversed = apply("[Display]\nfGammaMin=1.5\nfGammaMax=0.7\n").retail_hdr;
         assert_eq!(reversed.gamma_min, 0.6);
         assert_eq!(reversed.gamma_max, 1.4);
+
+        let mut ini = SkyrimIni::default();
+        ini.merge_str(
+            "[Display]\nbCompensateUnstableFrameTime=0\niUnstableFrameTimeHistorySize=5\n",
+        );
+        ini.merge_str(
+            "[Display]\nbCompensateUnstableFrameTime=yes\niUnstableFrameTimeHistorySize=2\n",
+        );
+        let mut layered = EngineConfig::default();
+        ini.apply_retail_hdr(&mut layered);
+        assert!(!layered.retail_hdr.compensate_unstable_frame_time);
+        assert_eq!(layered.retail_hdr.frame_time_history_size, 5);
     }
 
     #[test]
