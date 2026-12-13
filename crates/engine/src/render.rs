@@ -1461,7 +1461,9 @@ impl WaterExtension {
             if reflections || cubemap { 1.0 } else { 0.0 },
             crate::world::database::DEFAULT_WATER_REFLECTION_MAGNITUDE,
         );
-        ext.with_lod_mode(reflections, cubemap)
+        let sky = cubemap.then(|| crate::sky::SkyUniform::new(&crate::sky::SkyPalette::default()));
+        ext.with_sky(sky.as_ref())
+            .with_lod_mode(reflections, cubemap)
     }
 
     /// x = opacity 0..1, y/z = above-water fog near and far, w = fog amount, as the shader reads them.
@@ -4947,5 +4949,11 @@ mod water_body_tests {
         let open = shade(&extension, 0.0);
         assert_eq!(open, shade(&extension, texel_for_bed(-1.0e6)));
         assert!(open.1 > 0.99);
+    }
+
+    #[test]
+    fn for_lod_initializes_sky_participation_only_when_cubemap_enabled() {
+        assert!(WaterExtension::for_lod(None, true, true).reflects_sky());
+        assert!(!WaterExtension::for_lod(None, true, false).reflects_sky());
     }
 }

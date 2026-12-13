@@ -2823,21 +2823,46 @@ fn collect_lod_water_nodes(
     }
 }
 
+fn effective_terrain_tier(
+    distances: &TerrainLodDistances,
+    camera_pos: DVec2,
+    cell: IVec2,
+    grid_origin: IVec2,
+    held_blocks: &HashSet<TerrainBlock>,
+) -> Option<LodTier> {
+    distances
+        .terrain_within_view_reach(camera_pos, cell)
+        .then(|| {
+            distances.terrain_tier_walk(cell, grid_origin, |block| {
+                distances.terrain_block_splits(camera_pos, grid_origin, block)
+                    && !held_blocks.contains(&block)
+            })
+        })
+}
+
 fn block_tier_active(
     distances: &TerrainLodDistances,
     camera_pos: DVec2,
     grid_origin: IVec2,
     block_origin: IVec2,
     tier: LodTier,
+    held_blocks: &HashSet<TerrainBlock>,
 ) -> bool {
     let cam = camera_cell(camera_pos);
     let side = tier.side_cells();
     let nearest_cell = cam.clamp(block_origin, block_origin + IVec2::splat(side - 1));
-    distances.terrain_tier(camera_pos, nearest_cell, grid_origin) == Some(tier)
+    effective_terrain_tier(
+        distances,
+        camera_pos,
+        nearest_cell,
+        grid_origin,
+        held_blocks,
+    ) == Some(tier)
 }
 
 /// Evaluates whether a single LOD water node should draw (RF-S9-A4-4, RF-S9-A4-12, RF-S9-A4-13,
 /// Rule 11).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lod_water_visible(
     surface: LodWaterSurface,
     use_water: bool,
@@ -2846,13 +2871,16 @@ pub(crate) fn lod_water_visible(
     grid_origin: IVec2,
     stream_radius: i32,
     attached_water_cells: &HashSet<IVec2>,
+    held_blocks: &HashSet<TerrainBlock>,
 ) -> bool {
     if !use_water {
         return false;
     }
     match surface.segment_cell {
         Some(cell) => {
-            if distances.terrain_tier(camera_pos, cell, grid_origin) != Some(surface.tier) {
+            if effective_terrain_tier(distances, camera_pos, cell, grid_origin, held_blocks)
+                != Some(surface.tier)
+            {
                 return false;
             }
             let cam_cell = camera_cell(camera_pos);
@@ -2865,9 +2893,21 @@ pub(crate) fn lod_water_visible(
             grid_origin,
             surface.block_origin,
             surface.tier,
+            held_blocks,
         ),
     }
 }
+
+type ReadyNearWaterQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static FlatWaterBody, &'static Visibility),
+    (
+        With<WaterSurface>,
+        Without<super::PendingWaterProfile>,
+        Without<LodWaterSurface>,
+    ),
+>;
 
 /// Updates visibility on all [`LodWaterSurface`] nodes according to `[Water] bUseWater`, terrain
 /// tier selection, and the width-4 `uGridsToLoad` segment filter (RF-S9-A4-4, RF-S9-A4-12,
@@ -2877,7 +2917,7 @@ pub(super) fn update_lod_water_visibility(
     origin: Res<RenderOrigin>,
     streaming: Res<LodStreaming>,
     camera: Query<&Transform, With<StreamingCamera>>,
-    attached_waters: Query<&FlatWaterBody, With<WaterSurface>>,
+    attached_waters: ReadyNearWaterQuery,
     mut surfaces: Query<(&LodWaterSurface, &mut Visibility)>,
 ) {
     if surfaces.is_empty() {
@@ -2887,9 +2927,13 @@ pub(super) fn update_lod_water_visibility(
         return;
     };
     let camera_pos = streaming_camera_xy(config.acceptance_screenshot.is_some(), origin.0, camera);
-    let distances = config.lod_distances();
+    let distances = streaming.terrain_distances(config.lod_distances());
     let grid_origin = streaming.grid_origin;
-    let attached_cells: HashSet<IVec2> = attached_waters.iter().map(FlatWaterBody::grid).collect();
+    let attached_cells: HashSet<IVec2> = attached_waters
+        .iter()
+        .filter(|(_, visibility)| **visibility != Visibility::Hidden)
+        .map(|(body, _)| body.grid())
+        .collect();
     for (surface, mut visibility) in &mut surfaces {
         let visible = lod_water_visible(
             *surface,
@@ -2899,6 +2943,7 @@ pub(super) fn update_lod_water_visibility(
             grid_origin,
             config.stream_radius,
             &attached_cells,
+            &streaming.held_blocks,
         );
         let target = if visible {
             Visibility::Inherited
@@ -5937,6 +5982,65 @@ mod tests {
     }
 
     #[test]
+    fn tier32_lod_water_stays_visible_while_held_parent_waits_for_loading_child() {
+        let (mut app, camera, block, finer) = held_block_app(80.0);
+        app.add_systems(
+            Update,
+            update_lod_water_visibility.after(update_terrain_lod_visibility),
+        );
+        let water_block = app
+            .world_mut()
+            .spawn((
+                LodWaterSurface {
+                    tier: LodTier::Tier32,
+                    block_origin: IVec2::ZERO,
+                    segment_cell: None,
+                },
+                Visibility::Hidden,
+            ))
+            .id();
+
+        app.update();
+        assert_eq!(visibility_of(&app, block), Visibility::Inherited);
+        assert_eq!(visibility_of(&app, water_block), Visibility::Inherited);
+
+        let child = ChunkKey::new(0x3c, LodTier::Tier16, ChunkAnchor::new(0, 0));
+        app.world_mut()
+            .resource_mut::<LodStreaming>()
+            .chunks
+            .insert(
+                child,
+                LodChunkStatus::Loading {
+                    root: finer,
+                    generation: 0,
+                    origin: LodOrigin::new(0, 0),
+                },
+            );
+        move_camera_east(&mut app, camera, 5.0);
+        app.update();
+        assert_eq!(visibility_of(&app, block), Visibility::Inherited);
+        assert_eq!(
+            visibility_of(&app, water_block),
+            Visibility::Inherited,
+            "held Tier32 parent keeps its water visible while Tier16 child loads"
+        );
+
+        app.world_mut()
+            .resource_mut::<LodStreaming>()
+            .chunks
+            .insert(
+                child,
+                LodChunkStatus::Ready {
+                    root: finer,
+                    origin: LodOrigin::new(0, 0),
+                },
+            );
+        app.update();
+        assert_eq!(visibility_of(&app, block), Visibility::Hidden);
+        assert_eq!(visibility_of(&app, water_block), Visibility::Hidden);
+    }
+
+    #[test]
     fn a_block_that_was_not_drawing_is_not_held_for_a_loading_child() {
         // The camera starts inside the block: the finer tier draws and the block never did.
         let (mut app, _, block, finer) = held_block_app(5.0);
@@ -8193,6 +8297,7 @@ mod shadow_policy_tests {
             segment_cell: Some(near_cell),
         };
         let mut attached = HashSet::new();
+        let empty_held = HashSet::new();
         // Attached full-detail water inside uGridsToLoad hides that segment (RF-S9-A4-12).
         attached.insert(near_cell);
         assert!(!lod_water_visible(
@@ -8203,6 +8308,7 @@ mod shadow_policy_tests {
             origin,
             config.stream_radius,
             &attached,
+            &empty_held,
         ));
         // Missing full-detail water keeps that segment visible (RF-S9-A4-12).
         attached.clear();
@@ -8214,6 +8320,7 @@ mod shadow_policy_tests {
             origin,
             config.stream_radius,
             &attached,
+            &empty_held,
         ));
         // bUseWater=0 disables all LOD water (RF-S9-A4-4).
         assert!(!lod_water_visible(
@@ -8224,6 +8331,7 @@ mod shadow_policy_tests {
             origin,
             config.stream_radius,
             &attached,
+            &empty_held,
         ));
 
         // Width-4 cell outside uGridsToLoad (e.g., (3, 0) where stream_radius is 2) stays visible
@@ -8243,6 +8351,7 @@ mod shadow_policy_tests {
             origin,
             config.stream_radius,
             &attached,
+            &empty_held,
         ));
 
         // Wider-tier (Tier8) whole-block water is culled only as a whole shape (RF-S9-A4-13):
@@ -8266,6 +8375,7 @@ mod shadow_policy_tests {
             origin,
             config.stream_radius,
             &attached,
+            &empty_held,
         ));
         // A Tier8 block whose tier is split to Tier4 (e.g. (0, 0)) stays hidden as a whole shape.
         let split_t8 = LodWaterSurface {
@@ -8281,6 +8391,7 @@ mod shadow_policy_tests {
             origin,
             config.stream_radius,
             &attached,
+            &empty_held,
         ));
     }
 
@@ -8445,6 +8556,123 @@ mod shadow_policy_tests {
             grid_origin,
             config.stream_radius,
             &HashSet::new(),
+            &HashSet::new(),
         ));
+    }
+
+    #[test]
+    fn update_lod_water_visibility_caps_to_tier16_when_level32_absent() {
+        let mut app = App::new();
+        app.insert_resource(EngineConfig::default())
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(LodStreaming {
+                level32_present: false,
+                ..default()
+            })
+            .add_systems(Update, update_lod_water_visibility);
+        let world = app.world_mut();
+        world.spawn((StreamingCamera, Transform::from_xyz(2048.0, 0.0, -2048.0)));
+        let water_t16 = world
+            .spawn((
+                LodWaterSurface {
+                    tier: LodTier::Tier16,
+                    block_origin: IVec2::new(80, 0),
+                    segment_cell: None,
+                },
+                Visibility::Hidden,
+            ))
+            .id();
+
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(water_t16),
+            Some(&Visibility::Inherited)
+        );
+    }
+
+    #[test]
+    fn update_lod_water_visibility_suppresses_segment_only_when_near_water_is_ready() {
+        let mut app = App::new();
+        app.insert_resource(EngineConfig::default())
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(LodStreaming::default())
+            .add_systems(Update, update_lod_water_visibility);
+
+        let near_cell = IVec2::new(1, 0);
+        let snapshot = crate::world::cache::TerrainSnapshot {
+            cell_id: 1,
+            width: 33,
+            height: 33,
+            heights: vec![0.0; 33 * 33],
+            normals: Vec::new(),
+            vertex_colors: Vec::new(),
+            layers: Vec::new(),
+            water_height: Some(0.0),
+            water_type_form_id: None,
+            land_hide_flags: 0,
+        };
+        let body = FlatWaterBody::from_terrain(
+            CellKey::Exterior {
+                worldspace_id: 60,
+                grid_x: near_cell.x,
+                grid_y: near_cell.y,
+            },
+            &snapshot,
+        )
+        .unwrap();
+
+        let world = app.world_mut();
+        world.spawn((StreamingCamera, Transform::from_xyz(2048.0, 0.0, -2048.0)));
+        let seg = world
+            .spawn((
+                LodWaterSurface {
+                    tier: LodTier::Tier4,
+                    block_origin: IVec2::ZERO,
+                    segment_cell: Some(near_cell),
+                },
+                Visibility::Hidden,
+            ))
+            .id();
+        let near_water = world
+            .spawn((
+                WaterSurface,
+                body,
+                Visibility::Hidden,
+                super::super::PendingWaterProfile {
+                    cell_id: 1,
+                    flow_normal: None,
+                    flow: None,
+                    flow_neighbours: [None, None, None],
+                    noise: Vec::new(),
+                },
+            ))
+            .id();
+
+        // Pending near water keeps the LOD fallback visible.
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(seg),
+            Some(&Visibility::Inherited)
+        );
+
+        // Failed near water (pending removed, still Hidden) keeps the LOD fallback visible.
+        app.world_mut()
+            .entity_mut(near_water)
+            .remove::<super::super::PendingWaterProfile>();
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(seg),
+            Some(&Visibility::Inherited)
+        );
+
+        // Ready near water (Visibility::Inherited, no PendingWaterProfile) suppresses the LOD segment.
+        app.world_mut()
+            .entity_mut(near_water)
+            .insert(Visibility::Inherited);
+        app.update();
+        assert_eq!(
+            app.world().get::<Visibility>(seg),
+            Some(&Visibility::Hidden)
+        );
     }
 }

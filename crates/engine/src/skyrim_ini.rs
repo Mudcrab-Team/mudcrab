@@ -198,9 +198,11 @@ fn parse_non_negative(raw: &str) -> Option<f32> {
 /// that `apply` uses decide it, so the two cannot disagree.
 fn is_usable(section: &str, key: &str, raw: &str) -> Option<bool> {
     match (section, key) {
-        ("general", "balwaysactive") | ("display", "bdrawlandshadows") => {
-            Some(parse_flag(raw).is_some())
-        }
+        ("general", "balwaysactive")
+        | ("display", "bdrawlandshadows")
+        | ("water", "busewater")
+        | ("water", "busewaterreflections")
+        | ("water", "busecubemapreflections") => Some(parse_flag(raw).is_some()),
         ("general", "ugridstoload") => Some(parse_grids(raw).is_some()),
         ("display", "fshadowdistance") => Some(parse_shadow_distance(raw).is_some()),
         ("display", "ishadowmapresolution") => Some(parse_shadow_map_size(raw).is_some()),
@@ -1558,5 +1560,19 @@ Display bUseMultipleLuminanceReferences 1 - -
             bad.use_cube_map_reflections,
             defaults.use_cube_map_reflections
         );
+    }
+
+    #[test]
+    fn water_ini_merge_preserves_earlier_usable_value_when_later_is_invalid() {
+        let mut ini = SkyrimIni::default();
+        ini.merge_str("[Water]\nbUseWater=0\nbUseWaterReflections=0\nbUseCubeMapReflections=0\n");
+        ini.merge_str(
+            "[Water]\nbUseWater=2\nbUseWaterReflections=nope\nbUseCubeMapReflections=9\n",
+        );
+        let mut config = EngineConfig::default();
+        ini.apply(&mut config);
+        assert!(!config.use_water);
+        assert!(!config.use_water_reflections);
+        assert!(!config.use_cube_map_reflections);
     }
 }
