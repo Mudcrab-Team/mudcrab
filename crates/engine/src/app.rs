@@ -4423,8 +4423,8 @@ mod tests {
             );
 
         // Pass `benchmark_active = true` so losing the window-close reason would fall back to
-        // `"benchmark complete"`. `bevy_winit::despawn_windows` is absent, so `WindowClosed` is
-        // never emitted.
+        // `"benchmark complete"`. No winit backend is registered, so `WindowClosed` is never
+        // emitted.
         let (exit, reason) = run_app_with_exit_reason(&mut app, false, true);
         assert_eq!(
             frames.load(std::sync::atomic::Ordering::SeqCst),
