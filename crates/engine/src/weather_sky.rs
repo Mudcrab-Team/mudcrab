@@ -46,10 +46,10 @@
 //! This module supplies the values. `sky.rs` draws them and says which drawing steps are
 //! unverified.
 
+use crate::retail_lighting::RawRecordRgb;
 use crate::sky::{FogRamp, SkyPalette, WeatherLighting};
 use crate::sun::SunTiming;
 use crate::world::environment::{EnvironmentCatalog, TimeOfDay, Weather};
-use bevy::prelude::Color;
 
 /// `SkyrimClear` (`WTHR` 0x0000081A). The engine's sky has always been this weather. Retail picks
 /// the weather from the climate and region weather lists, which the engine does not simulate.
@@ -190,8 +190,8 @@ fn slot_lighting(weather: &Weather) -> Result<[SlotLighting; 4], Vec<LightingGap
     }
 }
 
-/// Four colours in the order of [`TimeOfDay::ALL`], mixed by the day-part weights as 8-bit sRGB.
-fn mix_colours(colours: [[u8; 3]; 4], weights: SlotWeights) -> Color {
+/// Four colours in the order of [`TimeOfDay::ALL`], mixed by the day-part weights as 8-bit record channels.
+fn mix_colours(colours: [[u8; 3]; 4], weights: SlotWeights) -> RawRecordRgb {
     let channel = |index: usize| {
         let sum: f32 = colours
             .iter()
@@ -200,16 +200,16 @@ fn mix_colours(colours: [[u8; 3]; 4], weights: SlotWeights) -> Color {
             .sum();
         sum / 255.0
     };
-    Color::srgb(channel(0), channel(1), channel(2))
+    RawRecordRgb::from_rgb(channel(0), channel(1), channel(2))
 }
 
 /// The two colours the `DistantTree` billboards read, mixed at one hour.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DistantTreeLight {
     /// `NAM0` Sunlight (RF-S9-B3-26).
-    pub sunlight: Color,
+    pub sunlight: RawRecordRgb,
     /// `NAM0` Ambient (RF-S9-B3-27).
-    pub ambient: Color,
+    pub ambient: RawRecordRgb,
 }
 
 /// The `DistantTree` light of `weather` at a game hour. It passes the same gate as the near sun and
@@ -432,16 +432,7 @@ impl WeatherSky {
     pub fn palette_at(&self, hour: f64) -> SkyPalette {
         let weights = slot_weights(hour, self.timing);
         let mix = |pick: fn(&SlotColours) -> [u8; 3]| {
-            let channel = |index: usize| {
-                let sum: f32 = self
-                    .slots
-                    .iter()
-                    .zip(weights)
-                    .map(|(slot, weight)| weight * f32::from(pick(slot)[index]))
-                    .sum();
-                sum / 255.0
-            };
-            Color::srgb(channel(0), channel(1), channel(2))
+            mix_colours(self.slots.map(|slot| pick(&slot)), weights)
         };
         // One day weight mixes all four fog scalars (verified, module docs).
         let day_weight = fog_day_weight(hour, self.timing);
@@ -470,8 +461,8 @@ impl WeatherSky {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::retail_lighting::LightUnits;
     use crate::world::environment::{DirectionalAmbient, WeatherFog};
-    use bevy::color::Srgba;
 
     /// The Skyrim.esm climate TNAM (CLMT 0x15F, 0x812): sunrise 5:30 to 10:00, sunset 16:00 to
     /// 20:30. Test data only: the code under test takes the timing from the pack.
@@ -548,10 +539,10 @@ mod tests {
     fn the_palette_and_fog_come_from_the_record() {
         let palette = sky().palette_at(12.0);
         // Day: the record's day colours and distances, unchanged.
-        assert_eq!(palette.upper, Color::srgb_u8(50, 51, 52));
-        assert_eq!(palette.horizon, Color::srgb_u8(52, 53, 54));
-        assert_eq!(palette.fog_near, Color::srgb_u8(53, 54, 55));
-        assert_eq!(palette.fog_far, Color::srgb_u8(54, 55, 56));
+        assert_eq!(palette.upper, RawRecordRgb::from_bytes([50, 51, 52]));
+        assert_eq!(palette.horizon, RawRecordRgb::from_bytes([52, 53, 54]));
+        assert_eq!(palette.fog_near, RawRecordRgb::from_bytes([53, 54, 55]));
+        assert_eq!(palette.fog_far, RawRecordRgb::from_bytes([54, 55, 56]));
         assert_eq!(
             palette.fog_ramp,
             Some(FogRamp {
@@ -564,7 +555,7 @@ mod tests {
         assert_eq!(palette.fog_density_scale, 1.0);
         // Night: the night colours and distances.
         let night = sky().palette_at(0.0);
-        assert_eq!(night.fog_far, Color::srgb_u8(134, 135, 136));
+        assert_eq!(night.fog_far, RawRecordRgb::from_bytes([134, 135, 136]));
         assert_eq!(night.fog_ramp.unwrap().far, 40_000.0);
         assert_eq!(night.fog_ramp.unwrap().max, 0.5);
     }
@@ -574,9 +565,7 @@ mod tests {
         // 6:15 is half sunrise, half night. Fog Far: sunrise (14,15,16), night (134,135,136).
         // The fog scalars use the day weight (6.25 - 5.0) / (10.0 - 5.0) = 0.25 instead.
         let dawn = sky().palette_at(6.25);
-        let Srgba {
-            red, green, blue, ..
-        } = dawn.fog_far.to_srgba();
+        let [red, green, blue] = dawn.fog_far.raw_array();
         assert!((red * 255.0 - 74.0).abs() < 1e-3, "{red}");
         assert!((green * 255.0 - 75.0).abs() < 1e-3);
         assert!((blue * 255.0 - 76.0).abs() < 1e-3);
@@ -589,7 +578,7 @@ mod tests {
         // the fog scalars follow different weights.
         let peak = sky().palette_at(7.5);
         assert!((peak.fog_ramp.unwrap().far - 60_000.0).abs() < 1.0);
-        assert_eq!(peak.fog_far, Color::srgb_u8(14, 15, 16));
+        assert_eq!(peak.fog_far, RawRecordRgb::from_bytes([14, 15, 16]));
     }
 
     #[test]
@@ -643,7 +632,7 @@ mod tests {
         assert_eq!(sky.fog_omissions, ["fog_day_far", "fog_night_max"]);
         // The colours still come from the record, and no distance is invented.
         let palette = sky.palette_at(12.0);
-        assert_eq!(palette.fog_far, Color::srgb_u8(54, 55, 56));
+        assert_eq!(palette.fog_far, RawRecordRgb::from_bytes([54, 55, 56]));
         assert_eq!(palette.fog_ramp, None);
     }
 
@@ -688,13 +677,10 @@ mod tests {
 
     /// The expected lighting of one slot, built the way the record states it.
     fn slot_lighting(slot: usize) -> WeatherLighting {
-        let [r, g, b] = SUNLIGHT[slot];
         WeatherLighting {
-            sunlight: Color::srgb_u8(r, g, b),
-            ambient_cube: [0, 1, 2, 3, 4, 5].map(|face| {
-                let [r, g, b] = dalc_face(slot, face);
-                Color::srgb_u8(r, g, b)
-            }),
+            sunlight: RawRecordRgb::from_bytes(SUNLIGHT[slot]),
+            ambient_cube: [0, 1, 2, 3, 4, 5]
+                .map(|face| RawRecordRgb::from_bytes(dalc_face(slot, face))),
         }
     }
 
@@ -712,11 +698,14 @@ mod tests {
     fn midnight_is_darker_than_noon_with_no_night_factor() {
         let noon = lit_sky().lighting_at(12.0).unwrap();
         let night = lit_sky().lighting_at(23.0).unwrap();
-        assert!(night.sunlight.to_linear().green < noon.sunlight.to_linear().green * 0.1);
+        assert!(
+            night.sunlight.to_linear(LightUnits::Mudcrab).green
+                < noon.sunlight.to_linear(LightUnits::Mudcrab).green * 0.1
+        );
         assert!(night.mean_ambient().to_linear().green < noon.mean_ambient().to_linear().green);
         // The colours are the record's alone: the sun colour at 23:00 is the night slot, byte for
         // byte, with no scalar applied.
-        assert_eq!(night.sunlight, Color::srgb_u8(10, 20, 40));
+        assert_eq!(night.sunlight, RawRecordRgb::from_bytes([10, 20, 40]));
     }
 
     #[test]
@@ -731,14 +720,14 @@ mod tests {
                     / 255.0
             })
             .collect();
-        let sun = mixed.sunlight.to_srgba();
-        for (got, want) in [sun.red, sun.green, sun.blue].into_iter().zip(expected_sun) {
+        let sun = mixed.sunlight.raw_array();
+        for (got, want) in sun.into_iter().zip(expected_sun) {
             assert!((got - want).abs() < 1e-6, "{got} vs {want}");
         }
         // Every DALC face mixes the same way.
         for face in 0..6 {
-            let got = mixed.ambient_cube[face].to_srgba();
-            for (c, got) in [got.red, got.green, got.blue].into_iter().enumerate() {
+            let got = mixed.ambient_cube[face].raw_array();
+            for (c, got) in got.into_iter().enumerate() {
                 let want = (weights[2] * f32::from(dalc_face(2, face)[c])
                     + weights[3] * f32::from(dalc_face(3, face)[c]))
                     / 255.0;
@@ -746,7 +735,13 @@ mod tests {
             }
         }
         // The mix lies between the two slots, so dusk is darker than the sunset slot.
-        assert!(mixed.sunlight.to_linear().green < slot_lighting(2).sunlight.to_linear().green);
+        assert!(
+            mixed.sunlight.to_linear(LightUnits::Mudcrab).green
+                < slot_lighting(2)
+                    .sunlight
+                    .to_linear(LightUnits::Mudcrab)
+                    .green
+        );
     }
 
     #[test]
@@ -763,7 +758,10 @@ mod tests {
             assert_eq!(sky.lighting_at(hour), None);
         }
         // The sky and fog still come from the record.
-        assert_eq!(sky.palette_at(12.0).upper, Color::srgb_u8(50, 51, 52));
+        assert_eq!(
+            sky.palette_at(12.0).upper,
+            RawRecordRgb::from_bytes([50, 51, 52])
+        );
         // A record with neither field in any slot lists all eight.
         let bare = WeatherSky::from_weather(0x81A, &weather(), TIMING).unwrap();
         assert_eq!(bare.lighting_omissions.len(), 8);
@@ -778,8 +776,8 @@ mod tests {
         // sunset colours 16:00 to 21:00 (peak 18:30) for TIMING with the 0.5 h extension. Half way
         // into each ramp two slots weigh 0.5 each. Slots: 0 sunrise, 1 day, 2 sunset, 3 night.
         for (hour, a, b) in [(6.25, 3, 0), (8.75, 0, 1), (17.25, 1, 2)] {
-            let sun = lit_sky().lighting_at(hour).unwrap().sunlight.to_srgba();
-            for (c, got) in [sun.red, sun.green, sun.blue].into_iter().enumerate() {
+            let sun = lit_sky().lighting_at(hour).unwrap().sunlight.raw_array();
+            for (c, got) in sun.into_iter().enumerate() {
                 let want = 0.5 * (f32::from(SUNLIGHT[a][c]) + f32::from(SUNLIGHT[b][c])) / 255.0;
                 assert!((got - want).abs() < 1e-5, "{hour}: {got} vs {want}");
             }

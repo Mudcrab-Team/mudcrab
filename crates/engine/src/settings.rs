@@ -161,7 +161,7 @@ impl Default for RenderingSettings {
     fn default() -> Self {
         let config = EngineConfig::default();
         let weather = crate::sky::WeatherLighting::default();
-        let sunlight = weather.sunlight.to_srgba();
+        let sunlight = weather.sunlight.raw_array();
         let ambient = weather.mean_ambient().to_srgba();
         Self {
             version: 1,
@@ -174,7 +174,7 @@ impl Default for RenderingSettings {
             point_shadow_size: 1,
             sun: true,
             sun_illuminance: crate::lights::SUN_ILLUMINANCE,
-            sun_color: [sunlight.red, sunlight.green, sunlight.blue],
+            sun_color: sunlight,
             ambient_brightness: crate::lights::AMBIENT_ILLUMINANCE,
             ambient_color: [ambient.red, ambient.green, ambient.blue],
             shadows: true,
@@ -2722,7 +2722,9 @@ mod tests {
             let assert_defaults = |app: &App| {
                 assert_lighting(
                     app,
-                    weather.sunlight,
+                    weather
+                        .sunlight
+                        .to_color(crate::retail_lighting::LightUnits::Mudcrab),
                     crate::lights::SUN_ILLUMINANCE,
                     weather.mean_ambient(),
                     crate::lights::AMBIENT_ILLUMINANCE,

@@ -20,8 +20,10 @@
 //! got yet (#698).
 
 use crate::{
+    retail_lighting::{LightUnits, RawRecordRgb},
     sky::SkyPalette,
     underwater_pass::UnderwaterPass,
+    visual_profile::VisualProfile,
     world::{
         components::{CELL_SIZE, StreamingCamera, WaterSurface},
         database::AssetCatalog,
@@ -61,7 +63,7 @@ pub(crate) enum UnderwaterMode {
 /// The fog of the water the camera is in: its colour and the two distances it blends over.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct UnderwaterFog {
-    pub color: Color,
+    pub color: RawRecordRgb,
     pub near: f32,
     pub far: f32,
     /// Where the colour and distances came from, for the log and the tests.
@@ -84,8 +86,14 @@ pub(crate) enum UnderwaterFogSource {
 
 impl UnderwaterFog {
     /// The post-pass settings of this fog for a camera whose near plane is `camera_near`.
-    pub(crate) fn pass(&self, camera_near: f32) -> UnderwaterPass {
-        UnderwaterPass::new(self.color.to_linear(), self.near, self.far, camera_near)
+    pub(crate) fn pass(&self, camera_near: f32, units: LightUnits) -> UnderwaterPass {
+        UnderwaterPass::new(
+            // colour-space: [near-lighting.md](../../../docs/specs/engine/near-lighting.md) (`LightUnits::Retail` keeps raw byte/255; `LightUnits::Mudcrab` decodes sRGB)
+            self.color.to_linear(units),
+            self.near,
+            self.far,
+            camera_near,
+        )
     }
 }
 
@@ -181,12 +189,12 @@ pub(crate) fn underwater_mode(
     }
 }
 
-/// The fog colour `C`: the Shallow Color bytes over 255 times the Water Multiplier bytes over 255,
-/// read as an sRGB colour (RF-WATER-031, RF-SHADER-007).
-pub(crate) fn underwater_fog_color(shallow: [u8; 3], multiplier: [u8; 3]) -> Color {
+/// The fog colour `C`: the Shallow Color bytes over 255 times the Water Multiplier bytes over 255
+/// (RF-WATER-031, RF-SHADER-007).
+pub(crate) fn underwater_fog_color(shallow: [u8; 3], multiplier: [u8; 3]) -> RawRecordRgb {
     let channel =
         |index: usize| f32::from(shallow[index]) / 255.0 * f32::from(multiplier[index]) / 255.0;
-    Color::srgb(channel(0), channel(1), channel(2))
+    RawRecordRgb::from_rgb(channel(0), channel(1), channel(2))
 }
 
 impl std::fmt::Display for UnderwaterFogSource {
@@ -239,6 +247,7 @@ pub(crate) fn update_underwater_state(
     waters: Query<(&GlobalTransform, &FlatWaterBody), With<WaterSurface>>,
     catalog: Option<Res<AssetCatalog>>,
     settings: Option<Res<crate::settings::RenderingSettings>>,
+    profile: Option<Res<VisualProfile>>,
 ) {
     let found = camera
         .single()
@@ -287,10 +296,10 @@ pub(crate) fn update_underwater_state(
     if *state != wanted {
         // Which record and which colour the pass will use, for judging underwater looks from a log.
         if let Some(fog) = wanted.fog.filter(|_| wanted.mode == UnderwaterMode::Below) {
-            let colour = fog.color.to_srgba();
+            let [r, g, b] = fog.color.raw_array();
             info!(
                 source = %fog.source,
-                colour_srgb = format_args!("({:.4}, {:.4}, {:.4})", colour.red, colour.green, colour.blue),
+                colour_raw = format_args!("({r:.4}, {g:.4}, {b:.4})"),
                 near = fog.near,
                 far = fog.far,
                 "underwater fog"
@@ -301,6 +310,10 @@ pub(crate) fn update_underwater_state(
     // The post-pass rides on the camera while it is fully below the surface (and the player has
     // not turned fog off); above it the component is gone and the pass costs nothing.
     let fog_on = settings.as_deref().is_none_or(|settings| settings.fog);
+    let units = profile
+        .as_deref()
+        .copied()
+        .map_or(LightUnits::Mudcrab, LightUnits::of);
     let Ok((entity, _, projection, has_pass)) = camera.single() else {
         return;
     };
@@ -310,7 +323,7 @@ pub(crate) fn update_underwater_state(
     };
     match state.fog().filter(|_| fog_on) {
         Some(fog) => {
-            commands.entity(entity).insert(fog.pass(near));
+            commands.entity(entity).insert(fog.pass(near, units));
         }
         None if has_pass => {
             commands.entity(entity).remove::<UnderwaterPass>();
@@ -378,7 +391,7 @@ mod tests {
     #[test]
     fn only_the_fully_below_mode_draws_the_fog() {
         let fog = UnderwaterFog {
-            color: Color::WHITE,
+            color: RawRecordRgb::WHITE,
             near: -500.0,
             far: 1600.0,
             source: UnderwaterFogSource::NoRecord,
@@ -406,20 +419,47 @@ mod tests {
             far: DEFAULT_UNDERWATER_FOG[1],
             source: UnderwaterFogSource::NoRecord,
         };
-        let expected = Color::srgb(
+        let expected = RawRecordRgb::from_rgb(
             38.0 / 255.0 * 175.0 / 255.0,
             39.0 / 255.0 * 237.0 / 255.0,
             24.0 / 255.0 * 214.0 / 255.0,
         );
         assert_eq!(fog.color, expected);
-        let pass = fog.pass(0.1);
-        let linear = expected.to_linear();
+        let pass = fog.pass(0.1, LightUnits::Mudcrab);
+        let linear = expected.to_linear(LightUnits::Mudcrab);
         assert_eq!(
             format!("{pass:?}"),
             format!("{:?}", UnderwaterPass::new(linear, -500.0, 1600.0, 0.1))
         );
         // The record's own distances are used when it has them.
         assert_eq!(DEFAULT_UNDERWATER_FOG, [-500.0, 1600.0]);
+    }
+
+    #[test]
+    fn underwater_fog_pass_decodes_srgb_only_under_mudcrab() {
+        let fog = UnderwaterFog {
+            color: RawRecordRgb::from_rgb(0.5, 0.25, 1.0),
+            near: -500.0,
+            far: 1600.0,
+            source: UnderwaterFogSource::NoRecord,
+        };
+        let retail_pass = fog.pass(0.1, LightUnits::Retail);
+        let mudcrab_pass = fog.pass(0.1, LightUnits::Mudcrab);
+        assert_eq!(
+            format!("{retail_pass:?}"),
+            format!(
+                "{:?}",
+                UnderwaterPass::new(LinearRgba::rgb(0.5, 0.25, 1.0), -500.0, 1600.0, 0.1)
+            )
+        );
+        assert_eq!(
+            format!("{mudcrab_pass:?}"),
+            format!(
+                "{:?}",
+                UnderwaterPass::new(Color::srgb(0.5, 0.25, 1.0).to_linear(), -500.0, 1600.0, 0.1)
+            )
+        );
+        assert_ne!(retail_pass, mudcrab_pass);
     }
 
     /// A water record with only the fields the underwater fog reads.
@@ -469,18 +509,18 @@ mod tests {
         assert_eq!(volcanic.source, UnderwaterFogSource::Record(0x0007_13C4));
         assert_eq!((river.near, river.far), (-1400.0, 2000.0));
         assert_eq!((volcanic.near, volcanic.far), (-40.0, 140.0));
-        // Colour = shallow / 255 * multiplier / 255, per channel, as sRGB values.
-        let river_srgb = river.color.to_srgba();
-        assert!((river_srgb.red - 38.0 / 255.0 * 175.0 / 255.0).abs() < 1e-6);
-        assert!((river_srgb.green - 39.0 / 255.0 * 237.0 / 255.0).abs() < 1e-6);
-        assert!((river_srgb.blue - 24.0 / 255.0 * 214.0 / 255.0).abs() < 1e-6);
+        // Colour = shallow / 255 * multiplier / 255, per channel, as raw [0..1] record channels.
+        let river_raw = river.color.raw_array();
+        assert!((river_raw[0] - 38.0 / 255.0 * 175.0 / 255.0).abs() < 1e-6);
+        assert!((river_raw[1] - 39.0 / 255.0 * 237.0 / 255.0).abs() < 1e-6);
+        assert!((river_raw[2] - 24.0 / 255.0 * 214.0 / 255.0).abs() < 1e-6);
         // The volcanic water's fog is clearly another colour: red alone differs by a third of the range.
-        let volcanic_srgb = volcanic.color.to_srgba();
+        let volcanic_raw = volcanic.color.raw_array();
         assert!(
-            volcanic_srgb.red - river_srgb.red > 0.2,
-            "{volcanic_srgb:?} vs {river_srgb:?}"
+            volcanic_raw[0] - river_raw[0] > 0.2,
+            "{volcanic_raw:?} vs {river_raw:?}"
         );
-        assert!(volcanic_srgb.green - river_srgb.green > 0.2);
+        assert!(volcanic_raw[1] - river_raw[1] > 0.2);
         // The same shallow colour gives the same fog colour; only the ramp differs: 0.44 against
         // 0.29 at 100 units (the Sea of Ghosts cells (38,14) and (39,14)).
         assert_eq!(river.color, blend.color);
@@ -722,7 +762,7 @@ mod tests {
                     far: DEFAULT_UNDERWATER_FOG[1],
                     source: UnderwaterFogSource::NoRecord,
                 }
-                .pass(lens.near)
+                .pass(lens.near, LightUnits::Mudcrab)
             )
         );
         // Above the surface the component is gone.
