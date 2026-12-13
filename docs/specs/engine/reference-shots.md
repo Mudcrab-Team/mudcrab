@@ -17,6 +17,10 @@ rendering window, whereas `--headless` normally removes that window. When both
 are supplied, `--hidden-window` retains the hidden render target. Hidden runs
 do not capture interactive mouse/controller input.
 
+Use the same shots file and asset pack with `--shots-no-room-culling` for a full-camera control.
+The capture still waits for room graph reads. In `shots.log`, `room_culling.drawn` equals
+`room_culling.listed` on each disabled frame.
+
 ## The shots file
 
 ```json
@@ -44,12 +48,13 @@ do not capture interactive mouse/controller input.
 | `width`, `height` | The frame size in pixels, at most 8192 each. The production camera renders into a dedicated image target at this size, independent of window size or display scaling. Use the size the reference screenshots were taken at. |
 | `name` | Output file stem: the image is `<out>/<name>.png`. A plain file name, unique in the file, that Windows can create (see below). |
 | `worldspace_id` | The worldspace of an exterior shot (60 is Tamriel). `null` or absent leaves it to `--worldspace`. |
-| `interior_cell_id` | An interior cell. Such a shot is skipped and logged: the streamer holds exterior cells only. |
+| `interior_cell_id` | An interior cell to load before posing the camera. `null` or absent selects the exterior worldspace. |
 | `position` | The camera's eye in Creation units, absolute (not relative to a cell or the render origin). |
 | `yaw` | Skyrim heading in degrees: 0 looks north (`+Y`), 90 east (`+X`), clockwise seen from above. |
 | `pitch` | Skyrim's X angle in degrees: positive looks down. |
 | `hfov` | Horizontal field of view in degrees, between 0 and 180; the vertical one follows from the frame's aspect. |
 | `probes` | Optional named world positions to measure. The run writes `<out>/<name>.stages.json` with each probe's pre-tonemap HDR color and output bytes; the format, the probe fields and the V1 probe set are in [visual-profiles.md](visual-profiles.md#writing-stage-receipts-from-a-shots-run). |
+| `sequence` | Optional number of consecutive frames to capture after the image, at most 3600. The run writes `<out>/<name>.frames.csv` (frame, mean luma, luma standard deviation) and fails when a frame is solid (deviation below 2) or its mean differs from the median of the sequence by more than 12. Use it to find a flicker that one screenshot misses. |
 | `reference`, `note` | Free text for people and comparison tools; the engine ignores them, and any other field. |
 
 `name` has to be a file this engine can create on Windows, since it is written there: no `/`, `\`,
@@ -64,10 +69,11 @@ names the file and the problem.
 
 ## What a run does
 
-Streaming starts at the first exterior shot: its worldspace (when it names one) and the grid square
-its camera stands over. The run streams that one worldspace; a shot in another worldspace is
-skipped and logged, like an interior shot, so a file that mixes worldspaces is rendered one
-worldspace per run.
+The first exterior shot selects this run's exterior worldspace and initial grid square. Without
+exterior poses, the configured worldspace is retained. A shot in another exterior worldspace is
+skipped and logged, so a file that mixes exterior worldspaces is rendered one worldspace per run.
+Interior poses load their named cell and can be mixed with exterior poses. Switching spaces
+unloads the previous space before loading the next one.
 
 For each shot in order, the run places the camera at the pose (the streamer then loads the cells
 around it) and waits until the view has settled: no cell loading, no database request in flight,
@@ -83,6 +89,12 @@ the camera's dedicated image target to `<out>/<name>.png`. A shot that has not s
 `--shots-settle-timeout` seconds (default 30 s; positive, finite, at most 600 s) is still captured, and the log says the timeout took it and what
 was still pending or which failures prevented settling. A new failure prevents that shot from
 settling even after pending work drains; its timeout capture fails the run.
+
+With grass enabled, settling also requires completed desired grass generation,
+batch admission, model attachment and actual grass draws. Missing grass metrics,
+current pool rejections and grass model failures prevent settling; an earlier
+failure that still affects grass cannot be hidden by posing the next shot. A
+timeout still captures the resident view for diagnosis and fails the run.
 
 `--shots-out` defaults to a `<file stem>-shots/` folder beside the shots file. `shots.log` there
 has one line per shot: its name, the frames it waited, whether it settled or timed out, the image's
@@ -118,15 +130,36 @@ of 250 ms. A frame slower than 4 FPS therefore advances the clock slower than re
 pause of virtual time (the console, the settings menu) stops it. Retail behaviour is not
 established.
 
-`--weather <editor id or hex form id>` forces one `WTHR` record's day sky for the run, a test aid for judging how the sky
-colours the water. It replaces the sky dome, fog and clear colours with that record's day `NAM0` Sky-Upper, Sky-Lower,
-Horizon, Fog Near and Fog Far colours, and the water's sky reflection follows the dome. It leaves the sun and ambient
-lights (user settings), the water multiplier and the image space alone. The console command `Weather [<id>|off]` does the
-same at run time. With no flag the look does not change. A name or id the pack lacks, or a weather without one of the five
-colours, is an error at launch. Clear and overcast ids in the registered pack: `SkyrimClear` 0x0000081A, `SkyrimCloudy`
-0x00012F89, `SkyrimFog` 0x000C821E, `SkyrimOvercastRain` 0x000C821F, `SkyrimOvercastSnow` 0x0004D7FB. The default
-`--visual-preset cool-gray` already overrides the sky with an artistic grey; `--visual-preset vivid` gives `SkyrimClear`'s blue
-day without this flag.
+`--weather <editor id or hex form id>` forces one `WTHR` record as the active exterior weather for the run, blended across
+all four day parts (sunrise, day, sunset, night) by the active worldspace climate's sunrise and sunset timing. The console
+command `Weather [<editor id|form id>|off]` inspects, forces, or clears the override at run time (`off` restores the default
+exterior weather, `SkyrimClear` 0x0000081A). With no flag the look does not change. A name or id the pack lacks, a worldspace
+without climate timing, or a weather missing any of the 20 sky/fog `NAM0` colours is an error at launch.
+
+Consumers forced by `--weather` and `Weather`:
+
+- Sky dome, sky clear colour, and water's sky reflection (`SkyPalette` from the record's `NAM0` Sky-Upper, Sky-Lower, and
+  Horizon colours; under `--visual-preset cool-gray`, forcing a weather overrides the grey sky look and sets fog density
+  scale to 1.0).
+- Exterior fog colours (`NAM0` Fog Near and Fog Far) and fog distances (`FNAM` day/night near, far, power, and max, for both
+  `mudcrab` distance fog and `skyrim` `RetailFogPass`).
+- Exterior sun colour (`NAM0` Sunlight) and directional ambient cube (`DALC`) for near objects and terrain LOD under
+  `--visual-profile skyrim`.
+- Exterior image space (`IMSP` day-part forms for HDR exposure, `SunlightScale`, `SkyScale`, bloom, cinematic grade, and tone
+  curve) under `--visual-profile skyrim` (unless overridden by `--image-space`, `--image-space-weather`, or an interior room).
+- Object LOD lighting (`DALC`, `NAM0` Sunlight, and `IMSP` `SunlightScale`) and Tree LOD lighting (`NAM0` Sunlight and
+  Ambient, or `DALC` mean under `mudcrab`).
+
+Not driven by `--weather` (not read from `WTHR` on `main` yet):
+
+- Water Multiplier and water sun specular colour (still static `SkyrimClear` day values; `#698`).
+- Underwater fog's Water Multiplier (still static `SkyrimClear` day value; `#698`).
+- Grass wind, clouds, precipitation, sun disc/glare, and weather transitions.
+- External emittance (`XEMI`), which reads each reference's own region or light emittance record rather than the active
+  exterior weather.
+
+Clear and overcast ids in the registered pack: `SkyrimClear` 0x0000081A, `SkyrimCloudy` 0x00012F89, `SkyrimFog` 0x000C821E,
+`SkyrimOvercastRain` 0x000C821F, `SkyrimOvercastSnow` 0x0004D7FB.
 
 The directional light follows the retail sun update (SkyrimSE.exe 1.7.104.0 `0x14041bd90`;
 registry RF-SUN-001 to RF-SUN-004). Every value comes from the pack. With `T = fSunAlphaTransTime`,

@@ -218,7 +218,7 @@ fn the_merged_mesh_reproduces_todays_four_quadrant_meshes_vertex_for_vertex() {
     );
     let snapshot = cached_snapshot(&record);
     let cell = merged_cell(&record);
-    let merged = build_merged_mesh(&cell, &classes.ids_by_form_id).unwrap();
+    let merged = build_merged_mesh(&cell, &classes.ids_by_form_id, 0).unwrap();
 
     let merged_indices = u32_indices(&merged);
     assert_eq!(merged_indices.len(), 4 * 16 * 16 * 6);
@@ -287,7 +287,7 @@ fn a_cell_without_vertex_colours_is_white_like_today() {
     let classes = TerrainClasses::from_table(vanilla_table(9)).unwrap();
     let record = land(CELL, rolling, [0x100; 4], &[], false);
     let snapshot = cached_snapshot(&record);
-    let merged = build_merged_mesh(&merged_cell(&record), &classes.ids_by_form_id).unwrap();
+    let merged = build_merged_mesh(&merged_cell(&record), &classes.ids_by_form_id, 0).unwrap();
     let today = build_terrain_quadrant_mesh(&snapshot, 1).unwrap();
     assert_eq!(
         float4(&merged, Mesh::ATTRIBUTE_COLOR)[QUADRANT_VERTICES],
@@ -347,8 +347,8 @@ fn slot_attributes_expand_to_exact_values_at_stride_16() {
 #[test]
 fn the_mesh_carries_two_attribute_groups_at_stride_8_and_four_at_stride_16() {
     let ids = vanilla_table(9).ids_by_form_id();
-    let narrow = build_merged_mesh(&mesh_with_slots(8), &ids).unwrap();
-    let wide = build_merged_mesh(&mesh_with_slots(16), &ids).unwrap();
+    let narrow = build_merged_mesh(&mesh_with_slots(8), &ids, 0).unwrap();
+    let wide = build_merged_mesh(&mesh_with_slots(16), &ids, 0).unwrap();
     for group in 0..4 {
         assert_eq!(
             narrow.attribute(TERRAIN_SLOT_IDS[group].id).is_some(),
@@ -586,7 +586,7 @@ fn one_collider_per_merged_cell_is_the_render_mesh() {
         &atxt_layers(),
         true,
     );
-    let mesh = build_merged_mesh(&merged_cell(&record), &classes.ids_by_form_id).unwrap();
+    let mesh = build_merged_mesh(&merged_cell(&record), &classes.ids_by_form_id, 0).unwrap();
     let collider = terrain_collider_from_mesh(&mesh).unwrap();
     let trimesh = collider.as_trimesh().expect("terrain trimesh");
     assert_eq!(trimesh.vertices().len(), CELL_MESH_VERTICES);
@@ -701,12 +701,15 @@ fn spawn_merged_cell(
     mut meshes: ResMut<Assets<Mesh>>,
     mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
     mut water_materials: ResMut<Assets<WaterMaterial>>,
+    mut metrics: Option<ResMut<StreamingMetrics>>,
     mut profiler: ResMut<ProfilingState>,
 ) {
     if *spawned {
         return;
     }
     *spawned = true;
+    let mut fallback_metrics = StreamingMetrics::default();
+    let metrics = metrics.as_deref_mut().unwrap_or(&mut fallback_metrics);
     let record = land(
         CELL,
         rolling,
@@ -732,11 +735,14 @@ fn spawn_merged_cell(
         false,
         true,
         false,
+        false,
         CellPayload {
             generation: 1,
             key: key(0),
             cell_id: CELL,
             references: Vec::new(),
+            land_hide_flags: 0,
+            authors_land: false,
         },
         Some(snapshot),
         Some(MergedSpawn {
@@ -746,6 +752,7 @@ fn spawn_merged_cell(
             images: Arc::from([]),
         }),
         &mut 0,
+        metrics,
         &mut profiler,
         true,
     )
@@ -826,24 +833,53 @@ fn a_merged_cell_spawns_one_terrain_entity_with_one_collider() {
             .terrain_patches_validated,
         1
     );
-    assert!(world.resource::<lod::LodStreaming>().visibility_dirty);
+    // #1193: LOD selection does not read merged readiness, so it does not force a refresh.
+    assert!(!world.resource::<lod::LodStreaming>().visibility_dirty);
 }
 
 #[test]
-fn a_merged_cell_hides_its_lod_tiles_in_all_four_quadrants() {
+fn a_merged_cell_activates_lowering_rect_once_drawn() {
+    use crate::swap_bridge::SwapPrepared;
+    use bevy::camera::visibility::VisibleEntities;
     use shared::lod::LodTier;
+    use std::any::TypeId;
     let mut app = App::new();
-    app.insert_resource(EngineConfig::default())
-        .insert_resource(RenderOrigin(IVec2::ZERO))
-        .insert_resource(StreamingMetrics::default())
-        .insert_resource(ProfilingState::default())
-        .insert_resource(lod::LodStreaming::default())
-        .add_systems(Update, lod::update_terrain_lod_visibility);
+    app.insert_resource(EngineConfig {
+        stream_radius: 0,
+        lod_fade: crate::config::LodFadeSettings {
+            land_fade_enabled: false,
+            ..default()
+        },
+        ..default()
+    })
+    .init_resource::<Time>()
+    .insert_resource(RenderOrigin(IVec2::ZERO))
+    .insert_resource(StreamingMetrics::default())
+    .insert_resource(ProfilingState::default())
+    .insert_resource(lod::LodStreaming::default())
+    .add_systems(
+        Update,
+        (
+            lod::update_terrain_lod_visibility,
+            lod::update_terrain_lod_overlap,
+        )
+            .chain(),
+    );
     let world = app.world_mut();
-    world.spawn((
-        StreamingCamera,
-        Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
-    ));
+    let camera = world
+        .spawn((
+            StreamingCamera,
+            Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
+            VisibleEntities::default(),
+        ))
+        .id();
+    let set_visible_meshes = |app: &mut App, entities: Vec<Entity>| {
+        let mut visible = VisibleEntities::default();
+        if !entities.is_empty() {
+            visible.entities.insert(TypeId::of::<Mesh3d>(), entities);
+        }
+        app.world_mut().entity_mut(camera).insert(visible);
+    };
     let tiles: Vec<Entity> = (0..4u8)
         .map(|quadrant| {
             world
@@ -867,10 +903,11 @@ fn a_merged_cell_hides_its_lod_tiles_in_all_four_quadrants() {
             "with no full-detail terrain the near LOD tile shows"
         );
     }
-    // The merged mesh of the same cell becomes ready: it covers every quadrant at once.
-    app.world_mut()
-        .resource_mut::<lod::LodStreaming>()
-        .visibility_dirty = true;
+    assert_eq!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT
+    );
+    // Without SwapPrepared (still waiting GPU upload), SwapWaiting holds LOD un-lowered even when culled.
     let merged = app
         .world_mut()
         .spawn((
@@ -881,27 +918,59 @@ fn a_merged_cell_hides_its_lod_tiles_in_all_four_quadrants() {
         ))
         .id();
     app.update();
-    for tile in &tiles {
-        assert_eq!(
-            *app.world().get::<Visibility>(*tile).unwrap(),
-            Visibility::Inherited,
-            "a merged cell still waiting for the render world keeps the LOD tiles drawn"
-        );
-    }
-    // The swap bridge confirms the merged mesh drawn and removes the marker: the removal alone
-    // triggers the refresh.
+    assert_eq!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT,
+        "an unprepared merged cell keeps LOD un-lowered"
+    );
+    // Once SwapPrepared is present: while in view (`VisibleEntities` Mesh3d class), it STILL waits
+    // for SwapWaiting to clear (SwapDrawn); while culled (omitted from `VisibleEntities`), lowering
+    // can activate and stays latched once the cell enters view.
+    app.world_mut().entity_mut(merged).insert(SwapPrepared {
+        stand_in: None,
+        since: 1,
+    });
+    set_visible_meshes(&mut app, vec![merged]);
+    app.update();
+    assert_eq!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT,
+        "a visible merged cell still waiting for SwapDrawn keeps LOD un-lowered"
+    );
+    set_visible_meshes(&mut app, Vec::new());
+    app.update();
+    assert_ne!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT,
+        "a culled GPU-prepared merged cell allows LOD lowering"
+    );
+    set_visible_meshes(&mut app, vec![merged]);
+    app.update();
+    assert_ne!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT,
+        "an admitted merged cell entering view while still waiting keeps lowering latched"
+    );
     app.world_mut().entity_mut(merged).remove::<SwapWaiting>();
     app.update();
+    assert_ne!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT,
+        "one drawn merged cell lowers LOD land across its cell"
+    );
     for tile in &tiles {
         assert_eq!(
             *app.world().get::<Visibility>(*tile).unwrap(),
-            Visibility::Hidden,
-            "one drawn merged cell hides the LOD tiles of all four quadrants"
+            Visibility::Inherited
         );
     }
-    // Despawning it brings the tiles back: the removal alone triggers the refresh.
+    // Despawning it un-lowers the LOD tiles.
     app.world_mut().entity_mut(merged).despawn();
     app.update();
+    assert_eq!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT
+    );
     for tile in &tiles {
         assert_eq!(
             *app.world().get::<Visibility>(*tile).unwrap(),
@@ -1015,6 +1084,8 @@ fn payload_for(key: CellKey, cell_id: u32) -> Result<CellPayload, String> {
         key,
         cell_id,
         references: Vec::new(),
+        land_hide_flags: 0,
+        authors_land: false,
     })
 }
 
@@ -1103,4 +1174,269 @@ fn chunk_files_written_by_the_converter_are_read_through_the_store() {
         merge.lookup(exterior(40, 40), 0x10),
         CellLookup::NoData
     ));
+}
+
+#[test]
+fn merged_mesh_and_collider_omit_hidden_quadrants_for_0x04_and_0x0f() {
+    let classes = TerrainClasses::from_table(vanilla_table(9)).unwrap();
+    let record = land(
+        CELL,
+        rolling,
+        [0x100, 0x101, 0x102, 0x103],
+        &atxt_layers(),
+        true,
+    );
+    let cell = merged_cell(&record);
+    let partial = build_merged_mesh(&cell, &classes.ids_by_form_id, 0x04).unwrap();
+    let partial_indices = u32_indices(&partial);
+    assert_eq!(partial_indices.len(), 3 * 16 * 16 * 6);
+    let q2_start = u32::try_from(2 * QUADRANT_VERTICES).unwrap();
+    let q2_end = u32::try_from(3 * QUADRANT_VERTICES).unwrap();
+    assert!(
+        partial_indices
+            .iter()
+            .all(|&index| !(q2_start..q2_end).contains(&index)),
+        "hidden quadrant 2 must emit no triangles"
+    );
+    for visible_quadrant in [0u32, 1, 3] {
+        let start = visible_quadrant * u32::try_from(QUADRANT_VERTICES).unwrap();
+        let end = start + u32::try_from(QUADRANT_VERTICES).unwrap();
+        assert!(
+            partial_indices
+                .iter()
+                .any(|&index| (start..end).contains(&index)),
+            "visible quadrant {visible_quadrant} must retain triangles"
+        );
+    }
+
+    let empty = build_merged_mesh(&cell, &classes.ids_by_form_id, 0x0F).unwrap();
+    assert!(u32_indices(&empty).is_empty());
+
+    let spawn_with_flags = |flags: u8| {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<Image>()
+            .init_asset::<TerrainMaterial>()
+            .init_asset::<WaterMaterial>()
+            .init_resource::<AssetCatalog>()
+            .init_resource::<ActorCatalog>()
+            .init_resource::<StreamingMetrics>()
+            .init_resource::<lod::LodStreaming>()
+            .init_resource::<ProfilingState>()
+            .insert_resource(WaterReflectionTexture(Handle::default()));
+        let mut snapshot = plain_snapshot(&record);
+        snapshot.land_hide_flags = flags;
+        let classes = Arc::new(TerrainClasses::from_table(vanilla_table(9)).unwrap());
+        let mut pending = Some((snapshot, cell.clone(), classes));
+        app.add_systems(
+            Update,
+            move |mut commands: Commands,
+                  asset_server: Res<AssetServer>,
+                  catalog: Res<AssetCatalog>,
+                  actor_catalog: Res<ActorCatalog>,
+                  reflection: Res<WaterReflectionTexture>,
+                  mut meshes: ResMut<Assets<Mesh>>,
+                  mut terrain_materials: ResMut<Assets<TerrainMaterial>>,
+                  mut water_materials: ResMut<Assets<WaterMaterial>>,
+                  mut metrics: ResMut<StreamingMetrics>,
+                  mut profiler: ResMut<ProfilingState>| {
+                let Some((snapshot, cell, classes)) = pending.take() else {
+                    return;
+                };
+                spawn_cell(
+                    &mut commands,
+                    &asset_server,
+                    &catalog,
+                    &actor_catalog,
+                    &reflection,
+                    &mut meshes,
+                    &mut terrain_materials,
+                    &mut water_materials,
+                    IVec2::ZERO,
+                    false,
+                    true,
+                    false,
+                    false,
+                    CellPayload {
+                        generation: 1,
+                        key: key(0),
+                        cell_id: CELL,
+                        references: Vec::new(),
+                        land_hide_flags: flags,
+                        authors_land: false,
+                    },
+                    Some(snapshot),
+                    Some(MergedSpawn {
+                        cell: Box::new(cell),
+                        classes,
+                        material: Handle::default(),
+                        images: Arc::from([]),
+                    }),
+                    &mut 0,
+                    &mut metrics,
+                    &mut profiler,
+                    true,
+                )
+                .expect("spawn cell");
+            },
+        );
+        app.update();
+        app
+    };
+
+    let mut app_04 = spawn_with_flags(0x04);
+    let world_04 = app_04.world_mut();
+    assert_eq!(
+        world_04
+            .query_filtered::<Entity, With<MergedTerrainCell>>()
+            .iter(world_04)
+            .count(),
+        1
+    );
+    let collider_04 = world_04
+        .query_filtered::<&Collider, With<TerrainCollider>>()
+        .single(world_04)
+        .unwrap();
+    let trimesh_04 = collider_04.as_trimesh().expect("merged terrain trimesh");
+    assert_eq!(trimesh_04.indices().len(), 3 * 16 * 16 * 2);
+    assert!(
+        trimesh_04
+            .indices()
+            .iter()
+            .flatten()
+            .all(|&index| !(q2_start..q2_end).contains(&index))
+    );
+    {
+        use bevy_rapier3d::rapier::parry::{math::Pose, query::Ray};
+        for (quadrant, cx, cy) in [
+            (0usize, 1024.0f32, 1024.0f32),
+            (1, 3072.0, 1024.0),
+            (2, 1024.0, 3072.0),
+            (3, 3072.0, 3072.0),
+        ] {
+            let origin = Vec3::from_array(shared::coordinates::creation_to_runtime_vector([
+                cx, cy, 1000.0,
+            ]));
+            let ray = Ray::new(origin, Vec3::NEG_Y);
+            let hit = collider_04
+                .raw
+                .cast_ray(&Pose::IDENTITY, &ray, 2000.0, true);
+            if quadrant == 2 {
+                assert!(
+                    hit.is_none(),
+                    "raycast into hidden quadrant 2 must not hit merged terrain collider"
+                );
+            } else {
+                assert!(
+                    hit.is_some(),
+                    "raycast into visible quadrant {quadrant} must hit merged terrain collider"
+                );
+            }
+        }
+    }
+    let hidden_04 = world_04
+        .query::<&HiddenTerrainQuadrants>()
+        .single(world_04)
+        .unwrap();
+    assert_eq!(
+        hidden_04.mask, 0x04,
+        "merged cells with partial land-hide flags must still publish HiddenTerrainQuadrants"
+    );
+
+    let mut app_0f = spawn_with_flags(0x0F);
+    let world_0f = app_0f.world_mut();
+    assert_eq!(
+        world_0f
+            .query_filtered::<Entity, With<TerrainPatch>>()
+            .iter(world_0f)
+            .count(),
+        0
+    );
+    assert_eq!(
+        world_0f
+            .query_filtered::<Entity, With<TerrainCollider>>()
+            .iter(world_0f)
+            .count(),
+        0
+    );
+    let hidden = world_0f
+        .query::<&HiddenTerrainQuadrants>()
+        .single(world_0f)
+        .unwrap();
+    assert_eq!(hidden.mask, 0x0F);
+}
+
+#[test]
+fn partial_hide_flags_on_merged_cell_suppress_hidden_lod_and_lower_drawn_rest() {
+    use shared::lod::LodTier;
+    let mut app = App::new();
+    app.insert_resource(EngineConfig {
+        stream_radius: 0,
+        lod_fade: crate::config::LodFadeSettings {
+            land_fade_enabled: false,
+            ..default()
+        },
+        ..default()
+    })
+    .init_resource::<Time>()
+    .insert_resource(RenderOrigin(IVec2::ZERO))
+    .insert_resource(StreamingMetrics::default())
+    .insert_resource(ProfilingState::default())
+    .insert_resource(lod::LodStreaming::default())
+    .add_systems(
+        Update,
+        (
+            lod::update_terrain_lod_visibility,
+            lod::update_terrain_lod_overlap,
+        )
+            .chain(),
+    );
+    app.world_mut().spawn((
+        StreamingCamera,
+        Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
+        bevy::camera::visibility::VisibleEntities::default(),
+    ));
+    let tiles: Vec<Entity> = (0..4u8)
+        .map(|quadrant| {
+            app.world_mut()
+                .spawn((
+                    TerrainCoverage {
+                        grid: IVec2::ZERO,
+                        quadrant,
+                        tier: Some(LodTier::Tier4),
+                    },
+                    TerrainSurfaceReady,
+                    Visibility::Hidden,
+                ))
+                .id()
+        })
+        .collect();
+    app.world_mut().spawn(HiddenTerrainQuadrants {
+        grid: IVec2::ZERO,
+        mask: 0x04,
+    });
+    app.world_mut().spawn((
+        TerrainPatch,
+        MergedTerrainCoverage { grid: IVec2::ZERO },
+        TerrainSurfaceReady,
+    ));
+    app.update();
+    assert_eq!(
+        *app.world().get::<Visibility>(tiles[2]).unwrap(),
+        Visibility::Hidden,
+        "hidden quadrant in a merged cell must suppress only that LOD quadrant"
+    );
+    for quadrant in [0usize, 1, 3] {
+        assert_eq!(
+            *app.world().get::<Visibility>(tiles[quadrant]).unwrap(),
+            Visibility::Inherited,
+            "non-hidden LOD quadrant {quadrant} stays visible for shader lowering"
+        );
+    }
+    assert_ne!(
+        app.world().resource::<lod::LodStreaming>().overlap_rect,
+        crate::terrain_lod_noise::LodOverlapBuffer::EMPTY_RECT,
+        "drawn partial-hole merged cell must activate overlap lowering for active LOD quadrants"
+    );
 }

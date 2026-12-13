@@ -40,6 +40,26 @@ pub struct ConsoleCommand {
     pub handler: CommandHandler,
 }
 
+impl ConsoleCommand {
+    /// Builds a console command without requiring callers in other systems to construct fields
+    /// directly.
+    pub fn new(
+        name: &'static str,
+        short: Option<&'static str>,
+        usage: &'static str,
+        help: &'static str,
+        handler: CommandHandler,
+    ) -> Self {
+        Self {
+            name,
+            short,
+            usage,
+            help,
+            handler,
+        }
+    }
+}
+
 /// A registered command. The handler is shared so a command can run with `&mut World`.
 pub struct RegisteredCommand {
     pub name: &'static str,
@@ -938,23 +958,30 @@ mod tests {
             ..default()
         })
         .insert_resource(SprintLatch(true));
-        let body = app
-            .world_mut()
-            .spawn(WalkState {
-                vertical_velocity: 200.0,
-                grounded: false,
-                jump_active: true,
+        let mut flight = WalkState::default();
+        crate::physics::integrate_walk(
+            &mut flight,
+            &crate::physics::WalkIntent {
+                jump_pressed: true,
                 ..default()
-            })
-            .id();
+            },
+            &crate::physics::MovementTuning::default(),
+            crate::physics::PHYSICS_TIMESTEP,
+            crate::physics::ResolvedWalk {
+                y: 0.0,
+                grounded: true,
+            },
+        );
+        let before = flight.vertical_velocity();
+        let body = app.world_mut().spawn(flight).id();
         send_state(&mut app, KeyCode::Backquote, ButtonState::Pressed);
         assert!(app.world().resource::<ConsoleState>().open);
         assert!(!app.world().resource::<WalkIntent>().jump_pressed);
         assert!(!app.world().resource::<SprintLatch>().0);
         let state = app.world().get::<WalkState>(body).unwrap();
-        assert_eq!(state.vertical_velocity, 200.0);
-        assert!(state.jump_active);
-        assert!(!state.grounded);
+        assert_eq!(state.vertical_velocity(), before);
+        assert!(state.jump_active());
+        assert!(!state.grounded());
     }
 
     #[test]

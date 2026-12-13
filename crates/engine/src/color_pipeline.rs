@@ -6,8 +6,9 @@
 //! Its appearance was approved in Riverwood; its mapping is not verified retail parity.
 
 use crate::console::{AppConsoleExt, ConsoleCommand};
-use crate::sky::{ForcedWeather, SkyPalette};
+use crate::sky::SkyPalette;
 use crate::tone_mapping::{SceneToneMapMode, SceneToneMapSource};
+use crate::weather_sky::{SlotColours, WeatherSky};
 use crate::world::imagespace::{LoadedImageSpace, load_image_space};
 use bevy::{
     asset::embedded_asset,
@@ -241,7 +242,12 @@ impl ApprovedLook {
         })
     }
 
-    fn sky_palette(&self) -> SkyPalette {
+    /// The approved look's sky laid over `base`. This is a Mudcrab-only look, kept because the
+    /// approved snapshot was graded with it: the snapshot replaces the sky
+    /// colours and the Fog Far colour with an approved grey, and divides the fog distances by
+    /// `fog_density_scale` (0.25 draws the weather's fog four times as far out). The fog
+    /// distances and the Fog Near colour stay the weather's.
+    fn sky_palette_over(&self, base: SkyPalette) -> SkyPalette {
         let rgb = |[r, g, b]: [u8; 3]| Color::srgb_u8(r, g, b);
         SkyPalette {
             upper: rgb(self.sky.upper_srgb_u8),
@@ -249,8 +255,12 @@ impl ApprovedLook {
             horizon: rgb(self.sky.horizon_srgb_u8),
             fog_far: rgb(self.sky.fog_far_srgb_u8),
             fog_density_scale: self.sky.fog_density_scale,
-            ..SkyPalette::SKYRIM_CLEAR_DAY
+            ..base
         }
+    }
+
+    fn sky_palette(&self) -> SkyPalette {
+        self.sky_palette_over(SkyPalette::SKYRIM_CLEAR_DAY)
     }
 }
 
@@ -260,9 +270,18 @@ pub struct SceneGradeSource {
     approved: ApprovedLook,
     approved_path: String,
     pub record: Option<LoadedImageSpace>,
-    /// The weather `--weather` or the `Weather` command forces. Its day palette replaces the
-    /// preset's sky and fog; `None` (the default) leaves the preset alone.
-    pub weather: Option<ForcedWeather>,
+    /// The active weather's sky, fog, lighting and image-space data, read from the world database
+    /// (#891). `None` for a run without one (a fixture): the preset's built-in palette then stands.
+    pub weather: Option<WeatherSky>,
+    /// The worldspace's default exterior weather (`SkyrimClear`), kept so `Weather off` restores
+    /// it after a forced override.
+    default_weather: Option<WeatherSky>,
+    /// Whether `weather` was forced by `--weather` or the `Weather` console command. While true,
+    /// the forced weather's palette replaces the `cool-gray` sky override as well.
+    weather_forced: bool,
+    /// Which profile's rule picks the palette: `skyrim` takes the weather's, `mudcrab` lays its
+    /// look over the weather's.
+    pub profile: crate::visual_profile::VisualProfile,
 }
 
 impl Default for SceneGradeSource {
@@ -272,6 +291,9 @@ impl Default for SceneGradeSource {
             approved_path: "builtin:presets/approved-snapshot.json".into(),
             record: None,
             weather: None,
+            default_weather: None,
+            weather_forced: false,
+            profile: crate::visual_profile::VisualProfile::default(),
         }
     }
 }
@@ -288,7 +310,10 @@ impl SceneGradeSource {
         config: &crate::config::EngineConfig,
         retail_world: bool,
     ) -> color_eyre::Result<Self> {
-        let mut source = Self::default();
+        let mut source = Self {
+            profile: config.visual_profile,
+            ..Self::default()
+        };
         if let Some(path) = &config.grade_preset {
             source.approved = ApprovedLook::parse(&std::fs::read_to_string(path)?)?;
             source.approved_path = path.display().to_string();
@@ -309,13 +334,90 @@ impl SceneGradeSource {
         Ok(source)
     }
 
-    pub fn sky_palette(&self, preset: SceneVisualPreset) -> SkyPalette {
-        if let Some(weather) = &self.weather {
-            return weather.palette;
+    /// This source with the given profile and active weather.
+    pub fn with_weather(
+        self,
+        profile: crate::visual_profile::VisualProfile,
+        weather: Option<WeatherSky>,
+    ) -> Self {
+        Self {
+            profile,
+            default_weather: weather.clone(),
+            weather,
+            weather_forced: false,
+            ..self
         }
-        match preset {
-            SceneVisualPreset::CoolGray => self.approved.sky_palette(),
-            SceneVisualPreset::Vivid => SkyPalette::SKYRIM_CLEAR_DAY,
+    }
+
+    /// The form id of the active exterior weather, when one is loaded.
+    pub fn weather_form_id(&self) -> Option<u32> {
+        self.weather.as_ref().map(|weather| weather.form_id)
+    }
+
+    /// Whether the active weather was forced by `--weather` or the `Weather` console command.
+    pub fn is_weather_forced(&self) -> bool {
+        self.weather_forced
+    }
+
+    /// Stores the worldspace's default exterior weather, making it active when no forced override
+    /// is set.
+    pub fn set_default_weather(&mut self, weather: Option<WeatherSky>) {
+        self.default_weather = weather.clone();
+        if !self.weather_forced {
+            self.weather = weather;
+        }
+    }
+
+    /// Forces `weather` as the active exterior weather across sky, fog, exterior light, image
+    /// space and LOD consumers.
+    pub fn set_forced_weather(&mut self, weather: WeatherSky) {
+        self.weather = Some(weather);
+        self.weather_forced = true;
+    }
+
+    /// Clears a forced weather override and restores the saved (or newly resolved) default
+    /// exterior weather.
+    pub fn clear_forced_weather(&mut self, fallback_default: Option<WeatherSky>) {
+        self.weather_forced = false;
+        if self.default_weather.is_none() {
+            self.default_weather = fallback_default;
+        }
+        self.weather = self.default_weather.clone();
+    }
+
+    /// The sky and fog palette at a game hour.
+    ///
+    /// - Forced weather (`--weather` or `Weather <id>`): the forced weather's palette and fog
+    ///   distances, untouched, replacing the `cool-gray` sky override as well.
+    /// - `skyrim` with a weather: the weather's palette and fog distances, untouched. The preset
+    ///   plays no part (`--visual-preset` is refused under `skyrim`).
+    /// - `mudcrab` with a weather: the weather's palette is the starting point. `vivid` keeps it
+    ///   as it is. `cool-gray` lays the approved grey sky and fog colour over it and divides the
+    ///   fog distances by its density scale. These are Mudcrab looks (ADR-0015), kept so that the
+    ///   approved grade still matches its sky. The overlay colours
+    ///   do not change with the hour; the fog distances do.
+    /// - No weather (a fixture run without a world database): the preset's built-in palette, the
+    ///   `SkyrimClear` day column for `vivid` and `skyrim`.
+    pub fn sky_palette(&self, preset: SceneVisualPreset, hour: f64) -> SkyPalette {
+        let weather = self
+            .weather
+            .as_ref()
+            .map(|weather| weather.palette_at(hour));
+        if self.weather_forced
+            && let Some(palette) = weather
+        {
+            return palette;
+        }
+        match (self.profile, preset) {
+            (crate::visual_profile::VisualProfile::Skyrim, _) => {
+                weather.unwrap_or(SkyPalette::SKYRIM_CLEAR_DAY)
+            }
+            (crate::visual_profile::VisualProfile::Mudcrab, SceneVisualPreset::CoolGray) => self
+                .approved
+                .sky_palette_over(weather.unwrap_or(SkyPalette::SKYRIM_CLEAR_DAY)),
+            (crate::visual_profile::VisualProfile::Mudcrab, SceneVisualPreset::Vivid) => {
+                weather.unwrap_or(SkyPalette::SKYRIM_CLEAR_DAY)
+            }
         }
     }
 
@@ -392,12 +494,33 @@ impl SceneGradeSource {
             "mode": mode.name(),
             "source_kind": if mode == SceneGradeMode::RecordSrgb { "authored-image-space-record" } else if mode == SceneGradeMode::SnapshotSrgb { "approved-artistic-override" } else { "legacy-preset" },
             "grade_base_identity": if mode == SceneGradeMode::RecordSrgb { "loaded-image-space-record" } else if mode == SceneGradeMode::SnapshotSrgb { self.approved_path.as_str() } else { preset.name() },
-            "approved_override": { "path": self.approved_path, "data": self.approved, "applied_to_grade": mode == SceneGradeMode::SnapshotSrgb, "applied_to_sky": preset == SceneVisualPreset::CoolGray && self.weather.is_none() },
-            "forced_weather": self.weather.as_ref().map(|weather| serde_json::json!({
-                "form_id": format!("{:08X}", weather.form_id),
-                "editor_id": weather.editor_id,
-                "sky_palette": "day colours of the weather record",
+            "approved_override": { "path": self.approved_path, "data": self.approved, "applied_to_grade": mode == SceneGradeMode::SnapshotSrgb, "applied_to_sky": preset == SceneVisualPreset::CoolGray && self.profile == crate::visual_profile::VisualProfile::Mudcrab && !self.weather_forced },
+            "weather_sky": self.weather.as_ref().map(|weather| serde_json::json!({
+                "weather": weather.label(),
+                "colours": "NAM0 colours of the record, mixed by time of day (RF-SUN-005)",
+                "fog_distances": if weather.has_fog() { "FNAM of the record, day and night sets mixed by one day weight (verified, skyrim_decomp#812)" } else { "omitted: the record lacks a fog field" },
+                "fog_omissions": weather.fog_omissions,
             })),
+            "forced_weather": self.weather.as_ref().filter(|_| self.weather_forced).map(|weather| {
+                let [sunrise, day, sunset, night] = weather.slot_colours();
+                let slot = |colours: SlotColours| serde_json::json!({
+                    "sky_upper": colours.upper,
+                    "sky_lower": colours.lower,
+                    "horizon": colours.horizon,
+                    "fog_near": colours.fog_near,
+                    "fog_far": colours.fog_far,
+                });
+                serde_json::json!({
+                    "form_id": format!("{:08X}", weather.form_id),
+                    "editor_id": weather.editor_id,
+                    "slot_colours_srgb_u8": {
+                        "sunrise": slot(sunrise),
+                        "day": slot(day),
+                        "sunset": slot(sunset),
+                        "night": slot(night),
+                    },
+                })
+            }),
             "loaded_record": self.record,
             "base_grade": base.as_ref().ok().map(|resolved| resolved.grade),
             "grade_overrides": overrides,
@@ -519,9 +642,13 @@ fn scene_preset_command() -> ConsoleCommand {
                     overrides,
                 )?;
                 *world.resource_mut::<SceneVisualPreset>() = next;
-                let next_palette = world
-                    .get_resource::<SceneGradeSource>()
-                    .map_or_else(|| next.sky_palette(), |source| source.sky_palette(next));
+                let hour = world
+                    .get_resource::<crate::sun::GameClock>()
+                    .map_or(crate::sun::RETAIL_GAME_HOUR, |clock| clock.hour);
+                let next_palette = world.get_resource::<SceneGradeSource>().map_or_else(
+                    || next.sky_palette(),
+                    |source| source.sky_palette(next, hour),
+                );
                 if let Some(mut palette) = world.get_resource_mut::<SkyPalette>() {
                     *palette = next_palette;
                 }
@@ -536,57 +663,108 @@ fn scene_preset_command() -> ConsoleCommand {
     }
 }
 
-/// `Weather`: force one weather's day sky and fog colours, a test aid like `--weather`.
+/// `Weather`: force one `WTHR` record at run time (or `off` to restore the default weather).
 fn weather_command() -> ConsoleCommand {
     const USAGE: &str = "usage: Weather [<editor id|form id>|off]";
-    ConsoleCommand {
-        name: "Weather",
-        short: None,
-        usage: "Weather [<editor id|form id>|off]",
-        help: "inspect, force or clear a weather's day sky and fog colours (test aid)",
-        handler: Box::new(|world, args| {
-            let forced = match args {
+    ConsoleCommand::new(
+        "Weather",
+        None,
+        "Weather [<editor id|form id>|off]",
+        "inspect, force or clear the active exterior weather record",
+        Box::new(|world, args| {
+            let default_worldspace = match world.get_resource::<crate::config::EngineConfig>() {
+                Some(config) => config.worldspace_id(),
+                // STAND-IN(#891): Tamriel (0x3c) when tests run `Weather` without `EngineConfig`.
+                None => crate::config::DEFAULT_WORLDSPACE_ID,
+            };
+            let worldspace = world
+                .get_resource::<crate::streaming::ActiveSpace>()
+                .map_or(default_worldspace, |space| {
+                    space.exterior_worldspace(default_worldspace)
+                });
+            let action = match args {
                 [] => None,
-                [value]
-                    if ["off", "none", "clear"]
-                        .iter()
-                        .any(|word| value.eq_ignore_ascii_case(word)) =>
-                {
-                    Some(None)
-                }
+                [value] if value.eq_ignore_ascii_case("off") => Some(None),
                 [value] => {
                     let catalog = world
                         .get_resource::<crate::world::environment::EnvironmentCatalog>()
                         .ok_or("no world database is loaded")?;
-                    Some(Some(ForcedWeather::find(catalog, value)?))
+                    Some(Some(WeatherSky::find_for_world(
+                        catalog, worldspace, value,
+                    )?))
                 }
                 _ => return Err(USAGE.into()),
             };
-            if let Some(forced) = forced {
-                let preset = world
-                    .get_resource::<SceneVisualPreset>()
-                    .copied()
-                    .unwrap_or_default();
+            if let Some(next) = action {
+                let fallback_default = if next.is_none() {
+                    let (profile, has_cached_default) =
+                        world.get_resource::<SceneGradeSource>().map_or(
+                            (crate::visual_profile::VisualProfile::Mudcrab, false),
+                            |source| (source.profile, source.default_weather.is_some()),
+                        );
+                    if has_cached_default {
+                        None
+                    } else if let Some(catalog) =
+                        world.get_resource::<crate::world::environment::EnvironmentCatalog>()
+                    {
+                        match WeatherSky::default_for_world(catalog, worldspace) {
+                            Ok(default_weather) => Some(default_weather),
+                            Err(error)
+                                if profile == crate::visual_profile::VisualProfile::Skyrim =>
+                            {
+                                return Err(format!(
+                                    "cannot clear forced weather under --visual-profile skyrim: {error}"
+                                ));
+                            }
+                            Err(error) => {
+                                warn!("weather: {error}; restoring built-in preset sky and fog");
+                                None
+                            }
+                        }
+                    } else if profile == crate::visual_profile::VisualProfile::Skyrim {
+                        return Err(
+                            "cannot clear forced weather under --visual-profile skyrim: no world database is loaded"
+                                .to_owned(),
+                        );
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let preset = match world.get_resource::<SceneVisualPreset>() {
+                    Some(&preset) => preset,
+                    None => SceneVisualPreset::default(),
+                };
+                let hour = world
+                    .get_resource::<crate::sun::GameClock>()
+                    // retail-default: GLOB 0x38 GameHour = 8.0 (docs/specs/engine/reference-shots.md).
+                    .map_or(crate::sun::RETAIL_GAME_HOUR, |clock| clock.hour);
                 let palette = {
                     let mut source = world.get_resource_or_insert_with(SceneGradeSource::default);
-                    source.weather = forced;
-                    source.sky_palette(preset)
+                    match next {
+                        Some(weather) => source.set_forced_weather(weather),
+                        None => source.clear_forced_weather(fallback_default),
+                    }
+                    source.sky_palette(preset, hour)
                 };
                 if let Some(mut current) = world.get_resource_mut::<SkyPalette>() {
                     *current = palette;
                 }
             }
-            Ok(
-                match world
-                    .get_resource::<SceneGradeSource>()
-                    .and_then(|source| source.weather.as_ref())
-                {
+            Ok(match world.get_resource::<SceneGradeSource>() {
+                Some(source) if source.weather_forced => match source.weather.as_ref() {
                     Some(weather) => format!("weather forced: {}", weather.label()),
                     None => "weather: none forced (the preset's sky)".to_owned(),
                 },
-            )
+                Some(source) => match source.weather.as_ref() {
+                    Some(weather) => format!("weather: {} (default)", weather.label()),
+                    None => "weather: none forced (the preset's sky)".to_owned(),
+                },
+                None => "weather: none forced (the preset's sky)".to_owned(),
+            })
         }),
-    }
+    )
 }
 
 pub(crate) fn scene_grade_command() -> ConsoleCommand {
@@ -736,7 +914,8 @@ pub(crate) fn apply_scene_grade_mode(
         }
         grading.global.post_saturation = resolved.bevy_saturation;
         *post = resolved.post;
-        *tonemapping = resolved.tonemapping;
+        // `skyrim` runs retail's tonemap pass (`retail_hdr.rs`), not a Bevy transform.
+        *tonemapping = source.profile.display_tonemapping(resolved.tonemapping);
     }
 }
 
@@ -897,7 +1076,9 @@ impl FullscreenMaterial for SkyrimCinematicPost {
         "embedded://engine/shaders/cinematic_post.wgsl".into()
     }
 
-    /// Run after Bevy tonemapping, inside `PostProcess` and before upscaling.
+    /// Run after Bevy tonemapping and the retail tonemap, inside `PostProcess` and before
+    /// upscaling. Every pass that swaps the post-process texture needs a place in one order: two
+    /// unordered ones put the untoned scene on screen in single frames (`post_process_order.rs`).
     /// The shader expects linear RGB storage and grades its sRGB encoding.
     /// Cameras using this experiment must retain `CompositingSpace::Linear`.
     /// Ordering relative to AA and CAS has not been validated.
@@ -906,6 +1087,7 @@ impl FullscreenMaterial for SkyrimCinematicPost {
         system
             .in_set(Core3dSystems::PostProcess)
             .after(tonemapping_system)
+            .after(crate::retail_hdr_render::RetailHdrSet)
     }
 }
 
@@ -1038,7 +1220,7 @@ mod tests {
         assert_eq!(resolved.post.saturation, 1.66);
         assert_eq!(resolved.post.linear_domain, 0);
         assert_eq!(
-            source.sky_palette(SceneVisualPreset::CoolGray),
+            source.sky_palette(SceneVisualPreset::CoolGray, 12.0),
             SkyPalette {
                 upper: Color::srgb_u8(178, 187, 198),
                 lower: Color::srgb_u8(194, 202, 209),
@@ -1256,40 +1438,75 @@ mod tests {
         );
     }
 
-    /// `Weather` forces a weather's day palette over the preset's, reports it, and `off` returns
-    /// the preset's palette. Without the command the palette is the preset's.
+    /// `Weather` forces a full `WeatherSky` record over the preset's sky, reports it with sRGB
+    /// slot colours in evidence, refuses `clear`/`none` as off aliases, and `off` restores the
+    /// default weather and preset sky.
     #[test]
     fn weather_command_forces_and_clears_the_sky_palette() {
+        use crate::sun::{GameClock, SunTiming};
+        use crate::weather_sky::DEFAULT_WEATHER_FORM_ID;
         use crate::world::environment::{EnvironmentCatalog, TimeOfDay, Weather};
-        let mut weather = Weather {
-            editor_id: Some("TestCloudy".to_owned()),
-            ..Default::default()
-        };
-        for (name, rgb) in [
-            ("sky_upper", [28, 82, 121]),
-            ("sky_lower", [54, 121, 154]),
-            ("horizon", [151, 193, 225]),
-            ("fog_near", [18, 108, 131]),
-            ("fog_far", [168, 199, 227]),
-        ] {
+        let timing = SunTiming([33, 60, 96, 123]);
+        let make_weather = |name: &str, horizon_day: [u8; 3]| {
+            let mut weather = Weather {
+                editor_id: Some(name.to_owned()),
+                ..Default::default()
+            };
+            for (b, time) in [0_u8, 5, 10, 15].into_iter().zip(TimeOfDay::ALL) {
+                for (kind, rgb) in [
+                    ("sky_upper", [28 + b, 82 + b, 121 + b]),
+                    ("sky_lower", [54 + b, 121 + b, 154 + b]),
+                    (
+                        "horizon",
+                        if time == TimeOfDay::Day {
+                            horizon_day
+                        } else {
+                            [80 + b, 100 + b, 120 + b]
+                        },
+                    ),
+                    ("fog_near", [18 + b, 108 + b, 131 + b]),
+                    ("fog_far", [168 + b, 199 + b, 227 + b]),
+                ] {
+                    weather.colors.insert((kind.to_owned(), time), rgb);
+                }
+            }
             weather
-                .colors
-                .insert((name.to_owned(), TimeOfDay::Day), rgb);
-        }
+        };
+        let clear = make_weather("SkyrimClear", [125, 163, 183]);
+        let cloudy = make_weather("TestCloudy", [151, 193, 225]);
+        let catalog = EnvironmentCatalog::with_sun_for_tests(
+            crate::config::DEFAULT_WORLDSPACE_ID,
+            1,
+            timing,
+            [None; 5],
+        )
+        .with_weather_for_tests(DEFAULT_WEATHER_FORM_ID, clear, Vec::new())
+        .with_weather_for_tests(0x12F89, cloudy, Vec::new());
+        let default_sky =
+            WeatherSky::default_for_world(&catalog, crate::config::DEFAULT_WORLDSPACE_ID).unwrap();
+
         let preset = SceneVisualPreset::CoolGray;
+        let initial_source = SceneGradeSource::default().with_weather(
+            crate::visual_profile::VisualProfile::Mudcrab,
+            Some(default_sky),
+        );
+        let preset_palette = initial_source.sky_palette(preset, 12.0);
         let mut app = App::new();
         app.insert_resource(preset)
-            .insert_resource(SceneGradeSource::default())
-            .insert_resource(SkyPalette::default())
-            .insert_resource(EnvironmentCatalog::with_weathers([(0x12F89, weather)]))
+            .insert_resource(GameClock {
+                hour: 12.0,
+                timescale: 0.0,
+            })
+            .insert_resource(initial_source)
+            .insert_resource(preset_palette)
+            .insert_resource(catalog)
             .init_resource::<crate::console::ConsoleState>()
             .add_console_command(weather_command());
-        let preset_palette = SceneGradeSource::default().sky_palette(preset);
         let run = |app: &mut App, line: &str| crate::console::execute_line(app.world_mut(), line);
 
         assert_eq!(
             run(&mut app, "Weather"),
-            "weather: none forced (the preset's sky)"
+            "weather: SkyrimClear (0000081A) (default)"
         );
         assert_eq!(
             run(&mut app, "Weather testcloudy"),
@@ -1297,31 +1514,49 @@ mod tests {
         );
         let forced = *app.world().resource::<SkyPalette>();
         assert_eq!(forced.horizon, Color::srgb_u8(151, 193, 225));
+        assert_eq!(forced.fog_density_scale.to_bits(), 1.0_f32.to_bits());
         assert_ne!(forced, preset_palette);
+        assert_eq!(
+            app.world().resource::<SceneGradeSource>().weather_form_id(),
+            Some(0x12F89)
+        );
         assert_eq!(
             app.world()
                 .resource::<SceneGradeSource>()
-                .sky_palette(preset),
+                .sky_palette(preset, 12.0),
             forced,
             "the settings system rebuilds the palette from the source, so it keeps the weather"
         );
-        // The evidence records the forced weather and no longer claims the approved sky.
+        // The evidence records the forced weather with its slot sRGB colours and no longer claims
+        // the approved sky.
         let evidence = app
             .world()
             .resource::<SceneGradeSource>()
             .evidence(SceneGradeMode::SnapshotSrgb, preset);
         assert_eq!(evidence["approved_override"]["applied_to_sky"], false);
+        assert_eq!(evidence["weather_sky"]["weather"], "TestCloudy (00012F89)");
         assert_eq!(evidence["forced_weather"]["form_id"], "00012F89");
         assert_eq!(evidence["forced_weather"]["editor_id"], "TestCloudy");
-        assert!(run(&mut app, "Weather Nothing").starts_with("error: "));
         assert_eq!(
-            *app.world().resource::<SkyPalette>(),
-            forced,
-            "a bad name changes nothing"
+            evidence["forced_weather"]["slot_colours_srgb_u8"]["day"]["horizon"],
+            serde_json::json!([151, 193, 225])
         );
+        // `clear` and `none` are not aliases for `off`: they are looked up as weather names.
+        for bad in ["Weather Nothing", "Weather clear", "Weather none"] {
+            assert!(run(&mut app, bad).starts_with("error: "), "{bad}");
+            assert_eq!(
+                *app.world().resource::<SkyPalette>(),
+                forced,
+                "{bad} changes nothing"
+            );
+        }
         assert_eq!(
             run(&mut app, "Weather off"),
-            "weather: none forced (the preset's sky)"
+            "weather: SkyrimClear (0000081A) (default)"
+        );
+        assert_eq!(
+            app.world().resource::<SceneGradeSource>().weather_form_id(),
+            Some(DEFAULT_WEATHER_FORM_ID)
         );
         assert_eq!(*app.world().resource::<SkyPalette>(), preset_palette);
         let cleared = app
@@ -1329,7 +1564,90 @@ mod tests {
             .resource::<SceneGradeSource>()
             .evidence(SceneGradeMode::SnapshotSrgb, preset);
         assert_eq!(cleared["approved_override"]["applied_to_sky"], true);
+        assert_eq!(cleared["weather_sky"]["weather"], "SkyrimClear (0000081A)");
         assert!(cleared["forced_weather"].is_null());
+    }
+
+    /// Under `skyrim`, `Weather off` resolves `SkyrimClear` on demand when a run started with
+    /// `--weather` (so no default was cached), and refuses to clear into a weatherless state when
+    /// `SkyrimClear` is absent.
+    #[test]
+    fn weather_command_under_skyrim_resolves_default_lazily_and_refuses_weatherless_clear() {
+        use crate::sun::{GameClock, SunTiming};
+        use crate::visual_profile::VisualProfile;
+        use crate::weather_sky::DEFAULT_WEATHER_FORM_ID;
+        use crate::world::environment::{EnvironmentCatalog, TimeOfDay, Weather};
+        let timing = SunTiming([33, 60, 96, 123]);
+        let make_weather = |name: &str, horizon_day: [u8; 3], day_imsp: u32| {
+            let mut weather = Weather {
+                editor_id: Some(name.to_owned()),
+                image_spaces: [None, Some(day_imsp), None, None],
+                ..Default::default()
+            };
+            for time in TimeOfDay::ALL {
+                for (kind, rgb) in [
+                    ("sky_upper", [20, 40, 60]),
+                    ("sky_lower", [30, 50, 70]),
+                    ("horizon", horizon_day),
+                    ("fog_near", [40, 60, 80]),
+                    ("fog_far", [50, 70, 90]),
+                ] {
+                    weather.colors.insert((kind.to_owned(), time), rgb);
+                }
+            }
+            weather
+        };
+        let cloudy = make_weather("TestCloudy", [151, 193, 225], 0x200);
+        let clear = make_weather("SkyrimClear", [125, 163, 183], 0x100);
+        let worldspace = crate::config::DEFAULT_WORLDSPACE_ID;
+
+        // First: a catalog without `SkyrimClear` refuses `Weather off` under `skyrim`.
+        let no_default_catalog =
+            EnvironmentCatalog::with_sun_for_tests(worldspace, 1, timing, [None; 5])
+                .with_weather_for_tests(0x12F89, cloudy.clone(), Vec::new());
+        let forced_sky =
+            WeatherSky::find_for_world(&no_default_catalog, worldspace, "TestCloudy").unwrap();
+        let mut source = SceneGradeSource::default().with_weather(VisualProfile::Skyrim, None);
+        source.set_forced_weather(forced_sky.clone());
+        let mut app = App::new();
+        app.insert_resource(SceneVisualPreset::CoolGray)
+            .insert_resource(GameClock {
+                hour: 12.0,
+                timescale: 0.0,
+            })
+            .insert_resource(source)
+            .insert_resource(forced_sky.palette_at(12.0))
+            .insert_resource(no_default_catalog)
+            .init_resource::<crate::console::ConsoleState>()
+            .add_console_command(weather_command());
+        let err = crate::console::execute_line(app.world_mut(), "Weather off");
+        assert!(err.starts_with("error: "), "{err}");
+        assert_eq!(
+            app.world().resource::<SceneGradeSource>().weather_form_id(),
+            Some(0x12F89),
+            "refusing `Weather off` keeps the forced weather intact"
+        );
+
+        // Now provide `SkyrimClear`: `Weather off` loads and restores it, updating IMSP and sky.
+        let full_catalog = EnvironmentCatalog::with_sun_for_tests(worldspace, 1, timing, [None; 5])
+            .with_weather_for_tests(0x12F89, cloudy, Vec::new())
+            .with_weather_for_tests(DEFAULT_WEATHER_FORM_ID, clear, Vec::new());
+        app.insert_resource(full_catalog);
+        assert_eq!(
+            crate::console::execute_line(app.world_mut(), "Weather off"),
+            "weather: SkyrimClear (0000081A) (default)"
+        );
+        let source = app.world().resource::<SceneGradeSource>();
+        assert!(!source.is_weather_forced());
+        assert_eq!(source.weather_form_id(), Some(DEFAULT_WEATHER_FORM_ID));
+        assert_eq!(
+            source.weather.as_ref().unwrap().image_space_forms()[1],
+            Some(0x100)
+        );
+        assert_eq!(
+            app.world().resource::<SkyPalette>().horizon,
+            Color::srgb_u8(125, 163, 183)
+        );
     }
 
     #[test]
@@ -1660,22 +1978,139 @@ mod tests {
             actual.directional_light_exponent,
             expected.directional_light_exponent
         );
-        let bevy::pbr::FogFalloff::Atmospheric {
-            extinction,
-            inscattering,
+        let bevy::pbr::FogFalloff::PowerRamp {
+            start, end, power, ..
         } = actual.falloff
         else {
-            panic!("expected atmospheric fog");
+            panic!("expected a power ramp");
         };
-        let bevy::pbr::FogFalloff::Atmospheric {
-            extinction: wanted_extinction,
-            inscattering: wanted_inscattering,
+        let bevy::pbr::FogFalloff::PowerRamp {
+            start: wanted_start,
+            end: wanted_end,
+            power: wanted_power,
+            ..
         } = expected.falloff
         else {
-            panic!("expected atmospheric fog");
+            panic!("expected a power ramp");
         };
-        assert_eq!(extinction, wanted_extinction);
-        assert_eq!(inscattering, wanted_inscattering);
+        assert_eq!(start, wanted_start);
+        assert_eq!(end, wanted_end);
+        assert_eq!(power, wanted_power);
+    }
+
+    /// A weather with distinct colours and distances in every slot, so a swapped field shows.
+    fn test_weather_sky() -> crate::weather_sky::WeatherSky {
+        use crate::world::environment::{TimeOfDay, Weather, WeatherFog};
+        let mut weather = Weather {
+            editor_id: Some("TestClear".to_owned()),
+            fog: WeatherFog {
+                day_near: Some(2_000.0),
+                day_far: Some(90_000.0),
+                night_near: Some(1_000.0),
+                night_far: Some(30_000.0),
+                day_power: Some(0.4),
+                night_power: Some(0.3),
+                day_max: Some(0.8),
+                night_max: Some(0.6),
+            },
+            ..Default::default()
+        };
+        for time in TimeOfDay::ALL {
+            for (index, name) in ["sky_upper", "sky_lower", "horizon", "fog_near", "fog_far"]
+                .into_iter()
+                .enumerate()
+            {
+                let value = 20 + 10 * index as u8;
+                weather
+                    .colors
+                    .insert((name.to_owned(), time), [value, value + 1, value + 2]);
+            }
+        }
+        crate::weather_sky::WeatherSky::from_weather(
+            0x81A,
+            &weather,
+            crate::sun::SunTiming([33, 60, 96, 123]),
+        )
+        .unwrap()
+    }
+
+    /// The `skyrim` profile takes the weather's sky and fog and nothing from a preset, whichever
+    /// preset the resource holds.
+    #[test]
+    fn the_skyrim_profile_reads_the_weather_and_ignores_the_preset() {
+        let source = SceneGradeSource {
+            profile: crate::visual_profile::VisualProfile::Skyrim,
+            weather: Some(test_weather_sky()),
+            ..Default::default()
+        };
+        let weather = source.weather.as_ref().unwrap().palette_at(12.0);
+        for preset in [SceneVisualPreset::Vivid, SceneVisualPreset::CoolGray] {
+            assert_eq!(source.sky_palette(preset, 12.0), weather);
+        }
+        // Nothing of the approved snapshot's grey, density or the built-in constant is left.
+        let palette = source.sky_palette(SceneVisualPreset::CoolGray, 12.0);
+        assert_ne!(palette.fog_far, Color::srgb_u8(210, 222, 235));
+        assert_eq!(palette.fog_density_scale, 1.0);
+        assert_eq!(palette.fog_ramp.unwrap().far, 90_000.0);
+        assert_eq!(palette.fog_far, Color::srgb_u8(60, 61, 62));
+    }
+
+    /// `vivid` starts from the weather and changes nothing. `cool-gray` changes the sky colours,
+    /// the Fog Far colour and the density scale (Mudcrab uses its approved look) and keeps the weather's fog
+    /// distances, Fog Near colour and brightness.
+    #[test]
+    fn mudcrab_looks_start_from_the_weather_and_label_their_changes() {
+        let source = SceneGradeSource {
+            weather: Some(test_weather_sky()),
+            ..Default::default()
+        };
+        let weather = source.weather.as_ref().unwrap().palette_at(12.0);
+        assert_eq!(source.sky_palette(SceneVisualPreset::Vivid, 12.0), weather);
+        let gray = source.sky_palette(SceneVisualPreset::CoolGray, 12.0);
+        assert_eq!(gray.fog_far, Color::srgb_u8(210, 222, 235));
+        assert_eq!(gray.fog_density_scale, 0.25);
+        assert_eq!(gray.fog_ramp, weather.fog_ramp);
+        assert_eq!(gray.fog_near, weather.fog_near);
+        assert_eq!(gray.brightness, weather.brightness);
+        // The fog distances still follow the hour under the look.
+        let night = source.sky_palette(SceneVisualPreset::CoolGray, 0.0);
+        assert_eq!(night.fog_ramp.unwrap().far, 30_000.0);
+        assert_eq!(night.fog_far, gray.fog_far);
+    }
+
+    /// Without a weather (a fixture run), the presets keep their built-in palettes.
+    #[test]
+    fn without_a_weather_the_presets_keep_their_built_in_palettes() {
+        let source = SceneGradeSource::default();
+        for preset in [SceneVisualPreset::Vivid, SceneVisualPreset::CoolGray] {
+            assert_eq!(source.sky_palette(preset, 12.0), preset.sky_palette());
+        }
+        let skyrim = SceneGradeSource {
+            profile: crate::visual_profile::VisualProfile::Skyrim,
+            ..Default::default()
+        };
+        assert_eq!(
+            skyrim.sky_palette(SceneVisualPreset::CoolGray, 12.0),
+            SkyPalette::SKYRIM_CLEAR_DAY
+        );
+    }
+
+    /// The evidence says where the sky came from, and that the approved sky is not applied
+    /// under `skyrim`.
+    #[test]
+    fn evidence_names_the_weather_and_the_omitted_fog_fields() {
+        let source = SceneGradeSource {
+            profile: crate::visual_profile::VisualProfile::Skyrim,
+            weather: Some(test_weather_sky()),
+            ..Default::default()
+        };
+        let evidence = source.evidence(SceneGradeMode::SnapshotSrgb, SceneVisualPreset::CoolGray);
+        assert_eq!(evidence["approved_override"]["applied_to_sky"], false);
+        assert_eq!(evidence["weather_sky"]["weather"], "TestClear (0000081A)");
+        assert_eq!(
+            evidence["weather_sky"]["fog_omissions"],
+            serde_json::json!([])
+        );
     }
 
     #[test]
@@ -1691,7 +2126,7 @@ mod tests {
         let vivid = SceneColorPipeline::default();
         let expected_post = vivid.cinematic_post;
         let transform = Transform::from_xyz(7.0, 11.0, 13.0);
-        let fog = crate::sky::fog_for(&SkyPalette::default());
+        let fog = crate::sky::fog_for(&SkyPalette::default()).unwrap();
         let main = app.world_mut().spawn((vivid, transform, fog.clone())).id();
         let reflection = app.world_mut().spawn(SceneColorPipeline::reflection()).id();
         app.update();
@@ -1707,7 +2142,10 @@ mod tests {
             let preset = *world.resource::<SceneVisualPreset>();
             assert_eq!(*world.resource::<SkyPalette>(), preset.sky_palette());
             if preset == SceneVisualPreset::Vivid {
-                assert_fog_matches(&crate::sky::fog_for(world.resource::<SkyPalette>()), &fog);
+                assert_fog_matches(
+                    &crate::sky::fog_for(world.resource::<SkyPalette>()).unwrap(),
+                    &fog,
+                );
             }
             assert_grading_matches(world.get::<ColorGrading>(main).unwrap(), &preset.grade());
             assert_eq!(

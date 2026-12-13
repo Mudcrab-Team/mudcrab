@@ -5,6 +5,9 @@
 //! optional: a database converted before them, or with a table of another shape, loads an empty
 //! map for that table and the engine keeps its built-in lighting. The clock/climate sun path
 //! consumes this catalog; other lighting and sky work can consume the remaining fields (#264).
+//! [`interior`] applies the authored interior lighting in sky modes 1 and 2 (RF-LIGHT-CPU-010).
+
+pub mod interior;
 
 use bevy::prelude::*;
 use rusqlite::{Connection, OpenFlags, Row};
@@ -33,9 +36,12 @@ impl TimeOfDay {
     }
 }
 
-/// A directional ambient block (`DALC`): colours along X+, X-, Y+, Y-, Z+, and Z-.
-/// Specular colour and scale are optional. Colours are 8-bit sRGB.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// A directional ambient block (`DALC`): six colours in file order, F0 to F5. The field names in
+/// the converter schema (`x_pos`, `x_neg`, ...) follow the editor's labels and are unverified. The
+/// retail shader applies them as F0 on -X, F1 on +X, F2 on -Y, F3 on +Y, F4 on -Z and F5 on +Z,
+/// in Creation axes (NEEDS 41, reviewed). Specular colour and scale are optional. Colours are
+/// 8-bit sRGB.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize)]
 pub struct DirectionalAmbient {
     pub colors: [[u8; 3]; 6],
     pub specular: Option<[u8; 3]>,
@@ -44,7 +50,7 @@ pub struct DirectionalAmbient {
 
 /// The lighting fields an `XCLL` and an `LGTM` `DATA` share. A field is `None` when the block is
 /// absent or too short to hold it. Colours are 8-bit sRGB; rotations are degrees, as authored.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize)]
 pub struct Lighting {
     pub ambient: Option<[u8; 3]>,
     pub directional: Option<[u8; 3]>,
@@ -66,6 +72,9 @@ pub struct Lighting {
 /// A cell's `XCLL` lighting and `LTMP` template.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct CellLighting {
+    /// Authored XCLL length in bytes (92, or 72 for the short form). None means absent: the
+    /// converter ignores a block under 72 bytes, so it is stored as None too.
+    pub xcll_size: Option<u32>,
     pub lighting_template: Option<u32>,
     pub lighting: Lighting,
     /// Which fields come from the lighting template instead (db-schema.md lists the bits).
@@ -79,7 +88,11 @@ pub struct LightingTemplate {
     pub directional_ambient: Option<DirectionalAmbient>,
 }
 
-/// A worldspace's climate, lighting template, music and flags.
+/// `WRLD DATA` flag bit marking a worldspace as having no grass
+/// ([skyrim_decomp#879](https://github.com/Mudcrab-Team/skyrim_decomp/issues/879)).
+pub const WORLDSPACE_NO_GRASS: u8 = 0x80;
+
+/// A worldspace's climate, water, LOD multiplier, lighting template, music and flags.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct WorldspaceEnvironment {
     pub data_flags: Option<u8>,
@@ -88,6 +101,7 @@ pub struct WorldspaceEnvironment {
     pub water: Option<u32>,
     pub lighting_template: Option<u32>,
     pub music: Option<u32>,
+    pub lod_multiplier: Option<f32>,
 }
 
 /// A weather's fog distances (`FNAM`).
@@ -175,6 +189,7 @@ pub struct ImageSpace {
     pub contrast: Option<f32>,
     pub tint_amount: Option<f32>,
     pub tint: Option<[f32; 3]>,
+    pub depth_of_field: [Option<f32>; 4],
 }
 
 /// One entry of a climate's weather list (`WLST`).
@@ -185,9 +200,19 @@ pub struct ClimateWeather {
     pub chance_global: Option<u32>,
 }
 
-#[derive(Resource, Debug, Default)]
+#[derive(Resource, Debug, Default, PartialEq)]
 pub struct EnvironmentCatalog {
+    /// Whether the `cell_lighting` table could be read. When it could not, the catalog knows
+    /// nothing about any cell, which is not the same as an authored cell without XCLL.
+    cell_lighting_available: bool,
     cells: HashMap<u32, CellLighting>,
+    cell_flags: HashMap<u32, Option<u32>>,
+    /// `cell_environment.image_space_id` (XCIM) by cell. A cell is absent when the table or the
+    /// column is missing. A present entry may hold `None` (the cell has no XCIM).
+    cell_image_spaces: HashMap<u32, Option<u32>>,
+    /// The XCIM link of each exterior cell, by world space and grid square, for the world spaces
+    /// whose record names a lighting template.
+    exterior_cell_image_spaces: HashMap<(u32, i32, i32), Option<u32>>,
     worldspaces: HashMap<u32, WorldspaceEnvironment>,
     templates: HashMap<u32, LightingTemplate>,
     weathers: HashMap<u32, Weather>,
@@ -197,6 +222,32 @@ pub struct EnvironmentCatalog {
     parent_worlds: HashMap<u32, u32>,
     /// The pack's winning sun GMSTs in `sun::SUN_KEYS` order; `None` where the pack has none.
     sun_settings: [Option<f32>; 5],
+    /// Room marker data by cell, in reference ID order.
+    room_bounds: HashMap<u32, Vec<RoomBound>>,
+}
+
+/// A room marker's box and its `LNAM` lighting template (`room_bounds`, db-schema.md). Position
+/// and rotation are the reference's Creation-axis values (rotation in radians); `half` is the
+/// half extent along the box's own Creation axes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RoomBound {
+    pub ref_id: u32,
+    pub position: [f32; 3],
+    pub rotation: [f32; 3],
+    pub half: [f32; 3],
+    pub lighting_template: Option<u32>,
+    pub image_space: Option<u32>,
+}
+
+impl RoomBound {
+    pub(crate) fn contains(&self, position: bevy::prelude::Vec3) -> bool {
+        use crate::streaming::{creation_rotation_to_bevy, creation_to_bevy};
+        use bevy::prelude::Vec3;
+        let center = creation_to_bevy(Vec3::from_array(self.position));
+        let rotation = creation_rotation_to_bevy(self.rotation).inverse();
+        let half = creation_to_bevy(Vec3::from_array(self.half)).abs();
+        (rotation * (position - center)).abs().cmple(half).all()
+    }
 }
 
 /// A directional ambient block's 22 columns after `prefix`.
@@ -285,25 +336,81 @@ impl EnvironmentCatalog {
 
     /// Load optional authored tables and sun game settings without requiring a complete pack.
     pub fn from_connection(connection: &Connection) -> Self {
-        let cells = read(
-            connection,
-            &format!(
-                "SELECT cell_id, lighting_template_id, {}, inherit_flags FROM cell_lighting",
-                lighting_columns()
-            ),
-            "cell_lighting",
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    CellLighting {
-                        lighting_template: row.get(1)?,
-                        lighting: lighting(row, 2)?,
-                        inherit_flags: row.get(2 + LIGHTING_WIDTH)?,
-                    },
-                ))
-            },
+        let cell_lighting_sql = format!(
+            "SELECT cell_id, lighting_template_id, {}, inherit_flags, xcll_size FROM cell_lighting",
+            lighting_columns()
         );
-        let worldspaces = read(
+        // A pack converted before the environment tables, or one whose rows cannot be read, tells
+        // the engine nothing about any cell. That is different from a cell without a row, which
+        // the converter writes only for cells with an XCLL or LTMP.
+        let cells_read = try_read_rows(connection, &cell_lighting_sql, |row| {
+            Ok((
+                row.get(0)?,
+                CellLighting {
+                    xcll_size: row.get(3 + LIGHTING_WIDTH)?,
+                    lighting_template: row.get(1)?,
+                    lighting: lighting(row, 2)?,
+                    inherit_flags: row.get(2 + LIGHTING_WIDTH)?,
+                },
+            ))
+        });
+        let cell_lighting_available = cells_read.is_ok();
+        let cells: HashMap<u32, CellLighting> = cells_read
+            .unwrap_or_else(|error| {
+                // A warning, not info: no interior gets authored lighting and the built-in lights
+                // stay, which changes the picture.
+                warn!(
+                    "environment: no usable `cell_lighting` table ({error}); interiors keep the built-in lights"
+                );
+                Vec::new()
+            })
+            .into_iter()
+            .collect();
+        let cell_env_columns = table_column_names(connection, "cell_environment");
+        let (cell_flags, cell_image_spaces) = if cell_env_columns.iter().any(|c| c == "data_flags")
+            && cell_env_columns.iter().any(|c| c == "image_space_id")
+        {
+            let mut flags = HashMap::new();
+            let mut spaces = HashMap::new();
+            for (cell_id, data_flags, image_space_id) in read_rows(
+                connection,
+                "SELECT cell_id, data_flags, image_space_id FROM cell_environment",
+                "cell_environment",
+                |row| Ok((row.get::<_, u32>(0)?, row.get(1)?, row.get(2)?)),
+            ) {
+                flags.insert(cell_id, data_flags);
+                spaces.insert(cell_id, image_space_id);
+            }
+            (flags, spaces)
+        } else {
+            let cell_flags = read(
+                connection,
+                "SELECT cell_id, data_flags FROM cell_environment",
+                "cell_environment",
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            );
+            // A separate read: a database converted without the `image_space_id` column still loads
+            // its flags, and reports the cell image space as missing.
+            let cell_image_spaces = read(
+                connection,
+                "SELECT cell_id, image_space_id FROM cell_environment",
+                "cell_environment.image_space_id",
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            );
+            (cell_flags, cell_image_spaces)
+        };
+        let exterior_cell_image_spaces = read_rows(
+            connection,
+            "SELECT c.worldspace_id, c.grid_x, c.grid_y, e.image_space_id FROM cells c \
+             JOIN worldspace_environment w ON w.worldspace_id = c.worldspace_id \
+             LEFT JOIN cell_environment e ON e.cell_id = c.id \
+             WHERE w.lighting_template_id <> 0 AND c.grid_x IS NOT NULL AND c.grid_y IS NOT NULL",
+            "exterior cell image spaces",
+            |row| Ok(((row.get(0)?, row.get(1)?, row.get(2)?), row.get(3)?)),
+        )
+        .into_iter()
+        .collect();
+        let mut worldspaces = read(
             connection,
             "SELECT worldspace_id, data_flags, parent_flags, climate_id, water_id, \
              lighting_template_id, music_id FROM worldspace_environment",
@@ -318,10 +425,28 @@ impl EnvironmentCatalog {
                         water: row.get(4)?,
                         lighting_template: row.get(5)?,
                         music: row.get(6)?,
+                        lod_multiplier: None,
                     },
                 ))
             },
         );
+        // Read optional NAMA separately so legacy databases without lod_multiplier still retain
+        // the core worldspace_environment fields.
+        for (id, multiplier) in read(
+            connection,
+            "SELECT worldspace_id, lod_multiplier FROM worldspace_environment",
+            "worldspace_environment.lod_multiplier",
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, Option<f64>>(1)?.map(|value| value as f32),
+                ))
+            },
+        ) {
+            if let Some(entry) = worldspaces.get_mut(&id) {
+                entry.lod_multiplier = multiplier;
+            }
+        }
         let templates = read(
             connection,
             &format!(
@@ -340,38 +465,47 @@ impl EnvironmentCatalog {
                 ))
             },
         );
-        let image_spaces = read(
-            connection,
-            "SELECT id, eye_adaptation_speed, bloom_blur_radius, bloom_threshold, bloom_scale, \
-             receive_bloom_threshold, white, sunlight_scale, sky_scale, eye_adaptation_strength, \
-             saturation, brightness, contrast, tint_amount, tint_r, tint_g, tint_b FROM image_spaces",
-            "image_spaces",
-            |row| {
-                let tint = match (row.get(14)?, row.get(15)?, row.get(16)?) {
-                    (Some(r), Some(g), Some(b)) => Some([r, g, b]),
-                    _ => None,
-                };
-                Ok((
-                    row.get(0)?,
-                    ImageSpace {
-                        eye_adaptation_speed: row.get(1)?,
-                        bloom_blur_radius: row.get(2)?,
-                        bloom_threshold: row.get(3)?,
-                        bloom_scale: row.get(4)?,
-                        receive_bloom_threshold: row.get(5)?,
-                        white: row.get(6)?,
-                        sunlight_scale: row.get(7)?,
-                        sky_scale: row.get(8)?,
-                        eye_adaptation_strength: row.get(9)?,
-                        saturation: row.get(10)?,
-                        brightness: row.get(11)?,
-                        contrast: row.get(12)?,
-                        tint_amount: row.get(13)?,
-                        tint,
-                    },
-                ))
-            },
-        );
+        let image_space_columns = table_column_names(connection, "image_spaces");
+        let has_image_space_dof = ["dof_strength", "dof_distance", "dof_range"]
+            .iter()
+            .all(|col| image_space_columns.iter().any(|known| known == col));
+        let image_spaces = if has_image_space_dof {
+            read(
+                connection,
+                "SELECT id, eye_adaptation_speed, bloom_blur_radius, bloom_threshold, bloom_scale, \
+                 receive_bloom_threshold, white, sunlight_scale, sky_scale, eye_adaptation_strength, \
+                 saturation, brightness, contrast, tint_amount, tint_r, tint_g, tint_b, \
+                 dof_strength, dof_distance, dof_range FROM image_spaces",
+                "image_spaces",
+                |row| image_space_from_row(row, true),
+            )
+        } else {
+            let mut image_spaces = read(
+                connection,
+                "SELECT id, eye_adaptation_speed, bloom_blur_radius, bloom_threshold, bloom_scale, \
+                 receive_bloom_threshold, white, sunlight_scale, sky_scale, eye_adaptation_strength, \
+                 saturation, brightness, contrast, tint_amount, tint_r, tint_g, tint_b FROM image_spaces",
+                "image_spaces",
+                |row| image_space_from_row(row, false),
+            );
+            // Older packs can still supply HDR values without the DNAM columns.
+            for (id, depth_of_field) in read_rows(
+                connection,
+                "SELECT id, dof_strength, dof_distance, dof_range FROM image_spaces",
+                "image_spaces DNAM",
+                |row| {
+                    Ok((
+                        row.get::<_, u32>(0)?,
+                        [row.get(1)?, row.get(2)?, row.get(3)?, None],
+                    ))
+                },
+            ) {
+                if let Some(image_space) = image_spaces.get_mut(&id) {
+                    image_space.depth_of_field = depth_of_field;
+                }
+            }
+            image_spaces
+        };
         let parent_worlds = read(
             connection,
             "SELECT id, parent_world FROM worldspaces WHERE parent_world IS NOT NULL",
@@ -410,8 +544,46 @@ impl EnvironmentCatalog {
             image_spaces.len(),
             climate_weathers.len()
         );
+        let mut room_bounds: HashMap<u32, Vec<RoomBound>> = HashMap::new();
+        let room_image_space_column = if connection
+            .prepare("SELECT image_space_id FROM room_bounds LIMIT 0")
+            .is_ok()
+        {
+            "image_space_id"
+        } else {
+            "NULL"
+        };
+        for (cell, room) in read_rows(
+            connection,
+            &format!(
+                "SELECT cell_id, ref_id, pos_x, pos_y, pos_z, rot_x, rot_y, rot_z, half_x, half_y, \
+                 half_z, lighting_template_id, {room_image_space_column} FROM room_bounds ORDER BY ref_id"
+            ),
+            "room_bounds",
+            |row| {
+                let f = |index: usize| row.get::<_, f64>(index).map(|value| value as f32);
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    RoomBound {
+                        ref_id: row.get(1)?,
+                        position: [f(2)?, f(3)?, f(4)?],
+                        rotation: [f(5)?, f(6)?, f(7)?],
+                        half: [f(8)?, f(9)?, f(10)?],
+                        lighting_template: row.get(11)?,
+                        image_space: row.get(12)?,
+                    },
+                ))
+            },
+        ) {
+            room_bounds.entry(cell).or_default().push(room);
+        }
         Self {
+            room_bounds,
+            cell_lighting_available,
             cells,
+            cell_flags,
+            cell_image_spaces,
+            exterior_cell_image_spaces,
             worldspaces,
             templates,
             weathers,
@@ -423,6 +595,28 @@ impl EnvironmentCatalog {
         }
     }
 
+    /// The cell's room markers in reference ID order.
+    pub fn room_bounds(&self, cell_id: u32) -> &[RoomBound] {
+        self.room_bounds.get(&cell_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// CELL DATA flags, including independent Show Sky and Use Sky Lighting bits.
+    pub fn cell_flags(&self, cell_id: u32) -> Option<u32> {
+        self.cell_flags.get(&cell_id).copied().flatten()
+    }
+
+    /// The cell's XCIM image space (`cell_environment.image_space_id`). `None` means the database
+    /// has no value for the cell (old database or no row). `Some(None)` means the cell has no XCIM.
+    pub fn cell_image_space(&self, cell_id: u32) -> Option<Option<u32>> {
+        self.cell_image_spaces.get(&cell_id).copied()
+    }
+
+    /// Whether the database has the `cell_lighting` table at all. Without it no interior has
+    /// authored lighting to apply (an older pack), and the built-in lights stay.
+    pub fn has_cell_lighting_table(&self) -> bool {
+        self.cell_lighting_available
+    }
+
     /// The cell's authored lighting, or `None` when it has none or the database predates it.
     pub fn cell_lighting(&self, cell_id: u32) -> Option<&CellLighting> {
         self.cells.get(&cell_id)
@@ -432,17 +626,18 @@ impl EnvironmentCatalog {
         self.worldspaces.get(&worldspace_id)
     }
 
-    pub fn lighting_template(&self, id: u32) -> Option<&LightingTemplate> {
-        self.templates.get(&id)
+    /// True when the winning `WRLD DATA` for `worldspace_id` sets bit `0x80` (`no_grass`),
+    /// skipping grass generation and drawing in this worldspace
+    /// ([skyrim_decomp#879](https://github.com/Mudcrab-Team/skyrim_decomp/issues/879)).
+    pub fn worldspace_no_grass(&self, worldspace_id: u32) -> bool {
+        self.worldspaces
+            .get(&worldspace_id)
+            .and_then(|environment| environment.data_flags)
+            .is_some_and(|flags| flags & WORLDSPACE_NO_GRASS != 0)
     }
 
-    /// A catalog holding only `weathers`, for tests of consumers.
-    #[cfg(test)]
-    pub(crate) fn with_weathers(weathers: impl IntoIterator<Item = (u32, Weather)>) -> Self {
-        Self {
-            weathers: weathers.into_iter().collect(),
-            ..Default::default()
-        }
+    pub fn lighting_template(&self, id: u32) -> Option<&LightingTemplate> {
+        self.templates.get(&id)
     }
 
     pub fn weather(&self, id: u32) -> Option<&Weather> {
@@ -456,9 +651,11 @@ impl EnvironmentCatalog {
     pub fn find_weather(&self, query: &str) -> Result<(u32, &Weather), String> {
         let query = query.trim();
         let hex = |digits: &str| {
-            (!digits.is_empty() && digits.len() <= 8)
-                .then(|| u32::from_str_radix(digits, 16).ok())
-                .flatten()
+            if digits.is_empty() || digits.len() > 8 {
+                return None;
+            }
+            // silent-ok: non-hex queries fall through to the lookup error below.
+            u32::from_str_radix(digits, 16).ok()
         };
         let by_id = |id: u32| self.weathers.get(&id).map(|weather| (id, weather));
         let by_name = || {
@@ -487,17 +684,56 @@ impl EnvironmentCatalog {
         self.image_spaces.get(&id)
     }
 
-    /// Resolve WRLD PNAM bit 0x10 (use parent's climate). Missing parents or cycles return None.
-    /// The catalog size bounds traversal without allocating a visited set each frame.
-    pub fn worldspace_climate(&self, mut worldspace: u32) -> Option<u32> {
+    /// Whether the world space's record names a lighting template.
+    pub fn worldspace_has_lighting_template(&self, worldspace_id: u32) -> bool {
+        self.worldspaces
+            .get(&worldspace_id)
+            .and_then(|world| world.lighting_template)
+            .is_some_and(|template| template != 0)
+    }
+
+    /// The XCIM link of an exterior cell of a world space with a lighting template. `None` when
+    /// the database has no such cell, `Some(None)` when the cell names no image space.
+    pub fn exterior_cell_image_space(
+        &self,
+        worldspace_id: u32,
+        grid_x: i32,
+        grid_y: i32,
+    ) -> Option<Option<u32>> {
+        self.exterior_cell_image_spaces
+            .get(&(worldspace_id, grid_x, grid_y))
+            .copied()
+    }
+
+    /// Follow `WRLD PNAM` inheritance for `flag` across `parent_worlds`. Missing parents or
+    /// cycles return `None`. The catalog size bounds traversal without allocating a visited set.
+    fn resolve_worldspace_id(&self, mut worldspace: u32, flag: u8) -> Option<u32> {
         for _ in 0..=self.worldspaces.len() {
             let environment = self.worldspaces.get(&worldspace)?;
-            if environment.parent_flags.unwrap_or(0) & 0x10 == 0 {
-                return environment.climate;
+            if !matches!(environment.parent_flags, Some(flags) if flags & flag != 0) {
+                return Some(worldspace);
             }
             worldspace = *self.parent_worlds.get(&worldspace)?;
         }
         None
+    }
+
+    /// Resolve WRLD PNAM bit 0x10 (use parent's climate). Missing parents or cycles return None.
+    pub fn worldspace_climate(&self, worldspace: u32) -> Option<u32> {
+        let resolved = self.resolve_worldspace_id(worldspace, 0x10)?;
+        self.worldspaces.get(&resolved)?.climate
+    }
+
+    /// Resolve WRLD PNAM bit 0x02 (`Use LOD Data`, CommonLibSSE-NG `TESWorldSpace::GetTerrainManager`)
+    /// to the worldspace whose LOD chunks and origin apply. Missing parents or cycles return None.
+    pub fn worldspace_lod(&self, worldspace: u32) -> Option<u32> {
+        self.resolve_worldspace_id(worldspace, 0x02)
+    }
+
+    /// Current worldspace `WRLD NAMA` distant LOD multiplier (`RF-LOD-005`: read on the active
+    /// worldspace directly, not inherited via PNAM bit 0x02).
+    pub fn worldspace_lod_multiplier(&self, worldspace: u32) -> Option<f32> {
+        self.worldspaces.get(&worldspace)?.lod_multiplier
     }
 
     /// Authored TNAM in ten-minute units, absent for incomplete or invalid climates.
@@ -532,11 +768,64 @@ impl EnvironmentCatalog {
         catalog
     }
 
+    /// Test catalog with explicit `WRLD DATA` flags per worldspace.
+    #[cfg(test)]
+    pub(crate) fn with_worldspace_flags_for_tests(
+        flags: impl IntoIterator<Item = (u32, Option<u8>)>,
+    ) -> Self {
+        let mut catalog = Self::default();
+        for (worldspace, data_flags) in flags {
+            catalog.worldspaces.insert(
+                worldspace,
+                WorldspaceEnvironment {
+                    data_flags,
+                    ..Default::default()
+                },
+            );
+        }
+        catalog
+    }
+
+    /// Test catalog with explicit worldspace parent links, `PNAM` flags and `NAMA` multipliers.
+    #[cfg(test)]
+    pub(crate) fn with_worldspace_lod_for_tests(
+        worlds: impl IntoIterator<Item = (u32, Option<u32>, Option<u8>, Option<f32>)>,
+    ) -> Self {
+        let mut catalog = Self::default();
+        for (worldspace, parent_world, parent_flags, lod_multiplier) in worlds {
+            catalog.worldspaces.insert(
+                worldspace,
+                WorldspaceEnvironment {
+                    parent_flags,
+                    lod_multiplier,
+                    ..Default::default()
+                },
+            );
+            if let Some(parent) = parent_world {
+                catalog.parent_worlds.insert(worldspace, parent);
+            }
+        }
+        catalog
+    }
+
     /// A climate's weather list in authored order; empty when unknown.
     pub fn climate_weathers(&self, climate_id: u32) -> &[ClimateWeather] {
         self.climate_weathers
             .get(&climate_id)
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// Add one weather and its image spaces to a test catalog.
+    #[cfg(test)]
+    pub(crate) fn with_weather_for_tests(
+        mut self,
+        id: u32,
+        weather: Weather,
+        image_spaces: Vec<(u32, ImageSpace)>,
+    ) -> Self {
+        self.weathers.insert(id, weather);
+        self.image_spaces.extend(image_spaces);
+        self
     }
 }
 
@@ -675,10 +964,42 @@ const WEATHER_LINK_COLUMNS: [&str; 8] = [
 /// Other published `weathers` columns, read after the links.
 const WEATHER_EXTRA_COLUMNS: [&str; 1] = ["disabled_cloud_layers"];
 
-/// The names `weathers` actually has. Empty when the table is absent.
-fn weather_column_names(connection: &Connection) -> Vec<String> {
-    let Ok(mut statement) = connection.prepare("SELECT name FROM pragma_table_info('weathers')")
-    else {
+fn image_space_from_row(row: &Row<'_>, with_dof: bool) -> rusqlite::Result<(u32, ImageSpace)> {
+    let tint = match (row.get(14)?, row.get(15)?, row.get(16)?) {
+        (Some(r), Some(g), Some(b)) => Some([r, g, b]),
+        _ => None,
+    };
+    let depth_of_field = if with_dof {
+        [row.get(17)?, row.get(18)?, row.get(19)?, None]
+    } else {
+        [None; 4]
+    };
+    Ok((
+        row.get(0)?,
+        ImageSpace {
+            eye_adaptation_speed: row.get(1)?,
+            bloom_blur_radius: row.get(2)?,
+            bloom_threshold: row.get(3)?,
+            bloom_scale: row.get(4)?,
+            receive_bloom_threshold: row.get(5)?,
+            white: row.get(6)?,
+            sunlight_scale: row.get(7)?,
+            sky_scale: row.get(8)?,
+            eye_adaptation_strength: row.get(9)?,
+            saturation: row.get(10)?,
+            brightness: row.get(11)?,
+            contrast: row.get(12)?,
+            tint_amount: row.get(13)?,
+            tint,
+            depth_of_field,
+        },
+    ))
+}
+
+/// The names `table` actually has. Empty when the table is absent.
+fn table_column_names(connection: &Connection, table: &str) -> Vec<String> {
+    let sql = format!("SELECT name FROM pragma_table_info('{table}')");
+    let Ok(mut statement) = connection.prepare(&sql) else {
         return Vec::new();
     };
     let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else {
@@ -690,7 +1011,7 @@ fn weather_column_names(connection: &Connection) -> Vec<String> {
 fn read_weathers(connection: &Connection) -> HashMap<u32, Weather> {
     // The `DATA` columns and the links are additive: a database converted before them reads
     // NULL and every consumer keeps its fallback, as with the other optional environment tables.
-    let known = weather_column_names(connection);
+    let known = table_column_names(connection, "weathers");
     let column = |name: &str| {
         if known.iter().any(|known| known == name) {
             name.to_owned()
@@ -817,20 +1138,42 @@ fn read_rows<T>(
     table: &str,
     map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
 ) -> Vec<T> {
-    let rows = connection.prepare(sql).and_then(|mut statement| {
+    try_read_rows(connection, sql, map).unwrap_or_else(|error| {
+        info!("environment: no usable `{table}` table ({error}); authored fields unavailable");
+        Vec::new()
+    })
+}
+
+fn try_read_rows<T>(
+    connection: &Connection,
+    sql: &str,
+    map: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
+    connection.prepare(sql).and_then(|mut statement| {
         statement
             .query_map([], map)?
             .collect::<rusqlite::Result<Vec<_>>>()
-    });
-    rows.unwrap_or_else(|error| {
-        info!("environment: no usable `{table}` table ({error}); built-in lighting stays");
-        Vec::new()
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An older pack's `cell_lighting` has fewer columns, or no table exists: the catalog reports
+    /// the table as unavailable, which is not the same as a table without a row for a cell.
+    #[test]
+    fn cell_lighting_availability_follows_what_can_be_read() {
+        let connection = Connection::open_in_memory().unwrap();
+        assert!(!EnvironmentCatalog::from_connection(&connection).has_cell_lighting_table());
+        connection
+            .execute_batch("CREATE TABLE cell_lighting(cell_id INTEGER PRIMARY KEY);")
+            .unwrap();
+        assert!(!EnvironmentCatalog::from_connection(&connection).has_cell_lighting_table());
+        let connection = Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&connection).unwrap();
+        assert!(EnvironmentCatalog::from_connection(&connection).has_cell_lighting_table());
+    }
 
     /// A child uses the parent climate only when PNAM requests it; cycles are safely absent.
     #[test]
@@ -845,6 +1188,45 @@ mod tests {
         assert_eq!(catalog.worldspace_climate(103), None);
         assert_eq!(catalog.worldspace_climate(104), None);
         assert_eq!(catalog.worldspace_climate(999), None);
+    }
+
+    #[test]
+    fn worldspace_pnam_resolves_lod_and_keeps_own_nama() {
+        let connection = Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO worldspaces(id,editor_id,parent_world,flags) VALUES
+                    (60,'Tamriel',NULL,0),
+                    (101,'WhiterunWorld',60,0),
+                    (102,'RiftenWorld',60,0),
+                    (103,'KarthspireRedoubtWorld',60,0),
+                    (104,'CycleWorld',104,0),
+                    (105,'MissingParentWorld',999,0);
+                 INSERT INTO worldspace_environment(
+                    worldspace_id,parent_flags,lod_multiplier
+                 ) VALUES
+                    (60, 0, 1.0),
+                    (101, 127, 0.25),
+                    (102, 119, 1.0),
+                    (103, 12, 1.0),
+                    (104, 11, 0.5),
+                    (105, 11, 0.5);",
+            )
+            .unwrap();
+        let catalog = EnvironmentCatalog::from_connection(&connection);
+        // 0x7f (127) and 0x77 (119): inherit LOD (0x2), keep own NAMA (0.25 / 1.0).
+        assert_eq!(catalog.worldspace_lod(101), Some(60));
+        assert_eq!(catalog.worldspace_lod_multiplier(101), Some(0.25));
+        assert_eq!(catalog.worldspace_lod(102), Some(60));
+        // 0x0c (12): keeps own LOD (0x2 clear).
+        assert_eq!(catalog.worldspace_lod(103), Some(103));
+        // Cycles and missing parents return None for inherited LOD, while NAMA stays direct.
+        for bad in [104, 105, 999] {
+            assert_eq!(catalog.worldspace_lod(bad), None);
+        }
+        assert_eq!(catalog.worldspace_lod_multiplier(104), Some(0.5));
+        assert_eq!(catalog.worldspace_lod_multiplier(999), None);
     }
 
     /// Synthetic optional records are read independently; malformed neighbors preserve good data.
@@ -1254,6 +1636,7 @@ mod tests {
         assert_eq!(climate[0].chance_global, Some(0x6000));
         assert_eq!(climate[1].chance, 20);
     }
+
     /// A weather is found by editor id (any case), by `0x` form id, or by bare hex; an unknown
     /// query is an error, and a bare hex string that is also a name resolves as the name.
     #[test]
@@ -1297,5 +1680,71 @@ mod tests {
             id_of("123456789").is_err(),
             "more than eight digits is not a form id"
         );
+    }
+
+    #[test]
+    fn worldspace_no_grass_honours_wrld_data_bit_0x80() {
+        let connection = Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO worldspace_environment(worldspace_id, data_flags) VALUES
+                    (1, 128),
+                    (2, 129),
+                    (3, 127),
+                    (4, 0),
+                    (5, NULL);",
+            )
+            .unwrap();
+        let catalog = EnvironmentCatalog::from_connection(&connection);
+        assert!(catalog.worldspace_no_grass(1));
+        assert!(catalog.worldspace_no_grass(2));
+        assert!(!catalog.worldspace_no_grass(3));
+        assert!(!catalog.worldspace_no_grass(4));
+        assert!(!catalog.worldspace_no_grass(5));
+        assert!(!catalog.worldspace_no_grass(99));
+    }
+
+    #[test]
+    fn single_pass_cell_environment_and_image_spaces_match_reduced_schemas() {
+        let full = Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&full).unwrap();
+        full.execute_batch(
+            "INSERT INTO cell_environment(cell_id, data_flags, image_space_id) VALUES (10, 3, 200);
+             INSERT INTO image_spaces(id, saturation, dof_strength, dof_distance, dof_range)
+             VALUES (200, 1.25, 0.5, 100.0, 250.0);",
+        )
+        .unwrap();
+        let full_catalog = EnvironmentCatalog::from_connection(&full);
+        assert_eq!(full_catalog.cell_flags(10), Some(3));
+        assert_eq!(full_catalog.cell_image_space(10), Some(Some(200)));
+        let imgs = full_catalog.image_space(200).unwrap();
+        assert_eq!(imgs.saturation, Some(1.25));
+        assert_eq!(
+            imgs.depth_of_field,
+            [Some(0.5), Some(100.0), Some(250.0), None]
+        );
+
+        let reduced = Connection::open_in_memory().unwrap();
+        reduced
+            .execute_batch(
+                "CREATE TABLE cell_environment(cell_id INTEGER PRIMARY KEY, data_flags INTEGER);
+                 INSERT INTO cell_environment VALUES (10, 3);
+                 CREATE TABLE image_spaces(
+                     id INTEGER PRIMARY KEY, eye_adaptation_speed REAL, bloom_blur_radius REAL,
+                     bloom_threshold REAL, bloom_scale REAL, receive_bloom_threshold REAL,
+                     white REAL, sunlight_scale REAL, sky_scale REAL, eye_adaptation_strength REAL,
+                     saturation REAL, brightness REAL, contrast REAL, tint_amount REAL,
+                     tint_r REAL, tint_g REAL, tint_b REAL
+                 );
+                 INSERT INTO image_spaces(id, saturation) VALUES (200, 1.25);",
+            )
+            .unwrap();
+        let reduced_catalog = EnvironmentCatalog::from_connection(&reduced);
+        assert_eq!(reduced_catalog.cell_flags(10), Some(3));
+        assert_eq!(reduced_catalog.cell_image_space(10), None);
+        let reduced_imgs = reduced_catalog.image_space(200).unwrap();
+        assert_eq!(reduced_imgs.saturation, Some(1.25));
+        assert_eq!(reduced_imgs.depth_of_field, [None; 4]);
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::nif_material::skin_load_tests::{loader_app_with_formats, wait_for_dependencies};
+use crate::streaming::validate_standard_material;
 use bevy::{
     gltf::GltfAssetLabel,
     image::CompressedImageFormats,
@@ -69,6 +70,31 @@ const PINE: u32 = 101534;
 const DIRT: u32 = 126810;
 const ROCKS: u32 = 126829;
 const NULL_TEXTURE_SET: u32 = 0x28;
+
+/// An older database is marked, so that the first lookup can log what it lacks.
+#[test]
+fn a_database_from_an_older_converter_is_marked() {
+    let connection = Connection::open_in_memory().unwrap();
+    let shortfall =
+        |connection: &Connection| ObjectTextureCatalog::read(connection).unwrap().shortfall;
+    assert_eq!(shortfall(&connection), Some(NO_SWAP_TABLE));
+    connection
+        .execute_batch(
+            "CREATE TABLE base_texture_swaps(base_id INTEGER, position INTEGER, shape_name TEXT,
+                 shape_index INTEGER, texture_set_id INTEGER, disposition TEXT);
+             CREATE TABLE formid_map(form_id INTEGER PRIMARY KEY, record_type TEXT);
+             INSERT INTO formid_map VALUES (1, 'STAT'), (2, 'MSTT');
+             INSERT INTO base_texture_swaps VALUES (1, 0, 'A', 0, 0, 'null_texture_set');",
+        )
+        .unwrap();
+    assert_eq!(shortfall(&connection), Some(STATIC_SWAPS_ONLY));
+    connection
+        .execute_batch(
+            "INSERT INTO base_texture_swaps VALUES (2, 0, 'A', 0, 0, 'null_texture_set');",
+        )
+        .unwrap();
+    assert_eq!(shortfall(&connection), None);
+}
 
 fn database() -> (Connection, HashMap<u32, RawRecord>) {
     let conn = Connection::open_in_memory().unwrap();
@@ -148,8 +174,10 @@ fn fixture(directory: &Path) {
         let bytes =
             TextureConverter::convert_uncompressed(&bytes, TextureEncoding::ColorSrgb).unwrap();
         fs::write(directory.join(format!("textures/{name}.ktx2")), bytes).unwrap();
+        // BC3, as the converter writes retail normals. Bevy gives BC1, BC3 and BC7 an sRGB twin,
+        // so the colour-space flag matters for them. BC5 has no twin and would hide the flag.
         let normal = dds::generate(
-            &dds::Spec::new(dds::Format::Bc5Unorm, 4, 4),
+            &dds::Spec::new(dds::Format::Bc3Unorm, 4, 4),
             &mut Rng::new(seed + 100),
         )
         .unwrap();
@@ -223,6 +251,51 @@ fn multi_geometry_glb(directory: &Path) {
     container.json = std::borrow::Cow::Owned(serde_json::to_vec(&document).unwrap());
     fs::write(
         directory.join("meshes/multi.glb"),
+        container.to_vec().unwrap(),
+    )
+    .unwrap();
+}
+
+/// `meshes/native.glb`: the shared model with its own normal map replaced by `PineForest02`'s,
+/// the file the `PINE` swap also asks for. Rock and trim models share landscape normals this way.
+const NATIVE_NORMAL: &str = "../textures/landscape/pineforest02_n.ktx2";
+
+fn native_normal_glb(directory: &Path) {
+    let bytes = fs::read(directory.join("meshes/shared.glb")).unwrap();
+    let mut container = gltf::binary::Glb::from_slice(&bytes).unwrap();
+    let mut document: serde_json::Value = serde_json::from_slice(&container.json).unwrap();
+    let mut replaced = Vec::new();
+    for (index, image) in document["images"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        if image["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.starts_with("../textures/original_n"))
+        {
+            image["uri"] = NATIVE_NORMAL.into();
+            replaced.push(index);
+        }
+    }
+    assert_eq!(replaced.len(), 1, "the fixture GLB has one normal image");
+    // A plain texture path repeats (the converter gives every other wrap its own `.opensky-wrapN`
+    // alias), as `rockpilel01.glb` does for the same normal.
+    let repeat = serde_json::json!(
+        {"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}
+    );
+    let samplers = document["samplers"].as_array_mut().unwrap();
+    samplers.push(repeat);
+    let sampler = samplers.len() - 1;
+    for texture in document["textures"].as_array_mut().unwrap() {
+        if texture["source"] == replaced[0] {
+            texture["sampler"] = sampler.into();
+        }
+    }
+    container.json = std::borrow::Cow::Owned(serde_json::to_vec(&document).unwrap());
+    fs::write(
+        directory.join("meshes/native.glb"),
         container.to_vec().unwrap(),
     )
     .unwrap();
@@ -920,14 +993,6 @@ fn unsupported_inputs_keep_the_model_material_and_say_why() {
         "{reported:?}"
     );
     assert!(reported.iter().any(|(base, _)| *base == 4));
-    app.insert_resource(crate::visual_profile::VisualProfile::Skyrim);
-    let raw = spawn(&mut app, &scene, catalog.get(1));
-    settle(&mut app, &[raw]);
-    assert_eq!(surface(&app, raw).1, surface(&app, control).1);
-    assert!(matches!(
-        app.world().get::<ObjectTextureSwapState>(raw),
-        Some(ObjectTextureSwapState::Unsupported(_))
-    ));
     app.insert_resource(crate::visual_profile::VisualProfile::Mudcrab);
     let old_scene = load_scene(&mut app, "old.glb");
     let old = spawn(&mut app, &old_scene, catalog.get(1));
@@ -936,6 +1001,353 @@ fn unsupported_inputs_keep_the_model_material_and_say_why() {
         app.world().get::<ObjectTextureSwapState>(old),
         Some(ObjectTextureSwapState::Unsupported(_))
     ));
+}
+
+/// SPEC-1 section 2.1: under `skyrim` a swapped texture set is read raw, like the model's own.
+#[test]
+fn the_skyrim_profile_swaps_texture_sets_with_raw_colour_views() {
+    let directory = tempfile::tempdir().unwrap();
+    fixture(directory.path());
+    let (conn, _) = database();
+    let catalog = ObjectTextureCatalog::read(&conn).unwrap();
+    let mut app = object_app(directory.path());
+    app.insert_resource(crate::visual_profile::VisualProfile::Skyrim);
+    let scene = load_scene(&mut app, "shared.glb");
+    // The model's surfaces reflect a cube.
+    let cube = app.world().resource::<Assets<Image>>().reserve_handle();
+    let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+    let models: Vec<_> = materials.ids().collect();
+    for id in models {
+        materials
+            .get_mut(id)
+            .unwrap()
+            .retail_environment_cube_source = Some(cube.clone());
+    }
+    let pine = spawn(&mut app, &scene, catalog.get(PINE));
+    let control = spawn(&mut app, &scene, catalog.get(3));
+    settle(&mut app, &[pine]);
+    assert_eq!(
+        app.world().get::<ObjectTextureSwapState>(pine),
+        Some(&ObjectTextureSwapState::Applied {
+            textured: 1,
+            hidden: 0
+        })
+    );
+    let swapped = surface(&app, pine).1;
+    assert_ne!(swapped, surface(&app, control).1);
+    // The new set leaves the cube slot empty, so the swapped surface reflects nothing.
+    let kept = material_of(&app, &surface(&app, control).1);
+    assert!(kept.retail_environment_cube_source.is_some());
+    let material = material_of(&app, &swapped);
+    assert!(material.retail_environment_cube_source.is_none());
+    let images = app.world().resource::<Assets<Image>>();
+    for texture in [&material.base_color_texture, &material.normal_map_texture] {
+        let image = images.get(texture.as_ref().unwrap()).unwrap();
+        assert!(!image.texture_descriptor.format.is_srgb());
+    }
+}
+
+/// SPEC-1 section 5: a swapped set without a base map gives a retail surface the default texel,
+/// as an empty slot of the model does.
+#[test]
+fn a_swapped_set_without_a_base_map_takes_the_default_texel() {
+    let directory = tempfile::tempdir().unwrap();
+    fixture(directory.path());
+    let (conn, mut records) = database();
+    records.insert(
+        101,
+        record(101, b"TXST", &[(b"TX01", b"blue.dds\0".to_vec())]),
+    );
+    export_to_db(&conn, &records).unwrap();
+    let catalog = ObjectTextureCatalog::read(&conn).unwrap();
+    let mut app = object_app(directory.path());
+    app.insert_resource(crate::visual_profile::VisualProfile::Skyrim);
+    let scene = load_scene(&mut app, "shared.glb");
+    let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+    let models: Vec<_> = materials.ids().collect();
+    for id in models {
+        materials.get_mut(id).unwrap().retail_surface = Some(bevy::pbr::RetailSurface::MATTE);
+    }
+    let root = spawn(&mut app, &scene, catalog.get(1));
+    settle(&mut app, &[root]);
+    let material = material_of(&app, &surface(&app, root).1);
+    let images = app.world().resource::<Assets<Image>>();
+    let base = images
+        .get(material.base_color_texture.as_ref().expect("a base map"))
+        .unwrap();
+    assert_eq!(
+        base.data.as_deref(),
+        Some(crate::nif_material::EMPTY_BASE_TEXEL.as_slice())
+    );
+}
+
+/// SPEC-1 section 9.2: under `skyrim` an environment surface takes the swapped set's cube and
+/// mask, and a surface of another technique takes neither. A filled detail or specular slot does
+/// not stop the swap there. `mudcrab` refuses such a set.
+#[test]
+fn the_skyrim_profile_swaps_the_environment_cube_and_mask() {
+    for (skyrim, scale) in [(true, 2.0), (true, 0.0), (false, 2.0)] {
+        let directory = tempfile::tempdir().unwrap();
+        fixture(directory.path());
+        let (conn, mut records) = database();
+        records.insert(
+            101,
+            record(
+                101,
+                b"TXST",
+                &[
+                    (b"TX00", b"red.dds\0".to_vec()),
+                    (b"TX02", b"blue.dds\0".to_vec()),
+                    (b"TX05", b"cube.dds\0".to_vec()),
+                    // Slots that no technique a swap reaches samples; the files do not exist.
+                    (b"TX06", b"unread_detail.dds\0".to_vec()),
+                    (b"TX07", b"unread_specular.dds\0".to_vec()),
+                ],
+            ),
+        );
+        export_to_db(&conn, &records).unwrap();
+        let catalog = ObjectTextureCatalog::read(&conn).unwrap();
+        let mut app = object_app(directory.path());
+        if skyrim {
+            app.insert_resource(crate::visual_profile::VisualProfile::Skyrim);
+        }
+        let scene = load_scene(&mut app, "shared.glb");
+        let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+        let models: Vec<_> = materials.ids().collect();
+        for id in models {
+            materials.get_mut(id).unwrap().retail_surface = Some(bevy::pbr::RetailSurface {
+                environment_scale: scale,
+                ..bevy::pbr::RetailSurface::MATTE
+            });
+        }
+        let root = spawn(&mut app, &scene, catalog.get(1));
+        settle(&mut app, &[root]);
+        let state = app.world().get::<ObjectTextureSwapState>(root).unwrap();
+        let material = material_of(&app, &surface(&app, root).1);
+        let path = |handle: &Option<Handle<Image>>| {
+            handle
+                .as_ref()
+                .and_then(|handle| handle.path())
+                .map(|path| path.to_string())
+        };
+        if !skyrim {
+            assert_eq!(
+                state,
+                &ObjectTextureSwapState::Applied {
+                    textured: 0,
+                    hidden: 0
+                }
+            );
+            assert!(material.retail_environment_cube_source.is_none());
+            continue;
+        }
+        assert_eq!(
+            state,
+            &ObjectTextureSwapState::Applied {
+                textured: 1,
+                hidden: 0
+            }
+        );
+        let wanted = |name: &str| (scale != 0.0).then(|| format!("textures/{name}.ktx2"));
+        assert_eq!(
+            path(&material.retail_environment_cube_source),
+            wanted("cube")
+        );
+        assert_eq!(
+            path(&material.retail_environment_mask_source),
+            wanted("blue")
+        );
+    }
+}
+
+/// A swap requests only the slots its surface reads: a missing file in another slot does not
+/// fail it, and a missing file in a slot the surface reads does.
+#[test]
+fn a_swap_requests_only_the_slots_its_surface_reads() {
+    for glows in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        fixture(directory.path());
+        let (conn, mut records) = database();
+        records.insert(
+            101,
+            record(
+                101,
+                b"TXST",
+                &[
+                    (b"TX00", b"red.dds\0".to_vec()),
+                    // Mask, glow, height and environment: none of these files exists.
+                    (b"TX02", b"absent_mask.dds\0".to_vec()),
+                    (b"TX03", b"absent_glow.dds\0".to_vec()),
+                    (b"TX04", b"absent_height.dds\0".to_vec()),
+                    (b"TX05", b"absent_cube.dds\0".to_vec()),
+                ],
+            ),
+        );
+        export_to_db(&conn, &records).unwrap();
+        let catalog = ObjectTextureCatalog::read(&conn).unwrap();
+        let mut app = object_app(directory.path());
+        app.insert_resource(crate::visual_profile::VisualProfile::Skyrim);
+        let scene = load_scene(&mut app, "shared.glb");
+        let glow = app.world().resource::<Assets<Image>>().reserve_handle();
+        let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+        let models: Vec<_> = materials.ids().collect();
+        for id in models {
+            let mut material = materials.get_mut(id).unwrap();
+            material.retail_surface = Some(bevy::pbr::RetailSurface::MATTE);
+            material.emissive_texture = glows.then(|| glow.clone());
+        }
+        let root = spawn(&mut app, &scene, catalog.get(1));
+        settle(&mut app, &[root]);
+        let state = app.world().get::<ObjectTextureSwapState>(root).unwrap();
+        if glows {
+            assert!(
+                matches!(state, ObjectTextureSwapState::Failed(reason)
+                    if reason.contains("absent_glow")),
+                "{state:?}"
+            );
+        } else {
+            assert_eq!(
+                state,
+                &ObjectTextureSwapState::Applied {
+                    textured: 1,
+                    hidden: 0
+                }
+            );
+            let held = &app.world().get::<RequestedImages>(root).unwrap().0;
+            assert_eq!(held.keys().collect::<Vec<_>>(), ["textures/red.ktx2"]);
+        }
+    }
+}
+
+/// A swapped height map that is a cube cannot take the 2D binding: the surface keeps the
+/// model's height map and the rest of the swap applies.
+#[test]
+fn a_height_swap_requires_a_flat_image_and_keeps_the_model_sampler() {
+    for (height, delayed_slot) in [
+        ("red.dds", Some("depth_map")),
+        ("red.dds", Some("base_color_texture")),
+        ("cube.dds", None),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        fixture(directory.path());
+        let (conn, mut records) = database();
+        records.insert(
+            101,
+            record(
+                101,
+                b"TXST",
+                &[
+                    (b"TX00", b"blue.dds\0".to_vec()),
+                    (b"TX04", format!("{height}\0").into_bytes()),
+                ],
+            ),
+        );
+        export_to_db(&conn, &records).unwrap();
+        let catalog = ObjectTextureCatalog::read(&conn).unwrap();
+        let mut app = object_app(directory.path());
+        app.insert_resource(crate::visual_profile::VisualProfile::Skyrim);
+        let scene = load_scene(&mut app, "shared.glb");
+        let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+            address_mode_u: ImageAddressMode::MirrorRepeat,
+            address_mode_v: ImageAddressMode::ClampToEdge,
+            mag_filter: bevy::image::ImageFilterMode::Nearest,
+            min_filter: bevy::image::ImageFilterMode::Linear,
+            ..default()
+        });
+        let mut model_image =
+            crate::nif_material::texel_image(crate::nif_material::EMPTY_HEIGHT_TEXEL);
+        model_image.sampler = sampler.clone();
+        let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+        let model = images.reserve_handle();
+        let diffuse = images.reserve_handle();
+        if delayed_slot != Some("depth_map") {
+            images.insert(model.id(), model_image.clone()).unwrap();
+        }
+        if delayed_slot != Some("base_color_texture") {
+            images.insert(diffuse.id(), model_image.clone()).unwrap();
+        }
+        let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+        let models: Vec<_> = materials.ids().collect();
+        for id in models {
+            let mut material = materials.get_mut(id).unwrap();
+            material.retail_surface = Some(bevy::pbr::RetailSurface::MATTE);
+            material.depth_map = Some(model.clone());
+            material.base_color_texture = Some(diffuse.clone());
+        }
+        let control = spawn(&mut app, &scene, None);
+        let root = spawn(&mut app, &scene, catalog.get(1));
+        if let Some(slot) = delayed_slot {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                app.update();
+                let images = app.world().resource::<Assets<Image>>();
+                if app
+                    .world()
+                    .get::<RequestedImages>(root)
+                    .is_some_and(|requests| {
+                        requests
+                            .0
+                            .values()
+                            .all(|handle| images.get(handle).is_some())
+                    })
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "replacement images did not load"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            app.update();
+            assert_eq!(
+                app.world().get::<ObjectTextureSwapState>(root),
+                Some(&ObjectTextureSwapState::Pending),
+                "{slot}"
+            );
+            assert_eq!(surface(&app, root).1, surface(&app, control).1);
+            assert!(
+                app.world()
+                    .resource::<DiffuseMaterials<StandardMaterial>>()
+                    .0
+                    .is_empty()
+            );
+            let missing = if slot == "depth_map" {
+                &model
+            } else {
+                &diffuse
+            };
+            app.world_mut()
+                .resource_mut::<Assets<Image>>()
+                .insert(missing.id(), model_image)
+                .unwrap();
+        }
+        settle(&mut app, &[root]);
+        assert_eq!(
+            app.world().get::<ObjectTextureSwapState>(root),
+            Some(&ObjectTextureSwapState::Applied {
+                textured: 1,
+                hidden: 0
+            }),
+            "{height}"
+        );
+        let material = material_of(&app, &surface(&app, root).1);
+        let bound = material.depth_map.as_ref().expect("a height map");
+        if delayed_slot.is_some() {
+            let requested = &app.world().get::<RequestedImages>(root).unwrap().0;
+            let images = app.world().resource::<Assets<Image>>();
+            let swapped = images.get(bound).unwrap();
+            let source = images.get(&requested["textures/red.ktx2"]).unwrap();
+            assert_ne!(bound, &model);
+            assert_eq!(swapped.data, source.data);
+            assert_eq!(swapped.sampler, sampler);
+            let swapped_diffuse = material.base_color_texture.as_ref().unwrap();
+            assert_ne!(swapped_diffuse, &diffuse);
+            assert_eq!(images.get(swapped_diffuse).unwrap().sampler, sampler);
+        } else {
+            assert_eq!(bound, &model);
+        }
+    }
 }
 
 #[test]
@@ -975,7 +1387,7 @@ fn projection_rows_resolve_texture_sets_and_keep_other_txst_consumers() {
     let pine = catalog.get(PINE).unwrap();
     assert!(matches!(
         &pine.swaps[0].kind,
-        SwapKind::Textures { diffuse: Some(diffuse), normal: Some(normal), unapplied }
+        SwapKind::Textures { diffuse: Some(diffuse), normal: Some(normal), unapplied, .. }
             if diffuse == "textures/landscape/pineforest02.ktx2"
                 && normal == "textures/landscape/pineforest02_n.ktx2"
                 && unapplied.is_empty()
@@ -1021,4 +1433,182 @@ fn refusals_warn_once_per_base_record_and_reason() {
     let bases: std::collections::BTreeSet<_> = reported.iter().map(|(base, _)| *base).collect();
     assert_eq!(reported.len(), 2, "{reported:?}");
     assert_eq!(bases, [4, 6].into());
+}
+
+/// The model's own normal image under `root`, after the strict validator the streaming path runs
+/// (`validate_standard_material`) has accepted the model's material.
+fn validated_native_normal(app: &App, root: Entity) -> Image {
+    let (_, material) = surface(app, root);
+    let images = app.world().resource::<Assets<Image>>();
+    let material = material_of(app, &material);
+    validate_standard_material(material, images, true)
+        .unwrap_or_else(|error| panic!("strict validation failed: {error}"));
+    images
+        .get(material.normal_map_texture.as_ref().unwrap())
+        .unwrap()
+        .clone()
+}
+
+/// Bevy keys an image by path, so whichever consumer asks first decides its colour space. A model
+/// and a swap both use the same landscape normal map; neither order may give the model an sRGB view
+/// of its own normals, which strict validation refuses and which hides the model. The fixture
+/// normals are BC3 because BC3 has an sRGB twin: with BC5 the flag changes nothing and the test
+/// cannot fail.
+#[test]
+fn a_shared_normal_map_loads_linear_whichever_consumer_asks_first() {
+    let mut outcomes = Vec::new();
+    for swap_first in [true, false] {
+        let directory = tempfile::tempdir().unwrap();
+        fixture(directory.path());
+        native_normal_glb(directory.path());
+        let (conn, _) = database();
+        let catalog = ObjectTextureCatalog::read(&conn).unwrap();
+        let mut app = object_app(directory.path());
+        let donor = load_scene(&mut app, "shared.glb");
+        let (swapped, native);
+        if swap_first {
+            // Nothing has loaded the PineForest02 normal yet, so the swap asks first.
+            swapped = spawn(&mut app, &donor, catalog.get(PINE));
+            settle(&mut app, &[swapped]);
+            let scene = load_scene(&mut app, "native.glb");
+            native = spawn(&mut app, &scene, None);
+        } else {
+            let scene = load_scene(&mut app, "native.glb");
+            native = spawn(&mut app, &scene, None);
+            swapped = spawn(&mut app, &donor, catalog.get(PINE));
+            settle(&mut app, &[swapped]);
+        }
+        for _ in 0..3 {
+            app.update();
+        }
+        assert!(matches!(
+            app.world().get::<ObjectTextureSwapState>(swapped),
+            Some(ObjectTextureSwapState::Applied { textured: 1, .. })
+        ));
+        let image = validated_native_normal(&app, native);
+        assert!(
+            !image.texture_descriptor.format.is_srgb(),
+            "swap_first={swap_first}: {:?}",
+            image.texture_descriptor.format
+        );
+        let (_, swapped_material) = surface(&app, swapped);
+        normal_data(&app, &swapped_material);
+        outcomes.push((image.texture_descriptor.format, image.sampler.clone()));
+    }
+    assert_eq!(
+        outcomes[0], outcomes[1],
+        "the shared entry must not depend on the load order"
+    );
+}
+
+/// Another loader may have claimed the path with the default (sRGB) settings before the swap asks.
+/// The shared entry then stays sRGB, but the swap's own copy must still be linear.
+#[test]
+fn a_swap_normal_is_linear_even_when_another_loader_claimed_the_path_as_srgb() {
+    let directory = tempfile::tempdir().unwrap();
+    fixture(directory.path());
+    let (conn, _) = database();
+    let catalog = ObjectTextureCatalog::read(&conn).unwrap();
+    let mut app = object_app(directory.path());
+    let claimed = app
+        .world()
+        .resource::<AssetServer>()
+        .load::<Image>("textures/landscape/pineforest02_n.ktx2");
+    wait_for_dependencies(&mut app, &claimed);
+    assert!(
+        app.world()
+            .resource::<Assets<Image>>()
+            .get(&claimed)
+            .unwrap()
+            .texture_descriptor
+            .format
+            .is_srgb(),
+        "the setup must reproduce the sRGB first claim"
+    );
+    let scene = load_scene(&mut app, "shared.glb");
+    let root = spawn(&mut app, &scene, catalog.get(PINE));
+    settle(&mut app, &[root]);
+    let (_, material) = surface(&app, root);
+    normal_data(&app, &material);
+    image_data(&app, &material);
+}
+
+/// The swap loader requests each image with the colour space of its slot and the sampler the glTF
+/// loader gives a plain texture path (the default sampler, repeating), because the first request
+/// fixes both for every later consumer of the path.
+#[test]
+fn swap_images_are_requested_with_their_slot_colour_space_and_the_glb_sampler() {
+    let directory = tempfile::tempdir().unwrap();
+    fixture(directory.path());
+    let mut app = object_app(directory.path());
+    let server = app.world().resource::<AssetServer>().clone();
+    let default = app.world().resource::<DefaultGltfImageSampler>();
+    let sampler = swap_image_sampler(Some(default));
+    assert_eq!(sampler.address_mode_u, ImageAddressMode::Repeat);
+    assert_eq!(sampler.address_mode_v, ImageAddressMode::Repeat);
+    assert_eq!(sampler.anisotropy_clamp, default.get().anisotropy_clamp);
+    let colour = load_swap_image(&server, "textures/red.ktx2", true, &sampler);
+    let data = load_swap_image(&server, "textures/red_n.ktx2", false, &sampler);
+    wait_for_dependencies(&mut app, &colour);
+    wait_for_dependencies(&mut app, &data);
+    let images = app.world().resource::<Assets<Image>>();
+    for (handle, srgb) in [(&colour, true), (&data, false)] {
+        let image = images.get(handle).unwrap();
+        assert_eq!(image.texture_descriptor.format.is_srgb(), srgb);
+        assert_eq!(image.sampler, ImageSampler::Descriptor(sampler.clone()));
+    }
+}
+
+#[test]
+fn joined_read_handles_missing_and_reduced_texture_sets_tables() {
+    let (conn, mut records) = database();
+    conn.execute_batch(
+        "INSERT INTO base_texture_swaps VALUES
+            (901, 0, 'Rock:0', 0, 9999, 'texture_set'),
+            (902, 0, 'Hide:0', 0, 0, 'null_texture_set');",
+    )
+    .unwrap();
+    let catalog = ObjectTextureCatalog::read(&conn).unwrap();
+    assert!(matches!(
+        &catalog.get(1).unwrap().swaps[0].kind,
+        SwapKind::Textures {
+            diffuse: Some(diffuse),
+            normal: Some(normal),
+            ..
+        } if diffuse == "textures/red.ktx2" && normal == "textures/red_n.ktx2"
+    ));
+    assert!(matches!(
+        &catalog.get(901).unwrap().swaps[0].kind,
+        SwapKind::Missing(reason) if reason == "texture set row absent"
+    ));
+    assert!(matches!(
+        &catalog.get(902).unwrap().swaps[0].kind,
+        SwapKind::Hide
+    ));
+
+    // A reduced `texture_sets` table missing a column falls back to reporting no usable table.
+    conn.execute_batch(
+        "DROP TABLE texture_sets;
+         CREATE TABLE texture_sets(id INTEGER PRIMARY KEY, diffuse_path TEXT);",
+    )
+    .unwrap();
+    let reduced = ObjectTextureCatalog::read(&conn).unwrap();
+    assert!(matches!(
+        &reduced.get(1).unwrap().swaps[0].kind,
+        SwapKind::Missing(reason) if reason == "no usable texture_sets table"
+    ));
+    assert!(matches!(
+        &reduced.get(901).unwrap().swaps[0].kind,
+        SwapKind::Missing(reason) if reason == "no usable texture_sets table"
+    ));
+    assert!(matches!(
+        &reduced.get(902).unwrap().swaps[0].kind,
+        SwapKind::Hide
+    ));
+
+    // Missing `texture_sets` table altogether behaves identically.
+    conn.execute_batch("DROP TABLE texture_sets;").unwrap();
+    let missing_table = ObjectTextureCatalog::read(&conn).unwrap();
+    assert_eq!(missing_table, reduced);
+    let _ = &mut records;
 }

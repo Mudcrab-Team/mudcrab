@@ -6,9 +6,12 @@ use crate::{
     world::components::CELL_SIZE,
     world::imagespace::{ImageSpaceSelection, ImageSpaceSlot},
 };
-use bevy::prelude::{IVec2, Msaa, Resource};
+use bevy::{
+    math::{DVec2, Vec3},
+    prelude::{IVec2, Msaa, Resource},
+};
 use shared::lod::LodTier;
-use std::{fmt, path::PathBuf};
+use std::{fmt, path::PathBuf, sync::Arc};
 
 /// Most IO threads `--io-threads` accepts; `0` still asks for the automatic size. Each thread
 /// reserves 128 MiB of address space (`app::IO_TASK_STACK_BYTES`), so an unbounded count could
@@ -25,46 +28,234 @@ const IO_THREADS_EXPECTED: &str = "a thread count from 0 to 64";
 /// children when the block's box distance is under `fSplitDistanceMult` x level x 2,048 x sqrt(2)
 /// ([`Self::terrain_split_distance`]). Objects (`.bto`) use `fBlockLevel0Distance` and
 /// `fBlockLevel1Distance`, scaled by the worldspace NAMA value, and drop beyond
-/// `fBlockMaximumDistance`. The object rule has no consumer yet: no object LOD is drawn.
+/// `fBlockMaximumDistance`.
 ///
 /// What each key does today: `fSplitDistanceMult` and `fBlockMaximumDistance` drive terrain (the
-/// split rule, and the outer reach of tier 16 as an engineering guard, see
-/// [`Self::terrain_tier`]). `fBlockLevel0Distance` and `fBlockLevel1Distance` are parsed and kept
-/// for the object LOD rule but do not affect terrain, so changing them changes nothing on screen
-/// until the object LOD importer lands.
+/// split rule, and the view reach as an engineering guard, see
+/// [`Self::terrain_within_view_reach`]). `fBlockLevel0Distance` and `fBlockLevel1Distance` drive
+/// the object LOD rule ([`Self::object_tier`]). `fTreeLoadDistance` is parsed and kept until tree LOD draws
+/// (#736, #901).
 ///
-/// `--ini` reads these from a `SkyrimPrefs.ini`.
+/// The defaults are the Ultra preset (#949). `--ini` reads these from a `SkyrimPrefs.ini`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TerrainLodDistances {
-    /// `fBlockLevel0Distance`: object LOD, level 8 hands over to level 4. Unused until object LOD
-    /// lands (terrain does not read it).
+    /// `fBlockLevel0Distance`: object LOD, level 8 hands over to level 4.
     pub block_level0_distance: f32,
-    /// `fBlockLevel1Distance`: object LOD, level 16 hands over to level 8. Unused until object LOD
-    /// lands (terrain does not read it).
+    /// `fBlockLevel1Distance`: object LOD, level 16 hands over to level 8.
     pub block_level1_distance: f32,
-    /// `fBlockMaximumDistance`: object LOD drops beyond it (RF-LOD-004). Terrain has no such cut
-    /// in retail. Mudcrab keeps it, times `fSplitDistanceMult`, as the outer reach of tier 16
-    /// until a level-32 terrain tier exists (engineering guard, see [`Self::terrain_tier`]).
+    /// `fBlockMaximumDistance`: object LOD drops beyond it (RF-LOD-004). Retail terrain selection
+    /// has no such cut (RF-S9-A3-8, unreviewed transfer). Mudcrab keeps it, times
+    /// `fSplitDistanceMult`, as the terrain view reach (engineering guard, see
+    /// [`Self::terrain_within_view_reach`]).
     pub block_maximum_distance: f32,
     /// `fSplitDistanceMult`: the terrain split multiplier (RF-LOD-003).
     pub split_distance_mult: f32,
+    /// `fTreeLoadDistance`: tree LOD (`.btt`) loads within this distance. No consumer until tree
+    /// LOD draws (#736, #901).
+    pub tree_load_distance: f32,
+    /// The widest terrain tier the walk may draw. Not an INI key: it is
+    /// [`LodTier::Tier32`], or [`LodTier::Tier16`] while no level-32 block of the pack is known
+    /// ([`Self::without_level32`]).
+    pub widest_terrain_tier: LodTier,
+    /// Not an INI key of its own: the radius of the `uGridsToLoad` square in cells around the
+    /// camera's cell, which forces the terrain split. `None` without full-detail streaming.
+    pub near_grid_radius: Option<i32>,
 }
 
-impl Default for TerrainLodDistances {
-    /// Skyrim Special Edition's `SkyrimPrefs.ini` defaults (High preset, RF-LOD-002).
-    fn default() -> Self {
+impl TerrainLodDistances {
+    /// `[TerrainManager] fBlockLevel0Distance` in `Ultra.ini` line 39 (#949).
+    pub const ULTRA_BLOCK_LEVEL0_DISTANCE: f32 = 60_000.0;
+    /// `[TerrainManager] fBlockLevel1Distance` in `Ultra.ini` line 40 (#949).
+    pub const ULTRA_BLOCK_LEVEL1_DISTANCE: f32 = 90_000.0;
+    /// `[TerrainManager] fBlockMaximumDistance` in `Ultra.ini` line 41 (#949).
+    pub const ULTRA_BLOCK_MAXIMUM_DISTANCE: f32 = 250_000.0;
+    /// `[TerrainManager] fSplitDistanceMult` in `Ultra.ini` line 42 (#949).
+    pub const ULTRA_SPLIT_DISTANCE_MULT: f32 = 1.5;
+    /// `[TerrainManager] fTreeLoadDistance` in `Ultra.ini` line 38 (#949).
+    pub const ULTRA_TREE_LOAD_DISTANCE: f32 = 75_000.0;
+}
+
+#[cfg(test)]
+impl TerrainLodDistances {
+    /// The High preset's `[TerrainManager]` values, the default before #949. Tests that pin the
+    /// rule at 35,000 / 70,000 / 250,000 use it so they do not move with the default preset.
+    pub(crate) fn high_preset() -> Self {
         Self {
             block_level0_distance: 35_000.0,
             block_level1_distance: 70_000.0,
             block_maximum_distance: 250_000.0,
             split_distance_mult: 1.5,
+            tree_load_distance: 75_000.0,
+            widest_terrain_tier: LodTier::Tier32,
+            near_grid_radius: None,
         }
     }
 }
 
+impl Default for TerrainLodDistances {
+    /// The Ultra preset's `[TerrainManager]` values, from `Ultra.ini` (#949). The High preset
+    /// (35,000 / 70,000 / 250,000 / 1.5 / 75,000) was the previous default (RF-LOD-002).
+    fn default() -> Self {
+        Self {
+            block_level0_distance: Self::ULTRA_BLOCK_LEVEL0_DISTANCE,
+            block_level1_distance: Self::ULTRA_BLOCK_LEVEL1_DISTANCE,
+            block_maximum_distance: Self::ULTRA_BLOCK_MAXIMUM_DISTANCE,
+            split_distance_mult: Self::ULTRA_SPLIT_DISTANCE_MULT,
+            tree_load_distance: Self::ULTRA_TREE_LOAD_DISTANCE,
+            widest_terrain_tier: LodTier::Tier32,
+            near_grid_radius: None,
+        }
+    }
+}
+
+/// Skyrim's LOD fade settings that have no consumer yet: object, actor and item fade-out
+/// multipliers (`[LOD]`) and the mesh LOD fade distances (`[Display]`).
+///
+/// The object, actor, item and mesh defaults are the Ultra preset (#949), read from `Ultra.ini`.
+/// Nothing reads those values until object LOD fade (#716) and mesh LOD (no issue yet) exist; the
+/// engine parses and keeps them so `--ini` can override them and so a later change starts from the
+/// cited default. The two land fade values drive the LOD land lowering rectangle (RF-S9-A7-3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LodFadeSettings {
+    /// `[Display] bEnableLandFade`.
+    pub land_fade_enabled: bool,
+    /// `[LOD] fFadeInTime`, in seconds.
+    pub land_fade_in_time: f32,
+    /// `[LOD] fLODFadeOutMultObjects`.
+    pub fade_out_mult_objects: f32,
+    /// `[LOD] fLODFadeOutMultActors`.
+    pub fade_out_mult_actors: f32,
+    /// `[LOD] fLODFadeOutMultItems`.
+    pub fade_out_mult_items: f32,
+    /// `[Display] fMeshLODLevel1FadeDist`.
+    pub mesh_lod_level1_fade_distance: f32,
+    /// `[Display] fMeshLODLevel2FadeDist`.
+    pub mesh_lod_level2_fade_distance: f32,
+}
+
+impl LodFadeSettings {
+    /// The land fade value of a cell whose near land has just arrived: 0 with the fade on
+    /// (RF-S9-A7-3, unreviewed transfer). STAND-IN(#1224): the value with the fade off is not
+    /// known, so such a cell starts at 1.
+    pub fn land_fade_start(&self) -> f32 {
+        if self.land_fade_enabled { 0.0 } else { 1.0 }
+    }
+
+    /// One step of a land fade value: it adds `min(frame time / fFadeInTime, 0.1)`, up to 1
+    /// (RF-S9-A7-3, unreviewed transfer).
+    pub fn advance_land_fade(&self, value: f32, frame_seconds: f32) -> f32 {
+        (value + (frame_seconds / self.land_fade_in_time).min(0.1)).min(1.0)
+    }
+
+    /// Whether a cell with this fade value still holds its rectangle edge in. A cell with no value
+    /// yet has just arrived.
+    pub fn land_still_fading(&self, value: Option<f32>) -> bool {
+        value.unwrap_or_else(|| self.land_fade_start()) < 1.0
+    }
+}
+
+impl Default for LodFadeSettings {
+    /// `Ultra.ini` `[LOD]` lines 32-34 and `[Display]` lines 17-18 (#949). The compiled defaults
+    /// are 5 / 6 / 3 and 9999999 / 9999999 (community dump, unverified for 1.7.104).
+    ///
+    /// No preset sets the two land fade values, so these are the compiled ones (RF-S9-A2-11,
+    /// unreviewed transfer). The value in effect in retail play is unverified; `--ini` overrides
+    /// them.
+    fn default() -> Self {
+        Self {
+            land_fade_enabled: true,
+            land_fade_in_time: 1.2,
+            fade_out_mult_objects: 30.0,
+            fade_out_mult_actors: 15.0,
+            fade_out_mult_items: 10.0,
+            mesh_lod_level1_fade_distance: 999_999.0,
+            mesh_lod_level2_fade_distance: 999_999.0,
+        }
+    }
+}
+
+/// `[General] uLargeRefLODGridSize` in `Ultra.ini` line 2 (#949): the side, in cells, of the square around
+/// the camera whose large references promote to full models. The compiled default is 9 (community
+/// dump, unverified for 1.7.104); the presets use 5, 7, 9 and 11.
+pub const ULTRA_LARGE_REF_LOD_GRID_SIZE: i32 = 11;
+
+/// Retail `fLODLandDropAmount:LOD` (`230.0`): base model-space Z drop subtracted in the LOD land
+/// vertex shader before the model-to-world transform (static retail findings:
+/// `terrain-lod-shading-retail-facts.md` G07, `terrain-block-edges-retail-facts.md` G01/G03).
+/// Retail `.btr` land shapes carry local `scale = width` (4, 8, or 16 cells), whereas Mudcrab's
+/// converter pre-scales chunk meshes to world units with runtime `Transform` scale `1.0`. The
+/// engine passes this value and the tier width (`tier.side_cells()`) to the material as separate
+/// fields (`flags.y`, `flags.z`). The vertex shader multiplies them once (`920.0`, `1840.0`,
+/// `3680.0`), so a caller must not apply the width itself.
+pub const LOD_LAND_DROP_AMOUNT: f32 = 230.0;
+
 /// The block levels the terrain rule tests, coarse to fine, with the tier that draws when a block
-/// of that level is not split. Level 32 is absent: no level-32 tier is compiled.
-const TERRAIN_LEVELS: [(i32, LodTier); 2] = [(16, LodTier::Tier16), (8, LodTier::Tier8)];
+/// of that level is not split. Wider tree nodes only organise the tree and always split, so the
+/// walk starts at level 32 (RF-S9-A3-2, unreviewed transfer).
+const TERRAIN_LEVELS: [(i32, LodTier); 3] = [
+    (32, LodTier::Tier32),
+    (16, LodTier::Tier16),
+    (8, LodTier::Tier8),
+];
+
+/// One block of the terrain tree: `level` cells on a side, `index` blocks from the worldspace LOD
+/// origin on each axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TerrainBlock {
+    level: i32,
+    index: IVec2,
+}
+
+impl TerrainBlock {
+    /// The block that a terrain chunk of `tier` at `anchor` covers.
+    pub fn of_chunk(tier: LodTier, anchor: IVec2) -> Self {
+        Self {
+            level: tier.side_cells(),
+            index: anchor,
+        }
+    }
+
+    /// The aligned block of `level` cells that holds `cell`.
+    pub fn containing(cell: IVec2, origin: IVec2, level: i32) -> Self {
+        let level = level.max(1);
+        // f64 holds every i32 cell coordinate exactly, so extreme cells cannot overflow.
+        let index = ((cell.as_dvec2() - origin.as_dvec2()) / f64::from(level)).floor();
+        Self {
+            level,
+            index: index.as_ivec2(),
+        }
+    }
+
+    /// Blocks from the worldspace LOD origin on each axis.
+    pub(crate) fn index(self) -> IVec2 {
+        self.index
+    }
+
+    /// The cell side of the block.
+    pub(crate) fn level(self) -> i32 {
+        self.level
+    }
+
+    /// The block of the next wider tier that holds this block, or `None` for the widest block.
+    pub(crate) fn parent(self) -> Option<Self> {
+        let tier = LodTier::from_side_cells(self.level)?.coarser()?;
+        Some(Self::of_chunk(tier, self.index.div_euclid(IVec2::splat(2))))
+    }
+
+    /// The lowest cell of the block, for a LOD grid that starts at `origin`.
+    pub(crate) fn min_cell(self, origin: IVec2) -> IVec2 {
+        origin + self.index * self.level
+    }
+
+    /// The planar distance in Creation units from `camera` to this block's box; zero inside it.
+    fn distance(self, camera: DVec2, origin: IVec2) -> f32 {
+        let cell_size = f64::from(CELL_SIZE);
+        let level = f64::from(self.level);
+        let min = (origin.as_dvec2() + self.index.as_dvec2() * level) * cell_size;
+        let max = min + DVec2::splat(level * cell_size);
+        (min - camera).max(camera - max).max(DVec2::ZERO).length() as f32
+    }
+}
 
 impl TerrainLodDistances {
     /// RF-LOD-003: a terrain block of `level` cells is replaced by its four children while the
@@ -78,84 +269,235 @@ impl TerrainLodDistances {
             * std::f64::consts::SQRT_2) as f32
     }
 
-    /// RF-LOD-001: the planar distance (Z ignored) from the centre of the camera's cell to the
-    /// box of the aligned `level`-cell block that holds `cell`; zero inside the box. Blocks start
-    /// at the worldspace LOD origin (RF-LOD-001, block coordinate formula).
-    ///
-    /// Engineering guard: retail measures from the camera position. Mudcrab refreshes the LOD
-    /// selection when the camera crosses a cell, so it uses the cell centre. The camera can be up
-    /// to 2,048 units from the centre on each axis, so the position error in the plane is up to
-    /// 2,048 x sqrt(2) = 2,896 units, which is 8.3% of the smallest default split distance
-    /// (34,756).
-    pub fn terrain_block_distance(camera: IVec2, cell: IVec2, origin: IVec2, level: i32) -> f32 {
-        let cell_size = f64::from(CELL_SIZE);
-        let level = f64::from(level.max(1));
-        // f64 holds every i32 exactly, so extreme cells cannot overflow.
-        let axis = |camera: i32, cell: i32, origin: i32| {
-            let origin = f64::from(origin);
-            let start = origin + ((f64::from(cell) - origin) / level).floor() * level;
-            let point = (f64::from(camera) + 0.5) * cell_size;
-            let low = start * cell_size;
-            let high = (start + level) * cell_size;
-            (low - point).max(point - high).max(0.0)
-        };
-        let dx = axis(camera.x, cell.x, origin.x);
-        let dy = axis(camera.y, cell.y, origin.y);
-        dx.hypot(dy) as f32
+    /// RF-LOD-001: the planar distance (Z ignored) from the continuous camera position in Creation
+    /// world XY units to the box of the aligned `level`-cell block that holds `cell`; zero inside
+    /// the box. Blocks start at the worldspace LOD origin (RF-LOD-001, block coordinate formula).
+    pub fn terrain_block_distance(camera: DVec2, cell: IVec2, origin: IVec2, level: i32) -> f32 {
+        TerrainBlock::containing(cell, origin, level).distance(camera, origin)
     }
 
-    /// The tier retail's terrain rule draws for `cell`, or `None` beyond the outer reach.
+    /// These distances for a pack in which no level-32 block is known: tier 16 is the widest.
+    pub fn without_level32(self) -> Self {
+        Self {
+            widest_terrain_tier: LodTier::Tier16,
+            ..self
+        }
+    }
+
+    /// The ordered terrain split test of a block wider than the minimum width (RF-S9-A3-3,
+    /// unreviewed transfer): a block that touches the `uGridsToLoad` square splits, and any other
+    /// block splits while its box distance is strictly under its split distance. The map-mode
+    /// override of the same row is not drawn by Mudcrab.
+    pub fn terrain_block_splits(&self, camera: DVec2, origin: IVec2, block: TerrainBlock) -> bool {
+        self.touches_near_grid(camera, origin, block)
+            || block.distance(camera, origin) < self.terrain_split_distance(block.level)
+    }
+
+    /// Whether the block's rectangle overlaps or touches the whole `uGridsToLoad` square around
+    /// the camera's cell (RF-S9-A3-5, unreviewed transfer).
+    fn touches_near_grid(&self, camera: DVec2, origin: IVec2, block: TerrainBlock) -> bool {
+        let Some(radius) = self.near_grid_radius else {
+            return false;
+        };
+        let camera_cell = (camera / f64::from(CELL_SIZE)).floor();
+        let grid_min = camera_cell - DVec2::splat(f64::from(radius));
+        let grid_max = camera_cell + DVec2::splat(f64::from(radius) + 1.0);
+        let level = f64::from(block.level);
+        let min = origin.as_dvec2() + block.index.as_dvec2() * level;
+        let max = min + DVec2::splat(level);
+        min.x <= grid_max.x && max.x >= grid_min.x && min.y <= grid_max.y && max.y >= grid_min.y
+    }
+
+    /// Whether terrain LOD draws `cell` at all: its box is nearer than `fBlockMaximumDistance` x
+    /// `fSplitDistanceMult` from the centre of the camera's cell. The answer changes only when the
+    /// camera enters another cell.
+    ///
+    /// STAND-IN(#1232): Mudcrab bounds the visible reach with this distance. Retail terrain
+    /// selection reads no maximum distance (RF-S9-A3-8, unreviewed transfer) and its projection
+    /// limits the view, which Mudcrab does not apply yet.
+    pub fn terrain_within_view_reach(&self, camera: DVec2, cell: IVec2) -> bool {
+        let cell_size = f64::from(CELL_SIZE);
+        let centre = ((camera / cell_size).floor() + DVec2::splat(0.5)) * cell_size;
+        let outer = f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult);
+        f64::from(Self::terrain_block_distance(centre, cell, IVec2::ZERO, 1)) < outer
+    }
+
+    /// The tier retail's terrain rule draws for `cell`, or `None` beyond the view reach
+    /// ([`Self::terrain_within_view_reach`]).
     ///
     /// Retail walks the block tree from level 32 down (RF-LOD-003, RF-LOD-011): a block draws its
     /// own mesh unless its box distance is under its split distance, then its four children are
     /// tested. A block of level 16 that is not split draws tier 16. A block of level 8 that is
     /// not split draws tier 8. Otherwise tier 4 draws. The edges are block-aligned steps, not
-    /// circles, so where a tier ends depends on where the camera cell sits in its block.
+    /// circles, so where a tier ends depends on where the camera sits in its block.
     ///
-    /// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that
-    /// touches the `uLargeRefLODGridSize` square. At the default High preset it changes nothing,
-    /// because such a block is always under the smallest split distance (34,756). At Low
-    /// (`fSplitDistanceMult` 0.5, split distance 11,585) retail would force level 4 out to about
-    /// 18,000 units and this function does not. Only a Low-preset `--ini` shows the difference.
-    ///
-    /// Engineering guard: Mudcrab compiles no level-32 tier, so the level-32 step is skipped and
-    /// tier 16 draws wherever retail would draw level 16 or 32. The outer reach is
-    /// `fBlockMaximumDistance` x `fSplitDistanceMult` from the cell's own box (the previous
-    /// reach of tier 16), because retail's far plane (353,840, RF-FOG-003) is not applied yet.
-    pub fn terrain_tier(&self, camera: IVec2, cell: IVec2, origin: IVec2) -> Option<LodTier> {
-        let outer = f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult);
-        if f64::from(Self::terrain_block_distance(camera, cell, origin, 1)) >= outer {
-            return None;
+    /// STAND-IN(#1231): the cell visibility bitset of retail (RF-S9-A3-6, unreviewed transfer)
+    /// is not read, so every block is permitted.
+    pub fn terrain_tier(&self, camera: DVec2, cell: IVec2, origin: IVec2) -> Option<LodTier> {
+        self.terrain_within_view_reach(camera, cell).then(|| {
+            self.terrain_tier_walk(cell, origin, |block| {
+                self.terrain_block_splits(camera, origin, block)
+            })
+        })
+    }
+
+    /// Walks the block tree for `cell`. `splits` answers each split test that the walk reaches.
+    pub fn terrain_tier_walk(
+        &self,
+        cell: IVec2,
+        origin: IVec2,
+        mut splits: impl FnMut(TerrainBlock) -> bool,
+    ) -> LodTier {
+        let levels = TERRAIN_LEVELS
+            .into_iter()
+            .filter(|(_, tier)| *tier <= self.widest_terrain_tier);
+        for (level, tier) in levels {
+            if !splits(TerrainBlock::containing(cell, origin, level)) {
+                return tier;
+            }
         }
-        for (level, tier) in TERRAIN_LEVELS {
-            if Self::terrain_block_distance(camera, cell, origin, level)
-                >= self.terrain_split_distance(level)
-            {
+        LodTier::Tier4
+    }
+
+    /// The object LOD (`.bto`) tier retail draws for `cell`, or `None` when the block is dropped
+    /// (RF-LOD-004, RF-LOD-005 in `registry.md`; the verified REA report).
+    ///
+    /// Retail walks the block tree from level 32, and at every node it visits it first applies the
+    /// outer gate: a node whose box distance is at or beyond `fBlockMaximumDistance` releases its
+    /// data, and `nama` does not scale that gate. A node that passes then splits into its four
+    /// children while its box distance is under its split distance: level 32 always splits (it
+    /// holds no object mesh), level 16 under `fBlockLevel1Distance` x sqrt(`nama`) and level 8
+    /// under `fBlockLevel0Distance` x sqrt(`nama`) (retail compares the squared distance with the
+    /// squared setting times `nama`). Level 4 never splits. A child is checked only after its
+    /// parent splits, so the gate is applied to the level-16 block, to its level-8 child and to the
+    /// level-4 block in turn. `nama` is the worldspace multiplier: 1.0 for Tamriel, 0.25 for
+    /// Whiterun, Markarth, Windhelm and Alftand. With a large `nama` a split distance can exceed
+    /// the outer gate, which is why the gate must be checked for each visited block.
+    ///
+    /// Terrain uses a different rule ([`Self::terrain_tier`]); the two share only the block box.
+    /// `camera` is the continuous position in Creation world XY units. When `large_ref_grid_size`
+    /// is `Some(n)` (`n > 0`), retail flag `0x8000` (RF-LOD-006) forces any visited level-16 or
+    /// level-8 block whose closed cell-edge rectangle `[min, min + level]` overlaps
+    /// `[camera_cell - floor(n / 2), + n]` on both axes (including boundary contact) to split
+    /// toward level 4 whenever it passes the `fBlockMaximumDistance` gate; `None` disables the
+    /// override (when exterior streaming is off or `uLargeRefLODGridSize <= 0`).
+    pub fn object_tier(
+        &self,
+        camera: DVec2,
+        cell: DVec2,
+        origin: IVec2,
+        nama: f32,
+        large_ref_grid_size: Option<i32>,
+    ) -> Option<LodTier> {
+        let scale = f64::from(nama.max(0.0));
+        let split_squared = |distance: f32| f64::from(distance).powi(2) * scale;
+        let maximum_squared = f64::from(self.block_maximum_distance).powi(2);
+        let grid_origin = origin.as_dvec2();
+        let cell_size = f64::from(CELL_SIZE);
+        let camera_cell = (camera / cell_size).floor();
+        let large_ref_bounds =
+            large_ref_grid_size
+                .filter(|grid_size| *grid_size > 0)
+                .map(|grid_size| {
+                    let half = f64::from(grid_size.div_euclid(2));
+                    let width = f64::from(grid_size);
+                    let sq_min = camera_cell - DVec2::splat(half);
+                    (sq_min, sq_min + DVec2::splat(width))
+                });
+        let block_min_cell =
+            |level: f64| grid_origin + ((cell - grid_origin) / level).floor() * level;
+        let touches_large_ref = |min_cell: DVec2, level: f64| {
+            let Some((sq_min, sq_max)) = large_ref_bounds else {
+                return false;
+            };
+            let max_cell = min_cell + DVec2::splat(level);
+            min_cell.x <= sq_max.x
+                && max_cell.x >= sq_min.x
+                && min_cell.y <= sq_max.y
+                && max_cell.y >= sq_min.y
+        };
+        let distance_squared = |min_cell: DVec2, level: f64| {
+            let min = min_cell * cell_size;
+            let max = min + DVec2::splat(level * cell_size);
+            (min - camera)
+                .max(camera - max)
+                .max(DVec2::ZERO)
+                .length_squared()
+        };
+        for (level, tier, split) in [
+            (16, LodTier::Tier16, self.block_level1_distance),
+            (8, LodTier::Tier8, self.block_level0_distance),
+        ] {
+            let level = f64::from(level);
+            let min_cell = block_min_cell(level);
+            let distance = distance_squared(min_cell, level);
+            if distance >= maximum_squared {
+                return None;
+            }
+            if distance >= split_squared(split) && !touches_large_ref(min_cell, level) {
                 return Some(tier);
             }
         }
-        Some(LodTier::Tier4)
+        (distance_squared(block_min_cell(4.0), 4.0) < maximum_squared).then_some(LodTier::Tier4)
+    }
+
+    /// Squared planar distance in Creation units between `camera` and the `level`-cell block
+    /// containing `cell` anchored at `origin`.
+    pub fn block_distance_squared(camera: DVec2, cell: DVec2, origin: IVec2, level: i32) -> f64 {
+        let grid_origin = origin.as_dvec2();
+        let cell_size = f64::from(CELL_SIZE);
+        let level = f64::from(level);
+        let min = (grid_origin + ((cell - grid_origin) / level).floor() * level) * cell_size;
+        let max = min + DVec2::splat(level * cell_size);
+        (min - camera)
+            .max(camera - max)
+            .max(DVec2::ZERO)
+            .length_squared()
+    }
+
+    pub fn tree_load_distance(&self) -> f32 {
+        self.tree_load_distance
+    }
+
+    /// Whether the 4-cell DistantTree block covering `cell` is inside `fTreeLoadDistance`
+    /// (strict `dist_sq < tree_load_distance^2`).
+    pub fn tree_chunk_wanted(&self, camera: DVec2, cell: DVec2, origin: IVec2) -> bool {
+        if !self.tree_load_distance.is_finite() || self.tree_load_distance <= 0.0 {
+            return false;
+        }
+        let max_sq = f64::from(self.tree_load_distance).powi(2);
+        Self::block_distance_squared(camera, cell, origin, LodTier::Tier4.side_cells()) < max_sq
     }
 
     /// The Chebyshev cell radius around the camera's cell within which `tier` chunks can be
-    /// drawn, used to query, keep and drop chunks. Tier 4 draws in blocks of level 8 that are
-    /// split, so it reaches the level-8 split distance plus the 8 cells of the block. Tier 8
-    /// reaches the level-16 split distance plus 16 cells. Tier 16 reaches the outer reach of
-    /// [`Self::terrain_tier`].
+    /// drawn, used to query, keep and drop chunks. A tier draws where its parent block splits, so
+    /// it reaches the parent split distance plus the parent's cells, and further where the
+    /// `uGridsToLoad` square forces that split. The widest tier reaches the view reach of
+    /// [`Self::terrain_within_view_reach`], and so does a tier whose parent tier is not drawn.
     pub fn reach_cells(&self, tier: LodTier) -> i32 {
         let cells = |units: f64| (units / f64::from(CELL_SIZE)).ceil() as i32;
+        // A cell `n` cells away has its box `n - 0.5` cells from the camera cell's centre, so it
+        // is inside the view reach while `n < outer / cell + 0.5`.
+        let view = ((f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult)
+            / f64::from(CELL_SIZE)
+            + 0.5)
+            .ceil()
+            - 1.0) as i32;
+        let below = |parent: i32| {
+            let split =
+                cells(f64::from(self.terrain_split_distance(parent))).saturating_add(parent);
+            let forced = self
+                .near_grid_radius
+                .map_or(0, |radius| radius.saturating_add(1).saturating_add(parent));
+            split.max(forced)
+        };
         match tier {
-            LodTier::Tier4 => cells(f64::from(self.terrain_split_distance(8))).saturating_add(8),
-            LodTier::Tier8 => cells(f64::from(self.terrain_split_distance(16))).saturating_add(16),
-            // A cell `n` cells away has its box `n - 0.5` cells from the camera cell's centre, so
-            // it is inside the outer reach while `n < outer / cell + 0.5`.
-            LodTier::Tier16 => {
-                ((f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult)
-                    / f64::from(CELL_SIZE)
-                    + 0.5)
-                    .ceil()
-                    - 1.0) as i32
-            }
+            LodTier::Tier4 => below(8),
+            LodTier::Tier8 => below(16),
+            // Level 16 reaches the view even where level 32 is the widest tier. A cell whose
+            // level-32 block cannot draw (missing, failed or not ready) has no other surface, so
+            // its level-16 chunk must be queried and kept there. That also keeps the reach of main.
+            LodTier::Tier16 | LodTier::Tier32 => view,
         }
     }
 
@@ -169,6 +511,11 @@ impl TerrainLodDistances {
     }
 }
 
+mod grass_ini;
+
+#[cfg(test)]
+mod skyrim_ini_grass_tests;
+
 /// Where the water surface reads the depth of the bed behind it (`--water-depth`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum WaterDepthSource {
@@ -179,9 +526,16 @@ pub enum WaterDepthSource {
     Constant,
 }
 
+/// Default exterior worldspace form id (Tamriel).
+pub const DEFAULT_WORLDSPACE_ID: u32 = 0x3c;
+
 #[derive(Debug, Clone, Resource)]
 pub struct EngineConfig {
-    /// Explicit launch options. Saved interactive settings defer to these and to `--ini`.
+    /// Optional local appearance settings; CLI overrides MUDCRAB_GRASS_TUNING.
+    pub grass_tuning: Option<PathBuf>,
+    /// Print effective grass settings as JSON and exit before creating the app.
+    pub grass_tuning_info: bool,
+    /// Launch setting ownership, including accepted INI values and automatic grass coverage.
     pub settings_overrides: Vec<String>,
     pub assets_dir: PathBuf,
     /// Explicit local report destination. `None` uses the per-user application-data directory.
@@ -190,16 +544,36 @@ pub struct EngineConfig {
     pub start_grid: (i32, i32),
     pub stream_radius: i32,
     pub unload_radius: i32,
-    /// Optional upper bound for sun-shadow cascades from `[Display] fShadowDistance`.
+    /// Terrain radii before optional grass coverage, restored if its startup cache is unavailable.
+    pub grass_terrain_radii: Option<(i32, i32)>,
+    /// Upper bound for sun-shadow cascades from `[Display] fShadowDistance`, in Creation units.
+    /// The default is [`ULTRA_SUN_SHADOW_DISTANCE`]. `None` (code only) fits the range to the
+    /// drawn grid.
     pub sun_shadow_distance_limit: Option<f32>,
+    /// Sun shadow map edge in texels from `[Display] iShadowMapResolution`. The default is
+    /// [`ULTRA_SUN_SHADOW_MAP_SIZE`]. It must be one of [`crate::settings::SHADOW_SIZES`].
+    pub sun_shadow_map_size: usize,
+    /// Sun shadow cascade count from `[Display] iNumSplits`, 1 to 4. The default is
+    /// [`RETAIL_SUN_SHADOW_CASCADES`].
+    pub sun_shadow_cascades: usize,
+    /// `[Display] fFirstSliceDistance`, in Creation units. The default is
+    /// [`RETAIL_FIRST_SLICE_DISTANCE`]. It is an input to the cascade split, not the first cascade's
+    /// end: see `app::retail_cascade_bounds` (skyrim_decomp PR 806, section 2).
+    pub sun_first_slice_distance: f32,
+    /// Whether terrain casts sun shadows: `[Display] bDrawLandShadows`. The default is retail's
+    /// [`RETAIL_DRAW_LAND_SHADOWS`] (off). Terrain receives shadows either way. In retail the
+    /// setting affects near land only; until a later change limits it, it also affects LOD land here.
+    /// See <https://github.com/Mudcrab-Team/skyrim_decomp/blob/main/findings/sun-shadows-retail-facts.md#4-object-and-terrain-lod>.
+    pub land_shadows: bool,
     /// Optional sun bearing clockwise from north and elevation above the horizon, in degrees.
     pub sun_position: Option<(f32, f32)>,
     /// Initial game hour; deterministic captures freeze at this hour. The default is the retail
     /// `GameHour` global (8.0 in the pack data). A capture that needs another hour, such as noon
     /// for the native Riverwood comparison, passes `--game-hour` explicitly.
     pub game_hour: f64,
-    /// `--weather <EditorID or hex FormID>`: a `WTHR` record whose day colours replace the sky
-    /// and fog palette, a test aid. `None` keeps the default look.
+    /// `--weather <EditorID or hex FormID>`: force one `WTHR` record for the exterior sky, fog,
+    /// near and terrain lighting, image space, and object/tree LOD lighting. `None` uses the
+    /// default exterior weather (`SkyrimClear`).
     pub weather: Option<String>,
     /// Game seconds per real second during ordinary play; zero freezes the clock. The default 20
     /// is the retail `TimeScale` (GLOB record, form id 0x3A, editor id `TimeScale`): 20.0 in the pack.
@@ -207,6 +581,10 @@ pub struct EngineConfig {
     /// Explicit `[Sky]` overrides in `sun::SUN_KEYS` order; absent keys retain winning GMST values.
     pub sun_settings_overrides: [Option<f32>; 5],
     pub terrain_lod: TerrainLodDistances,
+    /// Object, actor and item LOD fade-out multipliers and the mesh LOD fade distances (#949).
+    pub lod_fade: LodFadeSettings,
+    /// `[General] uLargeRefLODGridSize`: an odd side in cells (#949).
+    pub large_ref_grid_size: i32,
     pub max_cell_commits_per_frame: usize,
     pub max_commit_micros_per_frame: u64,
     /// Cells outside the unload radius a frame may despawn. `0` despawns every one at once, which
@@ -233,13 +611,43 @@ pub struct EngineConfig {
     pub streaming_headroom_mib: usize,
     /// Controller frame target. Benchmark acceptance keeps its separate thresholds.
     pub streaming_frame_ms: f64,
-    /// Threads in the asset IO pool. `0` sizes it to the machine: a quarter of the hardware
-    /// threads, at least one and at most four. A nonzero count must be at most
-    /// `MAX_IO_THREADS`; a larger one is refused like a malformed number.
+    /// Threads in the asset IO pool. `0` sizes it to the machine: two-thirds of the hardware
+    /// threads while leaving at least two cores for main and render, clamped to `1..=16`. A
+    /// nonzero count must be at most `MAX_IO_THREADS`; a larger one is refused like a malformed
+    /// number.
     pub io_threads: usize,
     /// MiB of newly loaded render assets (meshes, textures) the renderer may
     /// prepare per frame. `0` prepares every asset the frame extracted.
     pub max_upload_mib_per_frame: usize,
+    /// Requested grass defaults on; startup requires a valid pack cache before rendering.
+    /// Automated baselines should explicitly pin their grass state.
+    pub grass: bool,
+    /// Retain the requested preference when an explicit terrain limit disables this session.
+    pub grass_disabled_by_terrain: bool,
+    /// Radius in exterior cells, clamped below the terrain stream radius.
+    pub grass_radius: i32,
+    /// Species batches admitted to the renderer each frame. Zero is unlimited.
+    pub grass_uploads_per_frame: usize,
+    pub grass_density_multiplier: f32,
+    /// Creation units between candidate slots (Skyrim's iMinGrassSize analogue).
+    pub grass_min_spacing: f32,
+    /// Creation units at which prefix density thinning starts and reaches zero.
+    pub grass_fade_start: f32,
+    pub grass_fade_end: f32,
+    /// Generated CPU instance pool budget, including resident and recently used cells.
+    pub grass_cache_mib: usize,
+    /// Maximum resolved species admitted per texture in authored GNAM order.
+    pub grass_max_types_per_texture: usize,
+    /// Minimum painted texture contribution, in 0..=1.
+    pub grass_texture_threshold: f32,
+    pub grass_enable_fade: bool,
+    /// Imported INI values and provenance, before explicit numeric CLI overrides.
+    pub grass_settings_report: Option<Arc<shared::grass_settings::Report>>,
+    /// Runtime support and streaming clamp diagnostics for imported grass settings.
+    pub grass_settings_diagnostics: Vec<String>,
+    /// Deferred argument/import error; public to preserve library struct update syntax.
+    #[doc(hidden)]
+    pub grass_settings_error: Option<String>,
     pub headless: bool,
     /// Keep a renderable window hidden for automated screenshot capture.
     pub hidden_window: bool,
@@ -267,6 +675,12 @@ pub struct EngineConfig {
     pub always_active: bool,
     /// Disable Bevy's GPU timing and pipeline-statistics query collection.
     pub no_render_diagnostics: bool,
+    /// Draw no object LOD, although the pack has it (`--no-object-lod`): nothing is read, hashed
+    /// or drawn for it, so a run with and a run without it use the same pack.
+    pub no_object_lod: bool,
+    /// Draw no tree LOD, although the pack has it (`--no-tree-lod`): nothing is read, hashed,
+    /// loaded, or drawn for it, so a run with and a run without it use the same pack.
+    pub no_tree_lod: bool,
     pub benchmark_only: bool,
     pub benchmark_frames: Option<u32>,
     pub benchmark_duration_secs: Option<f64>,
@@ -293,6 +707,10 @@ pub struct EngineConfig {
     /// Off by default: the report's summary is what acceptance reads; the series is for choosing
     /// run lengths and spotting drift within a run.
     pub benchmark_frame_times: Option<PathBuf>,
+    /// `--walk-camera-trace <file>`: write one CSV row per rendered frame with the frame time,
+    /// the physics ticks run, the body, the blended spring input and the WALK camera position.
+    /// Off by default. A diagnostic for stair-climb jitter (#511, #619).
+    pub walk_camera_trace: Option<PathBuf>,
     /// `--run-label <text>`: names an automated run in its window title, e.g. a benchmark's
     /// variant and round ([`EngineConfig::window_title`]).
     pub run_label: Option<String>,
@@ -339,6 +757,8 @@ pub struct EngineConfig {
     pub shots_out: Option<PathBuf>,
     /// Maximum settling time per shot, in seconds.
     pub shots_settle_timeout: f32,
+    /// Capture the ordinary main-camera mesh list as the control for room-culling comparisons.
+    pub shots_no_room_culling: bool,
     pub diagnostic_asset_fallbacks: bool,
     pub material_fixture: bool,
     pub terrain_water_fixture: bool,
@@ -348,31 +768,170 @@ pub struct EngineConfig {
     pub transform_bounds_fixture: bool,
     pub renderer_fixture: bool,
     pub streaming_fixture: bool,
-    /// Whether a streamed `LIGH` reference places a point light (`--lights`). Off by default, so
-    /// every run that does not ask for lights renders exactly as it did before.
+    /// Whether a streamed `LIGH` reference places a point light. On by default: retail lights every
+    /// placed `LIGH` reference and no INI key turns them off (#955, `RF-LIGHT-GPU-007`).
+    /// `--no-lights` turns them off, for example for profiling; `--lights` is the explicit default.
     pub lights: bool,
+    /// The horizontal field of view of every camera that is not the first-person camera, in
+    /// degrees: `[Display] fDefaultWorldFOV` (#904, #949). Retail default
+    /// [`RETAIL_DEFAULT_WORLD_FOV_DEGREES`]; source:
+    /// [q7a-camera-states.md](../../../docs/research/retail/q7a-camera-states.md).
+    pub world_fov_degrees: f32,
+    /// The horizontal field of view of the first-person (walking) camera, in degrees:
+    /// `[Display] fDefault1stPersonFOV` (#904, #949). Retail default
+    /// [`RETAIL_DEFAULT_FIRST_PERSON_FOV_DEGREES`]; source:
+    /// [q7a-camera-states.md](../../../docs/research/retail/q7a-camera-states.md).
+    pub first_person_fov_degrees: f32,
+    /// The distance of the camera's near plane, in Creation units: `[Display] fNearDistance`
+    /// (#949). Retail default [`RETAIL_NEAR_DISTANCE`]; source:
+    /// [skyrim-culling-rea-parity.md](../../../docs/research/skyrim-culling-rea-parity.md).
+    pub near_distance: f32,
+    /// `[Display] fLightLODStartFade`: the distance, in Creation units, at which a placed light's
+    /// distance fade begins (#955). Default [`RETAIL_LIGHT_LOD_START_FADE`].
+    pub light_lod_start_fade: f32,
+    /// `[Display] fLightLODRange`: the fade length added to the start fade for the end distance
+    /// (#955). Default [`RETAIL_LIGHT_LOD_RANGE`].
+    pub light_lod_range: f32,
+    /// `[General] fFlickeringLightDistance`: lights farther than this from the player keep their
+    /// last flicker or pulse fade (#955). Default [`RETAIL_FLICKERING_LIGHT_DISTANCE`].
+    pub flickering_light_distance: f32,
+    /// The `[Display]` keys of retail's HDR tonemap chain under the `skyrim` profile (#796, #361):
+    /// `bUseFilmicCurve`, the white scales, the eye adaptation scales, `fGamma` and the global
+    /// boosts. Every default is the compiled retail value (`retail_hdr.rs`).
+    pub retail_hdr: crate::retail_hdr::RetailHdrConfig,
+    /// Whether converted Papyrus scripts run (`--papyrus-scripts`): the first slice attaches a
+    /// small vetted set to the references that carry them. Off by default.
+    pub papyrus_scripts: bool,
     pub physics_fixture: bool,
 }
+
+/// Retail's default for `[Display] fLightLODStartFade`: 3500 Creation units (#955, #949).
+///
+/// Source tier: shipped INI. `Skyrim_Default.ini` sets `[Display] fLightLODStartFade=3500.0`;
+/// `Ultra.ini` does not set it. The distance dimmer reads it as the begin distance when no room
+/// template, cell or exterior override supplies one
+/// ([NEEDS 20 answer](https://github.com/Mudcrab-Team/skyrim_decomp/pull/1073), static, unverified at run time).
+pub const RETAIL_LIGHT_LOD_START_FADE: f32 = 3500.0;
+
+/// Retail's default for `[Display] fLightLODRange`: 500 Creation units (#955, #949).
+///
+/// Source tier: compiled executable default. No shipped INI default file sets it (the player's
+/// `Skyrim.ini` holds 4096, which is a tuned value, not a default). The end distance is
+/// `fLightLODStartFade + fLightLODRange`
+/// ([NEEDS 20 answer](https://github.com/Mudcrab-Team/skyrim_decomp/pull/1073)).
+pub const RETAIL_LIGHT_LOD_RANGE: f32 = 500.0;
+
+/// Retail's default for `[General] fFlickeringLightDistance`: 1024 Creation units (#955, #949).
+///
+/// Source tier: compiled executable default; no shipped default INI sets it
+/// ([NEEDS 20 answer](https://github.com/Mudcrab-Team/skyrim_decomp/pull/1073)).
+pub const RETAIL_FLICKERING_LIGHT_DISTANCE: f32 = 1024.0;
+
+/// Retail's default for `[Display] bDrawLandShadows` is off. See Mudcrab #949.
+pub const RETAIL_DRAW_LAND_SHADOWS: bool = false;
+
+/// `[Display] iShadowMapResolution=4096`, from the shipped `Ultra.ini` (line 4). Mudcrab defaults
+/// to the Ultra preset (#949). The compiled default is 2048, and Low / Medium / High set
+/// 1024 / 2048 / 2048.
+pub const ULTRA_SUN_SHADOW_MAP_SIZE: usize = 4096;
+
+/// `[Display] fShadowDistance=10000`, from the shipped `Ultra.ini` (line 6). Mudcrab defaults to
+/// the Ultra preset (#949). The compiled default is 8000, and Low / Medium / High set
+/// 3000 / 3000 / 8000.
+pub const ULTRA_SUN_SHADOW_DISTANCE: f32 = 10_000.0;
+
+/// The sun-shadow distance `--acceptance-screenshot` pins: `None`, the range fitted to the drawn
+/// grid and the camera height (`sun::sun_shadow_cascades`). With default command-line settings,
+/// where default grass widens the stream radius, the last cascade of the default acceptance camera
+/// ends at about 35,200 units. The fit changes with the radius and the camera offset.
+///
+/// The Ultra default ([`ULTRA_SUN_SHADOW_DISTANCE`]) is measured from the camera, and this
+/// scenario's camera is 20,000 units above the ground (`EngineConfig::camera_offset`), so 10,000
+/// would put the whole ground outside every cascade and the capture would show no sun shadows.
+/// Pinning `None` keeps overhead acceptance captures shadowed. The pin applies to every run that
+/// passes the flag, whatever its camera offset. It is applied before `--ini` files, so an explicit
+/// `[Display] fShadowDistance` still replaces it.
+pub const ACCEPTANCE_SCREENSHOT_SUN_SHADOW_DISTANCE: Option<f32> = None;
+
+/// `[Display] iNumSplits=2`. No shipped INI sets it, so this is the compiled default (the
+/// skyrim_decomp sun-shadow finding, PR 806, verified; the community dump agrees, unverified).
+pub const RETAIL_SUN_SHADOW_CASCADES: usize = 2;
+
+/// `[Display] fFirstSliceDistance=2000`, from the shipped `Skyrim_Default.ini` (line 17). It wins
+/// over the compiled 1250 because a shipped template outranks a compiled default (#949).
+pub const RETAIL_FIRST_SLICE_DISTANCE: f32 = 2_000.0;
+
+/// Retail's default for `[Display] fDefaultWorldFOV`: 80 degrees, **horizontal** (#904, #949).
+///
+/// Source tier: compiled executable default. No shipped INI (`Ultra.ini`, `Skyrim_Default.ini`)
+/// sets the key. `PlayerCamera` reads it at construction (SkyrimSE 1.7.104.0, `0x1408f79f0`;
+/// `docs/research/retail/q7a-camera-states.md`, "FOV", confidence high). The community default
+/// dump lists the same 80 (unverified for 1.7.104; a cross-check only). A retail capture at 16:9
+/// confirms the value and that it is horizontal: 80 degrees horizontal, 50.534 vertical
+/// ([gpu_state.md](../../../research_notes/Skyrim%20native%20tone%20mapping/gpu_state.md)).
+pub const RETAIL_DEFAULT_WORLD_FOV_DEGREES: f32 = 80.0;
+
+/// Retail's default for `[Display] fDefault1stPersonFOV`: 80 degrees, **horizontal** (#904, #949).
+/// Same source and tier as [`RETAIL_DEFAULT_WORLD_FOV_DEGREES`]
+/// ([q7a-camera-states.md](../../../docs/research/retail/q7a-camera-states.md)). Retail uses it
+/// only while the camera is in the first-person state (`0x1408fb1e0`).
+pub const RETAIL_DEFAULT_FIRST_PERSON_FOV_DEGREES: f32 = 80.0;
+
+/// Retail's default for `[Display] fNearDistance`: 15 Creation units (#949).
+///
+/// Source tier: observed retail value. A read-only capture of the main camera on SkyrimSE
+/// 1.7.104.0 holds the frustum near distance 15 (`docs/research/skyrim-culling-rea-parity.md`,
+/// "Gallows Rock west doorway"; `crates/engine/tests/fixtures/gallows-rock-seam.json`). Only the
+/// value 15 is observed. The key name `fNearDistance` and its link to this value come from the
+/// community default dump (unverified for 1.7.104, which also lists 15). Nothing traces that the
+/// executable reads the camera's near distance from this key. No shipped INI sets it.
+///
+/// Room culling uses the same distance to find the player's starting room
+/// ([`crate::room_culling::RoomCullingNear`]), so the render near plane and the room lookup cannot
+/// differ.
+pub const RETAIL_NEAR_DISTANCE: f32 = 15.0;
+
+/// The smallest and largest horizontal field of view the engine accepts, in degrees. They bound
+/// the settings slider and the two `[Display]` INI keys. **A Mudcrab-only bound**, set to keep
+/// the slider usable and the projection valid. The slider used to span 30 to 110 vertical degrees
+/// (about 51 to 133 horizontal at 16:9), and this range keeps a similar reach for a horizontal
+/// angle.
+pub const FOV_RANGE_DEGREES: (f32, f32) = (30.0, 140.0);
+
+/// The largest `fNearDistance` the engine accepts, in Creation units. **A Mudcrab-only sanity bound**, set
+/// to keep an INI value from inverting the frustum: it is far below the smallest far plane the
+/// camera starts with (24,576 units at a stream radius of 1).
+pub const MAX_NEAR_DISTANCE: f32 = 1000.0;
 
 impl Default for EngineConfig {
     /// Start with the standard engine settings and optional profiling diagnostics disabled.
     fn default() -> Self {
+        let grass = shared::grass_settings::GrassSettings::default();
         Self {
+            grass_tuning: None,
+            grass_tuning_info: false,
             settings_overrides: Vec::new(),
             assets_dir: PathBuf::from("modern_assets"),
             bug_report_dir: None,
-            worldspace_id: 0x3c,
+            worldspace_id: DEFAULT_WORLDSPACE_ID,
             start_grid: (0, 0),
             // Skyrim's default `uGridsToLoad=5`.
             stream_radius: 2,
             unload_radius: 3,
-            sun_shadow_distance_limit: None,
+            grass_terrain_radii: None,
+            sun_shadow_distance_limit: Some(ULTRA_SUN_SHADOW_DISTANCE),
+            sun_shadow_map_size: ULTRA_SUN_SHADOW_MAP_SIZE,
+            sun_shadow_cascades: RETAIL_SUN_SHADOW_CASCADES,
+            sun_first_slice_distance: RETAIL_FIRST_SLICE_DISTANCE,
+            land_shadows: RETAIL_DRAW_LAND_SHADOWS,
             sun_position: None,
             weather: None,
             game_hour: crate::sun::RETAIL_GAME_HOUR, // GLOB 0x38 `GameHour` = 8.0 in the pack
             timescale: 20.0,
             sun_settings_overrides: [None; 5],
             terrain_lod: TerrainLodDistances::default(),
+            lod_fade: LodFadeSettings::default(),
+            large_ref_grid_size: ULTRA_LARGE_REF_LOD_GRID_SIZE,
             max_cell_commits_per_frame: 1,
             max_commit_micros_per_frame: 16_670,
             max_cell_unloads_per_frame: 2,
@@ -392,13 +951,28 @@ impl Default for EngineConfig {
             streaming_costs: None,
             streaming_headroom_mib: 2_048,
             streaming_frame_ms: 16.67,
-            // A quarter of the hardware threads, chosen at startup (see `app::io_pool_threads`).
+            // Scaled to hardware threads, chosen at startup (see `app::io_pool_threads`).
             io_threads: 0,
             // Three 2K BC7/UASTC textures with a full mip chain (~5.3 MiB each):
             // a cell's new textures spread over a few frames instead of landing
             // in one 13 ms upload burst, and at 60 fps the budget still admits
             // far more new assets than the streaming radius can produce.
             max_upload_mib_per_frame: 16,
+            grass: true,
+            grass_disabled_by_terrain: false,
+            grass_radius: grass.cell_radius,
+            grass_uploads_per_frame: 2,
+            grass_density_multiplier: 1.0,
+            grass_min_spacing: grass.min_grass_size as f32,
+            grass_fade_start: grass.start_fade_distance as f32,
+            grass_fade_end: (grass.start_fade_distance + grass.fade_range) as f32,
+            grass_cache_mib: 64,
+            grass_max_types_per_texture: grass.max_grass_types_per_texture as usize,
+            grass_texture_threshold: grass.texture_pct_threshold as f32,
+            grass_enable_fade: grass.enable_grass_fade,
+            grass_settings_report: None,
+            grass_settings_diagnostics: Vec::new(),
+            grass_settings_error: None,
             headless: false,
             hidden_window: false,
             background_window: false,
@@ -415,6 +989,8 @@ impl Default for EngineConfig {
             stdin_console: false,
             always_active: false,
             no_render_diagnostics: false,
+            no_object_lod: false,
+            no_tree_lod: false,
             benchmark_only: false,
             benchmark_frames: None,
             benchmark_duration_secs: None,
@@ -431,6 +1007,7 @@ impl Default for EngineConfig {
             benchmark_jump: None,
             benchmark_output: PathBuf::from("benchmark-report.json"),
             benchmark_frame_times: None,
+            walk_camera_trace: None,
             run_label: None,
             accept_min_fps: 60.0,
             accept_p95_ms: 16.67,
@@ -456,6 +1033,7 @@ impl Default for EngineConfig {
             matched_route: None,
             shots_out: None,
             shots_settle_timeout: crate::shots::SETTLE_TIMEOUT_SECONDS,
+            shots_no_room_culling: false,
             diagnostic_asset_fallbacks: false,
             material_fixture: false,
             terrain_water_fixture: false,
@@ -463,7 +1041,15 @@ impl Default for EngineConfig {
             transform_bounds_fixture: false,
             renderer_fixture: false,
             streaming_fixture: false,
-            lights: false,
+            lights: true,
+            world_fov_degrees: RETAIL_DEFAULT_WORLD_FOV_DEGREES,
+            first_person_fov_degrees: RETAIL_DEFAULT_FIRST_PERSON_FOV_DEGREES,
+            near_distance: RETAIL_NEAR_DISTANCE,
+            light_lod_start_fade: RETAIL_LIGHT_LOD_START_FADE,
+            light_lod_range: RETAIL_LIGHT_LOD_RANGE,
+            flickering_light_distance: RETAIL_FLICKERING_LIGHT_DISTANCE,
+            retail_hdr: crate::retail_hdr::RetailHdrConfig::default(),
+            papyrus_scripts: false,
             physics_fixture: false,
         }
     }
@@ -491,11 +1077,15 @@ Assets and start position:
   --always-active                     keep simulating when the primary window loses focus
   --stdin-console                     accept developer console commands on stdin
   --no-render-diagnostics             disable GPU timing and pipeline-statistics queries
+  --no-object-lod                     draw no object LOD although the pack has it (terrain LOD is unchanged)
+  --no-tree-lod                       draw no tree LOD although the pack has it (terrain LOD is unchanged)
   --allow-incomplete-assets             run despite a failed manifest or integration-report gate
   --headless                            run without opening a window
   --hidden-window                       render screenshots without showing a window
   --background-window                   open the window behind other windows without taking focus
-  --lights                              place a point light for each streamed LIGH reference
+  --lights                              place a point light for each streamed LIGH reference (the default)
+  --no-lights                           place no point lights, for example for profiling
+  --papyrus-scripts                     run the first slice of converted Papyrus scripts
 
 Streaming:
   --ini <file>                        layer Skyrim INI settings; CLI options override files
@@ -517,6 +1107,19 @@ Streaming:
   --auto-fly-speed <units/s>            fly the camera forward at this speed; 0 holds it still
   --route <file>                        follow a route file's waypoints at its speed (a JSON file; see scripts/routes)
 
+Grass (enabled by default with a valid cache):
+  --grass                              force authored grass on for this session
+  --no-grass                           force grass off for this session (last switch wins)
+  --grass-tuning <path>                hot-reload appearance TOML (or MUDCRAB_GRASS_TUNING)
+  --grass-tuning-info <path>           print appearance provenance JSON; no window or GPU
+  --grass-radius <cells>               generated cell radius (default: 2)
+  --grass-uploads-per-frame <count>     species upload budget; 0 is unlimited (default: 2)
+  --grass-density <scale>              density multiplier (default: 1)
+  --grass-min-spacing <units>          candidate spacing (default: 20)
+  --grass-fade-start <units>           fade start distance (default: 7000)
+  --grass-fade-end <units>             fade end distance (default: 8000)
+  --grass-cache-mib <MiB>              generated CPU cache; 0 is unlimited (default: 64)
+
 Benchmark and profiling:
   --benchmark-only                      run the synthetic benchmark; opens no world database
   --benchmark-frames <count>            stop after this many measured frames
@@ -535,6 +1138,7 @@ Benchmark and profiling:
   --benchmark-output <file>             benchmark report path (default: benchmark-report.json)
   --frame-budget-ms <ms>                frame time the report counts frames over (default: 6.25, 160 fps)
   --benchmark-frame-times [<file>]      write every measured frame time to this CSV file
+  --walk-camera-trace <file>            write the WALK camera, body and frame time of every frame to this CSV file
   --run-label [<text>]                  name the run in the window title
   --synthetic-instances <count>         instances in the synthetic benchmark (default: 250000)
   --accept-min-fps <fps>                fail the run below this average frame rate (default: 60)
@@ -555,10 +1159,11 @@ Benchmark and profiling:
   --image-space-slot <slot>            sunrise|day|sunset|night; requires --image-space-weather
   --visual-preset <vivid|cool-gray>      select sky and grading look (default: cool-gray)
   --game-hour <hour>                   initial hour, 0 <= hour < 24 (default 8; captures freeze)
-  --weather <editor id|form id>        force a weather's day sky and fog colours (test aid; default: none)
+  --weather <editor id|form id>        force one WTHR record for sky, fog, light, image space and LOD (default: SkyrimClear)
   --timescale <scale>                  game seconds per real second (default 20; 0 freezes)
   --sun-position <azimuth,elevation>     sun bearing clockwise from north and elevation above horizon, degrees
   --shots <file>                        render the camera poses in a shots file, one PNG each, then exit
+  --shots-no-room-culling              capture with room filtering disabled (requires --shots)
   --shots-settle-timeout <seconds>      maximum settling time per shot (default: 30, maximum: 600)
   --shots-out <dir>                     where the shots' PNGs and shots.log go (default: beside the shots file)
   --water-time <seconds>                pin the water's wave phase so captures match
@@ -737,6 +1342,84 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl EngineConfig {
+    /// The terrain and object LOD distances in force.
+    pub fn lod_distances(&self) -> TerrainLodDistances {
+        TerrainLodDistances {
+            near_grid_radius: (self.stream_radius >= 0).then_some(self.stream_radius),
+            ..self.terrain_lod
+        }
+    }
+
+    pub(crate) fn assets_dir(&self) -> &std::path::Path {
+        &self.assets_dir
+    }
+
+    pub(crate) fn tree_lod_disabled(&self) -> bool {
+        self.no_tree_lod
+    }
+
+    pub(crate) fn stream_radius(&self) -> i32 {
+        self.stream_radius
+    }
+
+    pub(crate) fn terrain_lod(&self) -> &TerrainLodDistances {
+        &self.terrain_lod
+    }
+
+    pub fn visual_profile(&self) -> VisualProfile {
+        self.visual_profile
+    }
+
+    pub fn worldspace_id(&self) -> u32 {
+        self.worldspace_id
+    }
+
+    pub fn weather(&self) -> Option<&str> {
+        self.weather.as_deref()
+    }
+
+    pub fn visual_preset(&self) -> SceneVisualPreset {
+        self.visual_preset
+    }
+
+    /// Cells from the camera's cell to the edge of the large-reference grid:
+    /// `uLargeRefLODGridSize` is the side, so the radius is half of it, rounded down.
+    pub fn large_ref_grid_radius(&self) -> i32 {
+        self.large_ref_grid_size.max(1) / 2
+    }
+
+    /// Effective width (in exterior cells around the camera's cell) of the `0x8000`
+    /// large-reference block override (RF-LOD-006), or `None` when disabled.
+    ///
+    /// Retail evaluates block overlap against `uLargeRefLODGridSize` whenever exterior LOD is
+    /// drawn (`stream_radius >= 0`) and `large_ref_grid_size > 0`, without requiring
+    /// `uLargeRefLODGridSize / 2 > stream_radius` (so Low preset width 5 stays active).
+    pub fn effective_large_ref_grid_size(&self) -> Option<i32> {
+        (self.stream_radius >= 0 && self.large_ref_grid_size > 0)
+            .then_some(self.large_ref_grid_size)
+    }
+
+    /// The horizontal field of view this run's camera starts with, in degrees. Retail uses the
+    /// first-person value in the first-person state and the world value otherwise
+    /// (`0x1408fb1e0`, [q7a-camera-states.md](../../../docs/research/retail/q7a-camera-states.md)).
+    /// The walking camera is the first-person one; every automated run (shots, benchmarks,
+    /// fixtures, auto-fly and route runs) uses a world camera. Mudcrab picks the key once at
+    /// launch. Retail picks it by camera state at run time, so a switch while playing (such as
+    /// toggling noclip) is not modelled.
+    pub fn camera_fov_degrees(&self) -> f32 {
+        if self.interactive_world_physics() {
+            self.first_person_fov_degrees
+        } else {
+            self.world_fov_degrees
+        }
+    }
+
+    /// Test the configured GNAM limit after admission (default 2 admits three).
+    /// Selection order follows spud (MIT, chasmlol/spud).
+    pub(crate) fn effective_grass_species_cap(&self) -> usize {
+        self.grass_max_types_per_texture.saturating_add(1)
+    }
+
     pub fn streaming_controls_enabled(&self) -> bool {
         self.adaptive_streaming || self.max_streaming_backlog != 0 || self.streaming_memory_mib != 0
     }
@@ -817,6 +1500,61 @@ impl EngineConfig {
         }
     }
 
+    /// Reject malformed grass options, including programmatic configuration.
+    pub fn validate_grass(&self) -> Result<(), String> {
+        if let Some(error) = &self.grass_settings_error {
+            return Err(error.clone());
+        }
+        let world_grass = self.grass && self.loads_world();
+        if world_grass && (self.grass_radius == i32::MAX || self.stream_radius > MAX_STREAM_RADIUS)
+        {
+            return Err("grass radius exceeds the terrain streaming coordinate range".into());
+        }
+        if self.grass_min_spacing.is_finite() && self.grass_min_spacing < 8.0 {
+            return Err(format!(
+                "grass spacing/iMinGrassSize {} is below MudCrab's generator safety minimum 8; this Skyrim setting cannot be applied exactly",
+                self.grass_min_spacing
+            ));
+        }
+        if self.grass_radius < 0
+            || (world_grass && (self.grass_radius == 0 || self.stream_radius < 2))
+            || self.grass_uploads_per_frame == usize::MAX
+            || !self.grass_density_multiplier.is_finite()
+            || !(0.0..=16.0).contains(&self.grass_density_multiplier)
+            || !self.grass_min_spacing.is_finite()
+            || self.grass_min_spacing < 8.0
+            || !self.grass_fade_start.is_finite()
+            || !self.grass_fade_end.is_finite()
+            || self.grass_fade_start < 0.0
+            || self.grass_fade_end < self.grass_fade_start
+            || (self.grass_enable_fade && self.grass_fade_end == self.grass_fade_start)
+            || self.grass_cache_mib == usize::MAX
+            || !self.grass_texture_threshold.is_finite()
+            || !(0.0..=1.0).contains(&self.grass_texture_threshold)
+        {
+            return Err("invalid grass configuration: enabled grass requires radius >= 1 and terrain radius >= 2; density 0..16, spacing >= 8, texture threshold 0..1, finite fade end >= start >= 0 (strictly greater when fading is enabled), and valid upload/cache budgets are required".into());
+        }
+        Ok(())
+    }
+
+    /// Grass stays inside terrain's committed streaming window.
+    pub fn effective_grass_radius(&self) -> i32 {
+        self.grass_radius
+            .min(self.stream_radius.saturating_sub(1).max(0))
+    }
+
+    /// Keep fade support inside the generated ring, scaling the ramp proportionally.
+    /// A cell leaving that ring is at least `radius * cell_size` from the camera.
+    pub fn effective_grass_fade(&self) -> (f32, f32) {
+        if !self.grass_enable_fade {
+            return (self.grass_fade_start, self.grass_fade_end);
+        }
+        let end = self
+            .grass_fade_end
+            .min(self.effective_grass_radius() as f32 * shared::grass::GRASS_CELL_SIZE);
+        (self.grass_fade_start * (end / self.grass_fade_end), end)
+    }
+
     /// The per-frame render-asset upload budget in bytes, or `None` when
     /// uploads are unlimited (`--max-upload-mib-per-frame 0`).
     pub fn max_upload_bytes_per_frame(&self) -> Option<usize> {
@@ -853,8 +1591,38 @@ impl EngineConfig {
             && !self.physics_fixture
     }
 
+    /// Where `setup_world` stands the camera relative to the point it looks at, the centre of
+    /// the cell at the origin of the world grid: the acceptance screenshot is taken from far
+    /// above it, the walk-around view from behind and above it. `sun_shadow_cascades` and
+    /// `benchmark_jump_position` measure from the same height, so the offsets live here rather
+    /// than in two places.
+    pub(crate) fn camera_offset(&self) -> Vec3 {
+        if self.streaming_benchmark_route_speed.is_some() {
+            Vec3::new(0.0, 6000.0, 0.0)
+        } else if self.acceptance_screenshot.is_some() {
+            self.screenshot_camera_offset
+                .map(Vec3::from)
+                .unwrap_or(Vec3::new(0.0, 20_000.0, 1000.0))
+        } else {
+            Vec3::new(0.0, 1200.0, 2500.0)
+        }
+    }
+
     pub fn from_env() -> Result<ConfigAction, ConfigError> {
-        Self::from_args(std::env::args().skip(1))
+        let mut action = Self::from_args(std::env::args().skip(1))?;
+        if let ConfigAction::Run(config) = &mut action
+            && config.grass_tuning.is_none()
+        {
+            config.grass_tuning = std::env::var_os("MUDCRAB_GRASS_TUNING")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from);
+        }
+        Ok(action)
+    }
+
+    /// Whether startup loads converted world data, including the streaming fixture's world.
+    pub(crate) fn loads_world(&self) -> bool {
+        self.streaming_fixture || (!self.benchmark_only && self.non_streaming_fixture().is_none())
     }
 
     /// Whether this is a benchmark run: `--benchmark-frames` or `--benchmark-duration` was given.
@@ -925,6 +1693,15 @@ impl EngineConfig {
             return Ok(ConfigAction::Version);
         }
         let mut config = Self::default();
+        // The overhead acceptance camera states its own sun-shadow distance, so it does not lose
+        // its ground shadows past `ULTRA_SUN_SHADOW_DISTANCE`. `--ini` is applied after it and
+        // still wins.
+        if args
+            .iter()
+            .any(|argument| argument == "--acceptance-screenshot")
+        {
+            config.sun_shadow_distance_limit = ACCEPTANCE_SCREENSHOT_SUN_SHADOW_DISTANCE;
+        }
         let mut ini = SkyrimIni::default();
         for pair in args.windows(2) {
             if pair[0] == "--ini" {
@@ -938,12 +1715,16 @@ impl EngineConfig {
                 }
             }
         }
+        // Defer generator values until CLI grass switches resolve the imported draw state.
+        // Inactive grass must not inherit unsupported INI generator values.
+        config.grass = false;
         ini.apply(&mut config);
         config.settings_overrides.extend(
             args.iter()
                 .filter(|argument| argument.starts_with("--"))
                 .cloned(),
         );
+        let mut grass_options = grass_ini::Options::default();
         let mut args = args.into_iter().peekable();
         while let Some(argument) = args.next() {
             match argument.as_str() {
@@ -1003,6 +1784,7 @@ impl EngineConfig {
                     config.start_grid.1 = take_value("--grid-y", "a cell coordinate", args.next())?;
                 }
                 "--stream-radius" => {
+                    grass_options.explicit_stream_radius = true;
                     let raw = take_raw("--stream-radius", STREAM_RADIUS_EXPECTED, args.next())?;
                     let value = raw
                         .parse::<i32>()
@@ -1020,6 +1802,35 @@ impl EngineConfig {
                 }
                 "--headless" => config.headless = true,
                 "--hidden-window" => config.hidden_window = true,
+                "--grass" => grass_options.requested = Some(true),
+                "--no-grass" => grass_options.requested = Some(false),
+                "--grass-tuning" => {
+                    config.grass_tuning = Some(PathBuf::from(take_raw(
+                        "--grass-tuning",
+                        "a grass appearance TOML path",
+                        args.next(),
+                    )?));
+                }
+                "--grass-tuning-info" => {
+                    config.grass_tuning = Some(PathBuf::from(take_raw(
+                        "--grass-tuning-info",
+                        "a grass appearance TOML path",
+                        args.next(),
+                    )?));
+                    config.grass_tuning_info = true;
+                }
+                "--grass-radius"
+                | "--grass-uploads-per-frame"
+                | "--grass-density"
+                | "--grass-min-spacing"
+                | "--grass-fade-start"
+                | "--grass-fade-end"
+                | "--grass-cache-mib" => {
+                    // Missing values must not consume another option. Validation also runs
+                    // for configurations constructed directly by library callers.
+                    let value = args.next_if(|value| !value.starts_with("--"));
+                    grass_options.add_numeric(argument, value);
+                }
                 "--background-window" => config.background_window = true,
                 "--max-unloads-per-frame" => {
                     config.max_cell_unloads_per_frame = take_value(
@@ -1060,6 +1871,13 @@ impl EngineConfig {
                         "a MiB size that fits bytes, 0 to disable",
                         args.next(),
                     )?;
+                }
+                "--walk-camera-trace" => {
+                    config.walk_camera_trace = Some(take_value(
+                        "--walk-camera-trace",
+                        "a file path for the per-frame WALK camera trace",
+                        args.next(),
+                    )?);
                 }
                 "--streaming-costs" => {
                     config.streaming_costs = Some(take_value(
@@ -1456,6 +2274,9 @@ impl EngineConfig {
                 "--always-active" => config.always_active = true,
                 "--stdin-console" => config.stdin_console = true,
                 "--no-render-diagnostics" => config.no_render_diagnostics = true,
+                "--no-object-lod" => config.no_object_lod = true,
+                "--no-tree-lod" => config.no_tree_lod = true,
+                "--shots-no-room-culling" => config.shots_no_room_culling = true,
                 "--shots-settle-timeout" => {
                     const EXPECTED: &str = "a positive number of seconds up to 600";
                     let raw = take_raw("--shots-settle-timeout", EXPECTED, args.next())?;
@@ -1512,10 +2333,13 @@ impl EngineConfig {
                 "--renderer-fixture" => config.renderer_fixture = true,
                 "--streaming-fixture" => config.streaming_fixture = true,
                 "--lights" => config.lights = true,
+                "--no-lights" => config.lights = false,
+                "--papyrus-scripts" => config.papyrus_scripts = true,
                 "--physics-fixture" => config.physics_fixture = true,
                 unknown => return Err(ConfigError::unrecognized(unknown)),
             }
         }
+        ini.claim_active_fov(&mut config);
         if config.terrain_water_fixture_msaa != Msaa::Off && !config.terrain_water_fixture {
             return Err(ConfigError::MissingRequirement {
                 option: "--terrain-water-fixture-msaa",
@@ -1571,7 +2395,23 @@ impl EngineConfig {
                 requires: "--profile-output",
             });
         }
+        if config.shots_no_room_culling && config.shots.is_none() {
+            return Err(ConfigError::MissingRequirement {
+                option: "--shots-no-room-culling",
+                requires: "--shots",
+            });
+        }
+        // The profile owns the grade default. `--color-grade` is refused under `skyrim`, so the
+        // default only applies when the flag is absent.
+        if !config
+            .settings_overrides
+            .iter()
+            .any(|flag| flag == "--color-grade")
+        {
+            config.color_grade = config.visual_profile.default_color_grade();
+        }
         config.check_visual_profile()?;
+        grass_options.apply(&mut config);
         config.drop_jump_the_run_would_overwrite();
         Ok(ConfigAction::Run(Box::new(config)))
     }
@@ -1944,6 +2784,85 @@ mod tests {
         ("footprint_guard.py", "--log"),
         ("test_footprint_guard.py", "--limit-gib"),
         ("test_footprint_guard.py", "--log"),
+        // pr_size.py is the advisory GitHub pull request size labeler. It reads
+        // an API file list and never launches the engine, so both options belong
+        // to its own CLI. Any other script passing them still fails the audit.
+        ("pr_size.py", "--files"),
+        ("pr_size.py", "--github-output"),
+        // assign_milestones.py is the GitHub issue and pull request milestone
+        // helper. It never launches the engine: it reads and writes the tracker
+        // through `gh api`, so its own CLI and the gh flags belong to it alone.
+        ("assign_milestones.py", "--repository"),
+        ("assign_milestones.py", "--default-branch"),
+        ("assign_milestones.py", "--dry-run"),
+        ("assign_milestones.py", "--item"),
+        ("assign_milestones.py", "--paginate"),
+        ("assign_milestones.py", "--slurp"),
+        ("assign_milestones.py", "--method"),
+        // workspace.py owns its storage CLI and forwards Cargo and Git options. It
+        // never launches the engine, so its flags are not engine options.
+        ("workspace.py", "--apply"),
+        ("workspace.py", "--artifact-dir"),
+        ("workspace.py", "--cached"),
+        ("workspace.py", "--exclude-standard"),
+        ("workspace.py", "--others"),
+        ("workspace.py", "--get"),
+        ("workspace.py", "--git-common-dir"),
+        ("workspace.py", "--git-hook"),
+        ("workspace.py", "--isolated"),
+        ("workspace.py", "--needed-gib"),
+        ("workspace.py", "--older-than-days"),
+        ("workspace.py", "--out-dir"),
+        ("workspace.py", "--path-format"),
+        ("workspace.py", "--repo"),
+        ("workspace.py", "--root"),
+        ("workspace.py", "--show-toplevel"),
+        ("workspace.py", "--target-dir"),
+        ("workspace.py", "--build-plan"),
+        ("workspace.py", "--keep"),
+        ("workspace.py", "--keep-days"),
+        ("workspace.py", "--normal-priority"),
+        // sccache options: workspace.py asks the sccache server where it caches.
+        ("workspace.py", "--show-stats"),
+        ("workspace.py", "--stats-format"),
+        ("workspace.py", "--isolated-ttl-hours"),
+        ("workspace.py", "--message-format"),
+        ("workspace.py", "--no-run"),
+        ("workspace.py", "--open"),
+        ("workspace.py", "--timings"),
+        // The retail-claim checker owns its diff range, repository path and the
+        // stand-in audit modes. It never launches the engine.
+        ("check_retail_claims.py", "--base"),
+        ("check_retail_claims.py", "--head"),
+        ("check_retail_claims.py", "--repo"),
+        ("check_retail_claims.py", "--audit"),
+        ("check_retail_claims.py", "--baseline"),
+        ("check_retail_claims.py", "--write-baseline"),
+        ("check_retail_claims.py", "--check-issues"),
+        // sync_branch.py merges origin/main and drives git and the inventory tool. It never
+        // launches the engine, so these options belong to its own CLI and its Git commands.
+        ("sync_branch.py", "--base"),
+        ("sync_branch.py", "--base-root"),
+        ("sync_branch.py", "--detach"),
+        ("sync_branch.py", "--diff-filter"),
+        ("sync_branch.py", "--dry-run"),
+        ("sync_branch.py", "--extraction"),
+        ("sync_branch.py", "--force"),
+        ("sync_branch.py", "--head"),
+        ("sync_branch.py", "--ignore-unmatch"),
+        ("sync_branch.py", "--inventory-command"),
+        ("sync_branch.py", "--is-ancestor"),
+        ("sync_branch.py", "--name-only"),
+        ("sync_branch.py", "--no-edit"),
+        ("sync_branch.py", "--no-fetch"),
+        ("sync_branch.py", "--no-ff"),
+        ("sync_branch.py", "--no-messages"),
+        ("sync_branch.py", "--repo"),
+        ("sync_branch.py", "--review-sources"),
+        ("sync_branch.py", "--show-toplevel"),
+        ("sync_branch.py", "--theirs"),
+        ("sync_branch.py", "--verify"),
+        ("sync_branch.py", "--write-tree"),
     ];
 
     /// Flags consumed by Cargo, Git, `world-inspect`, the dynamic loader,
@@ -2104,14 +3023,44 @@ mod tests {
         }
     }
 
-    /// The option literals the parser's `match` arms name, in source order.
+    #[test]
+    /// Appearance files are opt-in and both CLI modes require a path without consuming flags.
+    fn grass_tuning_cli_selection_and_missing_paths() {
+        let defaults = run_config(&[]);
+        assert!(defaults.grass_tuning.is_none());
+        assert!(!defaults.grass_tuning_info);
+        let selected = run_config(&["--grass-tuning", "settings.toml"]);
+        assert_eq!(selected.grass_tuning, Some(PathBuf::from("settings.toml")));
+        assert!(!selected.grass_tuning_info);
+        let info = run_config(&["--grass-tuning-info", "receipt.toml"]);
+        assert_eq!(info.grass_tuning, Some(PathBuf::from("receipt.toml")));
+        assert!(info.grass_tuning_info);
+        for option in ["--grass-tuning", "--grass-tuning-info"] {
+            for args in [vec![option], vec![option, "--grass"]] {
+                assert!(matches!(
+                    parse_error(&args),
+                    ConfigError::InvalidValue { .. }
+                ));
+            }
+        }
+    }
+
+    /// The option literals in single and grouped argument match arms, in source order.
     fn parser_options() -> Vec<&'static str> {
         CONFIG_SOURCE
             .lines()
+            .skip_while(|line| *line != "            match argument.as_str() {")
+            .skip(1)
+            .take_while(|line| *line != "            }")
             .filter_map(|line| {
-                let (option, rest) = leading_quoted(line)?;
+                let line = line.trim_start();
+                let (option, rest) = leading_quoted(line.strip_prefix('|').unwrap_or(line))?;
                 // The bare `--` arm is a no-op marker, not an option to document.
-                (rest.trim_start().starts_with("=>") && option != "--").then_some(option)
+                ((matches!(option, "-h" | "-V") || option.starts_with("--"))
+                    && !option.contains(char::is_whitespace)
+                    && (rest.trim().is_empty() || rest.trim_start().starts_with("=>"))
+                    && option != "--")
+                    .then_some(option)
             })
             .collect()
     }
@@ -2160,6 +3109,173 @@ mod tests {
         ] {
             assert!(parse_error(args).to_string().contains("--weather"));
         }
+    }
+
+    #[test]
+    /// Verify grass defaults on and numeric options are finite without consuming next flags.
+    fn grass_options_default_on_finite_and_do_not_consume_next_flags() {
+        assert!(EngineConfig::default().grass);
+        let config = EngineConfig::run_from_args(
+            [
+                "--grass",
+                "--grass-density",
+                "1.75",
+                "--grass-min-spacing",
+                "48",
+                "--grass-radius",
+                "4",
+                "--grass-uploads-per-frame",
+                "0",
+            ]
+            .map(str::to_owned),
+        );
+        assert!(config.grass);
+        assert_eq!(config.grass_density_multiplier, 1.75);
+        assert_eq!(config.grass_min_spacing, 48.0);
+        assert_eq!(config.grass_uploads_per_frame, 0);
+        assert_eq!(config.effective_grass_radius(), 4);
+        assert_eq!(config.stream_radius, 5);
+        assert!(config.validate_grass().is_ok());
+        let invalid =
+            EngineConfig::run_from_args(["--grass-density", "--headless"].map(str::to_owned));
+        assert!(invalid.headless);
+        assert!(invalid.validate_grass().is_err());
+        for value in ["NaN", "inf", "oops"] {
+            let invalid =
+                EngineConfig::run_from_args(["--grass-density", value].map(str::to_owned));
+            assert!(invalid.validate_grass().is_err());
+        }
+        assert!(
+            EngineConfig {
+                grass_min_spacing: f32::INFINITY,
+                ..EngineConfig::default()
+            }
+            .validate_grass()
+            .is_err()
+        );
+    }
+
+    /// No-world modes retain their requested terrain radii when grass cannot render.
+    #[test]
+    fn g3_inactive_grass_preserves_no_world_streaming_settings() {
+        for mode in [
+            "--benchmark-only",
+            "--material-fixture",
+            "--terrain-water-fixture",
+            "--transform-bounds-fixture",
+            "--renderer-fixture",
+            "--physics-fixture",
+        ] {
+            for grass_first in [false, true] {
+                let mut args = vec![mode, "--grass-radius", "7"];
+                args.insert(if grass_first { 0 } else { args.len() }, "--grass");
+                let config = EngineConfig::run_from_args(args.into_iter().map(str::to_owned));
+                assert_eq!(
+                    (config.stream_radius, config.unload_radius),
+                    (2, 3),
+                    "{mode}, grass first: {grass_first}"
+                );
+                let explicit = EngineConfig::run_from_args(
+                    [
+                        mode,
+                        "--grass",
+                        "--grass-radius",
+                        "7",
+                        "--stream-radius",
+                        "1",
+                    ]
+                    .map(str::to_owned),
+                );
+                assert_eq!((explicit.stream_radius, explicit.unload_radius), (1, 2));
+                assert!(explicit.validate_grass().is_ok(), "{mode}");
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("radius.ini");
+        std::fs::write(&path, "[General]\nuGridsToLoad=9\n").unwrap();
+        let imported = EngineConfig::run_from_args([
+            "--benchmark-only".to_owned(),
+            "--grass".to_owned(),
+            "--grass-radius".to_owned(),
+            "7".to_owned(),
+            "--ini".to_owned(),
+            path.to_string_lossy().into_owned(),
+        ]);
+        assert_eq!((imported.stream_radius, imported.unload_radius), (4, 5));
+    }
+
+    /// Converted-world and streaming-fixture grass still expand the terrain ring.
+    #[test]
+    fn g3_active_world_grass_still_expands_streaming_settings() {
+        for mode in [None, Some("--streaming-fixture")] {
+            let mut args = vec!["--grass", "--grass-radius", "7"];
+            args.extend(mode);
+            let config = EngineConfig::run_from_args(args.into_iter().map(str::to_owned));
+            assert!(config.grass);
+            assert!(config.validate_grass().is_ok());
+            assert_eq!((config.stream_radius, config.unload_radius), (8, 9));
+            assert_eq!(config.effective_grass_radius(), 7);
+        }
+    }
+
+    #[test]
+    /// Verify grass fade reaches zero before a cell can leave its generated ring.
+    fn grass_fade_reaches_zero_before_a_cell_can_leave_its_generated_ring() {
+        for radius in 1..5 {
+            let config = EngineConfig {
+                grass: true,
+                grass_radius: radius,
+                stream_radius: radius + 1,
+                grass_fade_start: 4000.0,
+                grass_fade_end: 16000.0,
+                ..EngineConfig::default()
+            };
+            assert!(config.validate_grass().is_ok());
+            let (start, end) = config.effective_grass_fade();
+            // After crossing into cell0, cell at -(radius+1) is retired. Its closest
+            // edge is -radius*4096, reached as camera approaches the shared boundary.
+            let retirement_distance = radius as f32 * shared::grass::GRASS_CELL_SIZE;
+            assert!(end <= retirement_distance);
+            assert!(start < end);
+            assert!(((end - retirement_distance) / (end - start)).clamp(0.0, 1.0) == 0.0);
+        }
+        assert!(
+            EngineConfig {
+                grass: true,
+                grass_radius: 0,
+                ..EngineConfig::default()
+            }
+            .validate_grass()
+            .is_err()
+        );
+        assert!(
+            EngineConfig {
+                grass: true,
+                stream_radius: 1,
+                ..EngineConfig::default()
+            }
+            .validate_grass()
+            .is_err()
+        );
+        let (start, end) = EngineConfig::default().effective_grass_fade();
+        assert!((start - 3584.0).abs() < 0.001);
+        assert_eq!(end, 4096.0);
+    }
+
+    #[test]
+    /// Verify grass fade clamp keeps large finite distances finite.
+    fn grass_fade_clamp_keeps_large_finite_distances_finite() {
+        let config = EngineConfig {
+            grass: true,
+            grass_fade_start: f32::MAX / 2.0,
+            grass_fade_end: f32::MAX,
+            ..EngineConfig::default()
+        };
+        assert!(config.validate_grass().is_ok());
+        let (start, end) = config.effective_grass_fade();
+        assert!(start.is_finite());
+        assert!(end.is_finite());
+        assert!((start - end / 2.0).abs() < 0.01);
     }
 
     #[test]
@@ -2535,6 +3651,18 @@ mod tests {
                     .always_active
             );
         }
+    }
+
+    #[test]
+    fn no_object_lod_is_an_opt_out_flag() {
+        assert!(!EngineConfig::default().no_object_lod);
+        assert!(!run_config(&["--headless"]).no_object_lod);
+        assert!(run_config(&["--no-object-lod", "--headless"]).no_object_lod);
+        assert!(HELP_TEXT.contains("--no-object-lod"));
+        assert!(!EngineConfig::default().no_tree_lod);
+        assert!(!run_config(&["--headless"]).no_tree_lod);
+        assert!(run_config(&["--no-tree-lod", "--headless"]).no_tree_lod);
+        assert!(HELP_TEXT.contains("--no-tree-lod"));
     }
 
     #[test]
@@ -2934,7 +4062,7 @@ mod tests {
         assert!(
             EngineConfig {
                 benchmark_frames: Some(60),
-                ..flying.clone()
+                ..flying
             }
             .records_fly_lag()
         );
@@ -3288,6 +4416,21 @@ mod tests {
     }
 
     #[test]
+    fn shots_control_requires_a_capture() {
+        assert!(!run_config(&["--shots", "poses.json"]).shots_no_room_culling);
+        assert!(
+            run_config(&["--shots-no-room-culling", "--shots", "poses.json"]).shots_no_room_culling
+        );
+        assert!(matches!(
+            parse_error(&["--shots-no-room-culling"]),
+            ConfigError::MissingRequirement {
+                option: "--shots-no-room-culling",
+                requires: "--shots"
+            }
+        ));
+    }
+
+    #[test]
     fn shots_settle_timeout_is_finite_positive_and_bounded() {
         assert_eq!(run_config(&[]).shots_settle_timeout, 30.0);
         assert_eq!(
@@ -3301,6 +4444,18 @@ mod tests {
                     .contains("--shots-settle-timeout")
             );
         }
+    }
+
+    /// The WALK camera trace is off by default and needs a file.
+    #[test]
+    fn the_walk_camera_trace_is_off_by_default_and_takes_a_file() {
+        assert_eq!(run_config(&[]).walk_camera_trace, None);
+        assert_eq!(
+            run_config(&["--walk-camera-trace", "stairs.csv"]).walk_camera_trace,
+            Some(PathBuf::from("stairs.csv"))
+        );
+        let error = parse_error(&["--walk-camera-trace", "--lights"]).to_string();
+        assert!(error.contains("--walk-camera-trace"), "{error}");
     }
 
     /// A shots path left out does not swallow the next option, and it is an error rather than a
@@ -3484,16 +4639,64 @@ mod tests {
         assert_eq!(missing.terrain_lod, TerrainLodDistances::default());
     }
 
-    /// Lights are opt-in: the flag is off unless it is given, so the default run - and every
-    /// acceptance or benchmark baseline taken from one - is unchanged.
+    /// Converted Papyrus scripts are opt-in: the flag is off unless it is given.
     #[test]
-    fn lights_are_off_until_the_flag_is_given() {
-        assert!(!EngineConfig::default().lights);
+    fn papyrus_scripts_are_off_until_the_flag_is_given() {
+        assert!(!EngineConfig::default().papyrus_scripts);
+        assert!(!run_config(&["--lights"]).papyrus_scripts);
+        assert!(run_config(&["--papyrus-scripts"]).papyrus_scripts);
+    }
+
+    /// Retail lights every placed `LIGH` reference and has no INI key to turn them off, so the
+    /// default is on (#955). `--no-lights` is the profiling switch, `--lights` the explicit default,
+    /// and the last of the two wins.
+    #[test]
+    fn lights_are_on_until_no_lights_is_given() {
+        assert!(EngineConfig::default().lights);
         assert!(
-            !run_config(&["--headless"]).lights,
-            "another flag does not turn lights on"
+            run_config(&["--headless"]).lights,
+            "another flag does not turn lights off"
         );
         assert!(run_config(&["--lights"]).lights);
+        assert!(!run_config(&["--no-lights"]).lights);
+        assert!(!run_config(&["--lights", "--no-lights"]).lights);
+        assert!(run_config(&["--no-lights", "--lights"]).lights);
+        assert!(HELP_TEXT.contains("--no-lights"));
+    }
+
+    /// Play and the streaming route benchmark keep Ultra's 10,000; the overhead acceptance camera
+    /// pins `None` (grid-fitted), and an INI `fShadowDistance` wins over the pin.
+    #[test]
+    fn overhead_acceptance_camera_pins_grid_fitted_sun_shadows_and_ini_overrides() {
+        assert_eq!(
+            run_config(&["--headless"]).sun_shadow_distance_limit,
+            Some(ULTRA_SUN_SHADOW_DISTANCE),
+            "play keeps the Ultra default"
+        );
+        assert_eq!(
+            run_config(&[
+                "--streaming-benchmark-route-speed",
+                "100",
+                "--benchmark-duration",
+                "5",
+            ])
+            .sun_shadow_distance_limit,
+            Some(ULTRA_SUN_SHADOW_DISTANCE),
+            "the route benchmark draws play's shadow range"
+        );
+        assert_eq!(
+            run_config(&["--acceptance-screenshot", "shot.png"]).sun_shadow_distance_limit,
+            ACCEPTANCE_SCREENSHOT_SUN_SHADOW_DISTANCE
+        );
+        assert_eq!(ACCEPTANCE_SCREENSHOT_SUN_SHADOW_DISTANCE, None);
+
+        // An explicit INI value replaces the pin, as it replaces the default.
+        let directory = tempfile::tempdir().unwrap();
+        let ini = directory.path().join("SkyrimPrefs.ini");
+        std::fs::write(&ini, "[Display]\nfShadowDistance=9000\n").unwrap();
+        let ini = ini.display().to_string();
+        let config = run_config(&["--acceptance-screenshot", "shot.png", "--ini", &ini]);
+        assert_eq!(config.sun_shadow_distance_limit, Some(9_000.0));
     }
 
     #[test]
@@ -3880,8 +5083,11 @@ mod tests {
             "--max-upload-mib-per-frame",
             "--run-label",
             "--benchmark-frame-times",
+            "--walk-camera-trace",
             "--screenshot-camera-offset",
             "--lights",
+            "--no-lights",
+            "--papyrus-scripts",
             "--physics-fixture",
         ] {
             assert!(options.contains(&option), "the scan missed {option}");
@@ -3942,7 +5148,7 @@ mod tests {
     }
 
     /// Utility `.ps1`, `.sh` and `.py` files under `root`, subdirectories included,
-    /// in a stable order. Hidden directories and script tests are excluded.
+    /// in a stable order. Hidden directories and `tests/` directories are excluded.
     /// Converter-only profiling tools stay in the scan; their flags are checked
     /// only on lines that invoke the engine (see `checked_script_engine_flags`).
     fn script_paths(root: &std::path::Path) -> Vec<std::path::PathBuf> {
@@ -3981,33 +5187,116 @@ mod tests {
                 .any(|part| part.as_os_str().to_str() == Some("perf"))
     }
 
+    fn before_python_comment(line: &str) -> &str {
+        let mut quote = None;
+        let mut chars = line.char_indices();
+        while let Some((index, ch)) = chars.next() {
+            match (quote, ch) {
+                (None, '#') => return &line[..index],
+                (None, '\'' | '"') => quote = Some(ch),
+                (Some(_), '\\') => {
+                    chars.next();
+                }
+                (Some(open), close) if open == close => quote = None,
+                _ => {}
+            }
+        }
+        line
+    }
+
+    /// Locate the command or parser declaration that owns this particular option literal.
+    /// Argument lists in the native capture scripts continue on the next line after a comma.
+    fn native_tool_owns_option(script: &str, flag: &str, path: &std::path::Path) -> bool {
+        let offset = flag.as_ptr() as usize - script.as_ptr() as usize;
+        let mut lines = script[..offset].rsplit('\n');
+        let current = lines.next().unwrap_or_default();
+        if before_python_comment(current).len() != current.len() {
+            return true;
+        }
+        let mut start = current;
+        for previous in lines {
+            let previous = before_python_comment(previous).trim_end();
+            if previous.is_empty() {
+                continue;
+            }
+            if !previous.ends_with([',', '[', '(']) {
+                break;
+            }
+            start = previous;
+        }
+        if path.ends_with("test_check_skyrim_jump_runtime.py") {
+            return matches!(
+                flag,
+                "--prepare-only" | "--require-heldout-pass" | "--test-binary"
+            ) && start.contains("patch.object(sys, 'argv', ['replay',");
+        }
+        [
+            ".add_argument(",
+            "scripts/record_skyrim_motion.py",
+            "tools/skyrim-recorder/build.py",
+            "['pkg-config',",
+            "['systemd-run',",
+            "['gamescope',",
+            "['journalctl',",
+            "['systemctl',",
+            "[str(args.test_binary.resolve()),",
+            "['cargo', 'test',",
+            "['capture',",
+            "['record',",
+            "['report',",
+            "patch('sys.argv', argv + [",
+            "patch('sys.argv', ['audit',",
+        ]
+        .iter()
+        .any(|owner| start.contains(owner) || current.contains(owner))
+            || (current.contains("command += [")
+                && matches!(flag, "--setenv" | "--working-directory"))
+            || (current.contains("argv += [")
+                && matches!(flag, "--condition" | "--split" | "--adopt-baseline"))
+            || current.ends_with(".index('")
+            || current.ends_with(".startswith('")
+            || current.ends_with(".removeprefix('")
+    }
+
+    /// Check engine flags while allowing known offline tools to own separate CLI arguments.
     fn checked_script_engine_flags(script: &str, path: &std::path::Path) -> usize {
         let options = parser_options();
         let mut checked = 0;
-        // lod-performance tools parse converter options and lod-experiment
-        // tools parse their own offline options. Only their lines that name the
-        // engine are engine invocations; the rest is not checked.
-        let converter_tool = path.components().any(|part| {
+        // These converter/analysis tools own offline options. Only their lines
+        // naming the engine are engine invocations; the rest is not checked.
+        let offline_tool = path.components().any(|part| {
             matches!(
                 part.as_os_str().to_str(),
-                Some("lod-performance" | "lod-experiment")
+                Some("lod-performance" | "lod-experiment" | "grass-parity")
             )
         });
         // The perf harness has a command line of its own (`--window`, `--pairs`)
         // beside the engine arguments it builds. Only complete option literals
         // outside its parser declarations are engine arguments.
         let harness_tool = is_perf_harness(path);
+        // This capture comparison removes enable switches before assembling engine arguments.
+        // Scope its exact literal-only filter to this tool; emitted options remain audited.
+        let capture_tool = path
+            .file_name()
+            .is_some_and(|name| name == "capture_tonemap_tuning.py");
         let engine_lines: String;
         let scanned = if harness_tool {
             engine_lines = emitted_python_options(script);
             engine_lines.as_str()
-        } else if converter_tool {
+        } else if offline_tool {
             engine_lines = script
                 .lines()
                 .filter(|line| {
                     line.split(|c: char| !c.is_alphanumeric())
                         .any(|word| word == "engine")
                 })
+                .collect::<Vec<_>>()
+                .join("\n");
+            engine_lines.as_str()
+        } else if capture_tool {
+            engine_lines = script
+                .lines()
+                .filter(|line| line.trim() != r#"if argument not in ("--grass", "--no-grass")]"#)
                 .collect::<Vec<_>>()
                 .join("\n");
             engine_lines.as_str()
@@ -4075,17 +5364,111 @@ mod tests {
                     "--video-format",
                 ]
                 .contains(&flag);
+            let portal_comparison_declaration = path
+                .ends_with("scripts/research/prepare_portal_comparison.py")
+                && matches!(flag, "--native" | "--model")
+                && {
+                    let offset = flag.as_ptr() as usize - scanned.as_ptr() as usize;
+                    scanned[..offset]
+                        .strip_suffix(['\'', '"'])
+                        .is_some_and(|prefix| prefix.trim_end().ends_with(".add_argument("))
+                };
             let release_option = path.file_name().is_some_and(|name| {
                 SCRIPT_SCOPED_FLAGS
                     .iter()
                     .any(|&(script, scoped)| name == script && flag == scoped)
             });
+            let publication_option = if path.ends_with("publish_skyrim_evidence.py")
+                || path.ends_with("test_publish_skyrim_evidence.py")
+            {
+                let offset = flag.as_ptr() as usize - scanned.as_ptr() as usize;
+                let command = scanned[..offset]
+                    .rsplit(['\n', ';'])
+                    .next()
+                    .unwrap_or_default()
+                    .trim_start();
+                match flag {
+                    "--start-address" | "--stop-address" => command.starts_with("llvm-objdump "),
+                    "--sanitize" | "--root" => {
+                        command.ends_with(".add_argument('")
+                            || (flag == "--sanitize" && command == "Reproduce with ")
+                            || command.contains("['audit',")
+                            || command.contains("patch('sys.argv', argv + [")
+                    }
+                    _ => false,
+                }
+            } else {
+                false
+            };
+            let native_jump_option =
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        matches!(
+                            name,
+                            "record_skyrim_motion.py"
+                                | "test_record_skyrim_motion.py"
+                                | "capture_skyrim_jump.py"
+                                | "test_capture_skyrim_jump.py"
+                                | "test_capture_skyrim_attempts.py"
+                                | "capture_skyrim_jump_inputs.py"
+                                | "evaluate_skyrim_jump.py"
+                                | "test_evaluate_skyrim_jump.py"
+                                | "test_skyrim_reference_replay.py"
+                                | "analyze_skyrim_jump_inputs.py"
+                                | "test_analyze_skyrim_jump_inputs.py"
+                                | "check_skyrim_jump_runtime.py"
+                                | "test_check_skyrim_jump_runtime.py"
+                                | "verify_skyrim_jump_inputs.py"
+                                | "report_skyrim_jump.py"
+                        ) && matches!(
+                            flag,
+                            "--session"
+                                | "--game"
+                                | "--save"
+                                | "--proton"
+                                | "--profile"
+                                | "--exe"
+                                | "--fixture"
+                                | "--frame-cap"
+                                | "--ocr-prefix"
+                                | "--keep-alive"
+                                | "--plan"
+                                | "--corpus"
+                                | "--private-output"
+                                | "--split"
+                                | "--frozen"
+                                | "--adopt-baseline"
+                                | "--condition"
+                                | "--results"
+                                | "--prepare-only"
+                                | "--require-heldout-pass"
+                                | "--test-binary"
+                                | "--lib"
+                                | "--ignored"
+                                | "--exact"
+                                | "--nocapture"
+                                | "--cflags"
+                                | "--libs"
+                                | "--backend"
+                                | "--collect"
+                                | "--no-pager"
+                                | "--setenv"
+                                | "--signal"
+                                | "--unit"
+                                | "--description"
+                                | "--working-directory"
+                        ) && native_tool_owns_option(scanned, flag, path)
+                    });
             if NON_ENGINE_FLAGS.contains(&flag)
                 || observation_option
+                || portal_comparison_declaration
                 || material_oracle_option
                 || harness_option
-                || release_option
                 || inspector_option
+                || release_option
+                || publication_option
+                || native_jump_option
             {
                 continue;
             }
@@ -4174,6 +5557,33 @@ mod tests {
         emitted.join(" ")
     }
 
+    /// Capture normalization compares disabled flags locally while emitted options stay checked.
+    #[test]
+    fn the_capture_audit_distinguishes_removed_switches_from_emitted_options() {
+        let capture = std::path::Path::new("capture_tonemap_tuning.py");
+        let filter = r#"arguments = [argument for argument in arguments
+            if argument not in ("--grass", "--no-grass")]
+            arguments.append("--grass")"#;
+        assert_eq!(checked_script_engine_flags(filter, capture), 1);
+        for flag in ["--no-grass", "--unknown-engine-option"] {
+            let emitted = format!("{filter}\ncommand = [engine,\n    \"{flag}\"]");
+            if parser_options().contains(&flag) {
+                assert_eq!(checked_script_engine_flags(&emitted, capture), 2);
+            } else {
+                assert!(
+                    std::panic::catch_unwind(|| checked_script_engine_flags(&emitted, capture))
+                        .is_err()
+                );
+            }
+        }
+        let other = std::path::Path::new("another_capture.py");
+        if !parser_options().contains(&"--no-grass") {
+            assert!(
+                std::panic::catch_unwind(|| checked_script_engine_flags(filter, other)).is_err()
+            );
+        }
+    }
+
     #[test]
     fn the_perf_harness_audit_reads_emitted_engine_options_only() {
         let harness = std::path::Path::new("perf/perf.py");
@@ -4208,6 +5618,19 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn portal_comparison_parser_options_are_rejected_in_engine_commands() {
+        let path = std::path::Path::new("scripts/research/prepare_portal_comparison.py");
+        for flag in ["--native", "--model"] {
+            let declaration = format!("parser.add_argument(\"{flag}\", type=Path)");
+            assert_eq!(checked_script_engine_flags(&declaration, path), 0);
+            let command = format!("{declaration}\ncmd = [\"engine\", \"{flag}\", path]");
+            assert!(
+                std::panic::catch_unwind(|| checked_script_engine_flags(&command, path)).is_err()
+            );
+        }
     }
 
     #[test]
@@ -4315,6 +5738,80 @@ mod tests {
         }
     }
 
+    /// Offline checker arguments are local to that tool; actual engine invocations stay audited.
+    #[test]
+    fn the_script_audit_scopes_grass_checker_arguments() {
+        let path = std::path::Path::new("grass-parity/run.py");
+        assert_eq!(
+            checked_script_engine_flags("--ours source --spud reference", path),
+            0
+        );
+        assert_eq!(
+            checked_script_engine_flags("--ours source\nengine --headless --assets pack", path),
+            2
+        );
+        assert!(
+            std::panic::catch_unwind(|| checked_script_engine_flags("engine --ours source", path))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn publication_options_are_checked_per_occurrence() {
+        let path = std::path::Path::new("publish_skyrim_evidence.py");
+        let example = "llvm-objdump -d --start-address=2 --stop-address=4 binary";
+        let parser = "parser.add_argument('--root')";
+        assert_eq!(checked_script_engine_flags(example, path), 0);
+        assert_eq!(checked_script_engine_flags(parser, path), 0);
+        for flag in ["--root", "--sanitize", "--start-address", "--stop-address"] {
+            let script = format!("{example}\n{parser}; engine {flag}");
+            assert!(
+                std::panic::catch_unwind(|| checked_script_engine_flags(&script, path)).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn native_jump_tool_options_do_not_become_engine_options() {
+        let native = std::path::Path::new("record_skyrim_motion.py");
+        let replay_test = std::path::Path::new("test_check_skyrim_jump_runtime.py");
+        assert_eq!(
+            checked_script_engine_flags(
+                "cmd = ['systemd-run',  # recorder scope\n    '--collect']",
+                native
+            ),
+            0
+        );
+        assert_eq!(
+            checked_script_engine_flags(
+                "run.add_argument(\n    # recorder CLI\n    '--session')",
+                native
+            ),
+            0
+        );
+        for (text, path) in [
+            ("engine --unknown-engine-option", native),
+            ("cmd = ['engine',\n    '--prepare-only']", replay_test),
+            ("engine --require-heldout-pass", replay_test),
+            ("engine --test-binary stale", replay_test),
+            (
+                "run.add_argument('--session')\nengine --session fixture",
+                native,
+            ),
+            ("cmd = ['engine',\n    '--session', 'fixture']", native),
+            (
+                "cmd = ['engine',  # ['systemd-run',\n    '--collect']",
+                native,
+            ),
+            (
+                "engine --session fixture",
+                std::path::Path::new("launch.sh"),
+            ),
+        ] {
+            assert!(std::panic::catch_unwind(|| checked_script_engine_flags(text, path)).is_err());
+        }
+    }
+
     /// Standalone inspector flags must not become general engine CLI options.
     #[test]
     fn inspector_options_are_scoped_to_the_standalone_example_launcher() {
@@ -4361,7 +5858,7 @@ mod tests {
     }
 
     /// Every utility `.ps1`, `.sh` and `.py` file in `scripts/`, subdirectories
-    /// included, is read from disk, so a script added later cannot pass an
+    /// included, is read from disk, so a new engine invocation cannot pass an
     /// option the parser refuses without failing this test. The scan is skipped
     /// when the repository's `scripts/` is not next to this crate.
     #[test]
@@ -4389,7 +5886,11 @@ mod tests {
                 // identically named CLI argument visible to the parser check.
                 let offset = flag.as_ptr() as usize - script.as_ptr() as usize;
                 let prefix = &script[..offset];
-                !(prefix.trim_end().ends_with("var(")
+                let suffix = &script[offset + flag.len()..];
+                let declaration =
+                    prefix.trim_end().ends_with(['{', ';']) && suffix.trim_start().starts_with(':');
+                !(declaration
+                    || prefix.trim_end().ends_with("var(")
                     || prefix.ends_with(".setProperty('")
                     || prefix.ends_with(".setProperty(\""))
             })
@@ -4404,13 +5905,16 @@ mod tests {
 
     #[test]
     fn checked_script_audit_ignores_css_but_rejects_the_same_unknown_cli_option() {
-        let path = std::path::Path::new("capture_tonemap_tuning.py");
-        let script = "color:var(--foreground); x.style.setProperty('--aspect','16/9'); engine --headless --assets pack";
+        let path = std::path::Path::new("report_skyrim_jump.py");
+        let script = ":root{ --foreground: white; --border: black } color:var(--foreground); x.style.setProperty('--aspect','16/9'); engine --headless --assets pack";
         assert_eq!(checked_script_engine_flags(script, path), 2);
 
         assert!(
             std::panic::catch_unwind(|| {
-                checked_script_engine_flags("color:var(--foreground); engine --foreground", path)
+                checked_script_engine_flags(
+                    ":root{ --foreground: white } engine --foreground",
+                    path,
+                )
             })
             .is_err()
         );
@@ -4570,7 +6074,7 @@ mod tests {
         std::fs::write(&utility, "--meshoptimizer x").unwrap();
         assert_eq!(
             script_paths(directory.path()),
-            vec![registered.clone(), utility.clone()]
+            vec![registered, utility.clone()]
         );
         assert_eq!(
             checked_script_engine_flags(&std::fs::read_to_string(&utility).unwrap(), &utility),
@@ -4608,10 +6112,13 @@ mod tests {
     #[test]
     fn terrain_block_distance_is_planar_to_the_aligned_block_box() {
         let cell = f64::from(CELL_SIZE);
+        let cell_center = |gx: i32, gy: i32| {
+            DVec2::new((f64::from(gx) + 0.5) * cell, (f64::from(gy) + 0.5) * cell)
+        };
         // Inside the block: zero. The camera is the centre of cell (0, 0).
         assert_eq!(
             TerrainLodDistances::terrain_block_distance(
-                IVec2::ZERO,
+                cell_center(0, 0),
                 IVec2::new(3, 2),
                 IVec2::ZERO,
                 8
@@ -4620,7 +6127,7 @@ mod tests {
         );
         // The block [8, 16) starts at x = 8 cells; the camera is at x = 0.5 cells.
         let east = TerrainLodDistances::terrain_block_distance(
-            IVec2::ZERO,
+            cell_center(0, 0),
             IVec2::new(12, 0),
             IVec2::ZERO,
             8,
@@ -4628,7 +6135,7 @@ mod tests {
         assert_eq!(f64::from(east), 7.5 * cell);
         // A block off both axes: the distance is the hypotenuse to the nearest corner.
         let corner = TerrainLodDistances::terrain_block_distance(
-            IVec2::ZERO,
+            cell_center(0, 0),
             IVec2::new(9, 9),
             IVec2::ZERO,
             8,
@@ -4636,7 +6143,7 @@ mod tests {
         assert!((f64::from(corner) - (7.5 * cell).hypot(7.5 * cell)).abs() < 1.0);
         // West and south of the origin: floor alignment keeps cell -1 in block [-8, 0).
         let west = TerrainLodDistances::terrain_block_distance(
-            IVec2::new(7, 0),
+            cell_center(7, 0),
             IVec2::new(-1, 0),
             IVec2::ZERO,
             8,
@@ -4644,7 +6151,7 @@ mod tests {
         assert_eq!(f64::from(west), 7.5 * cell);
         // Blocks start at the worldspace LOD origin, not at zero.
         let shifted = TerrainLodDistances::terrain_block_distance(
-            IVec2::new(0, 0),
+            cell_center(0, 0),
             IVec2::new(12, 0),
             IVec2::new(-3, 0),
             8,
@@ -4657,8 +6164,9 @@ mod tests {
     /// the cells of its level-8 block.
     #[test]
     fn terrain_tier_walks_the_retail_block_tree() {
-        let high = TerrainLodDistances::default();
-        let tier = |x: i32| high.terrain_tier(IVec2::ZERO, IVec2::new(x, 0), IVec2::ZERO);
+        let high = TerrainLodDistances::high_preset();
+        let cam = DVec2::splat(f64::from(CELL_SIZE) * 0.5);
+        let tier = |x: i32| high.terrain_tier(cam, IVec2::new(x, 0), IVec2::ZERO);
         // Block [0, 8) holds the camera.
         assert_eq!(tier(7), Some(LodTier::Tier4));
         // Block [8, 16) is 30,720 units away: under 34,756, split.
@@ -4667,24 +6175,445 @@ mod tests {
         assert_eq!(tier(20), Some(LodTier::Tier8));
         // Block [32, 48) is 129,024 away: level 16 is not split.
         assert_eq!(tier(40), Some(LodTier::Tier16));
+        // Block [64, 96) is 260,096 away: past 139,023, so level 32 is not split.
+        assert_eq!(tier(64), Some(LodTier::Tier32));
         // Outer reach: 250,000 x 1.5 = 375,000 units from the cell's own box.
-        assert_eq!(tier(92), Some(LodTier::Tier16));
+        assert_eq!(tier(92), Some(LodTier::Tier32));
         assert_eq!(tier(93), None);
+        // A pack with no level-32 block draws tier 16 there.
+        let narrow = high.without_level32();
+        assert_eq!(
+            narrow.terrain_tier(cam, IVec2::new(92, 0), IVec2::ZERO),
+            Some(LodTier::Tier16)
+        );
+    }
+
+    /// RF-S9-A3-5 (unreviewed transfer): every block that overlaps or touches the whole
+    /// `uGridsToLoad` square splits, whatever the split distances are. Without full-detail
+    /// streaming there is no square.
+    #[test]
+    fn terrain_blocks_that_touch_the_loaded_grid_square_always_split() {
+        // Tiny split distances, with the same view reach as the defaults.
+        let short = TerrainLodDistances {
+            split_distance_mult: 0.001,
+            block_maximum_distance: 3.75e8,
+            ..TerrainLodDistances::default()
+        };
+        // Camera in cell (5, 0) with radius 2: the square is cells [3, 8) x [-2, 3).
+        let camera = DVec2::new(5.5, 0.5) * f64::from(CELL_SIZE);
+        let forced = TerrainLodDistances {
+            near_grid_radius: Some(2),
+            ..short
+        };
+        let tier = |distances: &TerrainLodDistances, x: i32, y: i32| {
+            distances.terrain_tier(camera, IVec2::new(x, y), IVec2::ZERO)
+        };
+        // The level-8 block [8, 16) x [0, 8) only touches the square, at x = 8.
+        assert_eq!(tier(&forced, 12, 0), Some(LodTier::Tier4));
+        // The level-8 block [16, 24) does not touch it, but its level-16 parent [16, 32) does
+        // not either: the level-32 block [0, 32) splits, and the level-16 block stays whole.
+        assert_eq!(tier(&forced, 20, 0), Some(LodTier::Tier16));
+        // The level-8 block [8, 16) x [8, 16) starts at y = 8, past the square, while its
+        // level-16 parent [0, 16) x [0, 16) overlaps.
+        assert_eq!(tier(&forced, 12, 12), Some(LodTier::Tier8));
+        // Without the square the level-8 block [8, 16) x [0, 8) stays whole.
+        let free = TerrainLodDistances {
+            near_grid_radius: None,
+            ..short
+        };
+        assert_eq!(tier(&free, 12, 0), Some(LodTier::Tier8));
+        // The query reach covers the forced split.
+        assert_eq!(forced.reach_cells(LodTier::Tier4), 2 + 1 + 8);
+    }
+
+    /// RF-LOD-004 for Tamriel (NAMA 1.0) with the High defaults: objects split at 35,000 and
+    /// 70,000 units and are dropped at 250,000. Camera cell 0, origin 0, cells to the east.
+    #[test]
+    fn object_tier_follows_the_retail_object_distances() {
+        let high = TerrainLodDistances::high_preset();
+        let tier = |x: i32, nama: f32| {
+            high.object_tier(
+                DVec2::splat(f64::from(CELL_SIZE) / 2.0),
+                IVec2::new(x, 0).as_dvec2(),
+                IVec2::ZERO,
+                nama,
+                None,
+            )
+        };
+        // Block [0, 8) holds the camera: level 4.
+        assert_eq!(tier(7, 1.0), Some(LodTier::Tier4));
+        // Block [8, 16) is 30,720 away, under 35,000: still level 4.
+        assert_eq!(tier(12, 1.0), Some(LodTier::Tier4));
+        // Block [16, 24) is 63,488 away: past 35,000 so level 8, under 70,000 so not level 16.
+        assert_eq!(tier(20, 1.0), Some(LodTier::Tier8));
+        // Block [32, 48) is 129,024 away: past 70,000, so level 16 draws.
+        assert_eq!(tier(40, 1.0), Some(LodTier::Tier16));
+        // The level-16 block [96, 112) is 391,168 away: dropped beyond 250,000.
+        assert_eq!(tier(100, 1.0), None);
+        // The last level-16 block under 250,000: [48, 64) is 194,560 away, kept; [64, 80) is
+        // 260,096 away, dropped.
+        assert_eq!(tier(60, 1.0), Some(LodTier::Tier16));
+        assert_eq!(tier(70, 1.0), None);
+        // NAMA 0.25 (Whiterun) halves the split distances to 17,500 and 35,000 and leaves the
+        // outer cut alone: block [16, 24) is now past 35,000, so level 16 draws.
+        assert_eq!(tier(20, 0.25), Some(LodTier::Tier16));
+        assert_eq!(tier(70, 0.25), None);
+    }
+
+    /// #949: with no INI the LOD and view-distance defaults are the cited Ultra values.
+    /// Sources: `Ultra.ini` `[TerrainManager]` lines 38-42, `[LOD]` lines 32-34, `[Display]`
+    /// lines 17-18 and `[General]` line 2.
+    #[test]
+    fn lod_defaults_are_the_ultra_values_without_an_ini() {
+        let config = EngineConfig::default();
+        let lod = config.terrain_lod;
+        assert_eq!(lod.block_level0_distance, 60_000.0, "fBlockLevel0Distance");
+        assert_eq!(lod.block_level1_distance, 90_000.0, "fBlockLevel1Distance");
+        assert_eq!(
+            lod.block_maximum_distance, 250_000.0,
+            "fBlockMaximumDistance"
+        );
+        assert_eq!(lod.split_distance_mult, 1.5, "fSplitDistanceMult");
+        assert_eq!(lod.tree_load_distance, 75_000.0, "fTreeLoadDistance");
+        let fade = config.lod_fade;
+        // RF-S9-A2-11: no preset sets these two, so they are the compiled values.
+        assert!(fade.land_fade_enabled, "bEnableLandFade");
+        assert_eq!(fade.land_fade_in_time, 1.2, "fFadeInTime");
+        assert_eq!(fade.fade_out_mult_objects, 30.0, "fLODFadeOutMultObjects");
+        assert_eq!(fade.fade_out_mult_actors, 15.0, "fLODFadeOutMultActors");
+        assert_eq!(fade.fade_out_mult_items, 10.0, "fLODFadeOutMultItems");
+        assert_eq!(
+            fade.mesh_lod_level1_fade_distance, 999_999.0,
+            "fMeshLODLevel1FadeDist"
+        );
+        assert_eq!(
+            fade.mesh_lod_level2_fade_distance, 999_999.0,
+            "fMeshLODLevel2FadeDist"
+        );
+        assert_eq!(config.large_ref_grid_size, 11, "uLargeRefLODGridSize");
+        assert_eq!(config.large_ref_grid_radius(), 5);
+        assert!(config.settings_overrides.is_empty());
+    }
+
+    /// The Ultra object distances move the object LOD hand-over: the level-8 block that starts
+    /// at cell 8 is 42,768 units from this camera, so it is tier 4 under Ultra (60,000) and
+    /// tier 8 under High (35,000).
+    #[test]
+    fn ultra_object_distances_hand_over_later_than_high() {
+        let camera = DVec2::new(-10_000.0, f64::from(CELL_SIZE) / 2.0);
+        let cell = IVec2::new(8, 0).as_dvec2();
+        let tier = |distances: &TerrainLodDistances| {
+            distances.object_tier(camera, cell, IVec2::ZERO, 1.0, None)
+        };
+        assert_eq!(tier(&TerrainLodDistances::default()), Some(LodTier::Tier4));
+        assert_eq!(
+            tier(&TerrainLodDistances::high_preset()),
+            Some(LodTier::Tier8)
+        );
+    }
+
+    #[test]
+    fn object_tier_crosses_strict_thresholds_inside_one_camera_cell() {
+        let high = TerrainLodDistances::high_preset();
+        for (cell, threshold, near, at) in [
+            (16, 35_000.0, Some(LodTier::Tier4), Some(LodTier::Tier8)),
+            (32, 70_000.0, Some(LodTier::Tier8), Some(LodTier::Tier16)),
+            (64, 250_000.0, Some(LodTier::Tier16), None),
+        ] {
+            let x = f64::from(cell) * f64::from(CELL_SIZE) - threshold;
+            let tier = |x| {
+                high.object_tier(
+                    DVec2::new(x, 0.0),
+                    IVec2::new(cell, 0).as_dvec2(),
+                    IVec2::ZERO,
+                    1.0,
+                    None,
+                )
+            };
+            assert_eq!(
+                (x / f64::from(CELL_SIZE)).floor(),
+                ((x + 1.0) / f64::from(CELL_SIZE)).floor()
+            );
+            assert_eq!(tier(x + 1.0), near);
+            assert_eq!(tier(x), at);
+            assert_eq!(tier(x - 1.0), at);
+        }
+    }
+
+    /// The same strict crossings at the Ultra defaults (#949): 60,000, 90,000 and 250,000.
+    #[test]
+    fn ultra_object_tier_crosses_strict_thresholds_inside_one_camera_cell() {
+        let ultra = TerrainLodDistances::default();
+        for (cell, threshold, near, at) in [
+            (16, 60_000.0, Some(LodTier::Tier4), Some(LodTier::Tier8)),
+            (32, 90_000.0, Some(LodTier::Tier8), Some(LodTier::Tier16)),
+            (64, 250_000.0, Some(LodTier::Tier16), None),
+        ] {
+            let x = f64::from(cell) * f64::from(CELL_SIZE) - threshold;
+            let tier = |x| {
+                ultra.object_tier(
+                    DVec2::new(x, 0.0),
+                    IVec2::new(cell, 0).as_dvec2(),
+                    IVec2::ZERO,
+                    1.0,
+                    None,
+                )
+            };
+            assert_eq!(
+                (x / f64::from(CELL_SIZE)).floor(),
+                ((x + 1.0) / f64::from(CELL_SIZE)).floor()
+            );
+            assert_eq!(tier(x + 1.0), near);
+            assert_eq!(tier(x), at);
+            assert_eq!(tier(x - 1.0), at);
+        }
+    }
+
+    /// RF-LOD-004: the outer gate applies to every visited block, not only the level-16 one, and
+    /// `nama` never scales it.
+    #[test]
+    fn object_tier_applies_the_outer_cut_to_each_visited_block() {
+        let high = TerrainLodDistances::high_preset();
+        // NAMA 16 scales the split distances by 4: level 16 splits under 280,000 and level 8 under
+        // 140,000. Cell (63, 47) from camera cell (0, 0): its level-16 block is 233,453 units away
+        // (under 280,000, so it splits), its level-8 child 279,025 away (past 250,000). The child
+        // is dropped; before the per-block gate it drew as tier 8.
+        let far = high.object_tier(
+            DVec2::splat(f64::from(CELL_SIZE) / 2.0),
+            IVec2::new(63, 47).as_dvec2(),
+            IVec2::ZERO,
+            16.0,
+            None,
+        );
+        assert_eq!(far, None);
+        // With NAMA 1.0 the level-16 block (233,453 away, inside 250,000) does not split, so it
+        // draws as tier 16: only the larger NAMA reaches the level-8 child.
+        assert_eq!(
+            high.object_tier(
+                DVec2::splat(f64::from(CELL_SIZE) / 2.0),
+                IVec2::new(63, 47).as_dvec2(),
+                IVec2::ZERO,
+                1.0,
+                None,
+            ),
+            Some(LodTier::Tier16)
+        );
+
+        // The level-4 leaf is gated too. With NAMA 100 both blocks above it split (levels 16 and 8
+        // split under 700,000 and 350,000). LOD origin -3 puts the level-8 block at [61, 69) and
+        // the level-4 blocks at [61, 65) and [65, 69): from camera cell 0 the level-16 and level-8
+        // blocks are 247,808 units away (inside 250,000) and the level-4 block holding cell 66 is
+        // 264,192 away (outside).
+        let origin = IVec2::new(-3, 0);
+        let tier = |x: i32, distances: &TerrainLodDistances| {
+            distances.object_tier(
+                DVec2::splat(f64::from(CELL_SIZE) / 2.0),
+                IVec2::new(x, 0).as_dvec2(),
+                origin,
+                100.0,
+                None,
+            )
+        };
+        assert_eq!(tier(62, &high), Some(LodTier::Tier4));
+        assert_eq!(tier(66, &high), None);
+
+        // The cut is "at or beyond": a block exactly 247,808 units away is dropped, one unit more
+        // reach keeps it. NAMA does not move it.
+        let at = TerrainLodDistances {
+            block_maximum_distance: 247_808.0,
+            ..high
+        };
+        assert_eq!(tier(62, &at), None);
+        let past = TerrainLodDistances {
+            block_maximum_distance: 247_809.0,
+            ..high
+        };
+        assert_eq!(tier(62, &past), Some(LodTier::Tier4));
     }
 
     /// Tiers 4 and 8 no longer reach 1.5 times too far: the old rule gave cells 12 and 25 for the
     /// block distances times `fSplitDistanceMult`; retail splits at the block half-diagonal.
     #[test]
     fn terrain_tier_boundaries_sit_at_the_split_distances() {
-        let high = TerrainLodDistances::default();
-        // Camera cell 0; the level-8 block [8, 16) is split while 7.5 cells (30,720) < 34,756 and
-        // the block [16, 24) is not (15.5 cells = 63,488 > 34,756). So, east of the camera and with the camera cell at the start of its block, tier 4 stops at cell 15.
-        let tier = |x: i32| high.terrain_tier(IVec2::ZERO, IVec2::new(x, 0), IVec2::ZERO);
+        let high = TerrainLodDistances::high_preset();
+        // Camera at cell (0, 0) centre; the level-8 block [8, 16) is split while 7.5 cells (30,720) < 34,756 and
+        // the block [16, 24) is not (15.5 cells = 63,488 > 34,756). So, east of the camera and with the camera at the start of its block, tier 4 stops at cell 15.
+        let cam = DVec2::splat(f64::from(CELL_SIZE) * 0.5);
+        let tier = |x: i32| high.terrain_tier(cam, IVec2::new(x, 0), IVec2::ZERO);
         assert_eq!(tier(15), Some(LodTier::Tier4));
         assert_eq!(tier(16), Some(LodTier::Tier8));
         // Tier 8 stops where block [32, 48) (31.5 cells = 129,024) is past 69,512 but the level-16
         // block [16, 32) (15.5 cells = 63,488) is inside it: cell 31 is tier 8, cell 32 is tier 16.
         assert_eq!(tier(31), Some(LodTier::Tier8));
         assert_eq!(tier(32), Some(LodTier::Tier16));
+        // The level-32 block [32, 64) (31.5 cells = 129,024) is under 139,023 and splits. The
+        // block [64, 96) does not.
+        assert_eq!(tier(63), Some(LodTier::Tier16));
+        assert_eq!(tier(64), Some(LodTier::Tier32));
+    }
+
+    #[test]
+    fn terrain_tier_crosses_split_distance_inside_one_camera_cell() {
+        let high = TerrainLodDistances::high_preset();
+        let split8 = f64::from(high.terrain_split_distance(8));
+        // Block [16, 24) starts at x = 16 * 4096 = 65536; threshold is 65536 - split8 (~30780),
+        // which sits inside cell 7 (28672..32768). Moving continuously inside cell 7 switches tier.
+        let x = 16.0 * f64::from(CELL_SIZE) - split8;
+        let cell_of = |pos_x: f64| (pos_x / f64::from(CELL_SIZE)).floor();
+        assert_eq!(cell_of(x - 1.0), cell_of(x + 1.0));
+        assert_eq!(
+            high.terrain_tier(DVec2::new(x + 1.0, 0.0), IVec2::new(16, 0), IVec2::ZERO),
+            Some(LodTier::Tier4)
+        );
+        assert_eq!(
+            high.terrain_tier(DVec2::new(x - 1.0, 0.0), IVec2::new(16, 0), IVec2::ZERO),
+            Some(LodTier::Tier8)
+        );
+    }
+
+    /// RF-LOD-006: blocks whose closed cell-edge rectangle overlaps the large-reference square
+    /// (including boundary contact) force tier 4 even at low split distances, while blocks
+    /// strictly outside it and disabled overrides (`None`) stay on distance thresholds. The
+    /// `fBlockMaximumDistance` outer gate still applies.
+    #[test]
+    fn object_tier_forces_tier_four_when_block_overlaps_active_large_ref_square() {
+        let low_split = TerrainLodDistances {
+            block_level0_distance: 100.0,
+            block_level1_distance: 200.0,
+            block_maximum_distance: 250_000.0,
+            ..TerrainLodDistances::high_preset()
+        };
+        let tier_at = |distances: &TerrainLodDistances,
+                       camera: DVec2,
+                       cell: (i32, i32),
+                       grid_size: Option<i32>| {
+            distances.object_tier(
+                camera,
+                IVec2::new(cell.0, cell.1).as_dvec2(),
+                IVec2::ZERO,
+                1.0,
+                grid_size,
+            )
+        };
+        // Camera in cell (2, 0) with width 11 -> closed cell-edge square [-3, 8] x [-5, 6].
+        let camera_c2 = DVec2::new(2.5, 0.5) * f64::from(CELL_SIZE);
+        // Overlapping level-8 block [0, 8) x [0, 8) -> forced to Tier4.
+        assert_eq!(
+            tier_at(&low_split, camera_c2, (4, 0), Some(11)),
+            Some(LodTier::Tier4)
+        );
+        // Positive-side boundary contact: level-8 block [8, 16) x [0, 8) has min_x = 8 == hi_x
+        // -> forced to Tier4.
+        assert_eq!(
+            tier_at(&low_split, camera_c2, (8, 0), Some(11)),
+            Some(LodTier::Tier4)
+        );
+        // Outside Y edge inside the same level-16 block: [8, 16) x [8, 16) has min_y = 8 > 6
+        // -> stays on Tier8.
+        assert_eq!(
+            tier_at(&low_split, camera_c2, (8, 8), Some(11)),
+            Some(LodTier::Tier8)
+        );
+        // Outside level-16 block [16, 32) x [0, 16) stays on Tier16.
+        assert_eq!(
+            tier_at(&low_split, camera_c2, (16, 0), Some(11)),
+            Some(LodTier::Tier16)
+        );
+
+        // Negative-side boundary contact: camera in cell (-3, 0) with width 11 gives square
+        // [-8, 3] x [-5, 6]. Level-8 block [-16, -8) x [0, 8) has max_x = -8 == lo_x -> Tier4.
+        let camera_cm3 = DVec2::new(-2.5, 0.5) * f64::from(CELL_SIZE);
+        assert_eq!(
+            tier_at(&low_split, camera_cm3, (-16, 0), Some(11)),
+            Some(LodTier::Tier4)
+        );
+        // Shift camera to (-2, 0) -> square [-7, 4] x [-5, 6]; [-16, -8) x [0, 8) is now strictly
+        // outside (max_x = -8 < -7) while its level-16 parent [-16, 0) overlaps -> stays Tier8.
+        let camera_cm2 = DVec2::new(-1.5, 0.5) * f64::from(CELL_SIZE);
+        assert_eq!(
+            tier_at(&low_split, camera_cm2, (-16, 0), Some(11)),
+            Some(LodTier::Tier8)
+        );
+        // One level-8 block past the positive contact block [8, 16) also stays Tier8 when its
+        // level-16 parent splits.
+        let split_lvl16 = TerrainLodDistances {
+            block_level1_distance: 100_000.0,
+            ..low_split
+        };
+        assert_eq!(
+            tier_at(&split_lvl16, camera_c2, (16, 0), Some(11)),
+            Some(LodTier::Tier8)
+        );
+
+        // Low preset (15,000 / 25,000 / 100,000, width 5): camera in cell (5, 5) has square
+        // [3, 8] x [3, 8]. Level-8 block [8, 16) x [8, 16) is ~17,378 units away (> 15,000), yet
+        // touches (8, 8) -> retail forces Tier4 (without 0x8000 it falls back to Tier8).
+        let low_preset = TerrainLodDistances {
+            block_level0_distance: 15_000.0,
+            block_level1_distance: 25_000.0,
+            block_maximum_distance: 100_000.0,
+            ..TerrainLodDistances::high_preset()
+        };
+        let camera_c5_5 = DVec2::new(5.0, 5.0) * f64::from(CELL_SIZE);
+        assert_eq!(
+            tier_at(&low_preset, camera_c5_5, (8, 8), Some(5)),
+            Some(LodTier::Tier4)
+        );
+        assert_eq!(
+            tier_at(&low_preset, camera_c5_5, (8, 8), None),
+            Some(LodTier::Tier8)
+        );
+
+        // Outer gate fBlockMaximumDistance still drops even an overlapping block beyond reach.
+        let tight_max = TerrainLodDistances {
+            block_maximum_distance: 100.0,
+            ..low_split
+        };
+        assert_eq!(tier_at(&tight_max, camera_c2, (8, 0), Some(11)), None);
+    }
+
+    /// Retail flag `0x8000` depends only on `uLargeRefLODGridSize > 0` while exterior streaming is
+    /// active (`stream_radius >= 0`), so Low preset (`uLargeRefLODGridSize = 5`, `stream_radius = 2`)
+    /// keeps the override active even though cell promotion is disabled.
+    #[test]
+    fn effective_large_ref_grid_size_tracks_exterior_lod_without_promotion_gate() {
+        let mut config = EngineConfig::default();
+        assert_eq!(config.stream_radius, 2);
+        assert_eq!(config.large_ref_grid_size, 11);
+        assert_eq!(config.effective_large_ref_grid_size(), Some(11));
+
+        config.large_ref_grid_size = 5;
+        assert_eq!(config.effective_large_ref_grid_size(), Some(5));
+
+        config.large_ref_grid_size = 3;
+        assert_eq!(config.effective_large_ref_grid_size(), Some(3));
+
+        config.large_ref_grid_size = 0;
+        assert_eq!(config.effective_large_ref_grid_size(), None);
+
+        config.large_ref_grid_size = 5;
+        config.stream_radius = 1;
+        assert_eq!(config.effective_large_ref_grid_size(), Some(5));
+
+        config.large_ref_grid_size = 11;
+        config.stream_radius = -1;
+        assert_eq!(config.effective_large_ref_grid_size(), None);
+    }
+}
+
+#[cfg(test)]
+mod grass_admission_tests {
+    use super::EngineConfig;
+
+    /// A post-add limit admits N+1 entries and cannot overflow at the API boundary.
+    #[test]
+    fn grass_type_limit_is_checked_after_admission() {
+        for (configured, admitted) in [(2, 3), (0, 1), (1, 2), (3, 4), (usize::MAX, usize::MAX)] {
+            let config = EngineConfig {
+                grass_max_types_per_texture: configured,
+                ..Default::default()
+            };
+            assert_eq!(config.effective_grass_species_cap(), admitted);
+        }
     }
 }

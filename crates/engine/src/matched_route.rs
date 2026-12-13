@@ -96,6 +96,7 @@ impl MatchedRoute {
             .into_iter()
             .enumerate()
             .map(|(step, x)| Shot {
+                grass: true,
                 name: format!("route-{step:06}"),
                 worldspace_id: Some(self.worldspace_id),
                 interior_cell_id: None,
@@ -110,6 +111,7 @@ impl MatchedRoute {
                 reference: None,
                 note: None,
                 probes: Vec::new(),
+                sequence: 0,
             })
             .collect();
         let file = ShotsFile {
