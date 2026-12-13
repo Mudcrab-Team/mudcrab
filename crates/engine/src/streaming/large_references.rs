@@ -37,7 +37,8 @@ use std::{
 // retail's Low, Medium, High and Ultra presets to the other widths, so every profile uses the
 // configured width.
 const DEMOTIONS_PER_FRAME: usize = 1;
-const LOD_DELAY: Duration = Duration::from_millis(2_000);
+// retail-default: https://github.com/Mudcrab-Team/skyrim_decomp/pull/821 (1,200 ms LOD hide delay; time base unverified)
+pub(super) const LOD_DELAY: Duration = Duration::from_millis(1_200);
 // STAND-IN(#913): Bound admission by one large window, including roots waiting to retire.
 fn max_buckets(grid_radius: i32) -> usize {
     let width = 2 * grid_radius.unsigned_abs() as usize + 1;
@@ -821,6 +822,11 @@ mod tests {
             grid_x: x,
             grid_y: y,
         }
+    }
+
+    #[test]
+    fn lod_delay_matches_retail_default() {
+        assert_eq!(LOD_DELAY, Duration::from_millis(1_200));
     }
 
     #[test]
