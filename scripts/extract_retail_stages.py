@@ -979,13 +979,24 @@ def main() -> None:
         parser.error("--ref-height must be positive")
     expected_dalc_faces = None
     if args.dalc_faces:
-        parsed_faces = json.loads(args.dalc_faces)
+        try:
+            parsed_faces = json.loads(args.dalc_faces)
+        except json.JSONDecodeError as exc:
+            parser.error(f"--dalc-faces is not valid JSON: {exc}")
         if not (
             isinstance(parsed_faces, list)
             and len(parsed_faces) == 6
-            and all(isinstance(face, list) and len(face) == 3 for face in parsed_faces)
+            and all(
+                isinstance(face, list)
+                and len(face) == 3
+                and all(
+                    isinstance(ch, int) and not isinstance(ch, bool) and 0 <= ch <= 255
+                    for ch in face
+                )
+                for face in parsed_faces
+            )
         ):
-            parser.error("--dalc-faces must be a JSON array of six [r, g, b] triples")
+            parser.error("--dalc-faces must be a JSON array of six [r, g, b] u8 triples (0..255)")
         expected_dalc_faces = parsed_faces
 
     spec_doc = json.loads(args.shot_spec.read_text())
