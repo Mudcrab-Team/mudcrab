@@ -308,7 +308,6 @@ pub fn run(options: &DeriveTerrainLodOptions) -> Result<DeriveTerrainLodReport> 
             "Shading beyond sampling the shipped colour and normal maps is research item 7 and is not verified.",
             "The normal map channel layout (red east, green up, blue north) is the best fit against the retail mesh, not decoded from retail code.",
             "Water planes in the .btr files are not imported here.",
-            "Level 32 blocks are not imported: the runtime has no level 32 tier.",
         ],
         "elapsed_ms": elapsed_ms,
     });
@@ -637,16 +636,16 @@ mod tests {
     }
 
     #[test]
-    fn unlisted_level_32_archive_is_skipped_but_still_reported() {
+    fn unlisted_level_64_archive_is_skipped_but_still_reported() {
         use dummy_content::{Entry, bsa};
 
         let directory = tempfile::tempdir().unwrap();
         let options = derive_fixture(directory.path());
         let path = options.data.join("Unused.bsa");
-        let level_32_mesh = Entry::new("meshes/terrain/first/first.32.0.0.btr", b"level 32");
+        let level_64_mesh = Entry::new("meshes/terrain/first/first.64.0.0.btr", b"level 64");
         fs::write(
             &path,
-            bsa::v105(&[level_32_mesh], bsa::Compression::None).unwrap(),
+            bsa::v105(&[level_64_mesh], bsa::Compression::None).unwrap(),
         )
         .unwrap();
 
@@ -656,9 +655,9 @@ mod tests {
             serde_json::from_slice(&fs::read(report.receipt).unwrap()).unwrap();
         assert_eq!(receipt["sources"], serde_json::json!([]));
         let world = &receipt["worlds"][0];
-        assert_eq!(world["blocks_found_by_level"]["32"], 1);
+        assert_eq!(world["blocks_found_by_level"]["64"], 1);
         assert_eq!(world["skipped_by_class"]["no_runtime_tier"], 1);
-        assert_eq!(world["skipped"][0]["block"], "first.32.0.0");
+        assert_eq!(world["skipped"][0]["block"], "first.64.0.0");
 
         let level_16_mesh = Entry::new("meshes/terrain/first/first.16.16.0.btr", b"level 16");
         fs::write(
