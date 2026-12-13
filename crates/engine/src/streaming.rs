@@ -1426,6 +1426,7 @@ fn despawn_cells(world: &mut World) {
         let mut streaming = world.resource_mut::<StreamingWorld>();
         for (key, _) in retiring.iter().take(budget) {
             streaming.cells.remove(key);
+            streaming.omitted_land.remove(key);
         }
     }
     for (key, _) in retiring.iter().take(budget) {

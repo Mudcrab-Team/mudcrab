@@ -382,6 +382,40 @@ fn a_committed_cell_with_omitted_land_is_not_land_free() {
 }
 
 #[test]
+fn despawning_a_retiring_cell_clears_its_omitted_land_entry() {
+    use crate::streaming::{CellStatus, collect_cells, despawn_cells, plan_cells};
+    use bevy::ecs::system::RunSystemOnce;
+    let (mut app, _directory, requests, responses) = cell_pipeline_fixture(4);
+    app.world_mut().run_system_once(plan_cells).unwrap();
+    let DatabaseRequest::Load {
+        generation, key, ..
+    } = requests.try_recv().unwrap()
+    else {
+        panic!("expected a cell request");
+    };
+    let mut response = returned_cell(generation, key);
+    response.result.as_mut().unwrap().authors_land = true;
+    responses.send(response).unwrap();
+    app.world_mut().run_system_once(collect_cells).unwrap();
+
+    let root = app
+        .world()
+        .resource::<StreamingWorld>()
+        .resident_root(key)
+        .unwrap();
+    app.world_mut()
+        .resource_mut::<StreamingWorld>()
+        .cells
+        .insert(key, CellStatus::Retiring { root });
+    assert!(app.world().resource::<StreamingWorld>().omitted_land.contains(&key));
+
+    app.world_mut().run_system_once(despawn_cells).unwrap();
+    let streaming = app.world().resource::<StreamingWorld>();
+    assert!(!streaming.cells.contains_key(&key));
+    assert!(!streaming.omitted_land.contains(&key));
+}
+
+#[test]
 fn stale_cell_payloads_retain_reservations_until_consumed_and_do_not_block_reload() {
     use crate::streaming::{StreamingCommitBudget, collect_cells, plan_cells};
     use bevy::ecs::system::RunSystemOnce;
