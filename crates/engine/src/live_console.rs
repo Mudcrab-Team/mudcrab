@@ -199,6 +199,7 @@ fn scene_state(world: &World, baseline: crate::shots::Failures) -> serde_json::V
                 && s.loading_cells == 0
                 && s.pending_lod_queries == 0
                 && s.pending_lod_chunks == 0
+                && s.land_fades_pending() == 0
                 && s.failed_cells.saturating_sub(baseline.failed_cells) == 0
                 && s.asset_load_failures
                     .saturating_sub(baseline.asset_load_failures)
@@ -247,6 +248,7 @@ fn scene_state(world: &World, baseline: crate::shots::Failures) -> serde_json::V
         "pending_surfaces": streaming.map(|s| s.pending_surface_instances),
         "pending_lod_queries": streaming.map(|s| s.pending_lod_queries),
         "pending_lod_chunks": streaming.map(|s| s.pending_lod_chunks),
+        "pending_land_fades": streaming.map(|s| s.land_fades_pending()),
         "unrecovered_lod_queries": streaming.map(|s| s.unrecovered_lod_queries),
         "unrecovered_lod_chunks": streaming.map(|s| s.unrecovered_lod_chunks),
         "failed_cells": streaming.map(|s| s.failed_cells),
@@ -311,6 +313,8 @@ mod tests {
             terrain_gauges: default(),
             room_culling: None,
             visual_profile: Some(crate::visual_profile::VisualProfile::Mudcrab),
+            grass_tuning: None,
+            grass_snow_gate: false,
             grading: Some(CaptureGrade {
                 color_grade: "snapshot-srgb".into(),
                 visual_preset: "cool-gray".into(),

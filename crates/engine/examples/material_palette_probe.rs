@@ -287,11 +287,13 @@ fn effect_material(index: usize, case: &Case, palette: &str) -> NifShapeMaterial
         uv_scale: [1.0; 2],
         texture_clamp_mode: 3,
         tint_color: None,
+        environment_map_scale: None,
         shader_family: NifShaderFamily::Effect,
         lighting_shader_type: None,
         shader_block: index as u32,
         texture_set_block: None,
         alpha_property_block: None,
+        alpha_property: None,
         shader_flags_1: case.flags,
         shader_flags_2: 0,
         base_color: case.base,
@@ -628,7 +630,7 @@ fn render_and_capture(
         let dependencies = loaded.iter().flat_map(|material| {
             [
                 material.base.base_color_texture.clone(),
-                Some(material.extension.palette().clone()),
+                material.extension.palette().cloned(),
             ]
         });
         if dependencies.flatten().any(|h| images.get(&h).is_none()) {
@@ -656,14 +658,12 @@ fn render_and_capture(
             "passed":passed
         }));
         for (case, material) in CASES.iter().zip(&loaded) {
-            let format = format!(
-                "{:?}",
-                images
-                    .get(material.extension.palette())
-                    .unwrap()
-                    .texture_descriptor
-                    .format
-            );
+            let format = material
+                .extension
+                .palette()
+                .and_then(|handle| images.get(handle))
+                .map(|image| format!("{:?}", image.texture_descriptor.format))
+                .unwrap_or_else(|| "missing".to_string());
             // The shader takes the palette colour as decoded on sampling.
             let passed = format == "Rgba8UnormSrgb";
             probe.loader_passed &= passed;

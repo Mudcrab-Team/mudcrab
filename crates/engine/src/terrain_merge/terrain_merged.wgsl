@@ -1,3 +1,6 @@
+#import engine::terrain_blend::{NearTerrainBlendSettings, noise_multiplier, noisy_land_colour, retail_land_alpha, terrain_atlas_uv, terrain_blend_ramp, terrain_blend_weight}
+#import engine::terrain_normal::{retail_terrain_normal, terrain_blend_divisor, terrain_blended_normal, terrain_tangent_normal, terrain_tbn}
+
 // The shared terrain shader of merged cells (#215): one material for every cell.
 //
 // Each vertex carries its quadrant's land texture ids and its own slot weights (see
@@ -16,7 +19,7 @@
     forward_io::{VertexOutput, FragmentOutput},
     pbr_fragment::pbr_input_from_standard_material,
     pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing},
-    pbr_types::STANDARD_MATERIAL_FLAGS_UNLIT_BIT,
+    pbr_types::{STANDARD_MATERIAL_FLAGS_RETAIL_LIGHTING_BIT, STANDARD_MATERIAL_FLAGS_UNLIT_BIT},
     view_transformations::position_world_to_clip,
 }
 
@@ -92,10 +95,6 @@ struct MergedTerrainSettings {
 @group(#{MATERIAL_BIND_GROUP}) @binding(119) var<storage, read> land_entries: array<vec2<u32>>;
 @group(#{MATERIAL_BIND_GROUP}) @binding(120) var<uniform> settings: MergedTerrainSettings;
 
-// Skyrim's `_n` maps are DirectX-convention: green points down the texture, so it is flipped to the
-// tangent frame's +Y. The same constant as `terrain.wgsl`.
-const NORMAL_GREEN_SIGN: f32 = -1.0;
-
 struct TerrainVertex {
     @builtin(instance_index) instance_index: u32,
     @location(0) position: vec3<f32>,
@@ -117,6 +116,12 @@ struct TerrainVertex {
     @location(15) weights_3: vec4<f32>,
 #endif
 }
+
+@group(#{MATERIAL_BIND_GROUP}) @binding(121) var<uniform> seam: NearTerrainBlendSettings;
+@group(#{MATERIAL_BIND_GROUP}) @binding(122) var seam_overlay: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(123) var seam_overlay_sampler: sampler;
+@group(#{MATERIAL_BIND_GROUP}) @binding(124) var seam_noise: texture_2d<f32>;
+@group(#{MATERIAL_BIND_GROUP}) @binding(125) var seam_noise_sampler: sampler;
 
 struct TerrainVertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -145,6 +150,7 @@ struct TerrainVertexOutput {
     @location(14) weights_2: vec4<f32>,
     @location(15) weights_3: vec4<f32>,
 #endif
+    @location(3) seam_ramp: f32,
 }
 
 @vertex
@@ -175,6 +181,7 @@ fn vertex(input: TerrainVertex) -> TerrainVertexOutput {
     out.weights_2 = input.weights_2;
     out.weights_3 = input.weights_3;
 #endif
+    out.seam_ramp = terrain_blend_ramp(distance(vec2<f32>(input.position.x, -input.position.z), seam.centre.xy));
     return out;
 }
 
@@ -251,14 +258,6 @@ fn sample_normal(class_slot: u32, uv: vec2<f32>, layer: u32, ddx: vec2<f32>, ddy
 #endif
 }
 
-// The terrain's tangent frame, the same analytic one as `terrain.wgsl`: texture coordinates run
-// along world +X (u) and world -Z (v).
-fn terrain_tbn(n: vec3<f32>) -> mat3x3<f32> {
-    let u_axis = vec3<f32>(1.0, 0.0, 0.0);
-    let t = normalize(u_axis - n * dot(n, u_axis) + vec3<f32>(0.0, 0.0, 1.0e-6));
-    return mat3x3<f32>(t, cross(n, t), n);
-}
-
 // Same PBR bridge as terrain.wgsl: normal alpha is Skyrim's specular intensity, not roughness.
 // Community Shaders (GPL-3.0), Lighting.hlsl at e53c0a1ffaa01199490c6097a7dabb559932a88e,
 // lines 1192-1357 and 1968-1976. Bevy's F0 is quadratic in reflectance, hence sqrt(mask).
@@ -313,6 +312,13 @@ fn fragment(in: TerrainVertexOutput) -> FragmentOutput {
     // the face is reported as a front face: the terrain is lit by its interpolated normal from
     // both sides, exactly as the quadrant path lights it.
     var pbr_input = pbr_input_from_standard_material(standard_in, true);
+    let retail =
+        (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_RETAIL_LIGHTING_BIT) != 0u;
+    // A layer with no normal map: the geometric normal, or retail's black texel (SPEC-1 section 5).
+    var empty_normal = vec3<f32>(0.0, 0.0, 1.0);
+    if retail {
+        empty_normal = retail_terrain_normal(vec3<f32>(0.0));
+    }
 
     // One UV for every layer, and its derivatives once, in uniform control flow.
     let uv = in.uv * settings.tiling.xy;
@@ -345,24 +351,50 @@ fn fragment(in: TerrainVertexOutput) -> FragmentOutput {
 #ifdef TERRAIN_HAS_NORMAL_CLASSES
         if entry.y != NO_NORMAL_WORD {
             let sample = sample_normal(entry.y >> 16u, uv, entry.y & 0xFFFFu, ddx, ddy);
-            let xy = sample.xy * 2.0 - 1.0;
-            let tilt = vec2<f32>(xy.x, NORMAL_GREEN_SIGN * xy.y);
-            tangent_normal += vec3<f32>(tilt, sqrt(max(0.0, 1.0 - dot(tilt, tilt)))) * weight;
+            if retail {
+                tangent_normal += retail_terrain_normal(sample.xyz) * weight;
+            } else {
+                tangent_normal += terrain_tangent_normal(sample.xy) * weight;
+            }
             specular_mask += sample.a * weight;
             any_normal = true;
         } else {
-            tangent_normal += vec3<f32>(0.0, 0.0, 1.0) * weight;
+            tangent_normal += empty_normal * weight;
         }
 #else
-        tangent_normal += vec3<f32>(0.0, 0.0, 1.0) * weight;
+        tangent_normal += empty_normal * weight;
 #endif
     }
-    pbr_input.material.base_color *= color / total;
+    let divisor = terrain_blend_divisor(total, retail);
+    color = color / divisor;
+    let seam_weight = terrain_blend_weight(in.seam_ramp, seam.atlas.w);
+    // Retail's landscape writes a target 0 alpha of 0, or the distant blend's.
+    var land_alpha = 0.0;
+    if seam.atlas.w != 0.0 {
+        let distant_uv = terrain_atlas_uv(in.uv, seam.atlas);
+        let distant = textureSample(seam_overlay, seam_overlay_sampler, distant_uv);
+        let noisy = noisy_land_colour(distant.rgb, seam_noise, seam_noise_sampler, distant_uv);
+        let red = textureSample(seam_noise, seam_noise_sampler, 3.0 * distant_uv).r;
+        var vertex_alpha = 1.0;
+#ifdef VERTEX_COLORS
+        vertex_alpha = in.color.a;
+#endif
+        land_alpha = retail_land_alpha(distant.a, noise_multiplier(distant.rgb, red), seam_weight, vertex_alpha);
+        color = vec4<f32>(mix(color.rgb, noisy, seam_weight), color.a);
+    }
+    // Technique 19 order (skyrim_decomp#979): noise scales the distant sample before blending.
+    // Vertex tint scales the full lit diffuse before the first fog bound. Highlights enter
+    // separately before a second bound when enabled.
+    // Bevy's vertex color scales the blended base color before diffuse lighting. The specular
+    // reflectance of these opaque dielectric materials is independent of base color.
+    // Bevy fog processes the combined lit result. The separate fog bounds need draw inputs
+    // that this pass does not bind.
+    pbr_input.material.base_color *= color;
     pbr_input.material.reflectance = terrain_reflectance(pbr_input.material.reflectance, specular_mask, total);
     // Only a fragment that reads at least one normal map turns the blend into a world normal.
-    if any_normal {
+    if any_normal || retail {
         let geometric = normalize(pbr_input.world_normal);
-        pbr_input.N = normalize(terrain_tbn(geometric) * normalize(tangent_normal));
+        pbr_input.N = normalize(terrain_tbn(geometric) * terrain_blended_normal(mix(tangent_normal / divisor, vec3<f32>(0.0, 0.0, 1.0), seam_weight)));
     }
     pbr_input.material.base_color = alpha_discard(pbr_input.material, pbr_input.material.base_color);
     var out: FragmentOutput;
@@ -374,5 +406,8 @@ fn fragment(in: TerrainVertexOutput) -> FragmentOutput {
         out.color = pbr_input.material.base_color;
     }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
+    if retail {
+        out.color.a = land_alpha;
+    }
     return out;
 }

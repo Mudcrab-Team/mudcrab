@@ -1,7 +1,7 @@
 //! Native LOD chunk contracts shared by the offline compiler and the runtime.
 //!
-//! Fixed spatial tiers past the full-detail grid (ADR-0011): 4-, 8-, and
-//! 16-cell blocks. Chunk payloads are GLB files; the database holds the
+//! Fixed spatial tiers past the full-detail grid (ADR-0011): 4-, 8-, 16- and
+//! 32-cell blocks. Chunk payloads are GLB files; the database holds the
 //! spatial index, never blobs (ADR-0010). Anchoring uses per-worldspace
 //! origins with floor division toward negative infinity, so a position just
 //! west of zero lands in cell -1 (GEOM-02).
@@ -16,8 +16,12 @@ pub enum LodTier {
     Tier4 = 4,
     /// 8x8-cell chunks.
     Tier8 = 8,
-    /// 16x16-cell chunks, the farthest compiled tier.
+    /// 16x16-cell chunks.
     Tier16 = 16,
+    /// 32x32-cell terrain blocks, the widest tier that draws (RF-S9-A3-2, unreviewed transfer).
+    /// Only the retail terrain import compiles it: self-built terrain, object LOD and tree LOD
+    /// stop at [`LodTier::Tier16`] or below.
+    Tier32 = 32,
 }
 
 /// Full LAND sample intervals along one terrain quadrant edge.
@@ -29,7 +33,15 @@ pub const TERRAIN_QUADRANT_INDEX_COUNT: usize = 3 * (TERRAIN_QUADRANT_VERTEX_COU
 
 impl LodTier {
     /// All tiers from nearest to farthest.
-    pub const ALL: [LodTier; 3] = [LodTier::Tier4, LodTier::Tier8, LodTier::Tier16];
+    pub const ALL: [LodTier; 4] = [
+        LodTier::Tier4,
+        LodTier::Tier8,
+        LodTier::Tier16,
+        LodTier::Tier32,
+    ];
+
+    /// The tiers that Mudcrab compiles itself, from LAND and from object LOD blocks.
+    pub const SELF_BUILT: [LodTier; 3] = [LodTier::Tier4, LodTier::Tier8, LodTier::Tier16];
 
     /// Chunk side length in exterior cells.
     pub const fn side_cells(self) -> i32 {
@@ -43,17 +55,19 @@ impl LodTier {
             4 => Some(LodTier::Tier4),
             8 => Some(LodTier::Tier8),
             16 => Some(LodTier::Tier16),
+            32 => Some(LodTier::Tier32),
             _ => None,
         }
     }
 
     /// The next coarser tier, if any. Tier selection walks outward; there is
-    /// nothing past [`LodTier::Tier16`].
+    /// nothing past [`LodTier::Tier32`].
     pub const fn coarser(self) -> Option<LodTier> {
         match self {
             LodTier::Tier4 => Some(LodTier::Tier8),
             LodTier::Tier8 => Some(LodTier::Tier16),
-            LodTier::Tier16 => None,
+            LodTier::Tier16 => Some(LodTier::Tier32),
+            LodTier::Tier32 => None,
         }
     }
 
@@ -64,6 +78,7 @@ impl LodTier {
             LodTier::Tier4 => None,
             LodTier::Tier8 => Some(LodTier::Tier4),
             LodTier::Tier16 => Some(LodTier::Tier8),
+            LodTier::Tier32 => Some(LodTier::Tier16),
         }
     }
 }
@@ -186,6 +201,13 @@ pub mod nodes {
         "terrain"
     }
 
+    /// The single node of a level-32 terrain chunk. Level-32 blocks are drawn whole, so the
+    /// chunk holds one mesh for the block and no source-cell or quadrant nodes (RF-S9-A3-9,
+    /// unreviewed transfer).
+    pub const fn terrain_block() -> &'static str {
+        "terrain_block"
+    }
+
     /// Group beneath a source-cell node holding that cell's object batches.
     /// Hidden only when the matching full cell's objects (or a nearer tier's)
     /// are drawable.
@@ -202,6 +224,9 @@ pub mod nodes {
         Some((x.parse().ok()?, y.parse().ok()?))
     }
 }
+
+/// Material name that identifies a chunk using game-supplied sRGB terrain colour.
+pub const RETAIL_TERRAIN_MATERIAL_NAME: &str = "lod_terrain_retail";
 
 /// Canonical chunk payload path inside the published asset set, relative to
 /// the assets root: `lod/<worldspace-id>/<tier>/cell_<ax>_<ay>.glb`. Lowercase hex
@@ -231,22 +256,267 @@ pub fn object_chunk_payload_path(key: ChunkKey) -> String {
     )
 }
 
+/// Path of a worldspace's shared object LOD atlas (KTX2) inside the published asset set:
+/// `lod/<world-hex>/objects_atlas.opensky-srgb.ktx2`. The `.opensky-srgb.ktx2` suffix is the
+/// converter's colour-texture alias, which the `skyrim` profile's image loader claims so the atlas
+/// decodes as raw texels there (a plain `.ktx2` would decode as sRGB). One file per worldspace, listed in the additive table
+/// `lod_object_atlases`, referenced by every object chunk of that worldspace.
+pub fn object_atlas_path(worldspace_id: u32) -> String {
+    format!("lod/{worldspace_id:08x}/objects_atlas.opensky-srgb.ktx2")
+}
+
+/// glTF vertex attributes for the model-space axes of the red and green atlas channels.
+pub const OBJECT_ATLAS_RED: &str = "_OBJECT_ATLAS_RED";
+pub const OBJECT_ATLAS_GREEN: &str = "_OBJECT_ATLAS_GREEN";
+
+/// File name of the optional linear object LOD normal atlas.
+pub const OBJECT_NORMAL_ATLAS_FILE: &str = "objects_normal_atlas.opensky-linear.ktx2";
+
+/// Path of the optional linear object LOD normal atlas.
+pub fn object_normal_atlas_path(worldspace_id: u32) -> String {
+    format!("lod/{worldspace_id:08x}/{OBJECT_NORMAL_ATLAS_FILE}")
+}
+
+/// The image URI an object chunk GLB uses for the shared atlas. It is relative to the chunk file,
+/// `lod/<world-hex>/<tier>/objects_<x>_<y>.glb`, so it resolves to [`object_atlas_path`] for every
+/// tier of the worldspace.
+pub const OBJECT_ATLAS_URI: &str = "../objects_atlas.opensky-srgb.ktx2";
+
+/// Payload path of a tree LOD chunk: a binary instance list beside the terrain/object chunks of
+/// the same key (`lod/<world>/<tier>/trees_<x>_<y>.bin`), listed in `lod_tree_chunks`.
+pub fn tree_chunk_payload_path(key: ChunkKey) -> String {
+    format!(
+        "lod/{:08x}/{}/trees_{}_{}.bin",
+        key.worldspace_id,
+        key.tier.side_cells(),
+        key.anchor.x,
+        key.anchor.y
+    )
+}
+
+/// Path of a worldspace's shared tree LOD atlas (KTX2) inside the published asset set:
+/// `lod/<world-hex>/trees_atlas.opensky-srgb.ktx2`.
+pub fn tree_atlas_path(worldspace_id: u32) -> String {
+    format!("lod/{worldspace_id:08x}/trees_atlas.opensky-srgb.ktx2")
+}
+
+const TREE_BLOCK_MAGIC: [u8; 8] = *b"MCTREE01";
+const TREE_BLOCK_VERSION: u32 = 1;
+const TREE_BLOCK_HEADER_BYTES: usize = 16;
+const TREE_INSTANCE_BYTES: usize = 48;
+
+/// One compiled retail tree LOD billboard instance, stored in [`tree_chunk_payload_path`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompiledTreeInstance {
+    /// Creation position relative to the chunk's south-west cell corner (`[cell_x * 4096, cell_y * 4096, 0]`).
+    pub position: [f32; 3],
+    /// Rotation about Creation +Z (radians).
+    pub rotation_z: f32,
+    pub scale: f32,
+    /// Full billboard width and height from the `.lst` entry before multiplying by `scale`.
+    pub width: f32,
+    pub height: f32,
+    /// Atlas texture coordinates `[u0, v0, u1, v1]` from the `.lst` entry.
+    pub atlas_rect: [f32; 4],
+    /// Form ID of the placed `TREE` reference (`REFR`).
+    pub form_id: u32,
+}
+
+/// Failure encoding or decoding a compiled tree LOD block payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TreeBlockCodecError {
+    TooShort { len: usize },
+    BadMagic,
+    UnsupportedVersion(u32),
+    LengthMismatch { expected: u64, actual: usize },
+    TooManyInstances(usize),
+    InvalidInstance { index: usize, reason: &'static str },
+}
+
+impl std::fmt::Display for TreeBlockCodecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooShort { len } => {
+                write!(f, "tree chunk payload is {len} bytes, shorter than header")
+            }
+            Self::BadMagic => write!(f, "tree chunk payload header magic does not match MCTREE01"),
+            Self::UnsupportedVersion(v) => {
+                write!(f, "tree chunk payload version {v} is not supported")
+            }
+            Self::LengthMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "tree chunk payload is {actual} bytes, expected {expected}"
+                )
+            }
+            Self::TooManyInstances(count) => {
+                write!(f, "tree chunk instance count {count} does not fit in u32")
+            }
+            Self::InvalidInstance { index, reason } => {
+                write!(f, "tree chunk instance {index} is invalid: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TreeBlockCodecError {}
+
+fn validate_tree_instance(
+    index: usize,
+    instance: &CompiledTreeInstance,
+) -> Result<(), TreeBlockCodecError> {
+    if !instance.position.into_iter().all(f32::is_finite) {
+        return Err(TreeBlockCodecError::InvalidInstance {
+            index,
+            reason: "non-finite position",
+        });
+    }
+    if !instance.rotation_z.is_finite() {
+        return Err(TreeBlockCodecError::InvalidInstance {
+            index,
+            reason: "non-finite rotation_z",
+        });
+    }
+    if !instance.scale.is_finite() || instance.scale <= 0.0 {
+        return Err(TreeBlockCodecError::InvalidInstance {
+            index,
+            reason: "scale must be finite and positive",
+        });
+    }
+    if !instance.width.is_finite()
+        || instance.width <= 0.0
+        || !instance.height.is_finite()
+        || instance.height <= 0.0
+    {
+        return Err(TreeBlockCodecError::InvalidInstance {
+            index,
+            reason: "dimensions must be finite and positive",
+        });
+    }
+    if !instance.atlas_rect.into_iter().all(f32::is_finite) {
+        return Err(TreeBlockCodecError::InvalidInstance {
+            index,
+            reason: "non-finite atlas_rect",
+        });
+    }
+    Ok(())
+}
+
+/// Encodes validated tree billboard instances into the canonical binary chunk payload.
+pub fn encode_tree_block(
+    instances: &[CompiledTreeInstance],
+) -> Result<Vec<u8>, TreeBlockCodecError> {
+    let count = u32::try_from(instances.len())
+        .map_err(|_| TreeBlockCodecError::TooManyInstances(instances.len()))?;
+    let mut out =
+        Vec::with_capacity(TREE_BLOCK_HEADER_BYTES + instances.len() * TREE_INSTANCE_BYTES);
+    out.extend_from_slice(&TREE_BLOCK_MAGIC);
+    out.extend_from_slice(&TREE_BLOCK_VERSION.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    for (index, instance) in instances.iter().enumerate() {
+        validate_tree_instance(index, instance)?;
+        for value in instance.position {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&instance.rotation_z.to_le_bytes());
+        out.extend_from_slice(&instance.scale.to_le_bytes());
+        out.extend_from_slice(&instance.width.to_le_bytes());
+        out.extend_from_slice(&instance.height.to_le_bytes());
+        for value in instance.atlas_rect {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&instance.form_id.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Decodes and validates a canonical binary tree chunk payload.
+pub fn decode_tree_block(bytes: &[u8]) -> Result<Vec<CompiledTreeInstance>, TreeBlockCodecError> {
+    if bytes.len() < TREE_BLOCK_HEADER_BYTES {
+        return Err(TreeBlockCodecError::TooShort { len: bytes.len() });
+    }
+    if bytes[..8] != TREE_BLOCK_MAGIC {
+        return Err(TreeBlockCodecError::BadMagic);
+    }
+    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if version != TREE_BLOCK_VERSION {
+        return Err(TreeBlockCodecError::UnsupportedVersion(version));
+    }
+    let count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let expected = TREE_BLOCK_HEADER_BYTES as u64 + u64::from(count) * TREE_INSTANCE_BYTES as u64;
+    if expected != bytes.len() as u64 {
+        return Err(TreeBlockCodecError::LengthMismatch {
+            expected,
+            actual: bytes.len(),
+        });
+    }
+    let f32_at = |chunk: &[u8], offset: usize| {
+        f32::from_le_bytes([
+            chunk[offset],
+            chunk[offset + 1],
+            chunk[offset + 2],
+            chunk[offset + 3],
+        ])
+    };
+    let mut instances = Vec::with_capacity(count as usize);
+    for (index, chunk) in bytes[TREE_BLOCK_HEADER_BYTES..]
+        .as_chunks::<TREE_INSTANCE_BYTES>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        let instance = CompiledTreeInstance {
+            position: [f32_at(chunk, 0), f32_at(chunk, 4), f32_at(chunk, 8)],
+            rotation_z: f32_at(chunk, 12),
+            scale: f32_at(chunk, 16),
+            width: f32_at(chunk, 20),
+            height: f32_at(chunk, 24),
+            atlas_rect: [
+                f32_at(chunk, 28),
+                f32_at(chunk, 32),
+                f32_at(chunk, 36),
+                f32_at(chunk, 40),
+            ],
+            form_id: u32::from_le_bytes([chunk[44], chunk[45], chunk[46], chunk[47]]),
+        };
+        validate_tree_instance(index, &instance)?;
+        instances.push(instance);
+    }
+    Ok(instances)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn the_shared_atlas_uri_resolves_to_the_atlas_path_from_every_tier_directory() {
+        for tier in LodTier::ALL {
+            let key = ChunkKey::new(60, tier, ChunkAnchor::new(1, 2));
+            let chunk = object_chunk_payload_path(key);
+            let directory = chunk.rsplit_once('/').unwrap().0;
+            let resolved = format!("{directory}/{OBJECT_ATLAS_URI}")
+                .replace(&format!("/{}/../", tier.side_cells()), "/");
+            assert_eq!(resolved, object_atlas_path(60));
+        }
+    }
+
+    #[test]
     fn tiers_order_nearest_to_farthest() {
-        assert_eq!(LodTier::ALL.map(LodTier::side_cells), [4, 8, 16]);
+        assert_eq!(LodTier::ALL.map(LodTier::side_cells), [4, 8, 16, 32]);
+        assert_eq!(LodTier::SELF_BUILT.map(LodTier::side_cells), [4, 8, 16]);
         assert_eq!(LodTier::Tier4.coarser(), Some(LodTier::Tier8));
         assert_eq!(LodTier::Tier8.coarser(), Some(LodTier::Tier16));
-        assert_eq!(LodTier::Tier16.coarser(), None);
+        assert_eq!(LodTier::Tier16.coarser(), Some(LodTier::Tier32));
+        assert_eq!(LodTier::Tier32.coarser(), None);
+        assert_eq!(LodTier::Tier32.finer(), Some(LodTier::Tier16));
         assert_eq!(LodTier::Tier4.finer(), None);
         assert_eq!(LodTier::Tier16.finer(), Some(LodTier::Tier8));
         assert_eq!(LodTier::from_side_cells(4), Some(LodTier::Tier4));
         assert_eq!(LodTier::from_side_cells(8), Some(LodTier::Tier8));
         assert_eq!(LodTier::from_side_cells(16), Some(LodTier::Tier16));
-        assert_eq!(LodTier::from_side_cells(32), None);
+        assert_eq!(LodTier::from_side_cells(32), Some(LodTier::Tier32));
+        assert_eq!(LodTier::from_side_cells(64), None);
         assert_eq!(LodTier::from_side_cells(0), None);
         assert_eq!(LodTier::from_side_cells(-4), None);
     }
@@ -361,5 +631,43 @@ mod tests {
             "lod/0000003c/16/objects_2_-1.glb"
         );
         assert_ne!(object_chunk_payload_path(key), chunk_payload_path(key));
+    }
+
+    #[test]
+    fn tree_chunk_payload_paths_and_codec_round_trip_and_reject_bad_payloads() {
+        let key = ChunkKey::new(0x3c, LodTier::Tier4, ChunkAnchor::new(2, -1));
+        assert_eq!(
+            tree_chunk_payload_path(key),
+            "lod/0000003c/4/trees_2_-1.bin"
+        );
+        assert_eq!(
+            tree_atlas_path(0x3c),
+            "lod/0000003c/trees_atlas.opensky-srgb.ktx2"
+        );
+        let instances = vec![CompiledTreeInstance {
+            position: [128.0, 256.0, -32.0],
+            rotation_z: 1.5,
+            scale: 1.25,
+            width: 560.0,
+            height: 1520.0,
+            atlas_rect: [0.1, 0.2, 0.3, 0.4],
+            form_id: 0x000C_27AB,
+        }];
+        let encoded = encode_tree_block(&instances).unwrap();
+        assert_eq!(decode_tree_block(&encoded).unwrap(), instances);
+        assert_eq!(
+            decode_tree_block(&encoded[..8]),
+            Err(TreeBlockCodecError::TooShort { len: 8 })
+        );
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] = b'X';
+        assert_eq!(
+            decode_tree_block(&bad_magic),
+            Err(TreeBlockCodecError::BadMagic)
+        );
+        assert!(matches!(
+            decode_tree_block(&encoded[..encoded.len() - 4]),
+            Err(TreeBlockCodecError::LengthMismatch { .. })
+        ));
     }
 }
