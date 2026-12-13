@@ -15,6 +15,7 @@ pub mod derive_material_values;
 pub mod derive_object_lod;
 pub mod derive_outfits;
 pub mod derive_terrain_lod;
+pub mod derive_tree_lod;
 pub mod esm;
 pub mod extensions;
 mod input_inventory;

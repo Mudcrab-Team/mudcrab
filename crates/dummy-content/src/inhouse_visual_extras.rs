@@ -134,7 +134,10 @@ pub fn records() -> Vec<u8> {
                 payload.extend(subrecord(b"IMSP", &images));
                 payload.extend(subrecord(b"HNAM", &lighting));
                 for _ in 0..4 {
-                    payload.extend(subrecord(b"DALC", &[0x73; 32]));
+                    let mut dalc = [0x73; 32];
+                    // Offset 28..32 holds the directional ambient scale f32; keep a finite value under 1e9.
+                    dalc[28..32].copy_from_slice(&1.125f32.to_le_bytes());
+                    payload.extend(subrecord(b"DALC", &dalc));
                 }
                 payload.extend(subrecord(b"GNAM", &(FIRST_ID + 12).to_le_bytes()));
             }

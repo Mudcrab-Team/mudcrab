@@ -160,6 +160,9 @@ fn audit_mesh_residency(
 
     let started = Instant::now();
     let mut counts = AuditCounts::default();
+    let mut instance_seen_meshes = std::collections::HashSet::new();
+    let mut instance_resident_allocated_vertices = 0u64;
+    let mut instance_resident_allocated_vertex_bytes = 0u64;
     let mut samples = 0;
     for &entity in gpu_instances.keys() {
         counts.instances += 1;
@@ -177,6 +180,15 @@ fn audit_mesh_residency(
         let vertex_range = allocator
             .mesh_vertex_slice(&asset_id)
             .map(|slice| slice.range);
+        if let Some(vertex_range) = vertex_range.as_ref()
+            && instance_seen_meshes.insert(asset_id)
+        {
+            let allocated = u64::from(vertex_range.end.saturating_sub(vertex_range.start));
+            instance_resident_allocated_vertices =
+                instance_resident_allocated_vertices.saturating_add(allocated);
+            instance_resident_allocated_vertex_bytes = instance_resident_allocated_vertex_bytes
+                .saturating_add(allocated.saturating_mul(mesh.layout.0.layout().array_stride));
+        }
         let index_range = allocator
             .mesh_index_slice(&asset_id)
             .map(|slice| slice.range);
@@ -243,6 +255,19 @@ fn audit_mesh_residency(
             );
         }
     }
+    let mut resident_unique_meshes = 0usize;
+    let mut resident_allocated_vertices = 0u64;
+    let mut resident_allocated_vertex_bytes = 0u64;
+    for (asset_id, mesh) in meshes.iter() {
+        let Some(slice) = allocator.mesh_vertex_slice(&asset_id) else {
+            continue;
+        };
+        resident_unique_meshes += 1;
+        let allocated = u64::from(slice.range.end.saturating_sub(slice.range.start));
+        resident_allocated_vertices = resident_allocated_vertices.saturating_add(allocated);
+        resident_allocated_vertex_bytes = resident_allocated_vertex_bytes
+            .saturating_add(allocated.saturating_mul(mesh.layout.0.layout().array_stride));
+    }
     info!(
         render_frame = state.frame,
         elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
@@ -252,6 +277,12 @@ fn audit_mesh_residency(
         index_unavailable = counts.index_unavailable,
         empty_indexed = counts.empty_indexed,
         resident = counts.resident,
+        instance_resident_unique_meshes = instance_seen_meshes.len(),
+        instance_resident_allocated_vertices,
+        instance_resident_allocated_vertex_bytes,
+        resident_unique_meshes,
+        resident_allocated_vertices,
+        resident_allocated_vertex_bytes,
         uniform_missing = counts.uniform_missing,
         vertex_offset_mismatch = counts.vertex_offset_mismatch,
         index_offset_mismatch = counts.index_offset_mismatch,

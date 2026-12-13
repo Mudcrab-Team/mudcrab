@@ -1,10 +1,7 @@
-//! Phase 1 terrain chunk compiler: coarse terrain GLB per chunk.
+//! Self-built terrain chunk compiler: coarse terrain GLB per chunk.
 //!
 //! One file per chunk, one stable node per source cell, a `terrain` group
-//! beneath each cell node holding that cell's coarse terrain batches
-//! (GEOM-05). Phase 2 adds the sibling `objects` group; the runtime hides
-//! each group independently when the matching full cell (or nearer tier) is
-//! drawable.
+//! beneath each cell node holding that cell's coarse terrain quadrant meshes.
 //!
 //! Coordinates: chunk-local Creation units. The runtime parents the spawned
 //! scene under a chunk root positioned at the chunk's world origin, exactly
@@ -130,7 +127,7 @@ pub(crate) fn terrain_jobs(
     cells: &[TerrainCellInput],
 ) -> Vec<TerrainChunkInput<'_>> {
     let mut jobs = Vec::new();
-    for tier in LodTier::ALL {
+    for tier in LodTier::SELF_BUILT {
         let mut by_anchor: BTreeMap<(i32, i32), Vec<&TerrainCellInput>> = BTreeMap::new();
         for cell in cells {
             let anchor = origin.chunk_for_cell(tier, cell.grid_x, cell.grid_y);
@@ -833,7 +830,8 @@ pub(crate) fn validate_terrain_glb(bytes: &[u8]) -> Result<()> {
         .get(5)
         .ok_or_else(|| color_eyre::eyre::eyre!("terrain albedo bufferView is missing"))?;
     let image = &bytes[binary_start + image_offset..binary_start + image_offset + image_length];
-    let metadata = crate::texture::inspect_ktx2(image, crate::texture::TextureEncoding::ColorSrgb)?;
+    let metadata =
+        crate::texture::inspect_ktx2(image, crate::texture::TextureEncoding::DataLinear)?;
     color_eyre::eyre::ensure!(
         metadata.width <= 1024
             && metadata.height == metadata.width
@@ -1668,7 +1666,7 @@ mod tests {
         let chunks = compile_world_terrain(0x3c, LodOrigin::new(0, 0), &cells).unwrap();
         let mut reference_edges = None;
 
-        for tier in LodTier::ALL {
+        for tier in LodTier::SELF_BUILT {
             let chunk = chunks.iter().find(|chunk| chunk.key.tier == tier).unwrap();
             let json_len = read_u32(&chunk.glb, 12).unwrap() as usize;
             let json: serde_json::Value =

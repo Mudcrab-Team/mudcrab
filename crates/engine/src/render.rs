@@ -1706,6 +1706,10 @@ impl WaterExtension {
 }
 
 impl MaterialExtension for WaterExtension {
+    fn vertex_shader() -> ShaderRef {
+        "embedded://engine/shaders/water.wgsl".into()
+    }
+
     fn fragment_shader() -> ShaderRef {
         "embedded://engine/shaders/water.wgsl".into()
     }
@@ -1872,6 +1876,7 @@ fn update_water_reflection_camera(
     mut profiler: ResMut<ProfilingState>,
     settings: Option<Res<crate::settings::RenderingSettings>>,
 ) {
+    crate::perf_span::perf_span!("render/water_reflection_camera");
     let started = std::time::Instant::now();
     let (
         Ok((main, frustum, projection, exposure)),

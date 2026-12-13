@@ -7,7 +7,7 @@ use crate::{
     world::imagespace::{ImageSpaceSelection, ImageSpaceSlot},
 };
 use bevy::{
-    math::DVec2,
+    math::{DVec2, Vec3},
     prelude::{IVec2, Msaa, Resource},
 };
 use shared::lod::LodTier;
@@ -31,9 +31,9 @@ const IO_THREADS_EXPECTED: &str = "a thread count from 0 to 64";
 /// `fBlockMaximumDistance`.
 ///
 /// What each key does today: `fSplitDistanceMult` and `fBlockMaximumDistance` drive terrain (the
-/// split rule, and the outer reach of tier 16 as an engineering guard, see
-/// [`Self::terrain_tier`]). `fBlockLevel0Distance` and `fBlockLevel1Distance` drive the object
-/// LOD rule ([`Self::object_tier`]). `fTreeLoadDistance` is parsed and kept until tree LOD draws
+/// split rule, and the view reach as an engineering guard, see
+/// [`Self::terrain_within_view_reach`]). `fBlockLevel0Distance` and `fBlockLevel1Distance` drive
+/// the object LOD rule ([`Self::object_tier`]). `fTreeLoadDistance` is parsed and kept until tree LOD draws
 /// (#736, #901).
 ///
 /// The defaults are the Ultra preset (#949). `--ini` reads these from a `SkyrimPrefs.ini`.
@@ -43,15 +43,23 @@ pub struct TerrainLodDistances {
     pub block_level0_distance: f32,
     /// `fBlockLevel1Distance`: object LOD, level 16 hands over to level 8.
     pub block_level1_distance: f32,
-    /// `fBlockMaximumDistance`: object LOD drops beyond it (RF-LOD-004). Terrain has no such cut
-    /// in retail. Mudcrab keeps it, times `fSplitDistanceMult`, as the outer reach of tier 16
-    /// until a level-32 terrain tier exists (engineering guard, see [`Self::terrain_tier`]).
+    /// `fBlockMaximumDistance`: object LOD drops beyond it (RF-LOD-004). Retail terrain selection
+    /// has no such cut (RF-S9-A3-8, unreviewed transfer). Mudcrab keeps it, times
+    /// `fSplitDistanceMult`, as the terrain view reach (engineering guard, see
+    /// [`Self::terrain_within_view_reach`]).
     pub block_maximum_distance: f32,
     /// `fSplitDistanceMult`: the terrain split multiplier (RF-LOD-003).
     pub split_distance_mult: f32,
     /// `fTreeLoadDistance`: tree LOD (`.btt`) loads within this distance. No consumer until tree
     /// LOD draws (#736, #901).
     pub tree_load_distance: f32,
+    /// The widest terrain tier the walk may draw. Not an INI key: it is
+    /// [`LodTier::Tier32`], or [`LodTier::Tier16`] while no level-32 block of the pack is known
+    /// ([`Self::without_level32`]).
+    pub widest_terrain_tier: LodTier,
+    /// Not an INI key of its own: the radius of the `uGridsToLoad` square in cells around the
+    /// camera's cell, which forces the terrain split. `None` without full-detail streaming.
+    pub near_grid_radius: Option<i32>,
 }
 
 impl TerrainLodDistances {
@@ -78,6 +86,8 @@ impl TerrainLodDistances {
             block_maximum_distance: 250_000.0,
             split_distance_mult: 1.5,
             tree_load_distance: 75_000.0,
+            widest_terrain_tier: LodTier::Tier32,
+            near_grid_radius: None,
         }
     }
 }
@@ -92,6 +102,8 @@ impl Default for TerrainLodDistances {
             block_maximum_distance: Self::ULTRA_BLOCK_MAXIMUM_DISTANCE,
             split_distance_mult: Self::ULTRA_SPLIT_DISTANCE_MULT,
             tree_load_distance: Self::ULTRA_TREE_LOAD_DISTANCE,
+            widest_terrain_tier: LodTier::Tier32,
+            near_grid_radius: None,
         }
     }
 }
@@ -99,11 +111,16 @@ impl Default for TerrainLodDistances {
 /// Skyrim's LOD fade settings that have no consumer yet: object, actor and item fade-out
 /// multipliers (`[LOD]`) and the mesh LOD fade distances (`[Display]`).
 ///
-/// The defaults are the Ultra preset (#949), read from `Ultra.ini`. Nothing reads these values
-/// until object LOD fade (#716) and mesh LOD (no issue yet) exist; the engine parses and keeps them so
-/// `--ini` can override them and so a later change starts from the cited default.
+/// The object, actor, item and mesh defaults are the Ultra preset (#949), read from `Ultra.ini`.
+/// Nothing reads those values until object LOD fade (#716) and mesh LOD (no issue yet) exist; the
+/// engine parses and keeps them so `--ini` can override them and so a later change starts from the
+/// cited default. The two land fade values drive the LOD land lowering rectangle (RF-S9-A7-3).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LodFadeSettings {
+    /// `[Display] bEnableLandFade`.
+    pub land_fade_enabled: bool,
+    /// `[LOD] fFadeInTime`, in seconds.
+    pub land_fade_in_time: f32,
     /// `[LOD] fLODFadeOutMultObjects`.
     pub fade_out_mult_objects: f32,
     /// `[LOD] fLODFadeOutMultActors`.
@@ -116,11 +133,38 @@ pub struct LodFadeSettings {
     pub mesh_lod_level2_fade_distance: f32,
 }
 
+impl LodFadeSettings {
+    /// The land fade value of a cell whose near land has just arrived: 0 with the fade on
+    /// (RF-S9-A7-3, unreviewed transfer). STAND-IN(#1224): the value with the fade off is not
+    /// known, so such a cell starts at 1.
+    pub fn land_fade_start(&self) -> f32 {
+        if self.land_fade_enabled { 0.0 } else { 1.0 }
+    }
+
+    /// One step of a land fade value: it adds `min(frame time / fFadeInTime, 0.1)`, up to 1
+    /// (RF-S9-A7-3, unreviewed transfer).
+    pub fn advance_land_fade(&self, value: f32, frame_seconds: f32) -> f32 {
+        (value + (frame_seconds / self.land_fade_in_time).min(0.1)).min(1.0)
+    }
+
+    /// Whether a cell with this fade value still holds its rectangle edge in. A cell with no value
+    /// yet has just arrived.
+    pub fn land_still_fading(&self, value: Option<f32>) -> bool {
+        value.unwrap_or_else(|| self.land_fade_start()) < 1.0
+    }
+}
+
 impl Default for LodFadeSettings {
     /// `Ultra.ini` `[LOD]` lines 32-34 and `[Display]` lines 17-18 (#949). The compiled defaults
     /// are 5 / 6 / 3 and 9999999 / 9999999 (community dump, unverified for 1.7.104).
+    ///
+    /// No preset sets the two land fade values, so these are the compiled ones (RF-S9-A2-11,
+    /// unreviewed transfer). The value in effect in retail play is unverified; `--ini` overrides
+    /// them.
     fn default() -> Self {
         Self {
+            land_fade_enabled: true,
+            land_fade_in_time: 1.2,
             fade_out_mult_objects: 30.0,
             fade_out_mult_actors: 15.0,
             fade_out_mult_items: 10.0,
@@ -135,9 +179,83 @@ impl Default for LodFadeSettings {
 /// dump, unverified for 1.7.104); the presets use 5, 7, 9 and 11.
 pub const ULTRA_LARGE_REF_LOD_GRID_SIZE: i32 = 11;
 
+/// Retail `fLODLandDropAmount:LOD` (`230.0`): base model-space Z drop subtracted in the LOD land
+/// vertex shader before the model-to-world transform (static retail findings:
+/// `terrain-lod-shading-retail-facts.md` G07, `terrain-block-edges-retail-facts.md` G01/G03).
+/// Retail `.btr` land shapes carry local `scale = width` (4, 8, or 16 cells), whereas Mudcrab's
+/// converter pre-scales chunk meshes to world units with runtime `Transform` scale `1.0`. The
+/// engine passes this value and the tier width (`tier.side_cells()`) to the material as separate
+/// fields (`flags.y`, `flags.z`). The vertex shader multiplies them once (`920.0`, `1840.0`,
+/// `3680.0`), so a caller must not apply the width itself.
+pub const LOD_LAND_DROP_AMOUNT: f32 = 230.0;
+
 /// The block levels the terrain rule tests, coarse to fine, with the tier that draws when a block
-/// of that level is not split. Level 32 is absent: no level-32 tier is compiled.
-const TERRAIN_LEVELS: [(i32, LodTier); 2] = [(16, LodTier::Tier16), (8, LodTier::Tier8)];
+/// of that level is not split. Wider tree nodes only organise the tree and always split, so the
+/// walk starts at level 32 (RF-S9-A3-2, unreviewed transfer).
+const TERRAIN_LEVELS: [(i32, LodTier); 3] = [
+    (32, LodTier::Tier32),
+    (16, LodTier::Tier16),
+    (8, LodTier::Tier8),
+];
+
+/// One block of the terrain tree: `level` cells on a side, `index` blocks from the worldspace LOD
+/// origin on each axis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TerrainBlock {
+    level: i32,
+    index: IVec2,
+}
+
+impl TerrainBlock {
+    /// The block that a terrain chunk of `tier` at `anchor` covers.
+    pub fn of_chunk(tier: LodTier, anchor: IVec2) -> Self {
+        Self {
+            level: tier.side_cells(),
+            index: anchor,
+        }
+    }
+
+    /// The aligned block of `level` cells that holds `cell`.
+    pub fn containing(cell: IVec2, origin: IVec2, level: i32) -> Self {
+        let level = level.max(1);
+        // f64 holds every i32 cell coordinate exactly, so extreme cells cannot overflow.
+        let index = ((cell.as_dvec2() - origin.as_dvec2()) / f64::from(level)).floor();
+        Self {
+            level,
+            index: index.as_ivec2(),
+        }
+    }
+
+    /// Blocks from the worldspace LOD origin on each axis.
+    pub(crate) fn index(self) -> IVec2 {
+        self.index
+    }
+
+    /// The cell side of the block.
+    pub(crate) fn level(self) -> i32 {
+        self.level
+    }
+
+    /// The block of the next wider tier that holds this block, or `None` for the widest block.
+    pub(crate) fn parent(self) -> Option<Self> {
+        let tier = LodTier::from_side_cells(self.level)?.coarser()?;
+        Some(Self::of_chunk(tier, self.index.div_euclid(IVec2::splat(2))))
+    }
+
+    /// The lowest cell of the block, for a LOD grid that starts at `origin`.
+    pub(crate) fn min_cell(self, origin: IVec2) -> IVec2 {
+        origin + self.index * self.level
+    }
+
+    /// The planar distance in Creation units from `camera` to this block's box; zero inside it.
+    fn distance(self, camera: DVec2, origin: IVec2) -> f32 {
+        let cell_size = f64::from(CELL_SIZE);
+        let level = f64::from(self.level);
+        let min = (origin.as_dvec2() + self.index.as_dvec2() * level) * cell_size;
+        let max = min + DVec2::splat(level * cell_size);
+        (min - camera).max(camera - max).max(DVec2::ZERO).length() as f32
+    }
+}
 
 impl TerrainLodDistances {
     /// RF-LOD-003: a terrain block of `level` cells is replaced by its four children while the
@@ -151,63 +269,94 @@ impl TerrainLodDistances {
             * std::f64::consts::SQRT_2) as f32
     }
 
-    /// RF-LOD-001: the planar distance (Z ignored) from the centre of the camera's cell to the
-    /// box of the aligned `level`-cell block that holds `cell`; zero inside the box. Blocks start
-    /// at the worldspace LOD origin (RF-LOD-001, block coordinate formula).
-    ///
-    /// Engineering guard: retail measures from the camera position. Mudcrab refreshes the LOD
-    /// selection when the camera crosses a cell, so it uses the cell centre. The camera can be up
-    /// to 2,048 units from the centre on each axis, so the position error in the plane is up to
-    /// 2,048 x sqrt(2) = 2,896 units, which is 8.3% of the smallest default split distance
-    /// (34,756).
-    pub fn terrain_block_distance(camera: IVec2, cell: IVec2, origin: IVec2, level: i32) -> f32 {
-        let cell_size = f64::from(CELL_SIZE);
-        let level = f64::from(level.max(1));
-        // f64 holds every i32 exactly, so extreme cells cannot overflow.
-        let axis = |camera: i32, cell: i32, origin: i32| {
-            let origin = f64::from(origin);
-            let start = origin + ((f64::from(cell) - origin) / level).floor() * level;
-            let point = (f64::from(camera) + 0.5) * cell_size;
-            let low = start * cell_size;
-            let high = (start + level) * cell_size;
-            (low - point).max(point - high).max(0.0)
-        };
-        let dx = axis(camera.x, cell.x, origin.x);
-        let dy = axis(camera.y, cell.y, origin.y);
-        dx.hypot(dy) as f32
+    /// RF-LOD-001: the planar distance (Z ignored) from the continuous camera position in Creation
+    /// world XY units to the box of the aligned `level`-cell block that holds `cell`; zero inside
+    /// the box. Blocks start at the worldspace LOD origin (RF-LOD-001, block coordinate formula).
+    pub fn terrain_block_distance(camera: DVec2, cell: IVec2, origin: IVec2, level: i32) -> f32 {
+        TerrainBlock::containing(cell, origin, level).distance(camera, origin)
     }
 
-    /// The tier retail's terrain rule draws for `cell`, or `None` beyond the outer reach.
+    /// These distances for a pack in which no level-32 block is known: tier 16 is the widest.
+    pub fn without_level32(self) -> Self {
+        Self {
+            widest_terrain_tier: LodTier::Tier16,
+            ..self
+        }
+    }
+
+    /// The ordered terrain split test of a block wider than the minimum width (RF-S9-A3-3,
+    /// unreviewed transfer): a block that touches the `uGridsToLoad` square splits, and any other
+    /// block splits while its box distance is strictly under its split distance. The map-mode
+    /// override of the same row is not drawn by Mudcrab.
+    pub fn terrain_block_splits(&self, camera: DVec2, origin: IVec2, block: TerrainBlock) -> bool {
+        self.touches_near_grid(camera, origin, block)
+            || block.distance(camera, origin) < self.terrain_split_distance(block.level)
+    }
+
+    /// Whether the block's rectangle overlaps or touches the whole `uGridsToLoad` square around
+    /// the camera's cell (RF-S9-A3-5, unreviewed transfer).
+    fn touches_near_grid(&self, camera: DVec2, origin: IVec2, block: TerrainBlock) -> bool {
+        let Some(radius) = self.near_grid_radius else {
+            return false;
+        };
+        let camera_cell = (camera / f64::from(CELL_SIZE)).floor();
+        let grid_min = camera_cell - DVec2::splat(f64::from(radius));
+        let grid_max = camera_cell + DVec2::splat(f64::from(radius) + 1.0);
+        let level = f64::from(block.level);
+        let min = origin.as_dvec2() + block.index.as_dvec2() * level;
+        let max = min + DVec2::splat(level);
+        min.x <= grid_max.x && max.x >= grid_min.x && min.y <= grid_max.y && max.y >= grid_min.y
+    }
+
+    /// Whether terrain LOD draws `cell` at all: its box is nearer than `fBlockMaximumDistance` x
+    /// `fSplitDistanceMult` from the centre of the camera's cell. The answer changes only when the
+    /// camera enters another cell.
+    ///
+    /// STAND-IN(#1232): Mudcrab bounds the visible reach with this distance. Retail terrain
+    /// selection reads no maximum distance (RF-S9-A3-8, unreviewed transfer) and its projection
+    /// limits the view, which Mudcrab does not apply yet.
+    pub fn terrain_within_view_reach(&self, camera: DVec2, cell: IVec2) -> bool {
+        let cell_size = f64::from(CELL_SIZE);
+        let centre = ((camera / cell_size).floor() + DVec2::splat(0.5)) * cell_size;
+        let outer = f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult);
+        f64::from(Self::terrain_block_distance(centre, cell, IVec2::ZERO, 1)) < outer
+    }
+
+    /// The tier retail's terrain rule draws for `cell`, or `None` beyond the view reach
+    /// ([`Self::terrain_within_view_reach`]).
     ///
     /// Retail walks the block tree from level 32 down (RF-LOD-003, RF-LOD-011): a block draws its
     /// own mesh unless its box distance is under its split distance, then its four children are
     /// tested. A block of level 16 that is not split draws tier 16. A block of level 8 that is
     /// not split draws tier 8. Otherwise tier 4 draws. The edges are block-aligned steps, not
-    /// circles, so where a tier ends depends on where the camera cell sits in its block.
+    /// circles, so where a tier ends depends on where the camera sits in its block.
     ///
-    /// Not implemented: retail flag 0x8000 (RF-LOD-006), which forces level 4 in every block that
-    /// touches the `uLargeRefLODGridSize` square. At the default High preset it changes nothing,
-    /// because such a block is always under the smallest split distance (34,756). At Low
-    /// (`fSplitDistanceMult` 0.5, split distance 11,585) retail would force level 4 out to about
-    /// 18,000 units and this function does not. Only a Low-preset `--ini` shows the difference.
-    ///
-    /// Engineering guard: Mudcrab compiles no level-32 tier, so the level-32 step is skipped and
-    /// tier 16 draws wherever retail would draw level 16 or 32. The outer reach is
-    /// `fBlockMaximumDistance` x `fSplitDistanceMult` from the cell's own box (the previous
-    /// reach of tier 16), because retail's far plane (353,840, RF-FOG-003) is not applied yet.
-    pub fn terrain_tier(&self, camera: IVec2, cell: IVec2, origin: IVec2) -> Option<LodTier> {
-        let outer = f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult);
-        if f64::from(Self::terrain_block_distance(camera, cell, origin, 1)) >= outer {
-            return None;
-        }
-        for (level, tier) in TERRAIN_LEVELS {
-            if Self::terrain_block_distance(camera, cell, origin, level)
-                >= self.terrain_split_distance(level)
-            {
-                return Some(tier);
+    /// STAND-IN(#1231): the cell visibility bitset of retail (RF-S9-A3-6, unreviewed transfer)
+    /// is not read, so every block is permitted.
+    pub fn terrain_tier(&self, camera: DVec2, cell: IVec2, origin: IVec2) -> Option<LodTier> {
+        self.terrain_within_view_reach(camera, cell).then(|| {
+            self.terrain_tier_walk(cell, origin, |block| {
+                self.terrain_block_splits(camera, origin, block)
+            })
+        })
+    }
+
+    /// Walks the block tree for `cell`. `splits` answers each split test that the walk reaches.
+    pub fn terrain_tier_walk(
+        &self,
+        cell: IVec2,
+        origin: IVec2,
+        mut splits: impl FnMut(TerrainBlock) -> bool,
+    ) -> LodTier {
+        let levels = TERRAIN_LEVELS
+            .into_iter()
+            .filter(|(_, tier)| *tier <= self.widest_terrain_tier);
+        for (level, tier) in levels {
+            if !splits(TerrainBlock::containing(cell, origin, level)) {
+                return tier;
             }
         }
-        Some(LodTier::Tier4)
+        LodTier::Tier4
     }
 
     /// The object LOD (`.bto`) tier retail draws for `cell`, or `None` when the block is dropped
@@ -226,23 +375,49 @@ impl TerrainLodDistances {
     /// the outer gate, which is why the gate must be checked for each visited block.
     ///
     /// Terrain uses a different rule ([`Self::terrain_tier`]); the two share only the block box.
-    /// `camera` is the continuous position in Creation world XY units. Retail flag 0x8000
-    /// (blocks touching the large-reference square always split, RF-LOD-006) is not implemented.
+    /// `camera` is the continuous position in Creation world XY units. When `large_ref_grid_size`
+    /// is `Some(n)` (`n > 0`), retail flag `0x8000` (RF-LOD-006) forces any visited level-16 or
+    /// level-8 block whose closed cell-edge rectangle `[min, min + level]` overlaps
+    /// `[camera_cell - floor(n / 2), + n]` on both axes (including boundary contact) to split
+    /// toward level 4 whenever it passes the `fBlockMaximumDistance` gate; `None` disables the
+    /// override (when exterior streaming is off or `uLargeRefLODGridSize <= 0`).
     pub fn object_tier(
         &self,
         camera: DVec2,
         cell: DVec2,
         origin: IVec2,
         nama: f32,
+        large_ref_grid_size: Option<i32>,
     ) -> Option<LodTier> {
         let scale = f64::from(nama.max(0.0));
         let split_squared = |distance: f32| f64::from(distance).powi(2) * scale;
         let maximum_squared = f64::from(self.block_maximum_distance).powi(2);
         let grid_origin = origin.as_dvec2();
         let cell_size = f64::from(CELL_SIZE);
-        let distance_squared = |level| {
-            let level = f64::from(level);
-            let min = (grid_origin + ((cell - grid_origin) / level).floor() * level) * cell_size;
+        let camera_cell = (camera / cell_size).floor();
+        let large_ref_bounds =
+            large_ref_grid_size
+                .filter(|grid_size| *grid_size > 0)
+                .map(|grid_size| {
+                    let half = f64::from(grid_size.div_euclid(2));
+                    let width = f64::from(grid_size);
+                    let sq_min = camera_cell - DVec2::splat(half);
+                    (sq_min, sq_min + DVec2::splat(width))
+                });
+        let block_min_cell =
+            |level: f64| grid_origin + ((cell - grid_origin) / level).floor() * level;
+        let touches_large_ref = |min_cell: DVec2, level: f64| {
+            let Some((sq_min, sq_max)) = large_ref_bounds else {
+                return false;
+            };
+            let max_cell = min_cell + DVec2::splat(level);
+            min_cell.x <= sq_max.x
+                && max_cell.x >= sq_min.x
+                && min_cell.y <= sq_max.y
+                && max_cell.y >= sq_min.y
+        };
+        let distance_squared = |min_cell: DVec2, level: f64| {
+            let min = min_cell * cell_size;
             let max = min + DVec2::splat(level * cell_size);
             (min - camera)
                 .max(camera - max)
@@ -253,36 +428,76 @@ impl TerrainLodDistances {
             (16, LodTier::Tier16, self.block_level1_distance),
             (8, LodTier::Tier8, self.block_level0_distance),
         ] {
-            let distance = distance_squared(level);
+            let level = f64::from(level);
+            let min_cell = block_min_cell(level);
+            let distance = distance_squared(min_cell, level);
             if distance >= maximum_squared {
                 return None;
             }
-            if distance >= split_squared(split) {
+            if distance >= split_squared(split) && !touches_large_ref(min_cell, level) {
                 return Some(tier);
             }
         }
-        (distance_squared(4) < maximum_squared).then_some(LodTier::Tier4)
+        (distance_squared(block_min_cell(4.0), 4.0) < maximum_squared).then_some(LodTier::Tier4)
+    }
+
+    /// Squared planar distance in Creation units between `camera` and the `level`-cell block
+    /// containing `cell` anchored at `origin`.
+    pub fn block_distance_squared(camera: DVec2, cell: DVec2, origin: IVec2, level: i32) -> f64 {
+        let grid_origin = origin.as_dvec2();
+        let cell_size = f64::from(CELL_SIZE);
+        let level = f64::from(level);
+        let min = (grid_origin + ((cell - grid_origin) / level).floor() * level) * cell_size;
+        let max = min + DVec2::splat(level * cell_size);
+        (min - camera)
+            .max(camera - max)
+            .max(DVec2::ZERO)
+            .length_squared()
+    }
+
+    pub fn tree_load_distance(&self) -> f32 {
+        self.tree_load_distance
+    }
+
+    /// Whether the 4-cell DistantTree block covering `cell` is inside `fTreeLoadDistance`
+    /// (strict `dist_sq < tree_load_distance^2`).
+    pub fn tree_chunk_wanted(&self, camera: DVec2, cell: DVec2, origin: IVec2) -> bool {
+        if !self.tree_load_distance.is_finite() || self.tree_load_distance <= 0.0 {
+            return false;
+        }
+        let max_sq = f64::from(self.tree_load_distance).powi(2);
+        Self::block_distance_squared(camera, cell, origin, LodTier::Tier4.side_cells()) < max_sq
     }
 
     /// The Chebyshev cell radius around the camera's cell within which `tier` chunks can be
-    /// drawn, used to query, keep and drop chunks. Tier 4 draws in blocks of level 8 that are
-    /// split, so it reaches the level-8 split distance plus the 8 cells of the block. Tier 8
-    /// reaches the level-16 split distance plus 16 cells. Tier 16 reaches the outer reach of
-    /// [`Self::terrain_tier`].
+    /// drawn, used to query, keep and drop chunks. A tier draws where its parent block splits, so
+    /// it reaches the parent split distance plus the parent's cells, and further where the
+    /// `uGridsToLoad` square forces that split. The widest tier reaches the view reach of
+    /// [`Self::terrain_within_view_reach`], and so does a tier whose parent tier is not drawn.
     pub fn reach_cells(&self, tier: LodTier) -> i32 {
         let cells = |units: f64| (units / f64::from(CELL_SIZE)).ceil() as i32;
+        // A cell `n` cells away has its box `n - 0.5` cells from the camera cell's centre, so it
+        // is inside the view reach while `n < outer / cell + 0.5`.
+        let view = ((f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult)
+            / f64::from(CELL_SIZE)
+            + 0.5)
+            .ceil()
+            - 1.0) as i32;
+        let below = |parent: i32| {
+            let split =
+                cells(f64::from(self.terrain_split_distance(parent))).saturating_add(parent);
+            let forced = self
+                .near_grid_radius
+                .map_or(0, |radius| radius.saturating_add(1).saturating_add(parent));
+            split.max(forced)
+        };
         match tier {
-            LodTier::Tier4 => cells(f64::from(self.terrain_split_distance(8))).saturating_add(8),
-            LodTier::Tier8 => cells(f64::from(self.terrain_split_distance(16))).saturating_add(16),
-            // A cell `n` cells away has its box `n - 0.5` cells from the camera cell's centre, so
-            // it is inside the outer reach while `n < outer / cell + 0.5`.
-            LodTier::Tier16 => {
-                ((f64::from(self.block_maximum_distance) * f64::from(self.split_distance_mult)
-                    / f64::from(CELL_SIZE)
-                    + 0.5)
-                    .ceil()
-                    - 1.0) as i32
-            }
+            LodTier::Tier4 => below(8),
+            LodTier::Tier8 => below(16),
+            // Level 16 reaches the view even where level 32 is the widest tier. A cell whose
+            // level-32 block cannot draw (missing, failed or not ready) has no other surface, so
+            // its level-16 chunk must be queried and kept there. That also keeps the reach of main.
+            LodTier::Tier16 | LodTier::Tier32 => view,
         }
     }
 
@@ -456,6 +671,9 @@ pub struct EngineConfig {
     /// Draw no object LOD, although the pack has it (`--no-object-lod`): nothing is read, hashed
     /// or drawn for it, so a run with and a run without it use the same pack.
     pub no_object_lod: bool,
+    /// Draw no tree LOD, although the pack has it (`--no-tree-lod`): nothing is read, hashed,
+    /// loaded, or drawn for it, so a run with and a run without it use the same pack.
+    pub no_tree_lod: bool,
     pub benchmark_only: bool,
     pub benchmark_frames: Option<u32>,
     pub benchmark_duration_secs: Option<f64>,
@@ -615,6 +833,19 @@ pub const ULTRA_SUN_SHADOW_MAP_SIZE: usize = 4096;
 /// 3000 / 3000 / 8000.
 pub const ULTRA_SUN_SHADOW_DISTANCE: f32 = 10_000.0;
 
+/// The sun-shadow distance `--acceptance-screenshot` pins: `None`, the range fitted to the drawn
+/// grid and the camera height (`sun::sun_shadow_cascades`). With default command-line settings,
+/// where default grass widens the stream radius, the last cascade of the default acceptance camera
+/// ends at about 35,200 units. The fit changes with the radius and the camera offset.
+///
+/// The Ultra default ([`ULTRA_SUN_SHADOW_DISTANCE`]) is measured from the camera, and this
+/// scenario's camera is 20,000 units above the ground (`EngineConfig::camera_offset`), so 10,000
+/// would put the whole ground outside every cascade and the capture would show no sun shadows.
+/// Pinning `None` keeps overhead acceptance captures shadowed. The pin applies to every run that
+/// passes the flag, whatever its camera offset. It is applied before `--ini` files, so an explicit
+/// `[Display] fShadowDistance` still replaces it.
+pub const ACCEPTANCE_SCREENSHOT_SUN_SHADOW_DISTANCE: Option<f32> = None;
+
 /// `[Display] iNumSplits=2`. No shipped INI sets it, so this is the compiled default (the
 /// skyrim_decomp sun-shadow finding, PR 806, verified; the community dump agrees, unverified).
 pub const RETAIL_SUN_SHADOW_CASCADES: usize = 2;
@@ -751,6 +982,7 @@ impl Default for EngineConfig {
             always_active: false,
             no_render_diagnostics: false,
             no_object_lod: false,
+            no_tree_lod: false,
             benchmark_only: false,
             benchmark_frames: None,
             benchmark_duration_secs: None,
@@ -838,6 +1070,7 @@ Assets and start position:
   --stdin-console                     accept developer console commands on stdin
   --no-render-diagnostics             disable GPU timing and pipeline-statistics queries
   --no-object-lod                     draw no object LOD although the pack has it (terrain LOD is unchanged)
+  --no-tree-lod                       draw no tree LOD although the pack has it (terrain LOD is unchanged)
   --allow-incomplete-assets             run despite a failed manifest or integration-report gate
   --headless                            run without opening a window
   --hidden-window                       render screenshots without showing a window
@@ -1100,10 +1333,53 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 impl EngineConfig {
+    /// The terrain and object LOD distances in force.
+    pub fn lod_distances(&self) -> TerrainLodDistances {
+        TerrainLodDistances {
+            near_grid_radius: (self.stream_radius >= 0).then_some(self.stream_radius),
+            ..self.terrain_lod
+        }
+    }
+
+    pub(crate) fn assets_dir(&self) -> &std::path::Path {
+        &self.assets_dir
+    }
+
+    pub(crate) fn tree_lod_disabled(&self) -> bool {
+        self.no_tree_lod
+    }
+
+    pub(crate) fn stream_radius(&self) -> i32 {
+        self.stream_radius
+    }
+
+    pub(crate) fn terrain_lod(&self) -> &TerrainLodDistances {
+        &self.terrain_lod
+    }
+
+    pub(crate) fn visual_profile(&self) -> VisualProfile {
+        self.visual_profile
+    }
+
+    pub(crate) fn worldspace_id(&self) -> u32 {
+        self.worldspace_id
+    }
+
     /// Cells from the camera's cell to the edge of the large-reference grid:
     /// `uLargeRefLODGridSize` is the side, so the radius is half of it, rounded down.
     pub fn large_ref_grid_radius(&self) -> i32 {
         self.large_ref_grid_size.max(1) / 2
+    }
+
+    /// Effective width (in exterior cells around the camera's cell) of the `0x8000`
+    /// large-reference block override (RF-LOD-006), or `None` when disabled.
+    ///
+    /// Retail evaluates block overlap against `uLargeRefLODGridSize` whenever exterior LOD is
+    /// drawn (`stream_radius >= 0`) and `large_ref_grid_size > 0`, without requiring
+    /// `uLargeRefLODGridSize / 2 > stream_radius` (so Low preset width 5 stays active).
+    pub fn effective_large_ref_grid_size(&self) -> Option<i32> {
+        (self.stream_radius >= 0 && self.large_ref_grid_size > 0)
+            .then_some(self.large_ref_grid_size)
     }
 
     /// The horizontal field of view this run's camera starts with, in degrees. Retail uses the
@@ -1298,6 +1574,23 @@ impl EngineConfig {
             && !self.physics_fixture
     }
 
+    /// Where `setup_world` stands the camera relative to the point it looks at, the centre of
+    /// the cell at the origin of the world grid: the acceptance screenshot is taken from far
+    /// above it, the walk-around view from behind and above it. `sun_shadow_cascades` and
+    /// `benchmark_jump_position` measure from the same height, so the offsets live here rather
+    /// than in two places.
+    pub(crate) fn camera_offset(&self) -> Vec3 {
+        if self.streaming_benchmark_route_speed.is_some() {
+            Vec3::new(0.0, 6000.0, 0.0)
+        } else if self.acceptance_screenshot.is_some() {
+            self.screenshot_camera_offset
+                .map(Vec3::from)
+                .unwrap_or(Vec3::new(0.0, 20_000.0, 1000.0))
+        } else {
+            Vec3::new(0.0, 1200.0, 2500.0)
+        }
+    }
+
     pub fn from_env() -> Result<ConfigAction, ConfigError> {
         let mut action = Self::from_args(std::env::args().skip(1))?;
         if let ConfigAction::Run(config) = &mut action
@@ -1383,6 +1676,15 @@ impl EngineConfig {
             return Ok(ConfigAction::Version);
         }
         let mut config = Self::default();
+        // The overhead acceptance camera states its own sun-shadow distance, so it does not lose
+        // its ground shadows past `ULTRA_SUN_SHADOW_DISTANCE`. `--ini` is applied after it and
+        // still wins.
+        if args
+            .iter()
+            .any(|argument| argument == "--acceptance-screenshot")
+        {
+            config.sun_shadow_distance_limit = ACCEPTANCE_SCREENSHOT_SUN_SHADOW_DISTANCE;
+        }
         let mut ini = SkyrimIni::default();
         for pair in args.windows(2) {
             if pair[0] == "--ini" {
@@ -1948,6 +2250,7 @@ impl EngineConfig {
                 "--stdin-console" => config.stdin_console = true,
                 "--no-render-diagnostics" => config.no_render_diagnostics = true,
                 "--no-object-lod" => config.no_object_lod = true,
+                "--no-tree-lod" => config.no_tree_lod = true,
                 "--shots-no-room-culling" => config.shots_no_room_culling = true,
                 "--shots-settle-timeout" => {
                     const EXPECTED: &str = "a positive number of seconds up to 600";
@@ -3310,6 +3613,10 @@ mod tests {
         assert!(!run_config(&["--headless"]).no_object_lod);
         assert!(run_config(&["--no-object-lod", "--headless"]).no_object_lod);
         assert!(HELP_TEXT.contains("--no-object-lod"));
+        assert!(!EngineConfig::default().no_tree_lod);
+        assert!(!run_config(&["--headless"]).no_tree_lod);
+        assert!(run_config(&["--no-tree-lod", "--headless"]).no_tree_lod);
+        assert!(HELP_TEXT.contains("--no-tree-lod"));
     }
 
     #[test]
@@ -4309,6 +4616,41 @@ mod tests {
         assert!(!run_config(&["--lights", "--no-lights"]).lights);
         assert!(run_config(&["--no-lights", "--lights"]).lights);
         assert!(HELP_TEXT.contains("--no-lights"));
+    }
+
+    /// Play and the streaming route benchmark keep Ultra's 10,000; the overhead acceptance camera
+    /// pins `None` (grid-fitted), and an INI `fShadowDistance` wins over the pin.
+    #[test]
+    fn overhead_acceptance_camera_pins_grid_fitted_sun_shadows_and_ini_overrides() {
+        assert_eq!(
+            run_config(&["--headless"]).sun_shadow_distance_limit,
+            Some(ULTRA_SUN_SHADOW_DISTANCE),
+            "play keeps the Ultra default"
+        );
+        assert_eq!(
+            run_config(&[
+                "--streaming-benchmark-route-speed",
+                "100",
+                "--benchmark-duration",
+                "5",
+            ])
+            .sun_shadow_distance_limit,
+            Some(ULTRA_SUN_SHADOW_DISTANCE),
+            "the route benchmark draws play's shadow range"
+        );
+        assert_eq!(
+            run_config(&["--acceptance-screenshot", "shot.png"]).sun_shadow_distance_limit,
+            ACCEPTANCE_SCREENSHOT_SUN_SHADOW_DISTANCE
+        );
+        assert_eq!(ACCEPTANCE_SCREENSHOT_SUN_SHADOW_DISTANCE, None);
+
+        // An explicit INI value replaces the pin, as it replaces the default.
+        let directory = tempfile::tempdir().unwrap();
+        let ini = directory.path().join("SkyrimPrefs.ini");
+        std::fs::write(&ini, "[Display]\nfShadowDistance=9000\n").unwrap();
+        let ini = ini.display().to_string();
+        let config = run_config(&["--acceptance-screenshot", "shot.png", "--ini", &ini]);
+        assert_eq!(config.sun_shadow_distance_limit, Some(9_000.0));
     }
 
     #[test]
@@ -5724,10 +6066,13 @@ mod tests {
     #[test]
     fn terrain_block_distance_is_planar_to_the_aligned_block_box() {
         let cell = f64::from(CELL_SIZE);
+        let cell_center = |gx: i32, gy: i32| {
+            DVec2::new((f64::from(gx) + 0.5) * cell, (f64::from(gy) + 0.5) * cell)
+        };
         // Inside the block: zero. The camera is the centre of cell (0, 0).
         assert_eq!(
             TerrainLodDistances::terrain_block_distance(
-                IVec2::ZERO,
+                cell_center(0, 0),
                 IVec2::new(3, 2),
                 IVec2::ZERO,
                 8
@@ -5736,7 +6081,7 @@ mod tests {
         );
         // The block [8, 16) starts at x = 8 cells; the camera is at x = 0.5 cells.
         let east = TerrainLodDistances::terrain_block_distance(
-            IVec2::ZERO,
+            cell_center(0, 0),
             IVec2::new(12, 0),
             IVec2::ZERO,
             8,
@@ -5744,7 +6089,7 @@ mod tests {
         assert_eq!(f64::from(east), 7.5 * cell);
         // A block off both axes: the distance is the hypotenuse to the nearest corner.
         let corner = TerrainLodDistances::terrain_block_distance(
-            IVec2::ZERO,
+            cell_center(0, 0),
             IVec2::new(9, 9),
             IVec2::ZERO,
             8,
@@ -5752,7 +6097,7 @@ mod tests {
         assert!((f64::from(corner) - (7.5 * cell).hypot(7.5 * cell)).abs() < 1.0);
         // West and south of the origin: floor alignment keeps cell -1 in block [-8, 0).
         let west = TerrainLodDistances::terrain_block_distance(
-            IVec2::new(7, 0),
+            cell_center(7, 0),
             IVec2::new(-1, 0),
             IVec2::ZERO,
             8,
@@ -5760,7 +6105,7 @@ mod tests {
         assert_eq!(f64::from(west), 7.5 * cell);
         // Blocks start at the worldspace LOD origin, not at zero.
         let shifted = TerrainLodDistances::terrain_block_distance(
-            IVec2::new(0, 0),
+            cell_center(0, 0),
             IVec2::new(12, 0),
             IVec2::new(-3, 0),
             8,
@@ -5774,7 +6119,8 @@ mod tests {
     #[test]
     fn terrain_tier_walks_the_retail_block_tree() {
         let high = TerrainLodDistances::high_preset();
-        let tier = |x: i32| high.terrain_tier(IVec2::ZERO, IVec2::new(x, 0), IVec2::ZERO);
+        let cam = DVec2::splat(f64::from(CELL_SIZE) * 0.5);
+        let tier = |x: i32| high.terrain_tier(cam, IVec2::new(x, 0), IVec2::ZERO);
         // Block [0, 8) holds the camera.
         assert_eq!(tier(7), Some(LodTier::Tier4));
         // Block [8, 16) is 30,720 units away: under 34,756, split.
@@ -5783,9 +6129,55 @@ mod tests {
         assert_eq!(tier(20), Some(LodTier::Tier8));
         // Block [32, 48) is 129,024 away: level 16 is not split.
         assert_eq!(tier(40), Some(LodTier::Tier16));
+        // Block [64, 96) is 260,096 away: past 139,023, so level 32 is not split.
+        assert_eq!(tier(64), Some(LodTier::Tier32));
         // Outer reach: 250,000 x 1.5 = 375,000 units from the cell's own box.
-        assert_eq!(tier(92), Some(LodTier::Tier16));
+        assert_eq!(tier(92), Some(LodTier::Tier32));
         assert_eq!(tier(93), None);
+        // A pack with no level-32 block draws tier 16 there.
+        let narrow = high.without_level32();
+        assert_eq!(
+            narrow.terrain_tier(cam, IVec2::new(92, 0), IVec2::ZERO),
+            Some(LodTier::Tier16)
+        );
+    }
+
+    /// RF-S9-A3-5 (unreviewed transfer): every block that overlaps or touches the whole
+    /// `uGridsToLoad` square splits, whatever the split distances are. Without full-detail
+    /// streaming there is no square.
+    #[test]
+    fn terrain_blocks_that_touch_the_loaded_grid_square_always_split() {
+        // Tiny split distances, with the same view reach as the defaults.
+        let short = TerrainLodDistances {
+            split_distance_mult: 0.001,
+            block_maximum_distance: 3.75e8,
+            ..TerrainLodDistances::default()
+        };
+        // Camera in cell (5, 0) with radius 2: the square is cells [3, 8) x [-2, 3).
+        let camera = DVec2::new(5.5, 0.5) * f64::from(CELL_SIZE);
+        let forced = TerrainLodDistances {
+            near_grid_radius: Some(2),
+            ..short
+        };
+        let tier = |distances: &TerrainLodDistances, x: i32, y: i32| {
+            distances.terrain_tier(camera, IVec2::new(x, y), IVec2::ZERO)
+        };
+        // The level-8 block [8, 16) x [0, 8) only touches the square, at x = 8.
+        assert_eq!(tier(&forced, 12, 0), Some(LodTier::Tier4));
+        // The level-8 block [16, 24) does not touch it, but its level-16 parent [16, 32) does
+        // not either: the level-32 block [0, 32) splits, and the level-16 block stays whole.
+        assert_eq!(tier(&forced, 20, 0), Some(LodTier::Tier16));
+        // The level-8 block [8, 16) x [8, 16) starts at y = 8, past the square, while its
+        // level-16 parent [0, 16) x [0, 16) overlaps.
+        assert_eq!(tier(&forced, 12, 12), Some(LodTier::Tier8));
+        // Without the square the level-8 block [8, 16) x [0, 8) stays whole.
+        let free = TerrainLodDistances {
+            near_grid_radius: None,
+            ..short
+        };
+        assert_eq!(tier(&free, 12, 0), Some(LodTier::Tier8));
+        // The query reach covers the forced split.
+        assert_eq!(forced.reach_cells(LodTier::Tier4), 2 + 1 + 8);
     }
 
     /// RF-LOD-004 for Tamriel (NAMA 1.0) with the High defaults: objects split at 35,000 and
@@ -5799,6 +6191,7 @@ mod tests {
                 IVec2::new(x, 0).as_dvec2(),
                 IVec2::ZERO,
                 nama,
+                None,
             )
         };
         // Block [0, 8) holds the camera: level 4.
@@ -5837,6 +6230,9 @@ mod tests {
         assert_eq!(lod.split_distance_mult, 1.5, "fSplitDistanceMult");
         assert_eq!(lod.tree_load_distance, 75_000.0, "fTreeLoadDistance");
         let fade = config.lod_fade;
+        // RF-S9-A2-11: no preset sets these two, so they are the compiled values.
+        assert!(fade.land_fade_enabled, "bEnableLandFade");
+        assert_eq!(fade.land_fade_in_time, 1.2, "fFadeInTime");
         assert_eq!(fade.fade_out_mult_objects, 30.0, "fLODFadeOutMultObjects");
         assert_eq!(fade.fade_out_mult_actors, 15.0, "fLODFadeOutMultActors");
         assert_eq!(fade.fade_out_mult_items, 10.0, "fLODFadeOutMultItems");
@@ -5860,8 +6256,9 @@ mod tests {
     fn ultra_object_distances_hand_over_later_than_high() {
         let camera = DVec2::new(-10_000.0, f64::from(CELL_SIZE) / 2.0);
         let cell = IVec2::new(8, 0).as_dvec2();
-        let tier =
-            |distances: &TerrainLodDistances| distances.object_tier(camera, cell, IVec2::ZERO, 1.0);
+        let tier = |distances: &TerrainLodDistances| {
+            distances.object_tier(camera, cell, IVec2::ZERO, 1.0, None)
+        };
         assert_eq!(tier(&TerrainLodDistances::default()), Some(LodTier::Tier4));
         assert_eq!(
             tier(&TerrainLodDistances::high_preset()),
@@ -5884,6 +6281,7 @@ mod tests {
                     IVec2::new(cell, 0).as_dvec2(),
                     IVec2::ZERO,
                     1.0,
+                    None,
                 )
             };
             assert_eq!(
@@ -5912,6 +6310,7 @@ mod tests {
                     IVec2::new(cell, 0).as_dvec2(),
                     IVec2::ZERO,
                     1.0,
+                    None,
                 )
             };
             assert_eq!(
@@ -5938,6 +6337,7 @@ mod tests {
             IVec2::new(63, 47).as_dvec2(),
             IVec2::ZERO,
             16.0,
+            None,
         );
         assert_eq!(far, None);
         // With NAMA 1.0 the level-16 block (233,453 away, inside 250,000) does not split, so it
@@ -5947,7 +6347,8 @@ mod tests {
                 DVec2::splat(f64::from(CELL_SIZE) / 2.0),
                 IVec2::new(63, 47).as_dvec2(),
                 IVec2::ZERO,
-                1.0
+                1.0,
+                None,
             ),
             Some(LodTier::Tier16)
         );
@@ -5964,6 +6365,7 @@ mod tests {
                 IVec2::new(x, 0).as_dvec2(),
                 origin,
                 100.0,
+                None,
             )
         };
         assert_eq!(tier(62, &high), Some(LodTier::Tier4));
@@ -5988,15 +6390,168 @@ mod tests {
     #[test]
     fn terrain_tier_boundaries_sit_at_the_split_distances() {
         let high = TerrainLodDistances::high_preset();
-        // Camera cell 0; the level-8 block [8, 16) is split while 7.5 cells (30,720) < 34,756 and
-        // the block [16, 24) is not (15.5 cells = 63,488 > 34,756). So, east of the camera and with the camera cell at the start of its block, tier 4 stops at cell 15.
-        let tier = |x: i32| high.terrain_tier(IVec2::ZERO, IVec2::new(x, 0), IVec2::ZERO);
+        // Camera at cell (0, 0) centre; the level-8 block [8, 16) is split while 7.5 cells (30,720) < 34,756 and
+        // the block [16, 24) is not (15.5 cells = 63,488 > 34,756). So, east of the camera and with the camera at the start of its block, tier 4 stops at cell 15.
+        let cam = DVec2::splat(f64::from(CELL_SIZE) * 0.5);
+        let tier = |x: i32| high.terrain_tier(cam, IVec2::new(x, 0), IVec2::ZERO);
         assert_eq!(tier(15), Some(LodTier::Tier4));
         assert_eq!(tier(16), Some(LodTier::Tier8));
         // Tier 8 stops where block [32, 48) (31.5 cells = 129,024) is past 69,512 but the level-16
         // block [16, 32) (15.5 cells = 63,488) is inside it: cell 31 is tier 8, cell 32 is tier 16.
         assert_eq!(tier(31), Some(LodTier::Tier8));
         assert_eq!(tier(32), Some(LodTier::Tier16));
+        // The level-32 block [32, 64) (31.5 cells = 129,024) is under 139,023 and splits. The
+        // block [64, 96) does not.
+        assert_eq!(tier(63), Some(LodTier::Tier16));
+        assert_eq!(tier(64), Some(LodTier::Tier32));
+    }
+
+    #[test]
+    fn terrain_tier_crosses_split_distance_inside_one_camera_cell() {
+        let high = TerrainLodDistances::high_preset();
+        let split8 = f64::from(high.terrain_split_distance(8));
+        // Block [16, 24) starts at x = 16 * 4096 = 65536; threshold is 65536 - split8 (~30780),
+        // which sits inside cell 7 (28672..32768). Moving continuously inside cell 7 switches tier.
+        let x = 16.0 * f64::from(CELL_SIZE) - split8;
+        let cell_of = |pos_x: f64| (pos_x / f64::from(CELL_SIZE)).floor();
+        assert_eq!(cell_of(x - 1.0), cell_of(x + 1.0));
+        assert_eq!(
+            high.terrain_tier(DVec2::new(x + 1.0, 0.0), IVec2::new(16, 0), IVec2::ZERO),
+            Some(LodTier::Tier4)
+        );
+        assert_eq!(
+            high.terrain_tier(DVec2::new(x - 1.0, 0.0), IVec2::new(16, 0), IVec2::ZERO),
+            Some(LodTier::Tier8)
+        );
+    }
+
+    /// RF-LOD-006: blocks whose closed cell-edge rectangle overlaps the large-reference square
+    /// (including boundary contact) force tier 4 even at low split distances, while blocks
+    /// strictly outside it and disabled overrides (`None`) stay on distance thresholds. The
+    /// `fBlockMaximumDistance` outer gate still applies.
+    #[test]
+    fn object_tier_forces_tier_four_when_block_overlaps_active_large_ref_square() {
+        let low_split = TerrainLodDistances {
+            block_level0_distance: 100.0,
+            block_level1_distance: 200.0,
+            block_maximum_distance: 250_000.0,
+            ..TerrainLodDistances::high_preset()
+        };
+        let tier_at = |distances: &TerrainLodDistances,
+                       camera: DVec2,
+                       cell: (i32, i32),
+                       grid_size: Option<i32>| {
+            distances.object_tier(
+                camera,
+                IVec2::new(cell.0, cell.1).as_dvec2(),
+                IVec2::ZERO,
+                1.0,
+                grid_size,
+            )
+        };
+        // Camera in cell (2, 0) with width 11 -> closed cell-edge square [-3, 8] x [-5, 6].
+        let camera_c2 = DVec2::new(2.5, 0.5) * f64::from(CELL_SIZE);
+        // Overlapping level-8 block [0, 8) x [0, 8) -> forced to Tier4.
+        assert_eq!(
+            tier_at(&low_split, camera_c2, (4, 0), Some(11)),
+            Some(LodTier::Tier4)
+        );
+        // Positive-side boundary contact: level-8 block [8, 16) x [0, 8) has min_x = 8 == hi_x
+        // -> forced to Tier4.
+        assert_eq!(
+            tier_at(&low_split, camera_c2, (8, 0), Some(11)),
+            Some(LodTier::Tier4)
+        );
+        // Outside Y edge inside the same level-16 block: [8, 16) x [8, 16) has min_y = 8 > 6
+        // -> stays on Tier8.
+        assert_eq!(
+            tier_at(&low_split, camera_c2, (8, 8), Some(11)),
+            Some(LodTier::Tier8)
+        );
+        // Outside level-16 block [16, 32) x [0, 16) stays on Tier16.
+        assert_eq!(
+            tier_at(&low_split, camera_c2, (16, 0), Some(11)),
+            Some(LodTier::Tier16)
+        );
+
+        // Negative-side boundary contact: camera in cell (-3, 0) with width 11 gives square
+        // [-8, 3] x [-5, 6]. Level-8 block [-16, -8) x [0, 8) has max_x = -8 == lo_x -> Tier4.
+        let camera_cm3 = DVec2::new(-2.5, 0.5) * f64::from(CELL_SIZE);
+        assert_eq!(
+            tier_at(&low_split, camera_cm3, (-16, 0), Some(11)),
+            Some(LodTier::Tier4)
+        );
+        // Shift camera to (-2, 0) -> square [-7, 4] x [-5, 6]; [-16, -8) x [0, 8) is now strictly
+        // outside (max_x = -8 < -7) while its level-16 parent [-16, 0) overlaps -> stays Tier8.
+        let camera_cm2 = DVec2::new(-1.5, 0.5) * f64::from(CELL_SIZE);
+        assert_eq!(
+            tier_at(&low_split, camera_cm2, (-16, 0), Some(11)),
+            Some(LodTier::Tier8)
+        );
+        // One level-8 block past the positive contact block [8, 16) also stays Tier8 when its
+        // level-16 parent splits.
+        let split_lvl16 = TerrainLodDistances {
+            block_level1_distance: 100_000.0,
+            ..low_split
+        };
+        assert_eq!(
+            tier_at(&split_lvl16, camera_c2, (16, 0), Some(11)),
+            Some(LodTier::Tier8)
+        );
+
+        // Low preset (15,000 / 25,000 / 100,000, width 5): camera in cell (5, 5) has square
+        // [3, 8] x [3, 8]. Level-8 block [8, 16) x [8, 16) is ~17,378 units away (> 15,000), yet
+        // touches (8, 8) -> retail forces Tier4 (without 0x8000 it falls back to Tier8).
+        let low_preset = TerrainLodDistances {
+            block_level0_distance: 15_000.0,
+            block_level1_distance: 25_000.0,
+            block_maximum_distance: 100_000.0,
+            ..TerrainLodDistances::high_preset()
+        };
+        let camera_c5_5 = DVec2::new(5.0, 5.0) * f64::from(CELL_SIZE);
+        assert_eq!(
+            tier_at(&low_preset, camera_c5_5, (8, 8), Some(5)),
+            Some(LodTier::Tier4)
+        );
+        assert_eq!(
+            tier_at(&low_preset, camera_c5_5, (8, 8), None),
+            Some(LodTier::Tier8)
+        );
+
+        // Outer gate fBlockMaximumDistance still drops even an overlapping block beyond reach.
+        let tight_max = TerrainLodDistances {
+            block_maximum_distance: 100.0,
+            ..low_split
+        };
+        assert_eq!(tier_at(&tight_max, camera_c2, (8, 0), Some(11)), None);
+    }
+
+    /// Retail flag `0x8000` depends only on `uLargeRefLODGridSize > 0` while exterior streaming is
+    /// active (`stream_radius >= 0`), so Low preset (`uLargeRefLODGridSize = 5`, `stream_radius = 2`)
+    /// keeps the override active even though cell promotion is disabled.
+    #[test]
+    fn effective_large_ref_grid_size_tracks_exterior_lod_without_promotion_gate() {
+        let mut config = EngineConfig::default();
+        assert_eq!(config.stream_radius, 2);
+        assert_eq!(config.large_ref_grid_size, 11);
+        assert_eq!(config.effective_large_ref_grid_size(), Some(11));
+
+        config.large_ref_grid_size = 5;
+        assert_eq!(config.effective_large_ref_grid_size(), Some(5));
+
+        config.large_ref_grid_size = 3;
+        assert_eq!(config.effective_large_ref_grid_size(), Some(3));
+
+        config.large_ref_grid_size = 0;
+        assert_eq!(config.effective_large_ref_grid_size(), None);
+
+        config.large_ref_grid_size = 5;
+        config.stream_radius = 1;
+        assert_eq!(config.effective_large_ref_grid_size(), Some(5));
+
+        config.large_ref_grid_size = 11;
+        config.stream_radius = -1;
+        assert_eq!(config.effective_large_ref_grid_size(), None);
     }
 }
 

@@ -34,11 +34,13 @@ not an implemented output or a new default.
 
 Terrain LOD chunks come from the game's own files by default
 (`PipelineConfig::terrain_lod_source = retail`, CLI `--terrain-lod retail`). The importer reads
-the `.btr` meshes, the colour map and the normal map of each block of levels 4, 8 and 16
+the `.btr` meshes, the colour map and the normal map of each block of levels 4, 8, 16 and 32
 (`lod::retail_terrain`, `lod::retail_terrain_source`). Each block becomes the chunk of the same
 tier and anchor. The `land` mesh is cut along the quadrant boundaries so the runtime keeps its
 per-quadrant handoff. A cut interpolates the retail positions and UVs along retail edges. A
-quadrant that no retail triangle reaches gets no node. Source:
+quadrant that no retail triangle reaches gets no node. A level-32 block is the exception: it is
+drawn whole, so its chunk is one `terrain_block` node with one uncut mesh (importer revision 3;
+the cut would turn one block into 4,096 primitives). Source:
 <https://github.com/Mudcrab-Team/skyrim_decomp/pull/822> (static, reviewed; unverified live).
 
 - The `.btr` vertex holds position and UV0 only. The importer computes no normal from geometry.
@@ -412,9 +414,12 @@ to LOD build/fingerprint identity; ordinary producer 24 bytes retain their prove
 - LOD-V9: terrain LOD carries baked diffuse albedo from winning LAND
   BTXT/ATXT/VTXT layers and current canonical DDS inputs. Match near terrain's
   shared `LAND_TEXTURE_REPEATS_PER_CELL` (24), ordered six-layer limit, bilinear opacity grids,
-  normalized overlay sum, linear-light diffuse blending and linear VCLR tint.
-  Bake tint once; embedded sRGB KTX2 atlas, mip chain and padded quadrant UVs
-  belong to payload checksum. Missing/invalid material inputs skip world's
+  normalized overlay sum, raw-texel diffuse blending (`byte / 255.0`), and raw `LAND.VCLR`
+  tint (`SPEC-1 §1`).
+  Bake tint once; embedded linear (`DataLinear`) KTX2 atlas, mip chain and padded quadrant UVs
+  belong to payload checksum (this causes self-built LOD chunks under the legacy `mudcrab` visual
+  profile to sample `linear(diffuse * VCLR)` instead of `linear(diffuse) * VCLR`, accepted as
+  tracked in `#1199` because the `mudcrab` profile is planned for removal). Missing/invalid material inputs skip world's
   LOD with explicit diagnostic, never substitute invented ground colors.
   Metadata-only rebuild resolves current archived/loose terrain DDS inputs;
   retained texture source hashes must agree before baking.
@@ -427,7 +432,7 @@ to LOD build/fingerprint identity; ordinary producer 24 bytes retain their prove
   Nonlinear edge fixtures verify source equality and tier/cell agreement.
 - LOD-V11: padded atlas sampling cannot include neighboring tiles or unused
   atlas space at any emitted mip. With two-pixel gutters and fixed GLB UVs,
-  emit levels 0..2 only, from linear-light aligned box downsampling. Smaller
+  emit levels 0..2 only, from linear aligned box downsampling. Smaller
   globally generated mips violate tile isolation; distant aliasing remains
   a visual acceptance concern, not proof of full normal/material parity.
 
@@ -454,6 +459,28 @@ LOD-B11|2026-09-30|native schema-16 config included Zstd settings absent in LOD 
 LOD-B12|2026-09-30|changed malformed source could leave its old staged output published outside the manifest|LOD-V8
 LOD-B13|2026-09-30|coarse quadrant edges omitted intermediate full terrain heights and opened visible cracks|LOD-V10
 LOD-B14|2026-09-30|globally generated atlas mips outgrew tile gutters and could sample adjacent or unused tiles|LOD-V11
+LOD-B15|2026-12-02|self-built terrain LOD baked sRGB-decoded diffuse multiplied by raw VCLR tint and re-encoded sRGB while `skyrim` loaded chunk albedo as UNORM (#1090)|LOD-V9, LOD-V11
+
+### Per-worldspace terrain LOD coverage (#688)
+
+`converter reconcile` reports per-worldspace terrain LOD coverage in `ReconcileReport::terrain_coverage` (`worldspaces`, `LAND` cells, `lod_origin_present`, `chunk_count`, `disposition`, and `reason`). On the registered Skyrim SE + CC pack (`52` worldspaces, `4,673` terrain LOD chunks):
+
+- **Covered (`14` worldspaces, `51,257` `LAND` cells)**: the `14` worlds shipping retail `lodsettings/<world>.lod` and `meshes/terrain/<world>/` blocks (`DLC2SolstheimWorld`, `Tamriel`, `Sovngarde`, `DLC01SoulCairn`, `DLC01FalmerValley`, `SkuldafnWorld`, `JaphetsFollyWorld`, `MarkarthWorld`, `Blackreach`, `DLC2ApocryphaWorld`, `DLC1HunterHQWorld`, `DeepwoodRedoubtWorld`, `ccBGSSSE067DeadlandsWorld`, `ccKRTSSE001QNWorld`).
+- **Acceptable gaps (`32` worldspaces)**:
+  - `4` worlds with `0` `LAND` cells (`no_land_cells`): `WhiterunDragonsreachWorld`, `FXLightWorldSpace`, `KatariahWorld`, `LabyrinthianMazeWorld`.
+  - `28` enclosed/cave/test worlds (`no_lodsettings_small_world`, `725` `LAND` cells): applied to chunkless worlds with `LAND` cells, no pack `lod_origin`, no retail `lodsettings/<world>.lod`, `WRLD.PNAM` bit `0x02` (`Use LOD Data`) unset, and `WRLD.DATA` flag bit `0x01` (`Small World`) set (`acceptable_gap` here is a Mudcrab project heuristic rather than verified retail proof that `Small World` suppresses distant views; `unverified` in SPEC-8). In the observed Skyrim SE + CC pack audit, these `28` worlds also ship no `.btr` terrain blocks (including `TestSnow`, `FallowstoneCaveWorldEnd`, `BluePalaceWingWorld`, `ccBGSSSE031BlackboneIsle`, `AlftandWorld`).
+- **Flagged review gaps (`5` worldspaces, `43` `LAND` cells)**:
+  - `SolitudeWorld` (`21`), `RiftenWorld` (`12`), `WhiterunWorld` (`7`), `WindhelmWorld` (`2`), and `WindhelmPitWorldspace` (`1`): each sets `WRLD.PNAM` bit `0x02` (`Use LOD Data`) with a non-zero `parent_world` (and also sets `Small World`), has no `lodsettings/<world>.lod` or `.btr` blocks, and stays `review_gap` (`no_lodsettings_uses_parent_lod`) while parent-world terrain LOD inheritance remains open (`#1038`).
+- **Unexplained gap (`1` worldspace, `337` `LAND` cells)**:
+  - `DLC01Boneyard` (`0x0200528D`, `337` `LAND` cells, `no_lodsettings_missing`): `WRLD.DATA` does not set `Small World` (`data_flags = 2`), `parent_flags = 4` sets only `Use Map Data` (`0x04`) with `Use LOD Data` (`0x02`) unset and `parent_world = Tamriel`, and archives ship no `lodsettings/dlc01boneyard.lod` and no `meshes/terrain/dlc01boneyard/` blocks; why no terrain LOD origin or `.btr` exists remains open for triage (`#1204`).
+
+An input that cannot be read is reported as unknown, never as zero or covered, and the other audit categories still run:
+
+- A failed `LAND` or worldspace flag query leaves those values unknown (`land_cells_unknown`, `worldspace_flags_unknown`).
+- Without a `lod_chunks` table, a chunk count is `0` only if `lod-manifest.json` is absent or declares no terrain chunk. Otherwise it is unknown (`lod_chunks_unreadable`).
+- A world is `covered` only if its chunk rows and files pass the path, origin and hash checks and the manifest can be read. If not, the row count stays, the disposition is `unexplained_gap`, and its `LAND` cells count as unknown.
+- A chunk that the manifest lists without a row gives `terrain_manifest_row_missing`. A world with no row at all then has an unknown count.
+- A `.btr` with an unrecognised name leaves retail mesh presence unknown (`retail_terrain_mesh_unrecognised`).
 
 ## Owned blocking compilation
 

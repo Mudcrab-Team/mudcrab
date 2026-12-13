@@ -37,13 +37,15 @@ so a still actor also keeps the base shape.
 
 | Add `RetailSurface`: retail's near `Lighting` path for a `StandardMaterial` that sets `retail_surface` (`render/pbr_retail.wgsl`). Unitless light sum, retail attenuation, specular and output tail; no Bevy light model, exposure or shader fog; no back-face normal flip. `None` (the default) is the original | **Mudcrab's own addition, not a Bevy change** | `src/retail_surface.rs`, `src/lib.rs`, `src/pbr_material.rs`, `src/render/pbr_retail.wgsl`, `src/render/pbr_types.wgsl`, `src/render/pbr_fragment.wgsl`, `src/render/pbr_functions.wgsl` |
 | Add `MaterialExtension::instance_alpha_mode`: the alpha mode of one extended material, for an extension that picks the render phase per material. The default returns `alpha_mode()` | **Mudcrab's own addition, not a Bevy change** | `src/extended_material.rs` |
+| Retail sun shadow distance fade: `fetch_directional_shadow` returns `mix(1.0, shadow, 1 - (d/S)^16)`, `S` = the last cascade's far bound | **Mudcrab-only** (`RF-LIGHT-GPU-020`), not in Bevy | `src/render/shadows.wgsl` |
+| `apply_fog_with_receiver` gates the fog sun-shadow lookup on `MESH_FLAGS_SHADOW_RECEIVER_BIT` (`apply_fog` 5-arg wrapper stays for `grass.wgsl`) | **Mudcrab-only** (`RF-SHADER-013`, reported on the #794 review), not in Bevy | `src/render/pbr_functions.wgsl` |
 
 Every Mudcrab comment starts with `mudcrab:`, so `grep -rn "mudcrab:" src` lists the touched spots.
 
 ## Updating or removing this copy
 
-Drop this directory and the `bevy_pbr` entry in the root `[patch.crates-io]` when a Bevy release
-that Mudcrab uses contains `bevyengine/bevy#26504`, `#26095` and `#26588`, or equivalent fixes (each can go on its own). If Bevy lands a different
-change, take Bevy's version. Keep the `prev_weight_at` bound only if Bevy does not fix that read. The power ramp fog, the retail point-light falloff, the directional ambient and the retail lighting path are Mudcrab's own additions: keep them, since no Bevy release replaces them.
+Drop this directory and the `bevy_pbr` entry in the root `[patch.crates-io]` only when **every** carried change is gone. The three upstream fixes below can leave on their own, but the Mudcrab-only hunks (including the retail sun shadow fade in `src/render/shadows.wgsl`, the receiver-only fog shadow in `src/render/pbr_functions.wgsl`, the `prev_weight_at` bound, power ramp fog, retail point-light falloff, directional ambient and the retail lighting path) are not in Bevy: keep them, or port them to the new Bevy source, before this copy is removed. Each hunk's own removal condition is in the "Removal rule" column of [`../BEVY_PATCHES.md`](../BEVY_PATCHES.md). The upstream part: drop the matching hunks when a Bevy release
+that Mudcrab uses contains `bevyengine/bevy#26504`, `#26095` and `#26588`, or equivalent fixes (each can go on their own). If Bevy lands a different
+change, take Bevy's version. Keep the `prev_weight_at` bound only if Bevy does not fix that read.
 After any change run `cargo test --locked -p engine` and the Metal shader-validation run in
 `vendor/BEVY_PATCHES.md`, and confirm it reports 0 out-of-bounds reads.

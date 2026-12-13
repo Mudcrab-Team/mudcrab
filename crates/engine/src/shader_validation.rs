@@ -306,6 +306,13 @@ fn with_flags(mut defs: Definitions, names: &[&str]) -> Definitions {
     defs
 }
 
+fn without_flags(mut defs: Definitions, names: &[&str]) -> Definitions {
+    for name in names {
+        defs.remove(*name);
+    }
+    defs
+}
+
 fn variant(label: &str, defs: Definitions) -> (String, Definitions) {
     (label.to_owned(), defs)
 }
@@ -382,6 +389,77 @@ fn variants(relative: &str) -> Vec<(String, Definitions)> {
                 ],
             ),
         )],
+        "crates/engine/src/shaders/lod_tree_prepass.wgsl" => vec![
+            variant(
+                "depth prepass with alpha cutout and stipple fade (uv a)",
+                with_flags(
+                    without_flags(
+                        base.clone(),
+                        &["VERTEX_UVS_B", "STANDARD_MATERIAL_BASE_COLOR_UV_B"],
+                    ),
+                    &[
+                        "MAY_DISCARD",
+                        "PREPASS_FRAGMENT",
+                        "NORMAL_PREPASS",
+                        "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+                        "VERTEX_COLORS",
+                        "VERTEX_UVS_A",
+                    ],
+                ),
+            ),
+            variant(
+                "depth prepass with alpha cutout and stipple fade (uv b)",
+                with_flags(
+                    base.clone(),
+                    &[
+                        "MAY_DISCARD",
+                        "PREPASS_FRAGMENT",
+                        "NORMAL_PREPASS",
+                        "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+                        "VERTEX_COLORS",
+                        "VERTEX_UVS_B",
+                        "STANDARD_MATERIAL_BASE_COLOR_UV_B",
+                    ],
+                ),
+            ),
+            variant(
+                "shadow prepass without depth output",
+                with_flags(
+                    without_flags(base, &["VERTEX_UVS_B", "STANDARD_MATERIAL_BASE_COLOR_UV_B"]),
+                    &["MAY_DISCARD", "VERTEX_COLORS", "VERTEX_UVS_A"],
+                ),
+            ),
+        ],
+        "crates/engine/src/shaders/lod_tree.wgsl" => vec![
+            variant(
+                "tree billboard uncoloured",
+                without_flags(
+                    base.clone(),
+                    &[
+                        "VERTEX_COLORS",
+                        "VERTEX_UVS_B",
+                        "STANDARD_MATERIAL_BASE_COLOR_UV_B",
+                        "VERTEX_TANGENTS",
+                        "STANDARD_MATERIAL_NORMAL_MAP",
+                    ],
+                ),
+            ),
+            variant(
+                "tree billboard with uv and stipple fade",
+                with_flags(
+                    without_flags(
+                        base,
+                        &[
+                            "VERTEX_UVS_B",
+                            "STANDARD_MATERIAL_BASE_COLOR_UV_B",
+                            "VERTEX_TANGENTS",
+                            "STANDARD_MATERIAL_NORMAL_MAP",
+                        ],
+                    ),
+                    &["VERTEX_COLORS", "VERTEX_UVS_A"],
+                ),
+            ),
+        ],
         "crates/engine/src/shaders/effect_palette_functions.wgsl" => vec![
             variant("palette lookup", base.clone()),
             variant(

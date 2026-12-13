@@ -50,7 +50,7 @@ W fades in or out over 1/1.5 = 0.67 s.
 | discontinuity (teleport) limit | 300 units (3D distance between S and P): lag and velocity reset to 0 that frame | high |
 | cadence | once per camera update (per rendered frame), not a fixed step | medium-high |
 
-**Clock T** (`0x143275608`, writer `0x140ce36b0`, from #520): T = tick-count delta in ms x 0.001 (`0x141b5bdc4`). A delta over 166.67 ms is clamped to 0.1667 s (`0x141a220f8`, `0x141869dd8`). Later research found that the optional running average is inactive in this build (its filter length is 0) and that the published delta is multiplied by the global slow-time factor (1.0 normally).
+**Clock T** (`0x143275608`, writer `0x140ce36b0`, from #520): T = tick-count delta in ms x 0.001 (`0x141b5bdc4`). A delta over 166.67 ms is clamped to 0.1667 s (`0x141a220f8`, `0x141869dd8`). The optional N-frame average is active by default (RF-TIME-001; corrected in #1120): `bCompensateUnstableFrameTime:Display` has compiled default 1 and `iUnstableFrameTimeHistorySize:Display` has compiled default 8, and `UpdateTimeManager` passes 8 to the averaging call each frame (see skyrim_decomp #1052 #1245 #1272 #1276). So the averaged delta is an 8-sample trimmed mean of the clamped deltas, and the published T is that mean multiplied by the global slow-time factor (1.0 normally). An earlier note here said the average was inactive (filter length 0); that was wrong.
 
 ## Third person (`0x1408fe3c0`, called from ThirdPersonState update `0x1408fd590`)
 
