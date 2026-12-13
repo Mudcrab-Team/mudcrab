@@ -2722,7 +2722,7 @@
       ],
       "issue": "#1037",
       "owner": "Mudcrab maintainers",
-      "reason": "Exterior flat water spawns whenever XCLW/WRLD default water height is finite and < 1e7 without checking data_flags & 0x2 (has_water), and interior water pools are not spawned."
+      "reason": "Exterior flat water spawns whenever exported XCLW (clamped to -2^31, NULL when >= +2^31) or WRLD default water height passes FlatWater::from_terrain (< 1e7) without checking data_flags & 0x2 (has_water), and interior water pools are not spawned."
     },
     "CELL.DATA.hastempdata": {
       "disposition": "not-applicable",

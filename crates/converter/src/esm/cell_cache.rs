@@ -561,7 +561,7 @@ fn normalize_default_water_height(height: f32) -> Option<f32> {
     (height.is_finite() && height.abs() < 1.0e5).then_some(height)
 }
 
-const WATER_HEIGHT_SENTINEL_BOUND: f32 = 2_147_483_648.0;
+pub(crate) const WATER_HEIGHT_SENTINEL_BOUND: f32 = 2_147_483_648.0;
 
 pub(crate) fn normalize_water_height(height: f32) -> Option<f32> {
     // retail-default: XCLW >= +2^31 (including FLT_MAX) is unset and inherits the worldspace
@@ -1961,11 +1961,19 @@ mod tests {
         );
         let cave = record(0x2222, b"CELL", Some(0x0001_1111), &[]);
         let interior = record(0x3333, b"CELL", None, &[]);
-        let records: HashMap<u32, RawRecord> =
-            [tamriel, no_water_world, marsh, sea, river, abyss, cave, interior]
-                .into_iter()
-                .map(|record| (record.form_id, record))
-                .collect();
+        let records: HashMap<u32, RawRecord> = [
+            tamriel,
+            no_water_world,
+            marsh,
+            sea,
+            river,
+            abyss,
+            cave,
+            interior,
+        ]
+        .into_iter()
+        .map(|record| (record.form_id, record))
+        .collect();
 
         let water = water_by_cell(&records);
         assert_eq!(water[&0x937C], (Some(-14000.0), Some(0x0010_5CC3)));
@@ -2107,20 +2115,17 @@ mod tests {
         assert_eq!(normalize_water_height(f32::INFINITY), None);
         assert_eq!(normalize_water_height(f32::NEG_INFINITY), None);
         assert_eq!(normalize_water_height(f32::NAN), None);
-        assert_eq!(normalize_water_height(2_147_483_520.0), Some(2_147_483_520.0));
+        assert_eq!(
+            normalize_water_height(2_147_483_520.0),
+            Some(2_147_483_520.0)
+        );
         assert_eq!(normalize_water_height(-11592.0), Some(-11592.0));
         assert_eq!(
             normalize_water_height(-2_147_483_648.0),
             Some(-2_147_483_648.0)
         );
-        assert_eq!(
-            normalize_water_height(-3.0e9),
-            Some(-2_147_483_648.0)
-        );
-        assert_eq!(
-            normalize_water_height(-f32::MAX),
-            Some(-2_147_483_648.0)
-        );
+        assert_eq!(normalize_water_height(-3.0e9), Some(-2_147_483_648.0));
+        assert_eq!(normalize_water_height(-f32::MAX), Some(-2_147_483_648.0));
     }
 
     #[test]
