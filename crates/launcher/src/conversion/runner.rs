@@ -158,14 +158,12 @@ pub fn spawn_delete(staging: PathBuf, tx: Sender<RunMessage>) {
     }
 }
 
-/// Removes a staging folder and everything in it. A folder that is already gone (deleted by hand
-/// while the window offered it) counts as deleted: there is nothing left to resume either way.
+/// Removes a verified Mudcrab staging folder and everything in it. A folder that is already
+/// gone (deleted by hand while the window offered it) counts as deleted: there is nothing left
+/// to resume either way. Any existing folder without Mudcrab's strict staging name and ownership
+/// marker is refused and left untouched.
 fn delete_staging(staging: &Path) -> Result<(), String> {
-    match std::fs::remove_dir_all(staging) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
+    converter::delete_staging_dir(staging).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -293,11 +291,14 @@ mod tests {
         result
     }
 
-    /// A staging folder, files and subfolders and all, is removed on the delete thread.
+    /// A verified staging folder, files and subfolders and all, is removed on the delete thread.
     #[test]
     fn a_delete_removes_the_staging_folder_on_its_own_thread() {
-        let staging = crate::conversion::tests::temp_dir("delete-staging");
+        let root = crate::conversion::tests::temp_dir("delete-staging");
+        let output = root.join("modern_assets");
+        let staging = root.join("modern_assets.staging-1-1");
         std::fs::create_dir_all(staging.join("textures").join("clutter")).unwrap();
+        converter::write_staging_owner_marker(&staging, &output).unwrap();
         std::fs::write(
             staging.join("textures").join("clutter").join("a.ktx2"),
             b"ktx",
@@ -306,6 +307,53 @@ mod tests {
         std::fs::write(staging.join("conversion-manifest.json"), b"{}").unwrap();
         assert_eq!(delete_result(staging.clone()), Ok(()));
         assert!(!staging.exists(), "{staging:?} is still there");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Lookalike and unmarked staging folders are refused by the delete thread and keep their files.
+    #[test]
+    fn a_delete_refuses_lookalike_and_unmarked_folders_and_keeps_sentinel_files() {
+        let root = crate::conversion::tests::temp_dir("delete-refuses-unowned");
+        std::fs::create_dir_all(&root).unwrap();
+        let lookalike = root.join("assets.staging-backup");
+        let numeric_unmarked = root.join("assets.staging-2026-01");
+        let legacy_unmarked = root.join("assets.staging-4242-1731900000000000000");
+
+        for (dir, sentinel) in [
+            (&lookalike, b"keep backup".as_slice()),
+            (&numeric_unmarked, b"keep numeric".as_slice()),
+            (&legacy_unmarked, b"keep legacy".as_slice()),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("important.txt"), sentinel).unwrap();
+        }
+        std::fs::write(
+            legacy_unmarked.join(converter::cache::STAGING_JOURNAL_FILE),
+            b"",
+        )
+        .unwrap();
+
+        for (dir, sentinel) in [
+            (&lookalike, b"keep backup".as_slice()),
+            (&numeric_unmarked, b"keep numeric".as_slice()),
+            (&legacy_unmarked, b"keep legacy".as_slice()),
+        ] {
+            let Err(error) = delete_result(dir.clone()) else {
+                panic!("deleting unverified folder {dir:?} succeeded");
+            };
+            assert!(!error.is_empty(), "{dir:?}");
+            assert_eq!(
+                std::fs::read(dir.join("important.txt")).unwrap(),
+                sentinel,
+                "sentinel lost for {dir:?}"
+            );
+        }
+        let legacy_err = delete_result(legacy_unmarked).unwrap_err();
+        assert!(
+            legacy_err.contains(converter::STAGING_OWNER_FILE),
+            "{legacy_err}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A folder that is already gone counts as deleted.

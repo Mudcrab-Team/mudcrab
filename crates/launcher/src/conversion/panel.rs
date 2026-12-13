@@ -734,6 +734,16 @@ pub fn accept_dropped_folder(
                         "Mudcrab data folder: {}",
                         paths.data_folder_label()
                     ));
+                    if let Ok(dropped_abs) = std::path::absolute(path_buf)
+                        && dropped_abs != paths.converted_assets_path
+                    {
+                        let legacy_siblings = converter::discover_staging(&dropped_abs);
+                        if let Some(notice) =
+                            super::unverified_staging_notice(&legacy_siblings.unverified)
+                        {
+                            status.push_notice(&notice);
+                        }
+                    }
                 }
                 Err(reason) => status.push_notice(&reason),
             }
@@ -763,39 +773,66 @@ type LabelTexts = (
     >,
 );
 
-/// Updates source and output path labels for the selected Skyrim Data or MO2 source.
+/// Updates source and output path labels when the selected paths or MO2 source change.
 pub fn draw_paths(
     paths: Res<GamePathConfig>,
     source: Option<Res<crate::mo2_settings::SourceSettings>>,
+    mut last_locations_output: Local<Option<std::path::PathBuf>>,
+    mut last_had_source: Local<bool>,
     // Bevy cannot prove these Text queries are disjoint from their With filters,
     // so they share one set and are borrowed in turn.
     mut texts: ParamSet<PathTexts>,
 ) {
+    let has_source = source.is_some();
+    let source_changed =
+        has_source != *last_had_source || source.as_ref().is_some_and(Res::is_changed);
+    let paths_changed = paths.is_changed();
+    let locations_uninitialized = texts.p3().iter().any(|text| text.0.is_empty());
+    if !paths_changed && !source_changed && !locations_uninitialized {
+        return;
+    }
+    *last_had_source = has_source;
     let mo2 = source.as_ref().filter(|source| source.use_mo2);
+    let data_text = if let Some(source) = mo2 {
+        source
+            .selection
+            .as_ref()
+            .map(|selection| crate::mo2_settings::display_path(&selection.instance_path))
+            .unwrap_or_else(|| "not configured - open MO2 settings".into())
+    } else {
+        paths.data_label()
+    };
     for mut text in &mut texts.p0() {
-        text.0 = if let Some(source) = mo2 {
-            source
-                .selection
-                .as_ref()
-                .map(|selection| crate::mo2_settings::display_path(&selection.instance_path))
-                .unwrap_or_else(|| "not configured - open MO2 settings".into())
-        } else {
-            paths.data_label()
-        };
-    }
-    for mut text in &mut texts.p1() {
-        text.0 = paths.data_folder_label();
-    }
-    for mut text in &mut texts.p2() {
-        text.0 = if mo2.is_some() {
-            "MO2 instance"
-        } else {
-            "Skyrim Data"
+        if text.0 != data_text {
+            text.0.clone_from(&data_text);
         }
-        .into();
     }
-    for mut text in &mut texts.p3() {
-        text.0 = paths.locations_label();
+    let output_text = paths.data_folder_label();
+    for mut text in &mut texts.p1() {
+        if text.0 != output_text {
+            text.0.clone_from(&output_text);
+        }
+    }
+    let data_label = if mo2.is_some() {
+        "MO2 instance"
+    } else {
+        "Skyrim Data"
+    };
+    for mut text in &mut texts.p2() {
+        if text.0 != data_label {
+            text.0 = data_label.into();
+        }
+    }
+    if locations_uninitialized
+        || last_locations_output.as_deref() != Some(paths.converted_assets_path.as_path())
+    {
+        let locations = paths.locations_label();
+        for mut text in &mut texts.p3() {
+            if text.0 != locations {
+                text.0.clone_from(&locations);
+            }
+        }
+        *last_locations_output = Some(paths.converted_assets_path.clone());
     }
 }
 
@@ -1411,6 +1448,7 @@ mod tests {
             std::fs::write(parent.join("keep.txt"), b"parent contents").unwrap();
             if resume {
                 std::fs::create_dir(&staging).unwrap();
+                converter::write_staging_owner_marker(&staging, &output).unwrap();
             }
             let data = data_folder("parent-start-resume");
             let mut app = input_app(GamePathConfig {
@@ -1492,6 +1530,7 @@ mod tests {
         let staging = root.path().join("Skyrim.Converted.staging-1-1");
         std::fs::create_dir(&output).unwrap();
         std::fs::create_dir(&staging).unwrap();
+        converter::write_staging_owner_marker(&staging, &output).unwrap();
         let mut app = input_app(GamePathConfig::default());
         app.init_resource::<OutputReady>().add_systems(
             Update,
@@ -1512,6 +1551,261 @@ mod tests {
             &app.world().resource::<CurrentConversion>().0,
             state::ConversionState::Stopped { staging: Some(found), .. } if found == &staging
         ));
+    }
+
+    /// Dropping a populated parent holding lookalike or unmarked `assets.staging-*` folders never
+    /// offers Resume or Delete staging, keeps path rows unlocked, warns clearly about unmarked
+    /// numeric staging folders, and leaves every sentinel file untouched.
+    #[test]
+    fn dropping_a_parent_with_lookalike_or_unmarked_staging_keeps_sentinel_files_safe() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("Documents");
+        let output = parent.join("assets");
+        let lookalike = parent.join("assets.staging-backup");
+        let numeric_unmarked = parent.join("assets.staging-2026-01");
+        let legacy_unmarked = parent.join("assets.staging-4242-1731900000000000000");
+
+        for (folder, content) in [
+            (&lookalike, b"precious backup".as_slice()),
+            (&numeric_unmarked, b"precious numeric".as_slice()),
+            (&legacy_unmarked, b"precious legacy".as_slice()),
+        ] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join("important.txt"), content).unwrap();
+        }
+        std::fs::write(
+            legacy_unmarked.join(converter::cache::STAGING_JOURNAL_FILE),
+            b"",
+        )
+        .unwrap();
+
+        let data = data_folder("lookalike-parent-data");
+        let mut app = input_app(GamePathConfig {
+            skyrim_data_path: Some(data.clone()),
+            ..default()
+        });
+        app.init_resource::<OutputReady>().add_systems(
+            Update,
+            super::super::refresh_output_ready.after(super::super::process_inputs),
+        );
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window: Entity::PLACEHOLDER,
+            path_buf: parent,
+        });
+        app.update();
+
+        assert_eq!(
+            app.world()
+                .resource::<GamePathConfig>()
+                .converted_assets_path,
+            output
+        );
+        let state = app.world().resource::<CurrentConversion>().0.clone();
+        assert_eq!(state, state::ConversionState::Idle);
+        let controls = state::controls(&state);
+        assert!(!controls.resume, "lookalike/unmarked must not offer Resume");
+        assert!(
+            !controls.delete_staging,
+            "lookalike/unmarked must not offer Delete staging"
+        );
+        assert!(
+            controls.paths,
+            "user must still be able to pick another folder"
+        );
+        let pane = notices(&app);
+        assert!(
+            pane.contains("assets.staging-4242-1731900000000000000")
+                && pane.contains(converter::STAGING_OWNER_FILE)
+                && pane.contains("will not be resumed or deleted"),
+            "{pane:?}"
+        );
+
+        // Pressing DeleteStaging or Resume does nothing; pressing Start converts fresh with no resume.
+        assert!(press(&mut app, ControlButton::DeleteStaging).is_empty());
+        assert!(press(&mut app, ControlButton::Resume).is_empty());
+        let effects = press(&mut app, ControlButton::Start);
+        let [state::Effect::Begin(config)] = effects.as_slice() else {
+            panic!("Start asked for {effects:?}");
+        };
+        assert_eq!(config.output_dir, output);
+        assert_eq!(config.resume_staging, None);
+
+        for (folder, content) in [
+            (&lookalike, b"precious backup".as_slice()),
+            (&numeric_unmarked, b"precious numeric".as_slice()),
+            (&legacy_unmarked, b"precious legacy".as_slice()),
+        ] {
+            assert_eq!(
+                std::fs::read(folder.join("important.txt")).unwrap(),
+                content,
+                "sentinel altered in {folder:?}"
+            );
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+    }
+
+    /// Dropping an empty legacy output whose sibling staging lacks an ownership marker warns the
+    /// user clearly without offering Resume or Delete staging.
+    #[test]
+    fn dropping_a_legacy_output_beside_unmarked_staging_warns_without_resuming_or_deleting() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("Skyrim.Converted");
+        let legacy_staging = root
+            .path()
+            .join("Skyrim.Converted.staging-4242-1731900000000000000");
+        std::fs::create_dir(&output).unwrap();
+        std::fs::create_dir(&legacy_staging).unwrap();
+        std::fs::write(legacy_staging.join("important.txt"), b"keep legacy").unwrap();
+
+        let mut app = input_app(GamePathConfig::default());
+        app.init_resource::<OutputReady>().add_systems(
+            Update,
+            super::super::refresh_output_ready.after(super::super::process_inputs),
+        );
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window: Entity::PLACEHOLDER,
+            path_buf: output,
+        });
+        app.update();
+
+        assert_eq!(
+            app.world().resource::<CurrentConversion>().0,
+            state::ConversionState::Idle
+        );
+        let pane = notices(&app);
+        assert!(
+            pane.contains("Skyrim.Converted.staging-4242-1731900000000000000")
+                && pane.contains("will not be resumed or deleted"),
+            "{pane:?}"
+        );
+        assert_eq!(
+            std::fs::read(legacy_staging.join("important.txt")).unwrap(),
+            b"keep legacy"
+        );
+    }
+
+    /// On case-insensitive filesystems (Windows NTFS, default macOS APFS), an existing empty
+    /// `Assets` child keeps its on-disk leaf name so `Assets.staging-*` is found for Resume.
+    #[test]
+    fn dropping_a_parent_with_case_mismatched_assets_child_preserves_on_disk_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("MudcrabData");
+        let capital_assets = parent.join("Assets");
+        let staging = parent.join("Assets.staging-1-1");
+        std::fs::create_dir_all(&capital_assets).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        converter::write_staging_owner_marker(&staging, &capital_assets).unwrap();
+        let case_insensitive = std::fs::symlink_metadata(parent.join("assets")).is_ok();
+
+        let mut app = input_app(GamePathConfig::default());
+        app.init_resource::<OutputReady>().add_systems(
+            Update,
+            super::super::refresh_output_ready.after(super::super::process_inputs),
+        );
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window: Entity::PLACEHOLDER,
+            path_buf: parent.clone(),
+        });
+        app.update();
+
+        let chosen = app
+            .world()
+            .resource::<GamePathConfig>()
+            .converted_assets_path
+            .clone();
+        if case_insensitive {
+            assert_eq!(chosen, capital_assets);
+            assert!(matches!(
+                &app.world().resource::<CurrentConversion>().0,
+                state::ConversionState::Stopped { staging: Some(found), .. } if found == &staging
+            ));
+        } else {
+            assert_eq!(chosen, parent.join("assets"));
+            assert_eq!(
+                app.world().resource::<CurrentConversion>().0,
+                state::ConversionState::Idle
+            );
+        }
+    }
+
+    /// Dropping a drive or filesystem root is refused with a clear notice.
+    #[test]
+    fn dropping_a_filesystem_root_is_refused() {
+        let before = PathBuf::from("modern_assets");
+        let mut app = input_app(GamePathConfig {
+            converted_assets_path: before.clone(),
+            ..default()
+        });
+        let root = std::path::absolute(Path::new("/")).unwrap();
+        app.world_mut().write_message(FileDragAndDrop::DroppedFile {
+            window: Entity::PLACEHOLDER,
+            path_buf: root,
+        });
+        app.update();
+
+        assert_eq!(
+            app.world()
+                .resource::<GamePathConfig>()
+                .converted_assets_path,
+            before
+        );
+        assert!(
+            notices(&app).contains("drive or filesystem root"),
+            "{}",
+            notices(&app)
+        );
+    }
+
+    /// `draw_paths` populates `OutputLocationsText` on first draw, does not rewrite it on
+    /// unchanged frames, and updates it when `converted_assets_path` changes.
+    #[test]
+    fn draw_paths_updates_locations_only_when_paths_change() {
+        let data = data_folder("draw-paths-change");
+        let mut app = panel_app(&data);
+        app.add_systems(Update, draw_paths);
+        app.update();
+
+        let first_text = {
+            let world = app.world_mut();
+            let mut query = world.query_filtered::<&Text, With<OutputLocationsText>>();
+            query.single(world).unwrap().0.clone()
+        };
+        assert!(
+            first_text.contains("Package: modern_assets"),
+            "{first_text}"
+        );
+
+        // Overwrite the text directly and run another frame without touching GamePathConfig:
+        // draw_paths must skip unchanged frames instead of rewriting the text every frame.
+        {
+            let world = app.world_mut();
+            let mut query = world.query_filtered::<&mut Text, With<OutputLocationsText>>();
+            query.single_mut(world).unwrap().0 = "sentinel".to_owned();
+        }
+        app.update();
+        {
+            let world = app.world_mut();
+            let mut query = world.query_filtered::<&Text, With<OutputLocationsText>>();
+            assert_eq!(query.single(world).unwrap().0, "sentinel");
+        }
+
+        // Changing converted_assets_path updates OutputLocationsText on the next frame.
+        let root = tempfile::tempdir().unwrap();
+        let next_output = root.path().join("assets");
+        app.world_mut()
+            .resource_mut::<GamePathConfig>()
+            .converted_assets_path = next_output.clone();
+        app.update();
+        let updated_text = {
+            let world = app.world_mut();
+            let mut query = world.query_filtered::<&Text, With<OutputLocationsText>>();
+            query.single(world).unwrap().0.clone()
+        };
+        assert!(
+            updated_text.contains(&next_output.display().to_string()),
+            "{updated_text}"
+        );
+        std::fs::remove_dir_all(&data).unwrap();
     }
 
     /// The states Start, Start over and Resume are pressed in by the tests below.

@@ -244,16 +244,21 @@ converter's manifest recovery remain unchanged.
   reuse the folders the stopped run used. Changing them means **Delete staging** first.
 - **A staging folder left by an earlier session** (the window was closed, the process crashed, the
   power went) is looked for at start-up and whenever the Output folder changes, when the output is
-  not already complete: the converter's `find_resumable_staging` picks the newest folder beside the
-  output named `<output name>.staging-...`, by the stamp in its name, and counts the older ones. It
+  not already complete: the converter's `discover_staging` picks the newest real directory beside the
+  output that has both the strict `<output name>.staging-<pid>-<stamp>` name and the converter's
+  `.mudcrab-staging-owner.json` ownership marker, and counts any older verified ones. It
   puts the panel in "Stopped with a staging folder", exactly as a Stop in this session would, and
   the pane says `An unfinished conversion was found in <name>. Resume continues where it stopped;
   finished files are checked again, not redone. Delete staging removes it.`, with how many older
-  ones were found. Older ones are
-  never deleted automatically. Resume then runs with that folder as the pipeline's
-  `resume_staging`.
-- **Delete staging** removes the kept folder, which frees the disk space at the cost of starting
-  over. The output folder is never touched. A full install's staging folder is tens of gigabytes, so
+  ones were found. Older ones are never deleted automatically. Directories matching
+  `<output name>.staging-<pid>-<stamp>` without a valid ownership marker (such as staging left by an
+  older converter or an unrelated folder) are never resumed or deleted; the launcher reports them in
+  the notice pane and advises starting fresh and removing the old folder manually after checking its
+  contents. Resume then runs with the verified folder as the pipeline's `resume_staging`.
+- **Delete staging** verifies the kept folder's strict staging name and ownership marker before
+  removing it, freeing disk space at the cost of starting over. Unverified folders and symlinks are
+  refused and left untouched. The output folder is never touched. A full install's staging folder is
+  tens of gigabytes, so
   the delete runs on its own thread: the panel is `Deleting`, the stage line reads `Deleting
   <folder>...`, and every button is off until it reports. When the folder is gone (or was already
   gone) the panel is "Stopped without one" and Start reads "Start" again ("Convert again" over a
@@ -286,8 +291,12 @@ converter's schema. It does not look at every artifact; Check and Full check do.
 ### Dropping things onto the launcher
 
 - A **folder** goes to the conversion panel: a Skyrim `Data` folder or installation root fills the
-  Data row. Any other folder selects a Mudcrab data parent, except an existing package with a
-  manifest or resumable staging beside it, which keeps its exact output path. The resulting package must be safe to convert into
+  Data row. Filesystem and drive roots (`/` or `C:\`) are refused. Any other folder selects a
+  Mudcrab data parent, except an existing package with a manifest or verified resumable staging
+  beside it, which keeps its exact output path. When `<chosen>/assets` already exists on a
+  case-insensitive filesystem under another casing (such as `Assets`), selection preserves its
+  on-disk leaf name so staging probes match the converter. The resulting package must be safe to
+  convert into
   (new, empty, or an earlier conversion; see "The Output folder is replaced"). An unsafe package keeps the Output
   row as it was, and the pane says why. Folders are taken only while the path rows are on (see
   the table): not while a conversion or a check runs, and not while a staging folder is waiting.

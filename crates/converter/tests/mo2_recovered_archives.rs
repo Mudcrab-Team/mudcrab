@@ -351,6 +351,7 @@ async fn resume_drops_rejected_mo2_owner_from_warm_archive_cache() {
     let staging = fixture.directory.path().join("pack.staging-233-1");
     fs::create_dir_all(staging.join("vfs/textures")).unwrap();
     fs::create_dir_all(staging.join("textures")).unwrap();
+    converter::write_staging_owner_marker(&staging, &fixture.output).unwrap();
     for name in ["shared.ktx2", "neighbor.ktx2", "rejected_only.ktx2"] {
         fs::copy(
             fixture.output.join("textures").join(name),

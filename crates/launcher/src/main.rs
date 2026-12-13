@@ -236,6 +236,7 @@ mod tests {
         let output = root.join("modern_assets");
         let staging = root.join("modern_assets.staging-1-1");
         std::fs::create_dir_all(&staging).unwrap();
+        converter::write_staging_owner_marker(&staging, &output).unwrap();
         let mut app = launcher_app(Some(data.clone()), output);
 
         assert_eq!(

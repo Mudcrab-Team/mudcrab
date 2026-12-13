@@ -215,7 +215,7 @@ async fn unreadable_staged_vfs_subtree_stops_conversion_before_publication() {
     let directory = tempfile::tempdir().unwrap();
     let data = directory.path().join("Data");
     let output = directory.path().join("modern");
-    let staging = directory.path().join("modern.staging-test");
+    let staging = directory.path().join("modern.staging-1-1");
     fs::create_dir(&data).unwrap();
     let mut config = PipelineConfig::new(&data, &output);
     config.cpu_jobs = 2;
@@ -229,6 +229,7 @@ async fn unreadable_staged_vfs_subtree_stops_conversion_before_publication() {
     fs::create_dir(data.join("textures")).unwrap();
     fs::write(data.join("textures/hidden.dds"), b"hidden input").unwrap();
     fs::create_dir(&staging).unwrap();
+    converter::write_staging_owner_marker(&staging, &output).unwrap();
     config.resume_staging = Some(staging.clone());
 
     // The Discovering event fills this channel. The Database send then suspends
