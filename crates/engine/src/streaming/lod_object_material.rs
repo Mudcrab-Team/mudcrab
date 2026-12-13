@@ -419,7 +419,7 @@ fn update_object_lighting(
         unlit.remove(world);
         for gap in unreported_gaps(incomplete, *world, &gaps) {
             warn!(
-                world = %world_editor_id(&config.assets_dir, *world),
+                world = %world_editor_id(config.assets_dir(), *world),
                 "object LOD keeps the fixed day light at every hour: the weather record has no {} (#1007)",
                 gap_label(gap)
             );
@@ -427,7 +427,7 @@ fn update_object_lighting(
         if skyrim && lighting.sun_direction == Vec4::ZERO {
             if sunless.insert(*world) {
                 warn!(
-                    world = %world_editor_id(&config.assets_dir, *world),
+                    world = %world_editor_id(config.assets_dir(), *world),
                     "object LOD takes no sun: the world has no sun direction"
                 );
             }
