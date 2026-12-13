@@ -197,14 +197,36 @@ class CompareStageReceiptsTests(unittest.TestCase):
         self.assertEqual(skipped, [])
         self.assertEqual(passed, ["sunlit-thatch hdr_pre_tonemap", "sunlit-thatch output"])
 
+        # Equivalent yaw across 0 / 360 boundary matches.
+        north_ref, north_cand = receipt(), receipt()
+        north_ref["pose"]["yaw"] = 360.0
+        north_cand["pose"]["yaw"] = 0.0
+        self.assertEqual(run(north_ref, north_cand)[0], [])
+
     def test_small_real_pose_or_probe_shifts_and_non_finite_identity_still_fail(self):
         moved_pose = receipt()
         moved_pose["pose"]["position"] = [21750.0, -44530.0, 136.5]
         self.assertIn("pose position:", run(receipt(), moved_pose)[0][0])
 
+        # Multi-ULP f32 shift (-44530.0 vs -44529.96, ~10 ULPs) is rejected.
+        ten_ulp = receipt()
+        ten_ulp["pose"]["position"] = [21750.0, -44529.96, 140.0]
+        self.assertIn("pose position:", run(receipt(), ten_ulp)[0][0])
+
         moved_probe = receipt()
         moved_probe["probes"][0]["world_position"] = [23089.7, -44485.0, 301.2]
         self.assertIn("sunlit-thatch world_position:", run(receipt(), moved_probe)[0][0])
+
+        # Non-3D coordinate arrays are rejected even when lengths and elements match.
+        short_ref, short_cand = receipt(), receipt()
+        short_ref["pose"]["position"] = [1.0]
+        short_cand["pose"]["position"] = [1.0]
+        self.assertIn("pose position:", run(short_ref, short_cand)[0][0])
+
+        # Oversized JSON integer (10**309) produces a normal mismatch instead of OverflowError.
+        huge = receipt()
+        huge["pose"]["position"] = [10**309, -44530.0, 140.0]
+        self.assertIn("pose position:", run(receipt(), huge)[0][0])
 
         nan_probe = receipt()
         nan_probe["probes"][0]["world_position"] = [float("nan"), -44485.0, 301.2]

@@ -27,46 +27,59 @@ STAGE3_ABSOLUTE = 1.0 / 255.0
 STAGE4_BYTES = 2.0
 POSE_KEYS = ("worldspace_id", "interior_cell_id", "position", "yaw", "pitch")
 PROBE_KEYS = ("world_position", "patch_px")
-# f32 serialization round-trip tolerance for world coordinates and camera angles: Mudcrab stores
-# pose and probe positions as f32 (about 7 significant digits), while shot specs and retail
-# receipts may record exact decimals (e.g. 23089.6 vs 23089.599609375).
-IDENTITY_REL_TOL = 1e-6
-IDENTITY_ABS_TOL = 1e-4
+# Angular rounding bound for yaw/pitch (extractors may round angles to 4 decimal places).
+ANGLE_ABS_TOL = 1e-4
 # Channel counts each stage may carry: stage 3 is RGB or RGBA (alpha is not compared), stage 4 RGB.
 STAGE_CHANNELS = {"hdr_pre_tonemap": (3, 4), "output": (3,)}
 
 
-def _is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+def _as_finite_float(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _f32_ulp(a, b):
+    """Spacing of one binary32 ULP at max(|a|, |b|), with a tiny floor near zero."""
+    mag = max(abs(a), abs(b))
+    if mag == 0.0:
+        return 1e-6
+    _, exp = math.frexp(mag)
+    return max(math.ldexp(1.0, exp - 24), 1e-6)
 
 
 def identity_matches(key, reference_value, candidate_value):
     """Compare a pose or probe identity field, allowing f32 serialization rounding on floats."""
     if key in ("worldspace_id", "interior_cell_id", "patch_px"):
         return reference_value == candidate_value
-    if key in ("yaw", "pitch"):
-        if not (_is_number(reference_value) and _is_number(candidate_value)):
+    if key == "yaw":
+        a, b = _as_finite_float(reference_value), _as_finite_float(candidate_value)
+        if a is None or b is None:
             return False
-        if not (math.isfinite(reference_value) and math.isfinite(candidate_value)):
+        delta = abs((a - b + 180.0) % 360.0 - 180.0)
+        return delta <= max(_f32_ulp(a, b), ANGLE_ABS_TOL)
+    if key == "pitch":
+        a, b = _as_finite_float(reference_value), _as_finite_float(candidate_value)
+        if a is None or b is None:
             return False
-        return math.isclose(
-            reference_value, candidate_value, rel_tol=IDENTITY_REL_TOL, abs_tol=IDENTITY_ABS_TOL
-        )
+        return abs(a - b) <= max(_f32_ulp(a, b), ANGLE_ABS_TOL)
     if key in ("position", "world_position"):
         if not (
             isinstance(reference_value, list)
             and isinstance(candidate_value, list)
-            and len(reference_value) == len(candidate_value)
+            and len(reference_value) == 3
+            and len(candidate_value) == 3
         ):
             return False
-        return all(
-            _is_number(a)
-            and _is_number(b)
-            and math.isfinite(a)
-            and math.isfinite(b)
-            and math.isclose(a, b, rel_tol=IDENTITY_REL_TOL, abs_tol=IDENTITY_ABS_TOL)
-            for a, b in zip(reference_value, candidate_value)
-        )
+        for raw_a, raw_b in zip(reference_value, candidate_value):
+            a, b = _as_finite_float(raw_a), _as_finite_float(raw_b)
+            if a is None or b is None or abs(a - b) > _f32_ulp(a, b):
+                return False
+        return True
     return reference_value == candidate_value
 
 

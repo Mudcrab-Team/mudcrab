@@ -206,17 +206,60 @@ class ExtractRetailStagesTests(unittest.TestCase):
     def test_tonemap_closure_and_sao_solver(self):
         cb2 = {
             "reinhard_w2": 1.0 / (1.1 ** 2),
+            "curve_selector": 0.0,
             "saturation": 1.5,
             "contrast": 1.4,
             "brightness": 1.135,
             "tint_rgb": [0.894118, 0.839216, 0.772549],
             "tint_amount": 0.42,
-            "f_gamma": 1.0,
+            "output_exponent": 1.0,
         }
         out = EXTRACT.retail_tonemap_pixel([0.3934, 0.4295, 0.4107], 0.380, cb2)
         self.assertAlmostEqual(out[0], 106.3, delta=2.0)
         self.assertAlmostEqual(out[1], 114.6, delta=2.0)
         self.assertAlmostEqual(out[2], 103.8, delta=2.0)
+
+        # cb12[42].x is applied directly as the output exponent (not its reciprocal).
+        neutral = {
+            "reinhard_w2": 1.0,
+            "curve_selector": 0.0,
+            "saturation": 1.0,
+            "contrast": 1.0,
+            "brightness": 1.0,
+            "tint_rgb": [1.0, 1.0, 1.0],
+            "tint_amount": 0.0,
+            "output_exponent": 2.0,
+        }
+        # Reinhard with W2=1 maps L=0.5 -> 0.5; pow(0.5, 2.0) * 255 = 63.75 (not ~180).
+        gamma2 = EXTRACT.retail_tonemap_pixel([0.5, 0.5, 0.5], 0.5, neutral)
+        self.assertAlmostEqual(gamma2[0], 63.75, delta=0.1)
+
+        # Filmic curve branch (cb2[2].z > 0.5).
+        filmic = {**neutral, "curve_selector": 1.0, "output_exponent": 1.0}
+        x = 0.5 - 0.004
+        expected_q = ((x * (6.2 * x + 0.5)) / (x * (6.2 * x + 1.7) + 0.06)) ** 2.2
+        filmic_out = EXTRACT.retail_tonemap_pixel([0.5, 0.5, 0.5], 0.5, filmic)
+        self.assertAlmostEqual(filmic_out[0], expected_q * 255.0, delta=0.1)
+
+        # Closure interpolates both P.x and P.y and marks clipped HDR patches unavailable.
+        hdr_buf = bytearray([128, 128, 128, 128, 128, 128, 255, 128, 128, 128, 128, 128])
+        adapt = {"0,0": [0.4, 0.8], "1,0": [0.4, 0.8], "0,1": [0.4, 0.8], "1,1": [0.4, 0.8]}
+        unit_cb2 = {**neutral, "output_exponent": 1.0}
+        expected_px = EXTRACT.retail_tonemap_pixel([128 / 255.0] * 3, 0.4, unit_cb2, adapted_y=0.8)
+        tm_byte = round(expected_px[0])
+        tm_buf = bytearray([tm_byte] * 12)
+        closure = EXTRACT.check_tonemap_closure(
+            (2, 2, 3, hdr_buf),
+            (2, 2, 3, tm_buf),
+            adapt,
+            unit_cb2,
+            {"clean": ([0, 0], [2, 1]), "clipped": ([0, 1], [2, 1])},
+        )
+        self.assertLess(max(abs(v) for v in closure["clean"]["residual_bytes"]), 0.6)
+        self.assertIn("unavailable", closure["clipped"])
+
+        # Default patch size matches V1 spec (5).
+        self.assertEqual(EXTRACT.DEFAULT_PATCH_PX, 5)
 
         fog_cb2 = {
             "near_scaled": 0.0,
@@ -229,8 +272,8 @@ class ExtractRetailStagesTests(unittest.TestCase):
             "camera_near": 15.0,
             "camera_far": 353840.0,
         }
-        # Synthesize a pixel with known A = 0.90 and verify exact recovery.
-        pre = [0.4, 0.45, 0.38]
+        # Synthesize a pixel with known A = 0.90 and verify exact recovery, plus None for zero channel.
+        pre = [0.4, 0.0, 0.38]
         dep = 0.990
         remapped = 1.01 * dep - 0.01
         z = (15.0 * 353840.0) / (353840.0 - remapped * (353840.0 - 15.0))
@@ -240,8 +283,9 @@ class ExtractRetailStagesTests(unittest.TestCase):
             for c in range(3)
         ]
         solved = EXTRACT.solve_sao_factor(pre, post, dep, fog_cb2)
-        for ch in solved["sao_rgb"]:
-            self.assertAlmostEqual(ch, 0.90, places=5)
+        self.assertAlmostEqual(solved["sao_rgb"][0], 0.90, places=5)
+        self.assertIsNone(solved["sao_rgb"][1])
+        self.assertAlmostEqual(solved["sao_rgb"][2], 0.90, places=5)
 
     def test_built_receipt_is_accepted_by_compare_stage_receipts(self):
         pose = {

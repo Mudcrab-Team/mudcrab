@@ -47,6 +47,9 @@ COMPOSITE_DIGESTS = {
 
 # Rec.709 luminance weights used by retail's ISHDRTonemapBlendCinematic shader.
 REC709_LUM = (0.2125, 0.7154, 0.0721)
+# Matches crates/engine/src/hdr_probe.rs::DEFAULT_PATCH_PX and docs/specs/engine/visual-profiles.md.
+DEFAULT_PATCH_PX = 5
+HDR_CLIP_REASON = "HDR patch clipped in 8-bit render-target export (peak >= 255)"
 
 
 def sha256_file(path: Path) -> str:
@@ -260,7 +263,7 @@ def extract_cb12_camera(cb12_slots: list[list[float]]) -> dict:
 
     return {
         "position": cam_pos,
-        "yaw": round(yaw_deg, 4),
+        "yaw": round(yaw_deg, 4) % 360.0,
         "pitch": round(pitch_deg, 4),
         "hfov": round(hfov_deg, 4),
         "vfov": round(vfov_deg, 4),
@@ -329,15 +332,17 @@ def verify_dalc_matrix(
     }
 
 
-def bilerp_2x2(texels: dict[str, float], u: float, v: float) -> float:
-    """Bilinear sample of retail's 2x2 adapted luminance texture with clamp-to-edge."""
+def bilerp_2x2_xy(texels: dict[str, list[float]], u: float, v: float) -> tuple[float, float]:
+    """Bilinear sample of retail's 2x2 adapted luminance P.xy texture with clamp-to-edge."""
     tx = max(0.0, min(1.0, (u - 0.25) / 0.5))
     ty = max(0.0, min(1.0, (v - 0.25) / 0.5))
     a00 = texels["0,0"]
     a10 = texels["1,0"]
     a01 = texels["0,1"]
     a11 = texels["1,1"]
-    return (a00 * (1.0 - tx) + a10 * tx) * (1.0 - ty) + (a01 * (1.0 - tx) + a11 * tx) * ty
+    px = (a00[0] * (1.0 - tx) + a10[0] * tx) * (1.0 - ty) + (a01[0] * (1.0 - tx) + a11[0] * tx) * ty
+    py = (a00[1] * (1.0 - tx) + a10[1] * tx) * (1.0 - ty) + (a01[1] * (1.0 - tx) + a11[1] * tx) * ty
+    return px, py
 
 
 def retail_tonemap_pixel(
@@ -347,34 +352,40 @@ def retail_tonemap_pixel(
     *,
     adapted_y: float | None = None,
 ) -> list[float]:
-    """Evaluate retail group 26 Reinhard + cinematic grade with zero bloom."""
+    """Evaluate retail group 26 Reinhard or filmic curve + cinematic grade with zero bloom."""
     a_y = adapted_x if adapted_y is None else adapted_y
-    w2 = cb2_params["reinhard_w2"]
+    k = cb2_params["reinhard_w2"]
+    curve_selector = cb2_params.get("curve_selector", 0.0)
     sat = cb2_params["saturation"]
     contrast = cb2_params["contrast"]
     bright = cb2_params["brightness"]
     tint = cb2_params["tint_rgb"]
     tint_amt = cb2_params["tint_amount"]
-    inv_gamma = 1.0 / cb2_params.get("f_gamma", 1.0)
+    # cb12[42].x is already the final power exponent applied after saturate(G).
+    output_exp = cb2_params.get("output_exponent", cb2_params.get("f_gamma", 1.0))
 
-    lum = sum(c * w for c, w in zip(rgb, REC709_LUM))
+    lum = max(sum(c * w for c, w in zip(rgb, REC709_LUM)), 1e-5)
     ls = lum * (a_y / adapted_x) if adapted_x > 1e-7 else lum
-    lt = ls * (1.0 + ls * w2) / (1.0 + ls)
-    scale = lt / lum if lum > 1e-6 else 0.0
+    if curve_selector > 0.5:
+        x = max(ls - 0.004, 0.0)
+        lt = k * ((x * (6.2 * x + 0.5)) / (x * (6.2 * x + 1.7) + 0.06)) ** 2.2
+    else:
+        lt = ls * (1.0 + ls * k) / (1.0 + ls)
+    scale = lt / lum
     col = [c * scale for c in rgb]
     lum1 = sum(c * w for c, w in zip(col, REC709_LUM))
     col = [lum1 + sat * (c - lum1) for c in col]
     col = [c + tint_amt * (lum1 * t - c) for c, t in zip(col, tint)]
     col = [max(0.0, min(1.0, contrast * (bright * c - adapted_x) + adapted_x)) for c in col]
-    if abs(inv_gamma - 1.0) > 1e-6:
-        col = [c ** inv_gamma for c in col]
+    if abs(output_exp - 1.0) > 1e-6:
+        col = [c ** output_exp for c in col]
     return [c * 255.0 for c in col]
 
 
 def check_tonemap_closure(
     hdr_png: tuple[int, int, int, bytearray],
     tm_png: tuple[int, int, int, bytearray],
-    adapt_2x2: dict[str, float],
+    adapt_texels: dict[str, list[float]],
     cb2_params: dict,
     probe_rects: dict[str, tuple[list[int], list[int]]],
 ) -> dict[str, dict]:
@@ -388,18 +399,28 @@ def check_tonemap_closure(
         (x0, y0), (pw, ph) = rect
         pred = [0.0, 0.0, 0.0]
         actual = [0.0, 0.0, 0.0]
+        clipped = False
         for y in range(y0, y0 + ph):
             v = (y + 0.5) / hh
             for x in range(x0, x0 + pw):
                 u = (x + 0.5) / hw
                 ho = y * hw * hbpp + x * hbpp
                 to = y * tw * tbpp + x * tbpp
-                rgb = [himg[ho] / 255.0, himg[ho + 1] / 255.0, himg[ho + 2] / 255.0]
-                px_val = bilerp_2x2(adapt_2x2, u, v)
-                p = retail_tonemap_pixel(rgb, px_val, cb2_params)
+                r, g, b = himg[ho], himg[ho + 1], himg[ho + 2]
+                if r >= 255 or g >= 255 or b >= 255:
+                    clipped = True
+                    break
+                rgb = [r / 255.0, g / 255.0, b / 255.0]
+                px_val, py_val = bilerp_2x2_xy(adapt_texels, u, v)
+                p = retail_tonemap_pixel(rgb, px_val, cb2_params, adapted_y=py_val)
                 for c in range(3):
                     pred[c] += p[c]
                     actual[c] += timg[to + c]
+            if clipped:
+                break
+        if clipped:
+            results[name] = {"unavailable": HDR_CLIP_REASON}
+            continue
         n = float(pw * ph)
         pred_mean = [s / n for s in pred]
         act_mean = [s / n for s in actual]
@@ -427,11 +448,11 @@ def solve_sao_factor(
     s = max(0.0, min(1.0, z_view * fog_cb2["inv_range"] - fog_cb2["near_scaled"]))
     fc = min(s ** fog_cb2["power"], fog_cb2["max"]) if s > 0.0 else 0.0
     k = fog_cb2["k"]
-    a_rgb = []
+    a_rgb: list[float | None] = []
     for c in range(3):
         cfc = fog_cb2["near_rgb"][c] + fc * (fog_cb2["far_rgb"][c] - fog_cb2["near_rgb"][c])
         d = (1.0 - fc) * pre_rgb[c]
-        a_rgb.append((post_rgb[c] / k - fc * cfc) / d if abs(d) > 1e-7 else 1.0)
+        a_rgb.append((post_rgb[c] / k - fc * cfc) / d if abs(d) > 1e-7 else None)
     return {"z_view": z_view, "fog_factor": fc, "sao_rgb": a_rgb}
 
 
@@ -468,6 +489,7 @@ class RdocMcpClient:
     """Minimal stdio JSON-RPC client for renderdoc-mcp."""
 
     def __init__(self, binary: Path = DEFAULT_RENDERDOC_MCP) -> None:
+        self._initialized = False
         self.proc = subprocess.Popen(
             [str(binary)],
             stdin=subprocess.PIPE,
@@ -479,16 +501,21 @@ class RdocMcpClient:
         self.sel.register(self.proc.stdout, selectors.EVENT_READ)
         self.buf = bytearray()
         self.seq = 0
-        self.request(
-            "initialize",
-            {
-                "protocolVersion": "2025-11-25",
-                "capabilities": {},
-                "clientInfo": {"name": "extract_retail_stages", "version": "1.0"},
-            },
-        )
-        self.proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-        self.proc.stdin.flush()
+        try:
+            self.request(
+                "initialize",
+                {
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": {"name": "extract_retail_stages", "version": "1.0"},
+                },
+            )
+            self.proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+            self.proc.stdin.flush()
+            self._initialized = True
+        except BaseException:
+            self.close()
+            raise
 
     def request(self, method: str, params: dict | None = None, timeout: float = 180.0) -> dict:
         assert self.proc.stdin is not None and self.proc.stdout is not None
@@ -529,16 +556,31 @@ class RdocMcpClient:
             return text
 
     def close(self) -> None:
+        if self._initialized:
+            try:
+                self.tool("close_capture", timeout=30.0)
+            except Exception:
+                pass
+            self._initialized = False
         try:
-            self.tool("close_capture", timeout=30.0)
+            self.sel.close()
         except Exception:
             pass
-        try:
-            if self.proc.stdin is not None:
-                self.proc.stdin.close()
-            self.proc.wait(timeout=10.0)
-        except Exception:
-            self.proc.kill()
+        for stream in (self.proc.stdin, self.proc.stdout):
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=10.0)
+            except Exception:
+                self.proc.kill()
+                self.proc.wait(timeout=5.0)
+        else:
+            self.proc.wait()
 
 
 def _find_cbuffer_slots(client: RdocMcpClient, eid: int, stage: str, name: str) -> list[list[float]]:
@@ -561,27 +603,6 @@ def extract_pick_float(resp: dict) -> list[float]:
     if "float" in resp:
         return [float(v) for v in resp["float"]]
     raise ValueError(f"unexpected pick_pixel response: {resp!r}")
-
-
-def _pick_patch_grid(
-    client: RdocMcpClient,
-    eid: int,
-    rect: tuple[list[int], list[int]],
-    grid: int = 5,
-) -> list[float]:
-    """Fallback HDR patch mean via pick_pixel grid when an exported PNG patch has saturated 255s."""
-    (x0, y0), (pw, ph) = rect
-    xs = [x0 + int((i + 0.5) * pw / grid) for i in range(grid)]
-    ys = [y0 + int((j + 0.5) * ph / grid) for j in range(grid)]
-    sums = [0.0, 0.0, 0.0]
-    for y in ys:
-        for x in xs:
-            px = client.tool("pick_pixel", {"eventId": eid, "targetIndex": 0, "x": x, "y": y})
-            fv = extract_pick_float(px)
-            for c in range(3):
-                sums[c] += fv[c]
-    n = float(grid * grid)
-    return [s / n for s in sums]
 
 
 def extract_capture(
@@ -625,7 +646,12 @@ def extract_capture(
             ):
                 break
 
-        tm_eid = found.get("group26_tonemap") or found.get("group27_fade_tonemap")
+        if "group26_tonemap" in found:
+            tm_kind, tm_eid = "group26_tonemap", found["group26_tonemap"]
+        elif "group27_fade_tonemap" in found:
+            tm_kind, tm_eid = "group27_fade_tonemap", found["group27_fade_tonemap"]
+        else:
+            tm_kind, tm_eid = None, None
         adapt_eid = found.get("group34_adapt16") or found.get("group32_adapt4")
         if tm_eid is None or adapt_eid is None:
             raise RuntimeError(f"could not locate tonemap/adapt draws in tail: found={found}")
@@ -637,28 +663,27 @@ def extract_capture(
         width, height = tm_png[0], tm_png[1]
         tm_cb2 = _find_cbuffer_slots(client, tm_eid, "ps", "cb2")
         tm_cb12 = _find_cbuffer_slots(client, tm_eid, "ps", "cb12")
-        tm_f_gamma = tm_cb12[42][0] if len(tm_cb12) > 42 else 1.0
+        tm_output_exp = tm_cb12[42][0] if len(tm_cb12) > 42 else 1.0
         tm_params = {
             "receive_bloom_threshold": tm_cb2[2][0],
             "reinhard_w2": tm_cb2[2][1],
+            "curve_selector": tm_cb2[2][2],
             "saturation": tm_cb2[3][0],
             "contrast": tm_cb2[3][2],
             "brightness": tm_cb2[3][3],
             "tint_rgb": tm_cb2[4][:3],
             "tint_amount": tm_cb2[4][3],
-            "f_gamma": tm_f_gamma,
+            "output_exponent": tm_output_exp,
         }
 
         # Read live 2x2 adapted luminance P.xy at adapt_eid.
         client.tool("goto_event", {"eventId": adapt_eid})
         adapt_texels: dict[str, list[float]] = {}
-        adapt_x: dict[str, float] = {}
         for y in range(2):
             for x in range(2):
                 px = client.tool("pick_pixel", {"eventId": adapt_eid, "targetIndex": 0, "x": x, "y": y})
                 fv = extract_pick_float(px)
                 adapt_texels[f"{x},{y}"] = [fv[0], fv[1]]
-                adapt_x[f"{x},{y}"] = fv[0]
 
         # Locate pre-tonemap Stage 3 (VL or last kMAIN draw) and pre-VL composite.
         stage3_eid = found.get("volumetric_lighting")
@@ -708,7 +733,7 @@ def extract_capture(
         for spec_probe in shot_spec["probes"]:
             name = spec_probe["name"]
             world_pos = list(spec_probe["position"])
-            spec_patch = int(spec_probe.get("patch_px", 15))
+            spec_patch = int(spec_probe.get("patch_px", DEFAULT_PATCH_PX))
             scaled_patch = scale_patch_px(spec_patch, ref_height, height)
             proj_pt = project_world_point(
                 camera["view_proj_unjittered"], camera["position"], world_pos, width, height
@@ -737,11 +762,10 @@ def extract_capture(
 
             s4_rgb, _ = patch_mean_png(*tm_png, rect, normalize=False)
             s3_rgb, s3_peak = patch_mean_png(*s3_png, rect, normalize=True)
-            if s3_peak >= 255:
-                s3_rgb = _pick_patch_grid(client, stage3_eid, rect, grid=5)
+            s3_stage = [*s3_rgb, 1.0] if s3_peak < 255 else None
 
-            # Inspect kMAIN pixel history at center for Stage 2 + Gate 1/2/4 lighting draw.
-            icx, icy = int(round(cx)), int(round(cy))
+            # Inspect kMAIN pixel history at projected pixel floor (matching patch_rect).
+            icx, icy = math.floor(cx), math.floor(cy)
             hist = client.tool(
                 "pixel_history", {"eventId": stage3_eid, "x": icx, "y": icy, "targetIndex": 0}, timeout=60.0
             )
@@ -780,6 +804,12 @@ def extract_capture(
                     seen_lighting_eids[le] = gate_info
                 lighting_gates[name] = seen_lighting_eids[le]
 
+            main_unavailable = {
+                "raw_albedo": "not extracted from retail capture",
+                "lit_pre_fog": "center-only in gates report (opaque pass before SAO+fog)",
+            }
+            if s3_stage is None:
+                main_unavailable["hdr_pre_tonemap"] = HDR_CLIP_REASON
             probes_main.append(
                 {
                     "name": name,
@@ -789,20 +819,22 @@ def extract_capture(
                     "stages": {
                         "raw_albedo": None,
                         "lit_pre_fog": None,
-                        "hdr_pre_tonemap": [*s3_rgb, 1.0],
+                        "hdr_pre_tonemap": s3_stage,
                         "output": s4_rgb,
                     },
-                    "unavailable": {
-                        "raw_albedo": "not extracted from retail capture",
-                        "lit_pre_fog": "center-only in gates report (opaque pass before SAO+fog)",
-                    },
+                    "unavailable": main_unavailable,
                 }
             )
 
             if comp_png is not None and comp_eid is not None:
                 c_rgb, c_peak = patch_mean_png(*comp_png, rect, normalize=True)
-                if c_peak >= 255:
-                    c_rgb = _pick_patch_grid(client, comp_eid, rect, grid=5)
+                c_stage = [*c_rgb, 1.0] if c_peak < 255 else None
+                comp_unavailable = {
+                    "raw_albedo": "not extracted from retail capture",
+                    "lit_pre_fog": "center-only in gates report (opaque pass before SAO+fog)",
+                }
+                if c_stage is None:
+                    comp_unavailable["hdr_pre_tonemap"] = HDR_CLIP_REASON
                 probes_prevl.append(
                     {
                         "name": name,
@@ -812,13 +844,10 @@ def extract_capture(
                         "stages": {
                             "raw_albedo": None,
                             "lit_pre_fog": None,
-                            "hdr_pre_tonemap": [*c_rgb, 1.0],
+                            "hdr_pre_tonemap": c_stage,
                             "output": s4_rgb,
                         },
-                        "unavailable": {
-                            "raw_albedo": "not extracted from retail capture",
-                            "lit_pre_fog": "center-only in gates report (opaque pass before SAO+fog)",
-                        },
+                        "unavailable": comp_unavailable,
                     }
                 )
 
@@ -837,7 +866,14 @@ def extract_capture(
             "adapt": adapt_eid,
             "tonemap": tm_eid,
         }
-        tonemap_closure = check_tonemap_closure(s3_png, tm_png, adapt_x, tm_params, probe_rects)
+        if tm_kind == "group27_fade_tonemap":
+            tonemap_closure: dict = {
+                "unavailable": "group27_fade_tonemap applies post-exponent fade (not modeled)"
+            }
+        else:
+            tonemap_closure = check_tonemap_closure(
+                s3_png, tm_png, adapt_texels, tm_params, probe_rects
+            )
         gates_report = {
             "capture_sha256": capture_hash,
             "build": build_id,
@@ -912,6 +948,8 @@ def main() -> None:
         ref_height=args.ref_height,
         tail_draws=args.tail_draws,
     )
+    if args.pre_vl_out and prevl_receipt is None:
+        sys.exit("error: --pre-vl-out requested, but no SAO+Fog composite draw was found in capture")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(main_receipt, indent=2) + "\n")
     if args.pre_vl_out and prevl_receipt is not None:
