@@ -7,7 +7,9 @@ use crate::{
     sky::WeatherLighting,
     sun::{GameClock, world_sun_direction},
     visual_profile::VisualProfile,
-    weather_sky::{DEFAULT_WEATHER_FORM_ID, LightingGap, gap_label, slot_weights, weather_lighting_at},
+    weather_sky::{
+        DEFAULT_WEATHER_FORM_ID, LightingGap, gap_label, slot_weights, weather_lighting_at,
+    },
     world::{
         database::{LodObjectAtlas, verify_lod_object_atlas},
         environment::{EnvironmentCatalog, TimeOfDay, interior::AmbientCube},
@@ -932,10 +934,9 @@ mod tests {
     fn day_weather() -> Weather {
         let mut weather = Weather::default();
         for time in TimeOfDay::ALL {
-            weather.directional_ambient.insert(
-                time,
-                dalc([51, 153, 0, 204, 102, 255], [255; 6], [0; 6]),
-            );
+            weather
+                .directional_ambient
+                .insert(time, dalc([51, 153, 0, 204, 102, 255], [255; 6], [0; 6]));
             weather
                 .colors
                 .insert(("sunlight".to_owned(), time), [255, 51, 0]);
@@ -1130,8 +1131,14 @@ mod tests {
         let mut gaps = Vec::new();
         assert!(object_lighting(&catalog, &config, 12.0, WORLD + 1, &mut gaps).is_none());
         assert!(
-            object_lighting(&EnvironmentCatalog::default(), &config, 12.0, WORLD, &mut gaps)
-                .is_none()
+            object_lighting(
+                &EnvironmentCatalog::default(),
+                &config,
+                12.0,
+                WORLD,
+                &mut gaps
+            )
+            .is_none()
         );
     }
 

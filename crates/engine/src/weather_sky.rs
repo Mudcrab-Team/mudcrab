@@ -166,7 +166,8 @@ pub fn gap_label((row, time): LightingGap) -> String {
 
 /// The gate of the weather's sun and ambient colour: the `NAM0` Sunlight colour and the `DALC`
 /// block of all four day parts, or every one the record lacks. Nothing is mixed from a part of
-/// them. [`WeatherSky::lighting_at`] and [`distant_tree_light`] both pass through it.
+/// them. [`WeatherSky::lighting_at`], [`weather_lighting_at`], and [`distant_tree_light`] pass
+/// through it.
 // STAND-IN(#1007): one missing value drops the sun and the ambient together.
 fn slot_lighting(weather: &Weather) -> Result<[SlotLighting; 4], Vec<LightingGap>> {
     let mut gaps = Vec::new();
@@ -203,11 +204,7 @@ fn mix_colours(colours: [[u8; 3]; 4], weights: SlotWeights) -> Color {
     Color::srgb(channel(0), channel(1), channel(2))
 }
 
-fn mix_slot_lighting(
-    slots: &[SlotLighting; 4],
-    timing: SunTiming,
-    hour: f64,
-) -> WeatherLighting {
+fn mix_slot_lighting(slots: &[SlotLighting; 4], timing: SunTiming, hour: f64) -> WeatherLighting {
     let weights = slot_weights(hour, timing);
     let mix = |pick: &dyn Fn(&SlotLighting) -> [u8; 3]| {
         mix_colours(slots.map(|slot| pick(&slot)), weights)
