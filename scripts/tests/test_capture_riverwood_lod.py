@@ -205,7 +205,8 @@ class CaptureRiverwoodGateTests(unittest.TestCase):
                 script = repo / "scripts" / SCRIPT.name
                 script.parent.mkdir()
                 shutil.copyfile(SCRIPT, script)
-                for name, version in zip(SCHEMA_FILES, versions, strict=True):
+                self.assertEqual(len(SCHEMA_FILES), len(versions))
+                for name, version in zip(SCHEMA_FILES, versions):
                     (schemas / name).write_text(f"{version}\n", encoding="utf-8")
                 old_package = make_package(case / "old-package", *self.versions)
                 output = case / "capture"
