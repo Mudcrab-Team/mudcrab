@@ -24,12 +24,16 @@ SPEC.loader.exec_module(CHECK)
 WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/run_tests.yml"
 
 
+ISOLATED_GIT = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+
+
 def run_git(repo, *args):
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         text=True,
         capture_output=True,
         check=True,
+        env=dict(os.environ, **ISOLATED_GIT),
     )
 
 
@@ -71,7 +75,7 @@ class Repository:
             text=True,
             capture_output=True,
             check=False,
-            env=dict(os.environ, **(env or {})),
+            env={**os.environ, **ISOLATED_GIT, **(env or {})},
         )
 
 
@@ -114,6 +118,176 @@ class ClaimTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("docs/specs/example.md:3", err)
         self.assertIn("retail claim has no source", err)
+
+    def commit_labelled_claim(self):
+        self.repo.write("docs/specs/example.md", "# Example\n\nRetail does X (RF-EX-001).\n")
+        self.repo.commit("claim with source")
+
+    def assert_unread(self, path):
+        code, out, err = self.check(self.repo.run())
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("uncommitted changes", err)
+        self.assertIn(path, err)
+        self.assertNotIn("all labelled", out)
+
+    def test_unstaged_change_in_scope_exits_two(self):
+        self.commit_labelled_claim()
+        self.repo.write("docs/specs/example.md", "# Example\n\nRetail does Y.\n")
+        self.assert_unread("docs/specs/example.md")
+
+    def test_path_with_a_newline_is_quoted_in_the_message(self):
+        self.repo.write("docs/odd\nname.md", "# Odd\n")
+        self.repo.commit("odd name")
+        self.repo.write("docs/odd\nname.md", "# Odd\n\nRetail does Y.\n")
+        code, out, err = self.check(self.repo.run())
+        self.assertEqual(code, 2, out + err)
+        self.assertIn(repr("docs/odd\nname.md"), err)
+        self.assertNotIn("docs/odd\nname.md", err)
+
+    def test_staged_change_in_scope_exits_two(self):
+        self.commit_labelled_claim()
+        self.repo.write("crates/engine/src/lib.rs", "// Retail does Y.\nfn f() {}\n")
+        run_git(self.repo.root, "add", "-A")
+        self.assert_unread("crates/engine/src/lib.rs")
+
+    def test_untracked_file_in_scope_passes(self):
+        # An untracked file is in no change until it is staged, and
+        # scripts/sync_branch.py runs this gate with untracked files present.
+        self.commit_labelled_claim()
+        self.repo.write("crates/engine/src/new.wgsl", "// Retail does Y.\n")
+        code, out, err = self.check(self.repo.run())
+        self.assertEqual(code, 0, err)
+        self.assertIn("all labelled", out)
+
+    def test_untracked_file_once_staged_exits_two(self):
+        self.commit_labelled_claim()
+        self.repo.write("crates/engine/src/new.wgsl", "// Retail does Y.\n")
+        run_git(self.repo.root, "add", "crates/engine/src/new.wgsl")
+        self.assert_unread("crates/engine/src/new.wgsl")
+
+    def test_dirty_file_out_of_scope_passes(self):
+        self.commit_labelled_claim()
+        self.repo.write("README.md", "Retail does Y.\n")
+        self.repo.write("scripts/new.py", "# Retail does Y.\n")
+        code, out, err = self.check(self.repo.run())
+        self.assertEqual(code, 0, err)
+        self.assertIn("all labelled", out)
+
+    def test_ignored_file_in_scope_passes(self):
+        self.repo.write(".gitignore", "docs/generated/\n")
+        self.commit_labelled_claim()
+        self.repo.write("docs/generated/report.md", "Retail does Y.\n")
+        code, _, err = self.check(self.repo.run())
+        self.assertEqual(code, 0, err)
+
+    def test_deleted_file_in_scope_passes(self):
+        self.commit_labelled_claim()
+        (self.repo.root / "docs/specs/example.md").unlink()
+        code, _, err = self.check(self.repo.run())
+        self.assertEqual(code, 0, err)
+
+    def test_change_that_only_deletes_lines_passes(self):
+        self.repo.write("docs/specs/example.md", "# Example\n\nRetail does X (RF-EX-001).\n\nMore.\n")
+        self.repo.commit("claim with source")
+        self.repo.write("docs/specs/example.md", "# Example\n\nRetail does X (RF-EX-001).\n")
+        code, _, err = self.check(self.repo.run())
+        self.assertEqual(code, 0, err)
+
+    @unittest.skipIf(os.name == "nt", "file modes are not tracked on Windows")
+    def test_mode_only_change_passes(self):
+        self.commit_labelled_claim()
+        (self.repo.root / "docs/specs/example.md").chmod(0o755)
+        code, _, err = self.check(self.repo.run())
+        self.assertEqual(code, 0, err)
+
+    def test_change_outside_a_subdirectory_repo_exits_two(self):
+        self.repo.write("crates/engine/src/lib.rs", "fn f() {}\n")
+        self.commit_labelled_claim()
+        self.repo.write("docs/specs/example.md", "# Example\n\nRetail does Y.\n")
+        result = subprocess.run(
+            [sys.executable, "-B", str(Path(CHECK.__file__)), "--repo",
+             str(self.repo.root / "crates"), "--base", self.repo.base],
+            text=True, capture_output=True, check=False,
+            env=dict(os.environ, **ISOLATED_GIT),
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("docs/specs/example.md", result.stderr)
+
+    def test_diff_relative_config_does_not_hide_a_change_outside_the_repo_dir(self):
+        self.repo.write("crates/engine/src/lib.rs", "fn f() {}\n")
+        self.commit_labelled_claim()
+        run_git(self.repo.root, "config", "diff.relative", "true")
+        self.repo.write("docs/specs/example.md", "# Example\n\nRetail does Y.\n")
+        result = subprocess.run(
+            [sys.executable, "-B", str(Path(CHECK.__file__)), "--repo",
+             str(self.repo.root / "crates"), "--base", self.repo.base],
+            text=True, capture_output=True, check=False,
+            env=dict(os.environ, **ISOLATED_GIT),
+        )
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("docs/specs/example.md", result.stderr)
+
+    def test_staged_line_restored_in_working_copy_exits_two(self):
+        self.commit_labelled_claim()
+        path = "docs/specs/example.md"
+        self.repo.write(path, "# Example\n\nRetail does Y.\n")
+        run_git(self.repo.root, "add", path)
+        self.repo.write(path, "# Example\n\nRetail does X (RF-EX-001).\n")
+        self.assert_unread(path)
+
+    def test_tracked_file_with_a_space_in_its_name_exits_two(self):
+        self.repo.write("docs/b c.md", "# B\n")
+        self.commit_labelled_claim()
+        self.repo.write("docs/b c.md", "# B\n\nRetail does Y.\n")
+        self.assert_unread("docs/b c.md")
+
+    def test_staged_pure_rename_passes(self):
+        self.commit_labelled_claim()
+        run_git(self.repo.root, "mv", "docs/specs/example.md", "docs/specs/renamed.md")
+        code, _, err = self.check(self.repo.run())
+        self.assertEqual(code, 0, err)
+
+    def test_staged_rename_with_added_lines_exits_two(self):
+        self.commit_labelled_claim()
+        run_git(self.repo.root, "mv", "docs/specs/example.md", "docs/specs/renamed.md")
+        self.repo.write("docs/specs/renamed.md",
+                        "# Example\n\nRetail does X (RF-EX-001).\n\nRetail does Y.\n")
+        run_git(self.repo.root, "add", "-A")
+        self.assert_unread("docs/specs/renamed.md")
+
+    def test_modify_delete_conflict_in_scope_exits_two(self):
+        self.commit_labelled_claim()
+        path = "docs/specs/example.md"
+        run_git(self.repo.root, "checkout", "-q", "-b", "other")
+        self.repo.write(path, "# Example\n\nRetail does X (RF-EX-001).\n\nRetail does Y.\n")
+        self.repo.commit("modify")
+        run_git(self.repo.root, "checkout", "-q", "-")
+        run_git(self.repo.root, "rm", "-q", path)
+        self.repo.commit("delete")
+        merge = subprocess.run(
+            ["git", "-C", str(self.repo.root), "merge", "other"],
+            text=True, capture_output=True, check=False,
+            env=dict(os.environ, **ISOLATED_GIT),
+        )
+        self.assertNotEqual(merge.returncode, 0, merge.stdout)
+        self.assert_unread(path)
+
+    def test_dirty_tree_with_another_head_passes(self):
+        self.commit_labelled_claim()
+        checked = run_git(self.repo.root, "rev-parse", "HEAD").stdout.strip()
+        self.repo.write("docs/specs/later.md", "# Later\n\nText.\n")
+        self.repo.commit("later commit")
+        self.repo.write("docs/specs/example.md", "# Example\n\nRetail does Y.\n")
+        code, _, err = self.check(self.repo.run("--head", checked))
+        self.assertEqual(code, 0, err)
+
+    def test_dirty_tree_with_head_named_by_hash_exits_two(self):
+        self.commit_labelled_claim()
+        checked = run_git(self.repo.root, "rev-parse", "HEAD").stdout.strip()
+        self.repo.write("docs/specs/example.md", "# Example\n\nRetail does Y.\n")
+        code, _, err = self.check(self.repo.run("--head", checked))
+        self.assertEqual(code, 2, err)
+        self.assertIn("docs/specs/example.md", err)
 
     def test_old_unchanged_claim_is_ignored(self):
         self.repo.write("docs/specs/example.md", "# Example\n\nRetail does X.\n")
