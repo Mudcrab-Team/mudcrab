@@ -148,7 +148,7 @@ pub fn ktx2_buffer_to_image(
                     for (level, level_data) in levels.iter().enumerate() {
                         let n_pixels = (width as usize >> level).max(1) * (height as usize >> level).max(1);
 
-                        let mut offset = 0usize;
+                        let mut offset = 0;
                         for _layer in 0..layer_count {
                             for _face in 0..face_count {
                                 for i in 0..n_pixels {

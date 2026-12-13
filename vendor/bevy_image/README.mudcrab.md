@@ -27,7 +27,10 @@ adding audit ignores, because it removes the affected versions from the graph ou
 ## Updating or removing this copy
 
 Replace or drop this directory together with the `[patch.crates-io]` entry in the root
-`Cargo.toml` when the Bevy image release Mudcrab uses accepts the fixed Zstd dependencies.
+`Cargo.toml` only when the Bevy image release Mudcrab uses accepts the fixed Zstd dependencies
+and includes fixes for upstream [bevy#26295](https://github.com/bevyengine/bevy/issues/26295)
+and [bevy#26777](https://github.com/bevyengine/bevy/issues/26777) (UASTC KTX2 loading without
+compressed formats and short-slice bounds checking).
 After any change, run the converter texture tests and
 `cargo test --locked -p engine --test native_ktx2_loads_in_bevy`, and confirm
 `cargo audit` reports no Zstd advisories and `Cargo.lock` still names the patched versions.

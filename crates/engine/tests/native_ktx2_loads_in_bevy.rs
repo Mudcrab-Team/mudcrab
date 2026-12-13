@@ -67,7 +67,7 @@ fn zstd_supercompressed_bc3_loads_as_bc3() {
     assert_eq!(image.data, plain_image.data);
 }
 
-fn uastc_8x8_ktx2(level_bytes_len: usize) -> Vec<u8> {
+fn uastc_8x8_ktx2(channel_type: u32, level_bytes_len: usize) -> Vec<u8> {
     let dfd_words: [u32; 11] = [
         4 + 40,                     // dfdTotalSize
         0,                          // vendorId 0 | descriptorType 0
@@ -76,7 +76,7 @@ fn uastc_8x8_ktx2(level_bytes_len: usize) -> Vec<u8> {
         3 | (3 << 8),               // 4x4 texel block
         16,                         // bytesPlane0
         0,                          // bytesPlane4..7
-        (127 << 16) | (3 << 24),    // RGBA UASTC channel, 128-bit sample
+        (127 << 16) | (channel_type << 24),
         0,
         0,
         u32::MAX,
@@ -104,7 +104,7 @@ fn uastc_8x8_ktx2(level_bytes_len: usize) -> Vec<u8> {
 
 #[test]
 fn uastc_without_compressed_formats_returns_error_instead_of_panicking() {
-    let ktx = uastc_8x8_ktx2(64);
+    let ktx = uastc_8x8_ktx2(3, 64);
     let result = bevy::image::ktx2_buffer_to_image(&ktx, CompressedImageFormats::NONE, false);
     assert!(matches!(
         result,
@@ -114,10 +114,28 @@ fn uastc_without_compressed_formats_returns_error_instead_of_panicking() {
 
 #[test]
 fn uastc_truncated_level_returns_error_instead_of_panicking() {
-    let ktx = uastc_8x8_ktx2(16);
+    let ktx = uastc_8x8_ktx2(3, 16);
     let result = bevy::image::ktx2_buffer_to_image(&ktx, CompressedImageFormats::BC, false);
     assert!(matches!(
         result,
         Err(bevy::image::TextureError::SuperDecompressionError(_))
     ));
+}
+
+#[test]
+fn uastc_single_channel_bc4_checks_16_byte_source_blocks_and_outputs_8_byte_target_blocks() {
+    // Target BC4 is 4 * 8 = 32 bytes for 8x8, while UASTC source blocks remain 4 * 16 = 64 bytes.
+    let too_short_for_source = uastc_8x8_ktx2(4, 32);
+    let short_result =
+        bevy::image::ktx2_buffer_to_image(&too_short_for_source, CompressedImageFormats::BC, false);
+    assert!(matches!(
+        short_result,
+        Err(bevy::image::TextureError::SuperDecompressionError(_))
+    ));
+
+    let full_source = uastc_8x8_ktx2(4, 64);
+    let image = bevy::image::ktx2_buffer_to_image(&full_source, CompressedImageFormats::BC, false)
+        .expect("64-byte UASTC source should transcode to 32-byte BC4");
+    assert_eq!(image.texture_descriptor.format, TextureFormat::Bc4RUnorm);
+    assert_eq!(image.data.as_ref().map(Vec::len), Some(32));
 }
