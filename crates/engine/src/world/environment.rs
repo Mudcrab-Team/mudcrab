@@ -951,9 +951,23 @@ impl ClockGlobal {
 fn read_clock_globals(connection: &Connection) -> (Option<f64>, Option<f64>) {
     let mut game_hour = None;
     let mut timescale = None;
-    let Ok(mut query) = connection.prepare(
-        "SELECT form_id, data FROM records WHERE record_type='GLOB' ORDER BY load_order, form_id",
-    ) else {
+    let has_deletions = matches!(
+        connection.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='subset_nonplacement_deletions' LIMIT 1",
+            [],
+            |_| Ok(()),
+        ),
+        Ok(())
+    );
+    let sql = if has_deletions {
+        "SELECT r.form_id, r.data FROM records r \
+         WHERE r.record_type='GLOB' \
+           AND NOT EXISTS (SELECT 1 FROM subset_nonplacement_deletions d WHERE d.form_id = r.form_id) \
+         ORDER BY r.load_order, r.form_id"
+    } else {
+        "SELECT form_id, data FROM records WHERE record_type='GLOB' ORDER BY load_order, form_id"
+    };
+    let Ok(mut query) = connection.prepare(sql) else {
         return (game_hour, timescale);
     };
     let Ok(rows) = query.query_map([], |row| {
@@ -1959,5 +1973,40 @@ mod tests {
         let catalog = EnvironmentCatalog::from_connection(&connection);
         assert_eq!(catalog.game_hour(), Some(9.5));
         assert_eq!(catalog.timescale(), Some(25.0));
+    }
+
+    #[test]
+    fn glob_clock_ignores_subset_nonplacement_deletions() {
+        let connection = Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&connection).unwrap();
+        connection
+            .execute(
+                "CREATE TABLE IF NOT EXISTS subset_nonplacement_deletions (form_id INTEGER PRIMARY KEY)",
+                [],
+            )
+            .unwrap();
+        insert_glob(
+            &connection,
+            0x38,
+            0,
+            Some("GameHour"),
+            Some(&23.0_f32.to_le_bytes()),
+        );
+        insert_glob(
+            &connection,
+            0x3A,
+            0,
+            Some("TimeScale"),
+            Some(&12.0_f32.to_le_bytes()),
+        );
+        connection
+            .execute(
+                "INSERT INTO subset_nonplacement_deletions(form_id) VALUES (?1)",
+                [0x38_u32],
+            )
+            .unwrap();
+        let catalog = EnvironmentCatalog::from_connection(&connection);
+        assert_eq!(catalog.game_hour(), None);
+        assert_eq!(catalog.timescale(), Some(12.0));
     }
 }

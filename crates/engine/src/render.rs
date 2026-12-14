@@ -1747,13 +1747,20 @@ fn wanted_water_settings(
 ) -> WaterSettings {
     let mut wanted = current.settings.clone();
     wanted.wave_scale_speed_strength.w = phase;
+    // Pinned phases (e.g. `--shots` / `--water-time`) use the configured timescale so `--shots`
+    // freezing `GameClock.timescale` to 0 does not collapse distinct pinned `--water-time` phases.
+    let pinned = phase >= 0.0;
     if let Some(config) = config {
         wanted.refraction.y = (config.game_hour() * 3600.0) as f32;
-        wanted.refraction.z = match clock {
-            Some(clock) => clock.timescale as f32,
-            None => config.timescale() as f32,
+        wanted.refraction.z = if pinned {
+            config.timescale() as f32
+        } else {
+            match clock {
+                Some(clock) => clock.timescale as f32,
+                None => config.timescale() as f32,
+            }
         };
-    } else if let Some(clock) = clock {
+    } else if !pinned && let Some(clock) = clock {
         wanted.refraction.z = clock.timescale as f32;
     }
     if let Some(settings) = settings {
@@ -3833,6 +3840,14 @@ mod tests {
         );
         assert_eq!(frozen.refraction.y, 9.5 * 3600.0);
         assert_eq!(frozen.refraction.z, 0.0);
+
+        // Pinned phases (e.g. `--shots` + `--water-time 10`) keep config.timescale even when
+        // `--shots` freezes GameClock.timescale to 0.0, so distinct `--water-time` values stay
+        // distinct.
+        let pinned_under_frozen_clock =
+            wanted_water_settings(&water, 10.0, None, Some(&config), Some(&frozen_clock));
+        assert_eq!(pinned_under_frozen_clock.refraction.y, 9.5 * 3600.0);
+        assert_eq!(pinned_under_frozen_clock.refraction.z, 15.0);
 
         // Steady frames in animate_water_materials settle on the first update and do not mark
         // Assets<WaterMaterial> changed when GameClock.hour ticks forward.
