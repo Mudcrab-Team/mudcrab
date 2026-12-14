@@ -58,7 +58,9 @@ struct WaterSettings {
     // rgb = the sun colour the terms are multiplied by (linear), w unused. The sun intensity
     // `SunDir.w` is not traced and is 1 (#698).
     sun_color: vec4<f32>,
-    // x = the refraction magnitude in world units (WATR DNAM +0x98; RF-WATER-049); yzw unused.
+    // x = the refraction magnitude in world units (WATR DNAM +0x98; RF-WATER-049); y = flow clock
+    // start in game seconds (`GameHour * 3600`, RF-WATER-038); z = flow clock speed (`TimeScale`,
+    // game seconds per real second); w unused.
     refraction: vec4<f32>,
     // xy = the cell's grid coordinates, z = 1 when the flow-map program runs, w unused.
     flow: vec4<f32>,
@@ -122,11 +124,8 @@ const FLOW_DEPTH_FLOOR: f32 = 0.4;
 // Each tap's scroll rate and UV offset, in the order A, B, C, D (RF-WATER-044).
 const FLOW_RATES: vec4<f32> = vec4<f32>(10.64, 9.92, 8.0, 8.48);
 const FLOW_OFFSETS: vec4<f32> = vec4<f32>(0.27, 0.0, 0.0, 0.62);
-// The flow clock is the game hour in seconds (RF-WATER-038: GameHour x 3600, wrapping at midnight,
-// fallback hour 12). The engine has no game clock (#698), so it starts at the fallback hour 12 and
-// runs at the retail default time scale of 20 game seconds per real second (RF-WATER-038).
-const FLOW_CLOCK_START: f32 = 43200.0;
-const FLOW_CLOCK_SPEED: f32 = 20.0;
+// The flow clock is the game hour in seconds (RF-WATER-038: GameHour x 3600 + elapsed *
+// TimeScale, wrapping at midnight).
 const FLOW_CLOCK_DAY: f32 = 86400.0;
 // The smallest reverse-Z depth taken as a real point, so a pixel of sky (depth 0, infinitely far) still
 // gives a finite scene point for the plane test (an engineering guard; retail reads the depth as is).
@@ -337,7 +336,7 @@ fn flow_normal_xy(cell_uv: vec2<f32>, seconds: f32, normals_depth: f32) -> vec2<
     let wave_strength = water.wave_scale_speed_strength.z;
     // The ripple coordinate is continuous across cells: the cell's mesh coordinate plus (cellX, -cellY).
     let ripple = (cell_uv + vec2<f32>(water.flow.x, -water.flow.y)) * wave_scale;
-    let clock = (FLOW_CLOCK_START + seconds * wave_speed * FLOW_CLOCK_SPEED) % FLOW_CLOCK_DAY;
+    let clock = (water.refraction.y + seconds * wave_speed * water.refraction.z) % FLOW_CLOCK_DAY;
     let n_a = flow_tap(flow_a, ripple, clock, FLOW_RATES.x, FLOW_OFFSETS.x);
     let n_b = flow_tap(flow_b, ripple, clock, FLOW_RATES.y, FLOW_OFFSETS.y);
     let n_c = flow_tap(flow_c, ripple, clock, FLOW_RATES.z, FLOW_OFFSETS.z);

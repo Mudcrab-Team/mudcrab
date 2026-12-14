@@ -146,6 +146,15 @@ pub(crate) fn load_optional_grass_cache(
     finish_optional_grass_cache(config, world_active, preferences, opened)
 }
 
+/// Apply pack `GameHour` / `TimeScale` globals unless `--game-hour` / `--timescale` was passed on
+/// the command line.
+fn apply_pack_clock_defaults(
+    config: &mut EngineConfig,
+    catalog: &crate::world::environment::EnvironmentCatalog,
+) {
+    config.apply_pack_clock_defaults(catalog.game_hour(), catalog.timescale());
+}
+
 fn finish_optional_grass_cache(
     config: &mut EngineConfig,
     world_active: bool,
@@ -545,6 +554,9 @@ pub fn run(mut config: EngineConfig) -> Result<()> {
             opened.carry_tuning,
         )
     };
+    if let Some(catalog) = environment.as_ref() {
+        apply_pack_clock_defaults(&mut config, catalog);
+    }
     // The sky and fog come from the active weather record (#891). A fixture run has no world
     // database and keeps the built-in `SkyrimClear` palette.
     let weather_note = match environment
@@ -5956,5 +5968,62 @@ mod tests {
             finish_optional_grass_cache(&mut disabled, true, None, parallel_grass_opened).is_none()
         );
         assert!(!disabled.grass);
+    }
+
+    #[test]
+    fn pack_clock_globals_apply_unless_cli_overrode_them() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&connection).unwrap();
+        for (form_id, name, value) in [
+            (0x38_u32, "GameHour", 13.5_f32),
+            (0x3A_u32, "TimeScale", 12.0_f32),
+        ] {
+            let bytes = converter::esm::extractors::serialize_subrecords(&[
+                (b"EDID".to_vec(), format!("{name}\0").into_bytes()),
+                (b"FLTV".to_vec(), value.to_le_bytes().to_vec()),
+            ]);
+            connection
+                .execute(
+                    "INSERT INTO records(form_id, record_type, load_order, data) VALUES(?1, 'GLOB', 0, ?2)",
+                    rusqlite::params![form_id, bytes],
+                )
+                .unwrap();
+        }
+        let catalog = crate::world::environment::EnvironmentCatalog::from_connection(&connection);
+
+        // No CLI flags: pack GLOBs override compiled defaults.
+        let mut config = EngineConfig::default();
+        apply_pack_clock_defaults(&mut config, &catalog);
+        assert_eq!(config.game_hour, 13.5);
+        assert_eq!(config.timescale, 12.0);
+
+        // CLI `--game-hour` keeps its value while `--timescale` still takes the pack value.
+        let mut cli_hour = EngineConfig {
+            game_hour: 6.0,
+            settings_overrides: vec!["--game-hour".into()],
+            ..EngineConfig::default()
+        };
+        apply_pack_clock_defaults(&mut cli_hour, &catalog);
+        assert_eq!(cli_hour.game_hour, 6.0);
+        assert_eq!(cli_hour.timescale, 12.0);
+
+        // CLI `--timescale` keeps its value while `--game-hour` still takes the pack value.
+        let mut cli_scale = EngineConfig {
+            timescale: 0.0,
+            settings_overrides: vec!["--timescale".into()],
+            ..EngineConfig::default()
+        };
+        apply_pack_clock_defaults(&mut cli_scale, &catalog);
+        assert_eq!(cli_scale.game_hour, 13.5);
+        assert_eq!(cli_scale.timescale, 0.0);
+
+        // Empty catalog leaves defaults untouched.
+        let mut unchanged = EngineConfig::default();
+        apply_pack_clock_defaults(
+            &mut unchanged,
+            &crate::world::environment::EnvironmentCatalog::default(),
+        );
+        assert_eq!(unchanged.game_hour, EngineConfig::default().game_hour);
+        assert_eq!(unchanged.timescale, EngineConfig::default().timescale);
     }
 }
