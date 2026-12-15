@@ -14,8 +14,8 @@ This document outlines the multi-platform target strategy for Mudcrab, ensuring 
 | **Linux**        | Vulkan                 | `x86_64`                  | Native Binary           | Keyboard/Mouse, Gamepad            | Built              |
 | **Linux**        | Vulkan                 | `aarch64`                 | Native Binary           | Keyboard/Mouse, Gamepad            | Planned (no owner) |
 | **Linux**        | Vulkan                 | -                         | Flatpak / AppImage      | Keyboard/Mouse, Gamepad            | Planned (no owner) |
-| **macOS**        | Metal (via WGPU)       | `x86_64` (Intel)          | Native `.app` bundle    | Keyboard/Mouse, Gamepad            | Built              |
-| **macOS**        | Metal (via WGPU)       | `aarch64` (Apple Silicon) | Native `.app` bundle    | Keyboard/Mouse, Gamepad            | Built              |
+| **macOS**        | Metal (via WGPU)       | `x86_64` (Intel)          | `.tar.gz` archive       | Keyboard/Mouse, Gamepad            | Built              |
+| **macOS**        | Metal (via WGPU)       | `aarch64` (Apple Silicon) | `.tar.gz` archive       | Keyboard/Mouse, Gamepad            | Built              |
 | **Android**      | Vulkan / OpenGL ES 3.2 | `aarch64` (ARM64)         | Native `.apk` / `.aab`  | On-screen Touch, Bluetooth Gamepad | Planned (no owner) |
 | **iOS / iPadOS** | Metal                  | `aarch64`                 | Native `.ipa` bundle    | On-screen Touch, MFi Gamepad       | Planned (no owner) |
 
