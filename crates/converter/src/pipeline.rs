@@ -483,10 +483,14 @@ impl AssetPipeline {
             // declared: the new pack must still say which of them it dropped.
             previous_manifest.extensions = published_extensions(&config.output_dir);
         }
-        let staging = config
-            .resume_staging
-            .clone()
-            .unwrap_or_else(|| staging_path(&config.output_dir));
+        let staging = match &config.resume_staging {
+            Some(staging) => {
+                crate::config::verify_resumable_staging(&config.output_dir, staging)
+                    .map_err(color_eyre::Report::from)?;
+                staging.clone()
+            }
+            None => create_fresh_staging(&config.output_dir)?,
+        };
         fs::create_dir_all(staging.join("vfs"))
             .wrap_err_with(|| format!("failed to create {}", staging.join("vfs").display()))?;
         if config.resume_staging.is_some() {
@@ -611,7 +615,7 @@ impl AssetPipeline {
         // again (`find_resumable_staging`) while holding a full copy's worth of disk. The output is
         // already published, so a folder that cannot or must not be removed is only a warning.
         let cleanup_started = Instant::now();
-        remove_staging(&staging, &config.data_dir);
+        remove_staging(&staging, &config.output_dir, &config.data_dir);
         report.phase_elapsed_ms.insert(
             "staging_cleanup".into(),
             cleanup_started.elapsed().as_millis(),
@@ -4853,11 +4857,18 @@ fn remove_orphan_staged_assets(staging: &Path, sources: &[PathBuf]) -> Result<()
     Ok(())
 }
 
-/// Removes a staging folder after a successful publish, unless it is or holds the Skyrim Data
-/// folder: a `--resume-staging` folder is named by the user, and removing it must never take the
-/// game data with it. A folder that is kept, or fails to go, is reported on stderr and left behind;
-/// the run has already published, so neither fails it. Returns whether the folder was removed.
-fn remove_staging(staging: &Path, data_dir: &Path) -> bool {
+/// Removes a verified staging folder after a successful publish, unless it lacks Mudcrab
+/// ownership proof or is or holds the Skyrim Data folder. A folder that is kept, or fails
+/// to go, is reported on stderr and left behind; the run has already published, so neither
+/// fails it. Returns whether the folder was removed.
+fn remove_staging(staging: &Path, output_dir: &Path, data_dir: &Path) -> bool {
+    if let Err(error) = crate::config::verify_resumable_staging(output_dir, staging) {
+        eprintln!(
+            "warning: kept the staging folder {} because ownership verification failed: {error}",
+            staging.display()
+        );
+        return false;
+    }
     match (fs::canonicalize(staging), fs::canonicalize(data_dir)) {
         (Ok(staging_path), Ok(data_path)) if !data_path.starts_with(&staging_path) => {}
         (Ok(_), Ok(_)) => {
@@ -4915,12 +4926,49 @@ fn remove_partial_output_after_failure(
     }
 }
 
-/// Strips the leading asset kind folder (e.g., "textures", "meshes", "scripts")
-/// from a relative path in a case-insensitive manner.
-///
-/// This avoids creating double-nested output directory structures when processing
-/// assets extracted from BSA archives or loose mod folders with mixed-case naming
-/// (such as `Textures\actors\dragon.dds` or `Meshes\armor\iron.nif`).
+/// Creates a brand-new sibling staging directory beside `output` and writes its
+/// ownership marker before any conversion work begins.
+fn create_fresh_staging(output: &Path) -> Result<PathBuf> {
+    let base_stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let name = output
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| color_eyre::eyre::eyre!("output directory has no valid name"))?;
+    let pid = std::process::id();
+    for offset in 0..1024_u128 {
+        let candidate = output.with_file_name(format!(
+            "{name}.staging-{pid}-{}",
+            base_stamp.saturating_add(offset)
+        ));
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                if let Err(error) = crate::config::write_staging_owner_marker(&candidate, output) {
+                    let _ = fs::remove_dir(&candidate);
+                    return Err(error).wrap_err_with(|| {
+                        format!(
+                            "failed to write staging ownership marker in {}",
+                            candidate.display()
+                        )
+                    });
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).wrap_err_with(|| {
+                    format!("failed to create staging directory {}", candidate.display())
+                });
+            }
+        }
+    }
+    bail!(
+        "could not allocate a unique staging directory beside {}",
+        output.display()
+    );
+}
+
 pub(crate) fn staging_path(output: &Path) -> PathBuf {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -5034,19 +5082,23 @@ fn publish_runtime_pack(
     // previous pack's linked files, so the new pack must not share inodes
     // with anything a resumed run will later unlink and rewrite.
     let pack_staging = timings.measure("runtime_pack_preparation", || {
-        let path = staging.with_extension(format!(
-            "pack-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        ));
-        if path.exists() {
-            fs::remove_dir_all(&path)?;
+        let base_stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let pid = std::process::id();
+        for offset in 0..1024_u128 {
+            let path =
+                staging.with_extension(format!("pack-{pid}-{}", base_stamp.saturating_add(offset)));
+            match fs::create_dir(&path) {
+                Ok(()) => return Ok(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
-        fs::create_dir_all(&path)?;
-        Ok(path)
+        bail!(
+            "could not allocate a unique runtime pack staging directory beside {}",
+            staging.display()
+        )
     })?;
     let published = (|| -> Result<()> {
         timings.measure("runtime_pack_linking", || {
@@ -7813,11 +7865,10 @@ mod tests {
         let name = staging.file_name().unwrap().to_string_lossy().into_owned();
         assert!(name.starts_with("Skyrim.Converted.staging-"), "{name}");
         assert_eq!(staging.parent(), Some(Path::new("converted")));
-        // And the folder it names is the one a resume finds.
+        // And the folder it names is the one a resume finds once marked by the converter.
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("Skyrim.Converted");
-        let staging = staging_path(&output);
-        fs::create_dir_all(&staging).unwrap();
+        let staging = create_fresh_staging(&output).unwrap();
         assert_eq!(crate::find_resumable_staging(&output), Some((staging, 0)));
     }
     use std::time::Duration;
@@ -9068,7 +9119,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let data = directory.path().join("Data");
         let output = directory.path().join("output");
-        let staging = staging_path(&output);
+        let staging = create_fresh_staging(&output).unwrap();
         dummy_content::layout::prepare_directory(&data, false).unwrap();
         dummy_content::layout::generate(
             &data,
@@ -9207,7 +9258,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let data = directory.path().join("Data");
         let output = directory.path().join("output");
-        let staging = staging_path(&output);
+        let staging = create_fresh_staging(&output).unwrap();
         dummy_content::layout::prepare_directory(&data, false).unwrap();
         dummy_content::layout::generate(
             &data,
@@ -12616,8 +12667,7 @@ mod tests {
         let data = temp.path().join("Data");
         let output = temp.path().join("modern");
         let entry = pack_with_foreign_capability(&data, &output).await;
-        let staging = temp.path().join("modern.staging-resume");
-        fs::create_dir_all(&staging).unwrap();
+        let staging = create_fresh_staging(&output).unwrap();
         fs::copy(output.join(FOREIGN_PAYLOAD), staging.join(FOREIGN_PAYLOAD)).unwrap();
         let mut config = cpu_lod_config(&data, &output);
         config.resume_staging = Some(staging);
@@ -12725,7 +12775,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let data = temp.path().join("Data");
             let output = temp.path().join("modern");
-            let staging = temp.path().join("modern.staging-resume");
+            let staging = create_fresh_staging(&output).unwrap();
             fs::create_dir_all(&data).unwrap();
             fs::create_dir_all(&output).unwrap();
             fs::create_dir_all(staging.join("meshes")).unwrap();
@@ -14719,8 +14769,9 @@ mod tests {
         // Resume from a staging directory holding exactly what the first run
         // published: the mesh is reused instead of converted again, so the prune
         // pass has nothing left to remove from it.
-        let staging = temp.path().join("modern.staging-resume");
+        let staging = staging_path(&output);
         copy_tree(&output, &staging);
+        crate::write_staging_owner_marker(&staging, &output).unwrap();
         let mut config = cpu_lod_config(&data, &output);
         config.resume_staging = Some(staging);
 
@@ -14822,8 +14873,9 @@ mod tests {
         // The staged copy of the pruned mesh keeps its length but no longer matches the hash the
         // manifest recorded. The published copy is gone, so the cache-hit path cannot replace it
         // and only the reuse gate stands between the tampered bytes and the next publish.
-        let staging = temp.path().join("modern.staging-resume");
+        let staging = staging_path(&output);
         copy_tree(&output, &staging);
+        crate::write_staging_owner_marker(&staging, &output).unwrap();
         let mut tampered = expected.clone();
         *tampered.last_mut().unwrap() ^= 1;
         assert_ne!(tampered, expected);
@@ -14856,8 +14908,9 @@ mod tests {
         assert_eq!(first.pruned_texture_references, 1);
         let expected = fs::read(output.join(PRUNED_MESH)).unwrap();
 
-        let staging = temp.path().join("modern.staging-resume");
+        let staging = staging_path(&output);
         copy_tree(&output, &staging);
+        crate::write_staging_owner_marker(&staging, &output).unwrap();
         fs::remove_file(output.join(PRUNED_MESH)).unwrap();
         let mut config = cpu_lod_config(&data, &output);
         config.resume_staging = Some(staging);
@@ -14919,8 +14972,9 @@ mod tests {
         // different bytes at the same path. The published copy no longer matches the staged
         // mesh, but the staged bytes still match the previous manifest's entry, so the record
         // describes them and must survive.
-        let staging = temp.path().join("modern.staging-resume");
+        let staging = staging_path(&output);
         copy_tree(&output, &staging);
+        crate::write_staging_owner_marker(&staging, &output).unwrap();
         let mut rebuilt = expected.clone();
         rebuilt.push(0);
         fs::write(output.join(PRUNED_MESH), rebuilt).unwrap();
@@ -14978,8 +15032,9 @@ mod tests {
 
         // Second cycle: stop once more, resuming this time from the published pack, then resume
         // again. The published manifest holds the record through both stops.
-        let staging = temp.path().join("modern.staging-again");
+        let staging = staging_path(&output);
         copy_tree(&output, &staging);
+        crate::write_staging_owner_marker(&staging, &output).unwrap();
         fs::create_dir_all(&backup).unwrap();
         let (tx, mut rx) = mpsc::channel(64);
         tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -15014,8 +15069,9 @@ mod tests {
         write_mesh_with_absent_normal(&data);
         run_without_progress(cpu_lod_config(&data, &output)).await;
 
-        let staging = temp.path().join("modern.staging-resume");
+        let staging = staging_path(&output);
         copy_tree(&output, &staging);
+        crate::write_staging_owner_marker(&staging, &output).unwrap();
         // The mesh's source changed and now names a normal map the game data holds: the stored
         // record describes the old mesh, not the one this run converts and publishes.
         let positions = [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0]];
@@ -15983,7 +16039,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let data = directory.path().join("Data");
         let output = directory.path().join("assets");
-        let staging = directory.path().join("assets.staging-abandoned-packs");
+        let staging = create_fresh_staging(&output).unwrap();
         fs::create_dir_all(&data).unwrap();
         let archive = dummy_content::ba2::general(
             &[dummy_content::Entry::new(
@@ -16337,8 +16393,7 @@ mod tests {
 
         // The published pack shares files with staging through hard links, so removing the
         // resumed staging folder must leave every published file in place.
-        let staging = temp.path().join("modern.staging-resume-links");
-        fs::create_dir_all(&staging).unwrap();
+        let staging = create_fresh_staging(&output).unwrap();
         let mut config = cpu_lod_config(&data, &output);
         config.resume_staging = Some(staging.clone());
         let resumed = run_without_progress(config).await;
@@ -16355,19 +16410,32 @@ mod tests {
     #[test]
     fn staging_that_holds_the_data_folder_is_kept_after_publishing() {
         let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("modern");
         let staging = temp.path().join("modern.staging-1-1");
         let data = staging.join("Data");
         fs::create_dir_all(&data).unwrap();
+        crate::write_staging_owner_marker(&staging, &output).unwrap();
         fs::write(data.join("Skyrim.esm"), b"game data").unwrap();
 
-        assert!(!remove_staging(&staging, &data));
-        assert!(!remove_staging(&staging, &staging));
+        assert!(!remove_staging(&staging, &output, &data));
+        assert!(!remove_staging(&staging, &output, &staging));
         assert_eq!(fs::read(data.join("Skyrim.esm")).unwrap(), b"game data");
 
-        // A staging folder beside the data, the normal case, is removed.
+        // An unmarked staging folder is kept even when it sits beside Data.
+        let unmarked = temp.path().join("modern.staging-3-3");
+        fs::create_dir_all(&unmarked).unwrap();
+        fs::write(unmarked.join("important.txt"), b"keep me").unwrap();
+        assert!(!remove_staging(&unmarked, &output, &data));
+        assert_eq!(
+            fs::read(unmarked.join("important.txt")).unwrap(),
+            b"keep me"
+        );
+
+        // A verified staging folder beside the data, the normal case, is removed.
         let beside = temp.path().join("modern.staging-2-2");
         fs::create_dir_all(beside.join("vfs")).unwrap();
-        assert!(remove_staging(&beside, &data));
+        crate::write_staging_owner_marker(&beside, &output).unwrap();
+        assert!(remove_staging(&beside, &output, &data));
         assert!(!beside.exists());
         assert!(data.join("Skyrim.esm").is_file());
     }

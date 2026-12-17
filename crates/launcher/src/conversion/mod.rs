@@ -54,6 +54,67 @@ impl Default for GamePathConfig {
 }
 
 impl GamePathConfig {
+    /// Selects a parent for new conversions, while still accepting an existing package directly.
+    /// Keep the resolved package in the existing field so restored settings and explicit callers
+    /// retain their exact output path; no separate persistence or migration is needed.
+    pub fn choose_data_folder(&mut self, folder: &Path) -> Result<(), String> {
+        let folder = std::path::absolute(folder)
+            .map_err(|error| format!("Cannot locate {}: {error}", folder.display()))?;
+        if folder.parent().is_none() {
+            return Err(format!(
+                "{} is a drive or filesystem root; choose a folder inside a drive instead.",
+                folder.display()
+            ));
+        }
+        let output = if folder.join(MANIFEST_FILE).is_file()
+            || converter::find_resumable_staging(&folder).is_some()
+        {
+            folder
+        } else {
+            resolve_package_child(&folder)
+        };
+        output_is_safe_target(&output)?;
+        self.converted_assets_path = output;
+        Ok(())
+    }
+
+    /// The parent containing the package and its sibling conversion workspaces.
+    pub fn data_folder_label(&self) -> String {
+        if self.converted_assets_path.as_os_str().is_empty() {
+            return "not chosen - drop a parent folder here".into();
+        }
+        self.converted_assets_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .display()
+            .to_string()
+    }
+
+    /// Actual package/cache paths and the converter's sibling staging-name pattern.
+    pub fn locations_label(&self) -> String {
+        let output = &self.converted_assets_path;
+        if output.as_os_str().is_empty() {
+            return "Package, staging and ingestion cache: choose a Mudcrab data folder first."
+                .into();
+        }
+        let staging = match output.file_name() {
+            Some(name) => {
+                let mut staging_name = name.to_os_string();
+                staging_name.push(".staging-*");
+                output.with_file_name(staging_name)
+            }
+            None => output.clone(),
+        };
+        let cache = converter::default_ingestion_cache_dir(output);
+        format!(
+            "Package: {}\nStaging (kept for Resume): {}\nIngestion cache: {}",
+            self.output_label(),
+            staging.display(),
+            cache.display()
+        )
+    }
+
     /// The folders a run would use, or `None` when the Data folder is missing or does not hold a
     /// `Skyrim.esm` (which is what makes it a Skyrim `Data` folder) or the output is empty.
     pub fn pair(&self) -> Option<(PathBuf, PathBuf)> {
@@ -587,16 +648,82 @@ pub fn refresh_output_ready(
     }
 }
 
-/// Looks beside `output` for a staging folder an earlier session left behind (a run whose process
-/// ended before it could publish) and, when the state machine takes it, offers the newest one for
-/// Resume and says so in the pane. Older ones are counted and left where they are; nothing is
-/// deleted. Returns whether a folder was offered.
+/// Resolves `<parent>/assets`, preserving an existing on-disk leaf spelling (such as
+/// `Assets` on Windows NTFS or case-insensitive macOS APFS) when `assets` already exists
+/// and is not a symlink, so staging probes stay in step with the converter's resolved path.
+fn resolve_package_child(parent: &Path) -> PathBuf {
+    let default = parent.join("assets");
+    let Ok(metadata) = std::fs::symlink_metadata(&default) else {
+        return default;
+    };
+    if metadata.is_symlink() {
+        return default;
+    }
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return default;
+    };
+    let mut case_match = None;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        if name == "assets" {
+            return default;
+        }
+        if case_match.is_none()
+            && name
+                .to_str()
+                .is_some_and(|text| text.eq_ignore_ascii_case("assets"))
+        {
+            case_match = Some(name);
+        }
+    }
+    match case_match {
+        Some(name) => parent.join(name),
+        None => default,
+    }
+}
+
+/// Explains why unmarked `<output>.staging-<pid>-<stamp>` directories (such as staging left
+/// by an older converter or an unrelated folder) are neither resumed nor deleted.
+pub(crate) fn unverified_staging_notice(unverified: &[PathBuf]) -> Option<String> {
+    let first = unverified.first()?;
+    let first_name = first.file_name().map_or_else(
+        || first.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    if unverified.len() == 1 {
+        Some(format!(
+            "Ignored unverified staging folder {first_name}: it has no Mudcrab ownership marker ({}), so it may be from an older converter or unrelated and will not be resumed or deleted. Start converts into a fresh folder; remove {first_name} yourself only after checking its contents.",
+            converter::STAGING_OWNER_FILE
+        ))
+    } else {
+        let rest = unverified.len() - 1;
+        Some(format!(
+            "Ignored {} unverified staging folders ({first_name} and {rest} more): they have no Mudcrab ownership marker ({}), so they may be from an older converter or unrelated and will not be resumed or deleted. Start converts into a fresh folder; remove them yourself only after checking their contents.",
+            unverified.len(),
+            converter::STAGING_OWNER_FILE
+        ))
+    }
+}
+
+/// Looks beside `output` for a verified staging folder an earlier session left behind (a run
+/// whose process ended before it could publish) and, when the state machine takes it, offers the
+/// newest one for Resume and says so in the pane. Older verified ones are counted and left where
+/// they are; unverified `<output>.staging-<pid>-<stamp>` folders are reported and never resumed
+/// or deleted. Returns whether a folder was offered.
 fn offer_leftover_staging(
     state: &mut ConversionState,
     status: &mut ConversionStatus,
     output: &Path,
 ) -> bool {
-    let Some((staging, older)) = converter::find_resumable_staging(output) else {
+    let found = converter::discover_staging(output);
+    let unverified_notice = unverified_staging_notice(&found.unverified);
+    let Some(staging) = found.resumable else {
+        if let Some(notice) = unverified_notice {
+            status.push_notice(&notice);
+        }
         return false;
     };
     let (next, effect) = state::apply(
@@ -617,13 +744,17 @@ fn offer_leftover_staging(
     let mut line = format!(
         "An unfinished conversion was found in {name}. Resume continues where it stopped; finished files are checked again, not redone. Delete staging removes it."
     );
-    if older > 0 {
+    if found.older_verified > 0 {
         let _ = write!(
             line,
-            " {older} older unfinished conversion(s) beside it are left untouched."
+            " {} older unfinished conversion(s) beside it are left untouched.",
+            found.older_verified
         );
     }
     status.push_notice(&line);
+    if let Some(notice) = unverified_notice {
+        status.push_notice(&notice);
+    }
     true
 }
 
@@ -1004,6 +1135,74 @@ pub(crate) mod tests {
         assert!(paths.output_label().contains("not chosen"));
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn location_labels_follow_parent_selection_and_explicit_package_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let mut paths = GamePathConfig::default();
+        paths.choose_data_folder(root.path()).unwrap();
+        let output = root.path().join("assets");
+        assert_eq!(paths.converted_assets_path, output);
+        assert_eq!(paths.data_folder_label(), root.path().display().to_string());
+        assert_eq!(
+            paths.locations_label(),
+            format!(
+                "Package: {}\nStaging (kept for Resume): {}\nIngestion cache: {}",
+                output.display(),
+                root.path().join("assets.staging-*").display(),
+                root.path().join("assets.assets-cache").display()
+            )
+        );
+        // An explicit output (including a restored choice) is already a package, not a parent.
+        paths.converted_assets_path = root.path().join("Skyrim.Converted");
+        assert!(
+            paths
+                .locations_label()
+                .contains("Skyrim.Converted.staging-*")
+        );
+        assert!(
+            paths
+                .locations_label()
+                .contains("Skyrim.Converted.assets-cache")
+        );
+        assert!(!paths.locations_label().contains("Skyrim.Converted/assets"));
+        paths.converted_assets_path = PathBuf::from("modern_assets");
+        assert_eq!(paths.data_folder_label(), ".");
+        assert!(
+            paths
+                .locations_label()
+                .starts_with("Package: modern_assets\n")
+        );
+        paths.converted_assets_path.clear();
+        assert!(
+            paths
+                .locations_label()
+                .contains("choose a Mudcrab data folder first")
+        );
+        assert!(paths.data_folder_label().contains("not chosen"));
+    }
+
+    #[test]
+    fn choose_data_folder_refuses_filesystem_roots() {
+        let before = PathBuf::from("modern_assets");
+        let mut paths = GamePathConfig {
+            converted_assets_path: before.clone(),
+            ..default()
+        };
+        let root = std::path::absolute(Path::new("/")).unwrap();
+        assert!(
+            root.parent().is_none(),
+            "expected a filesystem root: {root:?}"
+        );
+        let error = paths
+            .choose_data_folder(&root)
+            .expect_err("filesystem root must be refused");
+        assert!(
+            error.contains("drive or filesystem root"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(paths.converted_assets_path, before);
     }
 
     /// Publishing deletes what the Output folder held, so only a missing folder, an empty one or an
@@ -1630,8 +1829,10 @@ pub(crate) mod tests {
     #[test]
     fn delete_staging_deletes_on_its_own_thread_and_reports_in_the_pane() {
         let root = temp_dir("window-delete");
-        let staging = root.join("modern_assets.staging-1");
+        let output = root.join("modern_assets");
+        let staging = root.join("modern_assets.staging-1-1");
         std::fs::create_dir_all(staging.join("meshes")).unwrap();
+        converter::write_staging_owner_marker(&staging, &output).unwrap();
         std::fs::write(staging.join("meshes").join("a.glb"), b"glTF!").unwrap();
         let mut app = test_app();
         app.add_systems(Update, actuate_effects.after(LauncherSet::Logic));
@@ -1741,12 +1942,12 @@ pub(crate) mod tests {
         );
     }
 
-    /// A folder beside `output` that looks like a staging folder a run left: named after the
-    /// output.
+    /// A verified staging folder beside `output`, named and marked the way the converter does.
     fn leftover_staging(output: &Path, suffix: &str) -> PathBuf {
         let name = output.file_name().unwrap().to_str().unwrap();
         let staging = output.with_file_name(format!("{name}.staging-{suffix}"));
         std::fs::create_dir_all(&staging).unwrap();
+        converter::write_staging_owner_marker(&staging, output).unwrap();
         staging
     }
 
@@ -1823,6 +2024,39 @@ pub(crate) mod tests {
             "{pane:?}"
         );
         assert!(older.is_dir() && newer.is_dir(), "a leftover was deleted");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// An unmarked staging folder (such as one left by an older converter) is never offered for
+    /// Resume or Delete staging, leaves path rows unlocked, and shows a clear notice.
+    #[test]
+    fn unverified_older_converter_staging_is_not_offered_and_shows_clear_notice() {
+        let root = temp_dir("leftover-unverified");
+        let output = root.join("modern_assets");
+        let legacy = root.join("modern_assets.staging-4242-1731900000000000000");
+        std::fs::create_dir_all(legacy.join("vfs")).unwrap();
+        std::fs::write(legacy.join(converter::cache::STAGING_JOURNAL_FILE), b"").unwrap();
+        std::fs::write(legacy.join("important.txt"), b"keep legacy").unwrap();
+
+        let mut app = refresh_app(&output);
+        app.update();
+
+        let state = app.world().resource::<CurrentConversion>().0.clone();
+        assert_eq!(state, ConversionState::Idle);
+        let controls = state::controls(&state);
+        assert!(!controls.resume && !controls.delete_staging && controls.paths);
+        let pane = app.world().resource::<ConversionStatus>().notice_text();
+        assert!(
+            pane.contains("modern_assets.staging-4242-1731900000000000000")
+                && pane.contains(converter::STAGING_OWNER_FILE)
+                && pane.contains("older converter")
+                && pane.contains("will not be resumed or deleted"),
+            "{pane:?}"
+        );
+        assert_eq!(
+            std::fs::read(legacy.join("important.txt")).unwrap(),
+            b"keep legacy"
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -190,8 +190,9 @@ async fn v115_resumed_no_lod_discards_staged_lod_outputs() {
     let output = directory.path().join("assets");
     generate_data(&data);
     assert!(convert(&data, &output).await.lod_chunks > 0);
-    let staging = directory.path().join("assets.staging-lod-retry");
+    let staging = directory.path().join("assets.staging-1-1");
     fs::rename(&output, &staging).unwrap();
+    converter::write_staging_owner_marker(&staging, &output).unwrap();
     let mut config = cpu_lod_config(&data, &output);
     config.no_lod = true;
     config.resume_staging = Some(staging);
@@ -335,8 +336,9 @@ async fn resumed_lod_with_changed_origin_matches_a_clean_build() {
     generate_data(&data);
     let output = directory.path().join("modern");
     convert(&data, &output).await;
-    let staging = output.with_extension("staging-lod-retry");
+    let staging = output.with_extension("staging-1-1");
     fs::rename(&output, &staging).unwrap();
+    converter::write_staging_owner_marker(&staging, &output).unwrap();
 
     let mut resumed = cpu_lod_config(&data, &output);
     resumed.resume_staging = Some(staging);
@@ -368,8 +370,9 @@ async fn resumed_lod_drops_removed_sidecars_and_the_previous_manifest() {
     generate_data(&data);
     let output = directory.path().join("modern");
     convert(&data, &output).await;
-    let staging = output.with_extension("staging-lod-retry");
+    let staging = output.with_extension("staging-1-1");
     fs::rename(&output, &staging).unwrap();
+    converter::write_staging_owner_marker(&staging, &output).unwrap();
     fs::remove_file(data.join("Skyrim - Misc.bsa")).unwrap();
 
     let mut config = cpu_lod_config(&data, &output);
@@ -390,8 +393,9 @@ async fn resumed_conversion_drops_removed_textures_and_stale_provenance() {
     generate_data(&data);
     let output = directory.path().join("modern");
     assert!(convert(&data, &output).await.complete);
-    let staging = output.with_extension("staging-assets-retry");
+    let staging = output.with_extension("staging-1-1");
     fs::rename(&output, &staging).unwrap();
+    converter::write_staging_owner_marker(&staging, &output).unwrap();
     fs::write(staging.join("scripts/obsolete.luau"), b"-- removed script").unwrap();
     for sidecar in [
         "metadata-rebuild.json",

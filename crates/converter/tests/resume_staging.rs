@@ -44,6 +44,7 @@ impl Fixture {
         let staging = output.with_extension(format!("staging-{}-1", std::process::id()));
         fs::create_dir_all(data.join("scripts")).unwrap();
         fs::create_dir_all(&staging).unwrap();
+        converter::write_staging_owner_marker(&staging, &output).unwrap();
         let config = common::cpu_lod_config(&data, &output);
         Self {
             _temp: temp,
@@ -311,6 +312,7 @@ async fn changed_malformed_nif_does_not_publish_the_previous_staged_glb() {
     let staging = output.with_extension(format!("staging-{}-1", std::process::id()));
     fs::create_dir_all(data.join("meshes")).unwrap();
     fs::create_dir_all(staging.join("meshes")).unwrap();
+    converter::write_staging_owner_marker(&staging, &output).unwrap();
     let source = data.join("meshes/one.nif");
     let valid_nif = dummy_content::nif::static_shape(&dummy_content::nif::StaticShape {
         name: "One",
@@ -371,6 +373,7 @@ async fn fails_even_without_fail_fast_when_invalid_staged_output_cannot_be_remov
     let staging = output.with_extension(format!("staging-{}-1", std::process::id()));
     fs::create_dir_all(data.join("meshes")).unwrap();
     fs::create_dir_all(staging.join("meshes/one.glb")).unwrap();
+    converter::write_staging_owner_marker(&staging, &output).unwrap();
     fs::write(data.join("meshes/one.nif"), b"malformed NIF bytes").unwrap();
     let mut config = common::cpu_lod_config(&data, &output);
     config.resume_staging = Some(staging);
@@ -448,4 +451,130 @@ async fn records_provenance_for_every_output_it_stages() {
         assert_eq!(record.output_size, fs::metadata(&staged).unwrap().len());
         assert_eq!(record.output_hash, hash_file(&staged).unwrap());
     }
+}
+
+/// Sentinel-file end-to-end proof: unrelated lookalike folders and unmarked older-converter
+/// staging directories survive discovery, resume attempts, delete attempts, and full
+/// publish (both fresh and resumed from a genuine converter-created staging folder).
+#[tokio::test]
+async fn unrelated_and_unmarked_staging_folders_survive_resume_delete_and_publish() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("Data");
+    let parent = temp.path().join("MudcrabData");
+    let output = parent.join("assets");
+    fs::create_dir_all(data.join("scripts")).unwrap();
+    fs::create_dir_all(&parent).unwrap();
+    fs::write(data.join("scripts/one.pex"), script("One")).unwrap();
+
+    let lookalike_backup = parent.join("assets.staging-backup");
+    let lookalike_numeric = parent.join("assets.staging-2026-01");
+    let legacy_unmarked = parent.join("assets.staging-4242-1731900000000000000");
+
+    let protected = [
+        (&lookalike_backup, b"sentinel backup".as_slice()),
+        (&lookalike_numeric, b"sentinel numeric".as_slice()),
+        (&legacy_unmarked, b"sentinel legacy".as_slice()),
+    ];
+    for (folder, content) in protected {
+        fs::create_dir_all(folder.join("vfs")).unwrap();
+        fs::write(folder.join("important.txt"), content).unwrap();
+        fs::write(folder.join("vfs/keep.txt"), content).unwrap();
+    }
+    fs::write(
+        legacy_unmarked.join(converter::cache::STAGING_JOURNAL_FILE),
+        b"",
+    )
+    .unwrap();
+
+    let assert_sentinels_intact = || {
+        for (folder, content) in protected {
+            assert_eq!(
+                fs::read(folder.join("important.txt")).unwrap(),
+                content,
+                "sentinel lost in {}",
+                folder.display()
+            );
+            assert_eq!(
+                fs::read(folder.join("vfs/keep.txt")).unwrap(),
+                content,
+                "vfs sentinel lost in {}",
+                folder.display()
+            );
+        }
+    };
+
+    // 1. Discovery refuses all three as resumable and flags only the unmarked strict-name ones.
+    let discovery = converter::discover_staging(&output);
+    assert_eq!(discovery.resumable, None);
+    assert_eq!(discovery.older_verified, 0);
+    assert_eq!(
+        discovery.unverified,
+        vec![legacy_unmarked.clone(), lookalike_numeric.clone()]
+    );
+
+    // 2. Resume and delete refuse every lookalike and unmarked folder without modifying files.
+    for (folder, _) in protected {
+        let mut resume_config = common::cpu_lod_config(&data, &output);
+        resume_config.resume_staging = Some(folder.clone());
+        assert!(
+            AssetPipeline::run_async(resume_config, progress_channel())
+                .await
+                .is_err(),
+            "resume accepted unverified folder {}",
+            folder.display()
+        );
+        assert!(
+            converter::delete_staging_dir(folder).is_err(),
+            "delete accepted unverified folder {}",
+            folder.display()
+        );
+        assert_sentinels_intact();
+    }
+
+    // 3. A real fresh conversion writes the ownership marker into its own staging folder,
+    // is discoverable after stopping before publish, and publishes cleanly on resume without
+    // shipping the marker or touching any lookalike or unmarked folder.
+    fs::create_dir_all(&output).unwrap();
+    let stale_backup = output.with_extension(format!("backup-{}", std::process::id()));
+    fs::write(&stale_backup, b"hold publish").unwrap();
+    let fresh_error =
+        AssetPipeline::run_async(common::cpu_lod_config(&data, &output), progress_channel())
+            .await
+            .unwrap_err();
+    assert!(
+        fresh_error.to_string().contains("stale backup"),
+        "{fresh_error}"
+    );
+    let converter_staging = fresh_error
+        .staging
+        .expect("converter kept its marked staging folder");
+    assert!(
+        converter_staging
+            .join(converter::STAGING_OWNER_FILE)
+            .is_file()
+    );
+    let (discovered_staging, older) = converter::find_resumable_staging(&output)
+        .expect("converter-created staging must be discovered");
+    assert_eq!(older, 0);
+    assert_eq!(
+        fs::canonicalize(&discovered_staging).unwrap(),
+        fs::canonicalize(&converter_staging).unwrap()
+    );
+    assert_sentinels_intact();
+
+    fs::remove_file(&stale_backup).unwrap();
+    let mut resumed_config = common::cpu_lod_config(&data, &output);
+    resumed_config.resume_staging = Some(converter_staging.clone());
+    let report = AssetPipeline::run_async(resumed_config, progress_channel())
+        .await
+        .unwrap();
+    assert!(report.complete);
+    assert!(output.join("conversion-manifest.json").is_file());
+    assert!(output.join("scripts/one.luau").is_file());
+    assert!(
+        !output.join(converter::STAGING_OWNER_FILE).exists(),
+        "staging ownership marker must never be published into the output pack"
+    );
+    assert!(!converter_staging.exists());
+    assert_sentinels_intact();
 }
