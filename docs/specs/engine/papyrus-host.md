@@ -87,6 +87,11 @@ entry into script code is a coroutine, so a wait suspends one script and nothing
 
 | Class | Function | Behaviour |
 | :--- | :--- | :--- |
+| Form | `GetFormID` | the form ID interpreted as a signed 32-bit Papyrus integer |
+| Math | `Abs`, `Ceiling`, `Floor`, `Pow`, `Sqrt` | arithmetic and rounding |
+| Math | `Sin`, `Cos`, `Tan`, `Asin`, `Acos`, `Atan` | angles in degrees for inputs and inverse results |
+| Math | `DegreesToRadians`, `RadiansToDegrees` | explicit angle conversion |
+| Utility | `RandomInt`, `RandomFloat` | Luau random draws between the supplied bounds in either order. Integer bounds are inclusive. The sequence can differ from Skyrim's. |
 | Game | `GetPlayer` | the player reference (`0x14`) as an `Actor` |
 | ObjectReference | `Disable`, `Enable`, `IsDisabled` | script state, plus an effect the plugin applies |
 | ObjectReference | `Lock` | records the lock state; no lock system yet |

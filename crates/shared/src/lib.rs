@@ -60,9 +60,11 @@ pub const WORLD_DATABASE_SCHEMA_VERSION: u32 = include!("../world-database-schem
 ///
 /// 6: array opcodes use runtime helpers with a fixed length independent of None slots (#1107).
 ///
+/// 7: the packaged runtime provides Math and Utility random natives. Emitted code is unchanged.
+///
 /// Existing packs still load: the engine never reads a pack's ABI or its runtime copy. It runs
 /// scripts only with `--papyrus-scripts`, and then uses its built-in runtime.
-pub const PAPYRUS_SCRIPT_ABI_VERSION: u32 = 6;
+pub const PAPYRUS_SCRIPT_ABI_VERSION: u32 = 7;
 /// Latest producer required when a package advertises the combined LOD contract.
 /// 27: collision coverage (sphere shapes as zero-length capsules, multi-sphere and cylinder
 /// shapes) changes GLB collision extras.

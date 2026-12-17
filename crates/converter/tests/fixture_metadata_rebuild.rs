@@ -2606,6 +2606,7 @@ fn provenance(output: &Path) -> serde_json::Value {
 async fn script_abi_bump_rebuilds_only_scripts_and_reuses_the_rest() {
     check_script_abi_upgrade(1).await;
     check_script_abi_upgrade(3).await;
+    check_script_abi_upgrade(6).await;
 }
 
 async fn check_script_abi_upgrade(source_abi: u32) {

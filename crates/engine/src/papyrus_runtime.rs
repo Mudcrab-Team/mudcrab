@@ -342,6 +342,100 @@ mod tests {
     }
 
     #[test]
+    fn math_static_calls_handle_negative_rounding_and_powers() {
+        let lua = Lua::new();
+        let runtime = load_runtime(&lua).unwrap();
+        lua.load(
+            r#"
+            local rt = ...
+            -- Mirror emitted global native wrappers, including the per-call runtime.
+            local class = { __name = "Math" }
+            for _, name in ipairs({"Abs", "Ceiling", "Floor", "Pow", "Sqrt"}) do
+                class[name] = function(self, ...)
+                    return self.__runtime:native(self, name, {...})
+                end
+            end
+            rt:register_class("Math", class)
+            assert(rt:call_static("Math", "Abs", {-2.75}) == 2.75)
+            assert(rt:call_static("Math", "Ceiling", {-2.75}) == -2)
+            assert(rt:call_static("Math", "Floor", {-2.25}) == -3)
+            assert(rt:call_static("mAtH", "pOw", {2, 3}) == 8)
+            assert(rt:call_static("Math", "Sqrt", {6.25}) == 2.5)
+            "#,
+        )
+        .call::<()>(runtime)
+        .unwrap();
+    }
+
+    #[test]
+    fn math_natives_use_degrees_for_trig_inputs_and_inverse_results() {
+        let lua = Lua::new();
+        let runtime = load_runtime(&lua).unwrap();
+        lua.load(
+            r#"
+            local rt = ...
+            local target = { __name = "mAtH" }
+            local function check(name, input, expected)
+                local actual = rt:native(target, name, {input})
+                assert(math.abs(actual - expected) < 1e-6, name .. " returned " .. tostring(actual))
+            end
+            check("DegreesToRadians", 90, math.pi / 2)
+            check("RadiansToDegrees", -math.pi, -180)
+            check("sIn", 30, 0.5)
+            check("Cos", 120, -0.5)
+            check("Tan", -45, -1)
+            check("Asin", -0.5, -30)
+            check("Acos", -0.5, 120)
+            check("Atan", 1, 45)
+            "#,
+        )
+        .call::<()>(runtime)
+        .unwrap();
+    }
+
+    #[test]
+    fn utility_random_calls_respect_bounds_and_signed_integer_width() {
+        let lua = new_sandboxed_lua(8 * 1024 * 1024, 100_000).unwrap();
+        let runtime = load_runtime(&lua).unwrap();
+        lua.load(
+            r#"
+            local rt = ...
+            local class = { __name = "Utility" }
+            for _, name in ipairs({"RandomInt", "RandomFloat"}) do
+                class[name] = function(self, a, b)
+                    return self.__runtime:native(self, name, {a, b})
+                end
+            end
+            rt:register_class("Utility", class)
+            local function draw(name, a, b)
+                return rt:call_static("utility", name, {a, b})
+            end
+            math.randomseed(42)
+            assert(draw("RandomInt", -4, -4) == -4)
+            assert(draw("RandomFloat", 1.25, 1.25) == 1.25)
+            local seen = {}
+            local minFloat, maxFloat = math.huge, -math.huge
+            for _ = 1, 64 do
+                local n = draw("RandomInt", -1, -3)
+                assert(n >= -3 and n <= -1 and n == math.floor(n))
+                seen[n] = true
+                local wide = draw("RandomInt", -2147483648, 2147483647)
+                assert(wide >= -2147483648 and wide <= 2147483647 and wide == math.floor(wide))
+                local f = draw("RandomFloat", -0.75, 0.25)
+                assert(f >= -0.75 and f <= 0.25)
+                minFloat, maxFloat = math.min(minFloat, f), math.max(maxFloat, f)
+                local reversed = draw("RandomFloat", 4.5, 2.5)
+                assert(reversed >= 2.5 and reversed <= 4.5)
+            end
+            assert(minFloat < -0.25 and maxFloat > -0.25)
+            assert(seen[-3] and seen[-2] and seen[-1])
+            "#,
+        )
+        .call::<()>(runtime)
+        .unwrap();
+    }
+
+    #[test]
     fn host_registration_resolves_mixed_case_names() {
         let lua = new_sandboxed_lua(8 * 1024 * 1024, 10_000).unwrap();
         let runtime = load_runtime(&lua).unwrap();

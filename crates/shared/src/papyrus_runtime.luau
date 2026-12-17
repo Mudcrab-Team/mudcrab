@@ -544,9 +544,38 @@ function Runtime:register_update(target, interval, single)
     return nil
 end
 
--- Natives the runtime owns because they only touch the scheduler or the log.
+-- Natives that need no host world state.
 function Runtime:register_builtin_natives()
     local runtime = self
+
+    self:register_native("Math", "Abs", function(_, value) return math.abs(value) end)
+    self:register_native("Math", "Ceiling", function(_, value) return math.ceil(value) end)
+    self:register_native("Math", "Floor", function(_, value) return math.floor(value) end)
+    self:register_native("Math", "Pow", function(_, base, exponent) return base ^ exponent end)
+    self:register_native("Math", "Sqrt", function(_, value) return math.sqrt(value) end)
+
+    -- Papyrus uses degrees for both trigonometric inputs and inverse results.
+    self:register_native("Math", "DegreesToRadians", function(_, degrees) return math.rad(degrees) end)
+    self:register_native("Math", "RadiansToDegrees", function(_, radians) return math.deg(radians) end)
+    self:register_native("Math", "Sin", function(_, degrees) return math.sin(math.rad(degrees)) end)
+    self:register_native("Math", "Cos", function(_, degrees) return math.cos(math.rad(degrees)) end)
+    self:register_native("Math", "Tan", function(_, degrees) return math.tan(math.rad(degrees)) end)
+    self:register_native("Math", "Asin", function(_, value) return math.deg(math.asin(value)) end)
+    self:register_native("Math", "Acos", function(_, value) return math.deg(math.acos(value)) end)
+    self:register_native("Math", "Atan", function(_, value) return math.deg(math.atan(value)) end)
+
+    self:register_native("Utility", "RandomInt", function(_, low, high)
+        if low > high then low, high = high, low end
+        -- Luau rejects the full signed 32-bit interval in math.random(low, high).
+        if low == -2147483648 and high == 2147483647 then
+            return math.random(0, 65535) * 65536 + math.random(0, 65535) + low
+        end
+        return math.random(low, high)
+    end)
+    self:register_native("Utility", "RandomFloat", function(_, low, high)
+        return low + (high - low) * math.random()
+    end)
+
     local function level_for(severity)
         if severity == 2 then return "error" elseif severity == 1 then return "warn" end
         return "info"

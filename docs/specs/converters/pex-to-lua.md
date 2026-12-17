@@ -135,6 +135,10 @@ ABI 6 emits fixed-length array operations through the runtime helpers. The
 indexing and searches. Use the scripts-only rebuild lane in `--reuse-assets`
 to regenerate ABI 5 and older Luau scripts from PEX.
 
+ABI 7 adds Math and Utility random functions to the shared runtime. ABI 6 modules
+still work with the engine's embedded runtime. Using `--reuse-assets` refreshes
+the packaged runtime and scripts while retaining verified meshes and textures.
+
 ## Future work
 
 World event delivery, game native bindings, latent continuation scheduling,

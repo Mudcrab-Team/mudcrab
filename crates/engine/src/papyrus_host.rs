@@ -1102,6 +1102,11 @@ fn bind_natives(
         move |lua, target, _| proxy(lua, &runtime_of(target)?, PLAYER_REFERENCE, "Actor")
     })?;
 
+    // Form
+    native(lua, runtime, "Form", "GetFormID", |lua, target, _| {
+        (form_of(target)? as i32).into_lua(lua)
+    })?;
+
     // ObjectReference
     let state = world.clone();
     let source = forms.clone();
@@ -1895,7 +1900,10 @@ return Script
         let write = |name: &str, text: String| {
             std::fs::write(dir.path().join(format!("{name}.luau")), text).unwrap();
         };
-        write("form", natives("Form", "", &[("RegisterForUpdate", 1)]));
+        write(
+            "form",
+            natives("Form", "", &[("RegisterForUpdate", 1), ("GetFormID", 0)]),
+        );
         write(
             "objectreference",
             natives(
@@ -2403,6 +2411,27 @@ return Script
             })
             .collect();
         assert_eq!(unreadable_lines, Vec::<String>::new());
+    }
+
+    #[test]
+    fn get_form_id_returns_the_reference_id_as_a_signed_papyrus_int() {
+        let dir = fixture_dir();
+        let host = host_with(dir.path(), base_forms(), true);
+        let runtime = host.runtime();
+        let call: Function = runtime.get("call_method").unwrap();
+        for (id, expected) in [
+            (REFERENCE, 0x1000),
+            (0x7fff_ffff, i32::MAX),
+            (0x8000_0000, i32::MIN),
+            (0xff00_0001, -16_777_215),
+        ] {
+            let reference = proxy(host.lua(), runtime, id, "ObjectReference").unwrap();
+            let args = host.lua().create_table().unwrap();
+            let actual: i32 = call
+                .call((runtime.clone(), reference, "GetFormID", args))
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
