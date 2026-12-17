@@ -555,16 +555,21 @@ fn water_by_cell_with_warnings(records: &HashMap<u32, RawRecord>) -> (CellWaterM
 /// A worldspace's default water height, or `None` for the markers some worldspaces use to
 /// mean "no water" (`MossMotherCavernWorld` 9,999,999, `DeepwoodRedoubtWorld` -500,000). No
 /// real Skyrim water lies further than 100,000 units from zero. The bound is tighter than
-/// `normalize_water_height`'s 1e7, which only has to reject a cell's `FLT_MAX` sentinel and would let
-/// `MossMotherCavernWorld`'s 9,999,999 through.
+/// `normalize_water_height`'s `+2^31` unset marker, which only rejects a cell's unset value
+/// and would let `MossMotherCavernWorld`'s 9,999,999 through.
 fn normalize_default_water_height(height: f32) -> Option<f32> {
     (height.is_finite() && height.abs() < 1.0e5).then_some(height)
 }
 
+pub(crate) const WATER_HEIGHT_SENTINEL_BOUND: f32 = 2_147_483_648.0;
+
 pub(crate) fn normalize_water_height(height: f32) -> Option<f32> {
-    // Skyrim uses FLT_MAX as the exterior-cell "no water" sentinel. Persisting
-    // it as a real height creates non-finite render transforms downstream.
-    (height.is_finite() && height.abs() < 1.0e7).then_some(height)
+    // retail-default: XCLW >= +2^31 (including FLT_MAX) is unset and inherits the worldspace
+    // default; values <= -2^31 clamp to -2^31 as a real below-world water height (unverified).
+    if !height.is_finite() || height >= WATER_HEIGHT_SENTINEL_BOUND {
+        return None;
+    }
+    Some(height.max(-WATER_HEIGHT_SENTINEL_BOUND))
 }
 
 pub(crate) fn decode_vhgt(bytes: &[u8]) -> Vec<f32> {
@@ -1947,18 +1952,34 @@ mod tests {
             Some(0x3C),
             &[(b"XCLW", (-250.0f32).to_le_bytes().to_vec())],
         );
+        // -FLT_MAX is <= -2^31: kept as a clamped below-world height, not worldspace default.
+        let abyss = record(
+            0x9800,
+            b"CELL",
+            Some(0x3C),
+            &[(b"XCLW", (-f32::MAX).to_le_bytes().to_vec())],
+        );
         let cave = record(0x2222, b"CELL", Some(0x0001_1111), &[]);
         let interior = record(0x3333, b"CELL", None, &[]);
-        let records: HashMap<u32, RawRecord> =
-            [tamriel, no_water_world, marsh, sea, river, cave, interior]
-                .into_iter()
-                .map(|record| (record.form_id, record))
-                .collect();
+        let records: HashMap<u32, RawRecord> = [
+            tamriel,
+            no_water_world,
+            marsh,
+            sea,
+            river,
+            abyss,
+            cave,
+            interior,
+        ]
+        .into_iter()
+        .map(|record| (record.form_id, record))
+        .collect();
 
         let water = water_by_cell(&records);
         assert_eq!(water[&0x937C], (Some(-14000.0), Some(0x0010_5CC3)));
         assert_eq!(water[&0x9000], (Some(-14000.0), Some(0x0001_8F2C)));
         assert_eq!(water[&0x9712], (Some(-250.0), Some(0x0001_8F2C)));
+        assert_eq!(water[&0x9800], (Some(-2_147_483_648.0), Some(0x0001_8F2C)));
         assert_eq!(
             water[&0x2222],
             (None, None),
@@ -2090,8 +2111,21 @@ mod tests {
     #[test]
     fn rejects_skyrim_no_water_sentinel() {
         assert_eq!(normalize_water_height(f32::MAX), None);
+        assert_eq!(normalize_water_height(2_147_483_648.0), None);
         assert_eq!(normalize_water_height(f32::INFINITY), None);
+        assert_eq!(normalize_water_height(f32::NEG_INFINITY), None);
+        assert_eq!(normalize_water_height(f32::NAN), None);
+        assert_eq!(
+            normalize_water_height(2_147_483_520.0),
+            Some(2_147_483_520.0)
+        );
         assert_eq!(normalize_water_height(-11592.0), Some(-11592.0));
+        assert_eq!(
+            normalize_water_height(-2_147_483_648.0),
+            Some(-2_147_483_648.0)
+        );
+        assert_eq!(normalize_water_height(-3.0e9), Some(-2_147_483_648.0));
+        assert_eq!(normalize_water_height(-f32::MAX), Some(-2_147_483_648.0));
     }
 
     #[test]

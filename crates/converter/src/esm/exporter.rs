@@ -2368,6 +2368,21 @@ pub fn validate_real_column_ranges(conn: &Connection) -> Result<()> {
                 );
                 let flagged: bool = conn.query_row(&check_sql, [], |row| row.get(0))?;
                 (flagged, "non-finite REAL value".to_owned())
+            } else if table == "cell_environment" && col == "water_height" {
+                // `normalize_water_height` clamps XCLW values <= -2^31 to -2^31 and rejects >= +2^31 (#1197).
+                let bound = f64::from(super::cell_cache::WATER_HEIGHT_SENTINEL_BOUND);
+                let check_sql = format!(
+                    "SELECT EXISTS(SELECT 1 FROM {quoted_table} WHERE {quoted_col} IS NOT NULL AND (typeof({quoted_col}) NOT IN ('real', 'integer') OR {quoted_col} < ?1 OR {quoted_col} >= ?2))"
+                );
+                let flagged: bool =
+                    conn.query_row(&check_sql, [-bound, bound], |row| row.get(0))?;
+                (
+                    flagged,
+                    format!(
+                        "out-of-range water_height (expected [{}, {}))",
+                        -bound, bound
+                    ),
+                )
             } else {
                 let check_sql = format!(
                     "SELECT EXISTS(SELECT 1 FROM {quoted_table} WHERE {quoted_col} IS NOT NULL AND (typeof({quoted_col}) NOT IN ('real', 'integer') OR abs({quoted_col}) >= ?1))"
@@ -6966,5 +6981,41 @@ mod tests {
         .unwrap();
         let err = validate_real_column_ranges(&conn).unwrap_err();
         assert!(err.to_string().contains("lights.radius"));
+    }
+
+    #[test]
+    fn validate_real_column_ranges_allows_clamped_water_height_within_int32_bound() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        let clamped = crate::esm::cell_cache::normalize_water_height(-1.0e12).unwrap();
+        assert_eq!(
+            clamped.to_bits(),
+            (-crate::esm::cell_cache::WATER_HEIGHT_SENTINEL_BOUND).to_bits()
+        );
+        conn.execute(
+            "INSERT INTO cells(id, worldspace_id, grid_x, grid_y, flags, data) VALUES (10, NULL, NULL, NULL, 0, X'')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cell_environment(cell_id, water_height) VALUES (10, ?1)",
+            [f64::from(clamped)],
+        )
+        .unwrap();
+        validate_real_column_ranges(&conn).unwrap();
+
+        let bound = f64::from(crate::esm::cell_cache::WATER_HEIGHT_SENTINEL_BOUND);
+        for bad in [bound, -bound - 1024.0, f64::from(f32::MAX)] {
+            conn.execute(
+                "UPDATE cell_environment SET water_height = ?1 WHERE cell_id = 10",
+                [bad],
+            )
+            .unwrap();
+            let err = validate_real_column_ranges(&conn).unwrap_err();
+            assert!(
+                err.to_string().contains("cell_environment.water_height"),
+                "expected cell_environment.water_height error for {bad}, got: {err}"
+            );
+        }
     }
 }

@@ -835,7 +835,8 @@ mod tests {
             (11, f32::MAX, None),
             (12, 4_294_953_216.0_f32, None),
             (13, f32::NAN, None),
-            (14, -2_147_483_648.0_f32, None),
+            (14, -2_147_483_648.0_f32, Some(-2_147_483_648.0)),
+            (15, -f32::MAX, Some(-2_147_483_648.0)),
         ];
         for &(cell_id, raw_height, _) in cases {
             let subrecords = vec![(b"XCLW".to_vec(), raw_height.to_le_bytes().to_vec())];
@@ -856,7 +857,7 @@ mod tests {
         }
 
         let entry = &omissions.categories[OmissionCategory::CellWaterHeightMarker.name()];
-        assert_eq!(entry.count, 4);
+        assert_eq!(entry.count, 3);
         assert_eq!(entry.severity, Severity::Omitted);
     }
 }
