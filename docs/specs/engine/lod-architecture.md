@@ -226,13 +226,16 @@ object path (`streaming/lod_objects.rs`) works as follows.
   outgoing chunk. If a replacement stalls or fails, the outgoing chunk retires at the deadline
   and any available replacements draw. Retail fade and hysteresis are unverified (skyrim_decomp#675).
 - **Loaded cells.** A tier-4 chunk carries cell-tagged pieces (`object_cell_<x>_<y>_<n>`, with
-  `LodObjectCell`). A piece stays visible until its cell's full-detail models are ready, then stays
-  hidden until the full-detail cell unloads.
+  `LodObjectCell`). A piece stays visible while its cell's full-detail models are loading and
+  across a 1,200 ms delay (strict `<` deadline comparison, bypassed during `LoadingPhase` such as
+  initial startup or a door-crossing black screen), then stays hidden until the full-detail cell
+  unloads or gains pending children. Retail's time base and loading-screen bypass for the 1,200 ms
+  delay are unverified; see [reviewed retail facts, G01–G04](https://github.com/Mudcrab-Team/skyrim_decomp/pull/821/files).
 - **Large references.** The `WRLD.RNAM` importer requires exact equality of the header and
   placement keys. The reviewed default widths are 5 and 9. The per-cell promotion path
   skips fixed-center worldspaces and resolves full references. A retail demotion branch has a
   cap of one cell by default. The marked tier-4 filter uses a strict deadline comparison
-  after a 2,000 ms delay. See [reviewed retail facts, G01–G04](https://github.com/Mudcrab-Team/skyrim_decomp/pull/821/files).
+  after a 1,200 ms delay. See [reviewed retail facts, G01–G04](https://github.com/Mudcrab-Team/skyrim_decomp/pull/821/files).
   The engine keeps marked LOD when projected membership or model readiness is incomplete.
   STAND-IN(#913): Mudcrab sweeps the outer ring around the camera's cell and uses the configured
   width (11 by default) across profiles. It uses Bevy virtual time and switches ownership when a replacement can draw.
