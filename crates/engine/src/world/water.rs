@@ -9,6 +9,39 @@ use super::{
     database::CellKey,
 };
 use bevy::prelude::*;
+use std::{
+    collections::HashSet,
+    sync::{Mutex, OnceLock},
+};
+
+/// Bound of the valid water-height range shared with the converter: finite heights in
+/// `[-2^31, 2^31)` are real heights, `>= +2^31` (including `FLT_MAX`) is the unset marker the
+/// converter already removes, and finite heights `<= -2^31` clamp to `-2^31`. This mirrors
+/// `normalize_water_height` in `crates/converter/src/esm/cell_cache.rs` so the engine does not
+/// second-guess converter-produced heights such as `10_000_000`.
+pub const WATER_HEIGHT_SENTINEL_BOUND: f32 = 2_147_483_648.0;
+
+/// Logs a dropped water height once per `(cell, height)` for the process lifetime.
+/// Returns `true` when this call emitted the warning.
+fn warn_dropped_water_height_once(cell_id: u32, height: f32) -> bool {
+    static WARNED: OnceLock<Mutex<HashSet<(u32, u32)>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let inserted = {
+        let Ok(mut guard) = warned.lock() else {
+            return false;
+        };
+        guard.insert((cell_id, height.to_bits()))
+    };
+    if !inserted {
+        return false;
+    }
+    warn!(
+        cell = format_args!("{cell_id:08X}"),
+        height,
+        "dropping cell water height outside the valid range [-2^31, 2^31); cell has no flat water"
+    );
+    true
+}
 
 /// A flat surface in Creation units (Z up), with its existing WATR catalog key.
 /// A missing catalog row does not make the surface dry; rendering uses its usual fallback.
@@ -20,12 +53,18 @@ pub struct FlatWater {
 
 impl FlatWater {
     /// The single height-validity rule used by surface spawning and resource accounting.
+    /// It is the converter's rule (see `WATER_HEIGHT_SENTINEL_BOUND`): finite heights in
+    /// `[-2^31, 2^31)` are accepted, finite heights below `-2^31` clamp to `-2^31`, and a
+    /// present but non-finite height or a height `>= +2^31` is dropped with a warning naming
+    /// the cell and the height. An absent height is a dry cell, not a drop.
     pub fn from_terrain(terrain: &TerrainSnapshot) -> Option<Self> {
-        let height = terrain
-            .water_height
-            .filter(|height| height.is_finite() && height.abs() < 1.0e7)?;
+        let height = terrain.water_height?;
+        if !height.is_finite() || height >= WATER_HEIGHT_SENTINEL_BOUND {
+            warn_dropped_water_height_once(terrain.cell_id, height);
+            return None;
+        }
         Some(Self {
-            height,
+            height: height.max(-WATER_HEIGHT_SENTINEL_BOUND),
             water_type_form_id: terrain.water_type_form_id,
         })
     }
@@ -298,14 +337,56 @@ mod tests {
     }
 
     #[test]
+    fn heights_between_1e7_and_2_31_are_accepted_like_the_converter() {
+        // The converter (after #1255) keeps every finite height in [-2^31, 2^31), clamping
+        // below -2^31. The engine must not drop heights such as 10,000,000 that the pack
+        // contains as real heights.
+        for (height, expected) in [
+            (1.0e7, 1.0e7),
+            (10_000_000.0, 10_000_000.0),
+            (1.0e8, 1.0e8),
+            (-1.0e8, -1.0e8),
+            (2_147_483_520.0, 2_147_483_520.0),
+            (-2_147_483_648.0, -2_147_483_648.0),
+            (-3.0e9, -2_147_483_648.0),
+            (-f32::MAX, -2_147_483_648.0),
+        ] {
+            let surface = FlatWater::from_terrain(&terrain(0x1272, Some(height)))
+                .unwrap_or_else(|| panic!("height {height} must be accepted"));
+            assert_eq!(surface.height, expected, "height {height}");
+        }
+        // A body at such a height covers land below it, like any other flat water.
+        let tall = body(&terrain(0x1273, Some(10_000_000.0)), 0, 0);
+        assert_eq!(
+            water_at_point([&tall], 60, point(1.0, 1.0, 0.0))
+                .unwrap()
+                .surface
+                .height,
+            10_000_000.0
+        );
+    }
+
+    #[test]
+    fn dropped_water_height_is_logged_once_per_cell_and_height() {
+        // Unique cell/height pair: the dedup set is process-global across tests.
+        let cell_id = 0x1272_0001;
+        let height = f32::from_bits(0x7f80_0001);
+        let dropped = terrain(cell_id, Some(height));
+        assert!(FlatWater::from_terrain(&dropped).is_none());
+        assert!(!warn_dropped_water_height_once(cell_id, height));
+        assert!(FlatWater::from_terrain(&terrain(cell_id, Some(f32::MAX))).is_none());
+        assert!(!warn_dropped_water_height_once(cell_id, f32::MAX));
+    }
+
+    #[test]
     fn absent_invalid_and_unsupported_data_do_not_invent_coverage() {
         for height in [
             None,
             Some(f32::MAX),
-            Some(-f32::MAX),
+            Some(2_147_483_648.0),
             Some(f32::NAN),
             Some(f32::INFINITY),
-            Some(1.0e7),
+            Some(f32::NEG_INFINITY),
         ] {
             assert!(FlatWater::from_terrain(&terrain(1, height)).is_none());
         }

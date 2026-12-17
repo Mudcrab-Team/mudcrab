@@ -449,12 +449,30 @@ mod tests {
     #[test]
     fn invalid_or_absent_water_height_has_no_flow_texture_reservation() {
         let (_directory, catalog) = catalog();
-        for water_height in [None, Some(f32::NAN), Some(1.0e8)] {
+        for water_height in [
+            None,
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+            Some(2_147_483_648.0),
+            Some(f32::MAX),
+        ] {
             let mut terrain = terrain();
             terrain.water_height = water_height;
             assert_eq!(
                 surface_resource_paths(Some(&terrain), true, &catalog).len(),
-                2
+                2,
+                "water_height {water_height:?} must not reserve a flow texture"
+            );
+        }
+        // Heights between the old 1e7 engine limit and 2^31 are valid converter heights:
+        // they reserve the flow texture like any other flat water.
+        for water_height in [10_000_000.0, 1.0e8, -1.0e8, -2_147_483_648.0] {
+            let mut terrain = terrain();
+            terrain.water_height = Some(water_height);
+            assert_eq!(
+                surface_resource_paths(Some(&terrain), true, &catalog).len(),
+                3,
+                "water_height {water_height} must reserve a flow texture"
             );
         }
     }
