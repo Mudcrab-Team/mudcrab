@@ -83,7 +83,7 @@ pub struct RetailHdrConfig {
     pub map_contrast_boost: f32,
     pub map_bloom_threshold_boost: f32,
     pub menu_adapt_timer: f32,
-    pub fps_clamp: u16,
+    pub fps_clamp: i32,
     pub compensate_unstable_frame_time: bool,
     pub frame_time_history_size: usize,
     pub use_64_bit_hdr_targets: bool,
