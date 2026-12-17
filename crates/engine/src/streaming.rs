@@ -2438,6 +2438,12 @@ fn spawn_cell(
                 });
             }
             if let Some(plan) = &actor_plan {
+                if transform.scale.x != reference.scale && reference.scale.is_finite() {
+                    entity.insert(ActorScaleFallback {
+                        reference_scale: reference.scale,
+                        unscaled_movement: plan.movement,
+                    });
+                }
                 entity.insert(plan.actor);
                 if !plan.parts.is_empty() {
                     entity.insert(plan.parts.clone());
@@ -3608,8 +3614,16 @@ type PendingAssetQuery<'world, 'state> = Query<
         &'static WorldTransform,
         Option<&'static ExpectedModelBounds>,
         Option<&'static mut large_references::LargeReferenceModel>,
+        Option<&'static ActorScaleFallback>,
     ),
 >;
+
+/// Original uncomposed actor `XSCL` and unscaled movement speeds for child-floor fallback (#1101).
+#[derive(Component, Clone, Copy)]
+struct ActorScaleFallback {
+    reference_scale: f32,
+    unscaled_movement: Option<crate::movement_speeds::ActorMovementSpeeds>,
+}
 
 /// Wall-clock timing for the pass Bevy spends instantiating converted models.
 #[derive(Resource, Default)]
@@ -3875,8 +3889,17 @@ fn track_asset_readiness(
     // Live dynamic clutter bodies, including the ones this scan spawns (their commands are
     // deferred, so the query cannot see them yet). The cap bounds what a cell arrival can create.
     let mut live_clutter = clutter.iter().count();
-    for (entity, root, pending, local, global, world_transform, expected_bounds, large_model) in
-        &mut pending
+    for (
+        entity,
+        root,
+        pending,
+        local,
+        global,
+        world_transform,
+        expected_bounds,
+        large_model,
+        actor_scale_fallback,
+    ) in &mut pending
     {
         if completed_this_scan != 0
             && runtime
@@ -3934,7 +3957,38 @@ fn track_asset_readiness(
             );
             let transform_summary = match transform_validation {
                 Ok(summary) => summary,
-                Err(reason) => {
+                Err(error) => {
+                    if let TransformBoundsError::ChildGlobalFloor {
+                        min_relative_det, ..
+                    } = &error
+                        && pending.actor_scene
+                        && let Some(fallback) = actor_scale_fallback.filter(|fallback| {
+                            fallback.reference_scale != local.scale.x
+                                && crate::world::actor_scale::usable_actor_hierarchy_scale(
+                                    fallback.reference_scale,
+                                    *min_relative_det,
+                                )
+                        })
+                    {
+                        let mut updated = *local;
+                        updated.scale = Vec3::splat(fallback.reference_scale);
+                        let mut entity_commands = commands.entity(entity);
+                        WorldTransform::apply_to(&mut entity_commands, updated);
+                        entity_commands.remove::<ActorScaleFallback>();
+                        if let Some(speeds) = fallback.unscaled_movement {
+                            entity_commands.insert(speeds.scaled(fallback.reference_scale));
+                        }
+                        warn!(
+                            form_id = format_args!("{:08X}", pending.form_id),
+                            base_form_id = format_args!("{:08X}", pending.base_form_id),
+                            composed_scale = local.scale.x,
+                            reference_scale = fallback.reference_scale,
+                            min_relative_det,
+                            "actor child node fell below transform validation floor; falling back to reference scale"
+                        );
+                        continue;
+                    }
+                    let reason = error.into_reason();
                     metrics.transform_bounds_validation_failures = metrics
                         .transform_bounds_validation_failures
                         .saturating_add(1);
@@ -3954,8 +4008,12 @@ fn track_asset_readiness(
                         );
                         metrics.diagnostic_fallbacks =
                             metrics.diagnostic_fallbacks.saturating_add(1);
+                    } else if pending.actor_scene {
+                        commands.entity(entity).insert(Visibility::Hidden);
                     }
-                    commands.entity(entity).remove::<PendingAssetProfile>();
+                    commands
+                        .entity(entity)
+                        .remove::<(PendingAssetProfile, ActorScaleFallback)>();
                     completed_this_scan += 1;
                     continue;
                 }
@@ -4881,6 +4939,36 @@ struct TransformValidationSummary {
     empty_model: bool,
 }
 
+#[derive(Debug)]
+enum TransformBoundsError {
+    ChildGlobalFloor {
+        reason: String,
+        min_relative_det: f32,
+    },
+    Other(String),
+}
+
+impl TransformBoundsError {
+    fn into_reason(self) -> String {
+        match self {
+            Self::ChildGlobalFloor { reason, .. } | Self::Other(reason) => reason,
+        }
+    }
+}
+
+impl std::fmt::Display for TransformBoundsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ChildGlobalFloor { reason, .. } | Self::Other(reason) => f.write_str(reason),
+        }
+    }
+}
+
+enum TransformValidationFailure {
+    GlobalDeterminant(String),
+    Other(String),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_spawned_transforms_and_bounds(
     root: Entity,
@@ -4894,16 +4982,25 @@ fn validate_spawned_transforms_and_bounds(
     transforms: &Query<(&Transform, &GlobalTransform)>,
     primitives: &RenderPrimitiveQuery,
     meshes: &Assets<Mesh>,
-) -> Result<TransformValidationSummary, String> {
-    validate_transform("reference", root_local, root_global)?;
+) -> Result<TransformValidationSummary, TransformBoundsError> {
+    validate_transform("reference", root_local, root_global).map_err(|failure| {
+        TransformBoundsError::Other(match failure {
+            TransformValidationFailure::GlobalDeterminant(reason)
+            | TransformValidationFailure::Other(reason) => reason,
+        })
+    })?;
     let local_matrix = root_local.to_matrix();
     if matrix_max_difference(local_matrix, world_transform.0) > 1.0e-4 {
-        return Err("WorldTransform differs from the spawned reference Transform".to_owned());
+        return Err(TransformBoundsError::Other(
+            "WorldTransform differs from the spawned reference Transform".to_owned(),
+        ));
     }
     let expected = match expected {
         Some(expected) => Some(
             ExpectedModelBounds::new(expected.min, expected.max).ok_or_else(|| {
-                "converted model bounds are non-finite, empty, or inverted".to_owned()
+                TransformBoundsError::Other(
+                    "converted model bounds are non-finite, empty, or inverted".to_owned(),
+                )
             })?,
         ),
         None => {
@@ -4916,8 +5013,10 @@ fn validate_spawned_transforms_and_bounds(
             // unless it is an actor scene: actor references have no `statics` row, so their bounds
             // come from the spawned hierarchy itself.
             let scene = converted_model.ok_or_else(|| {
-                "the converted model is not loaded while validating its bounds; reconvert the asset"
-                    .to_owned()
+                TransformBoundsError::Other(
+                    "the converted model is not loaded while validating its bounds; reconvert the asset"
+                        .to_owned(),
+                )
             })?;
             let contents = converted_scene_contents(scene);
             if contents.is_empty() {
@@ -4927,10 +5026,10 @@ fn validate_spawned_transforms_and_bounds(
                 });
             }
             if !actor_scene {
-                return Err(format!(
+                return Err(TransformBoundsError::Other(format!(
                     "converted model has no validated aggregate bounds; reconvert the asset (its converted scene is not empty: {} mesh primitives, {} nodes)",
                     contents.meshes, contents.nodes
-                ));
+                )));
             }
             None
         }
@@ -4940,6 +5039,8 @@ fn validate_spawned_transforms_and_bounds(
     let mut actual_max = Vec3::splat(f32::NEG_INFINITY);
     let mut nodes = 0usize;
     let mut bounded_meshes = 0usize;
+    let mut min_relative_det = f32::INFINITY;
+    let mut first_global_failure = None;
     if let Ok(direct_children) = children.get(root) {
         for child in direct_children.iter() {
             accumulate_relative_bounds(
@@ -4953,11 +5054,22 @@ fn validate_spawned_transforms_and_bounds(
                 &mut bounded_meshes,
                 &mut actual_min,
                 &mut actual_max,
-            )?;
+                &mut min_relative_det,
+                &mut first_global_failure,
+            )
+            .map_err(TransformBoundsError::Other)?;
         }
     }
+    if let Some(reason) = first_global_failure {
+        return Err(TransformBoundsError::ChildGlobalFloor {
+            reason,
+            min_relative_det,
+        });
+    }
     if bounded_meshes == 0 {
-        return Err("spawned hierarchy contains no bounded mesh".to_owned());
+        return Err(TransformBoundsError::Other(
+            "spawned hierarchy contains no bounded mesh".to_owned(),
+        ));
     }
     if let Some(expected) = expected {
         let extent = (expected.max - expected.min).abs().max_element().max(1.0);
@@ -4967,10 +5079,10 @@ fn validate_spawned_transforms_and_bounds(
             .max((actual_max - expected.max).abs())
             .max_element();
         if !error.is_finite() || error > tolerance {
-            return Err(format!(
+            return Err(TransformBoundsError::Other(format!(
                 "spawned hierarchy bounds diverge from conversion: expected {:?}..{:?}, actual {:?}..{:?}, tolerance {tolerance}",
                 expected.min, expected.max, actual_min, actual_max
-            ));
+            )));
         }
     }
     Ok(TransformValidationSummary {
@@ -5033,6 +5145,8 @@ fn accumulate_relative_bounds(
     bounded_meshes: &mut usize,
     actual_min: &mut Vec3,
     actual_max: &mut Vec3,
+    min_relative_det: &mut f32,
+    first_global_failure: &mut Option<String>,
 ) -> Result<(), String> {
     // An explicit stack, not recursion: a deeply nested model must not overflow the thread's
     // stack. Children are pushed in reverse so they are visited in order, as before.
@@ -5041,9 +5155,18 @@ fn accumulate_relative_bounds(
         let (local, global) = transforms
             .get(entity)
             .map_err(|_| format!("hierarchy node {entity:?} has no local/global transform"))?;
-        validate_transform(&format!("hierarchy node {entity:?}"), local, global)?;
+        match validate_transform(&format!("hierarchy node {entity:?}"), local, global) {
+            Ok(()) => {}
+            Err(TransformValidationFailure::GlobalDeterminant(reason)) => {
+                if first_global_failure.is_none() {
+                    *first_global_failure = Some(reason);
+                }
+            }
+            Err(TransformValidationFailure::Other(reason)) => return Err(reason),
+        }
         *nodes += 1;
         let relative_to_root = parent_to_root * local.compute_affine();
+        *min_relative_det = min_relative_det.min(relative_to_root.matrix3.determinant().abs());
         if let Ok((mesh_handle, _, _, _, _)) = primitives.get(entity) {
             let mesh = meshes.get(mesh_handle).ok_or_else(|| {
                 format!(
@@ -5076,23 +5199,29 @@ fn validate_transform(
     label: &str,
     local: &Transform,
     global: &GlobalTransform,
-) -> Result<(), String> {
+) -> Result<(), TransformValidationFailure> {
     let local_matrix = local.to_matrix();
     let global_matrix = global.to_matrix();
     if !local_matrix.is_finite() || !global_matrix.is_finite() {
-        return Err(format!("{label} contains a non-finite transform"));
+        return Err(TransformValidationFailure::Other(format!(
+            "{label} contains a non-finite transform"
+        )));
     }
-    if local.scale.abs().min_element() <= 1.0e-6
-        || local_matrix.determinant().abs() <= 1.0e-8
-        || global_matrix.determinant().abs() <= 1.0e-8
-    {
-        return Err(format!(
+    if local.scale.abs().min_element() <= 1.0e-6 || local_matrix.determinant().abs() <= 1.0e-8 {
+        return Err(TransformValidationFailure::Other(format!(
             "{label} contains a singular scale or hierarchy transform"
-        ));
+        )));
+    }
+    if global_matrix.determinant().abs() <= 1.0e-8 {
+        return Err(TransformValidationFailure::GlobalDeterminant(format!(
+            "{label} contains a singular scale or hierarchy transform"
+        )));
     }
     let rotation_length = local.rotation.length();
     if !rotation_length.is_finite() || (rotation_length - 1.0).abs() > 1.0e-3 {
-        return Err(format!("{label} contains a non-normalized rotation"));
+        return Err(TransformValidationFailure::Other(format!(
+            "{label} contains a non-normalized rotation"
+        )));
     }
     Ok(())
 }
@@ -10468,6 +10597,173 @@ mod tests {
         assert!(app.world().get::<Collider>(movable).is_none());
     }
 
+    #[test]
+    fn actor_child_below_transform_floor_falls_back_to_reference_scale() {
+        let mut app = model_app();
+        app.add_plugins(bevy::transform::TransformPlugin);
+        let mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::new(2.0, 2.0, 2.0));
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let mut scene = World::new();
+        let scene_root = scene.spawn((Name::new("actor"), Transform::default())).id();
+        // Child node with local scale 0.5 (det = 0.125): combined with root scale 0.003
+        // (`0.01 * 0.3`), global det is ~3.375e-9 <= 1e-8 even though root passes (2.7e-8 > 1e-8).
+        scene.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(material),
+            Transform::from_scale(Vec3::splat(0.5)),
+            ChildOf(scene_root),
+        ));
+        let handle = add_converted_model(&mut app, scene);
+        let actor = spawn_model_reference(&mut app, handle, None);
+        let composed_transform = Transform::from_scale(Vec3::splat(0.003));
+        {
+            let mut entity_mut = app.world_mut().entity_mut(actor);
+            entity_mut.insert((
+                composed_transform,
+                GlobalTransform::from(composed_transform),
+                WorldTransform(composed_transform.to_matrix()),
+                ActorScaleFallback {
+                    reference_scale: 0.01,
+                    unscaled_movement: Some(crate::movement_speeds::ActorMovementSpeeds::new(
+                        100.0,
+                        400.0,
+                        crate::movement_speeds::SpeedMultiplier::NEUTRAL,
+                    )),
+                },
+                crate::movement_speeds::ActorMovementSpeeds::new(
+                    0.3,
+                    1.2,
+                    crate::movement_speeds::SpeedMultiplier::NEUTRAL,
+                ),
+            ));
+            let mut pending = entity_mut.get_mut::<PendingAssetProfile>().unwrap();
+            pending.actor_scene = true;
+            pending.path = "meshes/actors/tiny.glb".to_owned();
+        }
+
+        // Frame 1 spawns the scene; frame 2 propagates GlobalTransform and detects the child floor,
+        // falling back root scale from 0.003 to reference_scale 0.01; frame 3 validates cleanly.
+        let metrics = settle_readiness(&mut app);
+        assert_eq!(metrics.transform_bounds_validation_failures, 0);
+        assert_eq!(metrics.asset_load_failures, 0);
+        assert!(app.world().get::<PendingAssetProfile>(actor).is_none());
+        assert!(app.world().get::<ActorScaleFallback>(actor).is_none());
+        assert_eq!(
+            app.world().get::<Transform>(actor).unwrap().scale,
+            Vec3::splat(0.01)
+        );
+        let speeds = app
+            .world()
+            .get::<crate::movement_speeds::ActorMovementSpeeds>(actor)
+            .unwrap();
+        assert!((speeds.walk - 1.0).abs() < 1.0e-5);
+        assert!((speeds.run - 4.0).abs() < 1.0e-5);
+    }
+
+    #[test]
+    fn actor_child_below_transform_floor_without_usable_reference_hides_whole_actor() {
+        let mut app = model_app();
+        app.add_plugins(bevy::transform::TransformPlugin);
+        let mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::new(2.0, 2.0, 2.0));
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let mut scene = World::new();
+        let scene_root = scene.spawn((Name::new("actor"), Transform::default())).id();
+        scene.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(material),
+            Transform::from_scale(Vec3::splat(0.5)),
+            ChildOf(scene_root),
+        ));
+        let handle = add_converted_model(&mut app, scene);
+        let actor = spawn_model_reference(&mut app, handle, None);
+        let tiny_transform = Transform::from_scale(Vec3::splat(0.003));
+        {
+            let mut entity_mut = app.world_mut().entity_mut(actor);
+            entity_mut.insert((
+                tiny_transform,
+                GlobalTransform::from(tiny_transform),
+                WorldTransform(tiny_transform.to_matrix()),
+            ));
+            let mut pending = entity_mut.get_mut::<PendingAssetProfile>().unwrap();
+            pending.actor_scene = true;
+            pending.path = "meshes/actors/tiny_ref.glb".to_owned();
+        }
+
+        let metrics = settle_readiness(&mut app);
+        assert_eq!(metrics.transform_bounds_validation_failures, 1);
+        assert_eq!(metrics.asset_load_failures, 1);
+        assert_eq!(
+            app.world().get::<Visibility>(actor),
+            Some(&Visibility::Hidden)
+        );
+        assert!(app.world().get::<PendingAssetProfile>(actor).is_none());
+    }
+
+    #[test]
+    fn actor_child_below_transform_floor_recovers_across_sub_epsilon_scale_difference() {
+        let mut app = model_app();
+        app.add_plugins(bevy::transform::TransformPlugin);
+        let mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Cuboid::new(2.0, 2.0, 2.0));
+        let material = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let mut scene = World::new();
+        let scene_root = scene.spawn((Name::new("actor"), Transform::default())).id();
+        scene.spawn((
+            Mesh3d(mesh),
+            MeshMaterial3d(material),
+            Transform::from_scale(Vec3::splat(0.71815)),
+            ChildOf(scene_root),
+        ));
+        let handle = add_converted_model(&mut app, scene);
+        let actor = spawn_model_reference(&mut app, handle, None);
+        let reference_scale = 0.003_f32;
+        let composed_scale = reference_scale * 0.99998_f32;
+        assert!((composed_scale - reference_scale).abs() < f32::EPSILON);
+        let composed_transform = Transform::from_scale(Vec3::splat(composed_scale));
+        {
+            let mut entity_mut = app.world_mut().entity_mut(actor);
+            entity_mut.insert((
+                composed_transform,
+                GlobalTransform::from(composed_transform),
+                WorldTransform(composed_transform.to_matrix()),
+                ActorScaleFallback {
+                    reference_scale,
+                    unscaled_movement: None,
+                },
+            ));
+            let mut pending = entity_mut.get_mut::<PendingAssetProfile>().unwrap();
+            pending.actor_scene = true;
+            pending.path = "meshes/actors/sub_epsilon.glb".to_owned();
+        }
+
+        let metrics = settle_readiness(&mut app);
+        assert_eq!(metrics.transform_bounds_validation_failures, 0);
+        assert_eq!(metrics.asset_load_failures, 0);
+        assert!(app.world().get::<PendingAssetProfile>(actor).is_none());
+        assert!(app.world().get::<ActorScaleFallback>(actor).is_none());
+        assert_eq!(
+            app.world().get::<Transform>(actor).unwrap().scale,
+            Vec3::splat(reference_scale)
+        );
+    }
+
     /// The reference root components every model path shares, as [`spawn_cell`] spawns them: the
     /// placement, the ids, and the pending profile the readiness scan waits on.
     fn reference_root() -> impl Bundle {
@@ -11710,6 +12006,8 @@ mod tests {
         let mut new_max = Vec3::splat(f32::NEG_INFINITY);
         let mut new_nodes = 0usize;
         let mut new_bounded_meshes = 0usize;
+        let mut min_relative_det = f32::INFINITY;
+        let mut first_global_failure = None;
         if let Ok(direct_children) = children.get(root) {
             for child in direct_children.iter() {
                 accumulate_relative_bounds(
@@ -11723,10 +12021,13 @@ mod tests {
                     &mut new_bounded_meshes,
                     &mut new_min,
                     &mut new_max,
+                    &mut min_relative_det,
+                    &mut first_global_failure,
                 )
                 .unwrap();
             }
         }
+        assert!(first_global_failure.is_none());
         let new_error = (new_min - expected_min)
             .abs()
             .max((new_max - expected_max).abs())
@@ -11793,6 +12094,8 @@ mod tests {
         let mut bounded_meshes = 0usize;
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = Vec3::splat(f32::NEG_INFINITY);
+        let mut min_relative_det = f32::INFINITY;
+        let mut first_global_failure = None;
         accumulate_relative_bounds(
             root,
             Affine3A::IDENTITY,
@@ -11804,8 +12107,11 @@ mod tests {
             &mut bounded_meshes,
             &mut min,
             &mut max,
+            &mut min_relative_det,
+            &mut first_global_failure,
         )
         .unwrap();
+        assert!(first_global_failure.is_none());
         assert_eq!(nodes, DEPTH + 2);
         assert_eq!(bounded_meshes, 1);
         assert_eq!((min, max), (Vec3::splat(-0.5), Vec3::splat(0.5)));
