@@ -164,7 +164,7 @@ impl Default for RenderingSettings {
         let sunlight = weather.sunlight.to_srgba();
         let ambient = weather.mean_ambient().to_srgba();
         Self {
-            version: 1,
+            version: 2,
             grass: config.grass,
             grass_radius: config.grass_radius,
             // Retail lights every placed LIGH reference and has no INI key to turn them off (#955).
@@ -484,7 +484,7 @@ pub static SETTING_SPECS: &[SettingSpec] = &[
     number!(Streaming, "Terrain level of detail", "Object LOD level-8 distance (units)", lod_level1_distance; 0.0, 1_000_000.0, 5000.0),
     number!(Streaming, "Terrain level of detail", "Terrain LOD outer reach (units, times the split multiplier)", lod_maximum_distance; 0.0, 1_000_000.0, 10_000.0),
     number!(Streaming, "Terrain level of detail", "Terrain LOD split multiplier", lod_multiplier; 0.0, 4.0, 0.25),
-    number!(Streaming, "Per-frame budgets", "Cell commits per frame", cell_commits; 1.0, 64.0, 1.0),
+    number!(Streaming, "Per-frame budgets", "Cell commits per frame (default 64)", cell_commits; 1.0, 64.0, 1.0),
     number!(Streaming, "Per-frame budgets", "Cell commit budget (ms)", commit_ms; 0.5, 100.0, 0.5),
     number!(Streaming, "Per-frame budgets", "Cell unloads per frame (0 = unlimited)", cell_unloads; 0.0, 128.0, 1.0),
     number!(Streaming, "Per-frame budgets", "Model spawns per frame (0 = unlimited)", model_spawns; 0.0, 512.0, 8.0),
@@ -671,8 +671,28 @@ impl RenderingSettings {
         self.grade_override_mask = saved.grade_override_mask;
     }
 
-    pub fn validate(&self) -> Result<(), String> {
+    fn migrate_streaming_defaults(&mut self) {
         if self.version != 1 {
+            return;
+        }
+        let defaults = EngineConfig::default();
+        if self.cell_commits == 1 {
+            self.cell_commits = defaults.max_cell_commits_per_frame;
+        }
+        if self.model_spawns == 32 {
+            self.model_spawns = defaults.max_model_spawns_per_frame;
+        }
+        if self.upload_mib == 16 {
+            self.upload_mib = defaults.max_upload_mib_per_frame;
+        }
+        if self.cell_unloads == 2 {
+            self.cell_unloads = defaults.max_cell_unloads_per_frame;
+        }
+        self.version = 2;
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != 2 {
             return Err("unsupported settings version".into());
         }
         if self.grade_override_mask & !0xff != 0 {
@@ -806,6 +826,12 @@ impl RenderingSettings {
                 "ini:fSplitDistanceMult" => self.lod_multiplier = source.lod_multiplier,
                 "ini:iShadowMapResolution" => self.shadow_size = source.shadow_size,
                 "ini:iNumSplits" => self.shadow_cascades = source.shadow_cascades,
+                "--fixed-streaming" => {
+                    self.cell_commits = source.cell_commits;
+                    self.cell_unloads = source.cell_unloads;
+                    self.model_spawns = source.model_spawns;
+                    self.upload_mib = source.upload_mib;
+                }
                 "--max-commit-ms" => self.commit_ms = source.commit_ms,
                 "--max-unloads-per-frame" => self.cell_unloads = source.cell_unloads,
                 "--max-model-spawns-per-frame" => self.model_spawns = source.model_spawns,
@@ -1111,6 +1137,7 @@ pub(crate) fn prepare_settings_at(
                 let saved = serde_json::from_slice::<RenderingSettings>(&bytes)
                     .map_err(|e| e.to_string())
                     .and_then(|mut s| {
+                        s.migrate_streaming_defaults();
                         let radius = s.grass_radius.clamp(1, 2);
                         if s.grass_radius != radius {
                             file.status = format!("Saved grass radius {} clamped to {radius}; larger radii are CLI-only.", s.grass_radius);
@@ -3824,7 +3851,8 @@ mod tests {
     #[test]
     fn old_settings_schema_defaults_new_grade_fields_without_overriding_custom_values() {
         let old = r#"{"version":1,"color_grade":2,"visual_preset":0,"grade_brightness":2.75}"#;
-        let settings = serde_json::from_str::<RenderingSettings>(old).unwrap();
+        let mut settings = serde_json::from_str::<RenderingSettings>(old).unwrap();
+        settings.migrate_streaming_defaults();
         settings.validate().unwrap();
         assert_eq!(settings.grade_override_mask, 0);
         assert_eq!(settings.grade_brightness, 2.75);
@@ -3905,6 +3933,42 @@ mod tests {
         assert_eq!(loaded.lod_multiplier, 3.0);
         assert_eq!(loaded.lod_level0_distance, 45_000.0);
         assert_eq!((loaded.stream_radius, loaded.unload_radius), (4, 5));
+    }
+
+    #[test]
+    fn version_one_streaming_defaults_migrate_per_field() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        for (version, old, expected) in [
+            (1, [1, 32, 16, 2], [64, 0, 0, 0]),
+            (1, [1, 12, 16, 4], [64, 12, 0, 4]),
+            (1, [8, 32, 10, 2], [8, 0, 10, 0]),
+            (2, [1, 32, 16, 2], [1, 32, 16, 2]),
+        ] {
+            let [cell_commits, model_spawns, upload_mib, cell_unloads] = old;
+            let saved = RenderingSettings {
+                version,
+                cell_commits,
+                model_spawns,
+                upload_mib,
+                cell_unloads,
+                ..default()
+            };
+            std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+            let mut config = EngineConfig::default();
+            let (loaded, file) = prepare_settings_at(&mut config, Some(path.clone()));
+            assert_eq!(loaded.version, 2);
+            assert_eq!(
+                [
+                    loaded.cell_commits,
+                    loaded.model_spawns,
+                    loaded.upload_mib,
+                    loaded.cell_unloads
+                ],
+                expected
+            );
+            assert_eq!(file.stored.version, 2);
+        }
     }
 
     /// Invalid files retain terrain-only launch values without imposing grass coverage.
@@ -4051,7 +4115,7 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
         let wrong_version = RenderingSettings {
-            version: 2,
+            version: 3,
             ..RenderingSettings::default()
         };
         file.save(&wrong_version);

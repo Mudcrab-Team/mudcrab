@@ -1,25 +1,26 @@
 # Adaptive streaming and pipeline backpressure
 
-This extends [scene priority and shared admission](streaming-priority.md) with downstream backpressure, estimated memory reservations and an opt-in startup/walking controller from [issue #202](https://github.com/Mudcrab-Team/mudcrab/issues/202). The fixed path remains the default.
+This extends [scene priority and shared admission](streaming-priority.md) with downstream backpressure, estimated memory reservations and a startup/walking controller from [issue #202](https://github.com/Mudcrab-Team/mudcrab/issues/202). Adaptive pacing and spatial priority are on by default.
 
 ## Controls
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `--adaptive-streaming` | Off | Enable finite startup, cruise, quiet and recovery budgets; also enable spatial priority. |
-| `--max-streaming-backlog <count>` | `0` | Set the downstream queue high watermark. `0` disables backpressure outside adaptive mode; adaptive mode uses `256`. |
+| `--adaptive-streaming` | On | Compatibility flag. Adaptive mode sets startup, cruise, quiet and recovery budgets. |
+| `--fixed-streaming` | Off | Disable adaptation and spatial priority. Use the legacy fixed budgets unless a budget flag overrides them. |
+| `--max-streaming-backlog <count>` | `0` | Set the outstanding cell limit and downstream queue high watermark. `0` disables these thresholds. |
 | `--streaming-memory-mib <mib>` | `0` | Set the allowance for estimated streaming allocations. `0` disables reservations outside adaptive mode; adaptive mode selects half detected RAM, capped at `16384` MiB, with an `8192` MiB fallback. |
 | `--streaming-costs <file>` | Pack metadata | Override the converter's `streaming-costs.json` file. This switch alone does not enable admission. |
 | `--streaming-headroom-mib <mib>` | `2048` | Keep this much observed system memory available outside new streaming reservations. `0` requests no additional reserve. |
 | `--streaming-frame-ms <ms>` | `16.67` | Set a positive finite controller frame target. Benchmark acceptance thresholds remain separate. |
 
-Memory and queue controls can be enabled individually without adaptive pacing or spatial priority. In adaptive mode, zero memory/backlog values select the finite automatic allowances; they do not disable those protections. A nonzero memory allowance overrides the automatic choice. The configured system headroom can further lower the automatic allowance on smaller systems. MiB values that overflow the byte representation are rejected.
+Memory and queue controls can be enabled individually without adaptive pacing or spatial priority. In adaptive mode, zero memory selects the automatic allowance. Memory admission and frame timing still constrain work when the backlog thresholds are off. A nonzero memory allowance overrides the automatic choice. The configured system headroom can further lower the automatic allowance on smaller systems. MiB values that overflow the byte representation are rejected.
 
 Existing scene, activation, cell commitment and upload limits remain ceilings. Legacy zero-as-unlimited settings are translated into finite controller ceilings when pipeline controls are enabled. Inside the controller, a zero count means paused work. An intake pause must never be passed to a legacy API as zero-as-unlimited. A wall-clock allowance is soft: a dispatch attempt can cross it so reconciliation does not prevent all progress.
 
 ## Intake and downstream work
 
-The controller observes ready placements, already-spawned work, collision work, returned cell responses and available GPU preparation backlog. Cell-response counts include both the worker channel and deferred responses. Controlled cell requests are nearest first, limited per frame, and bounded across outstanding generations. Canceled queries retain their generated-cell reservation until their terminal response is consumed; revisiting the same cell waits for that generation to drain. Reaching a high watermark pauses ordinary new scene intake and new cell requests. Intake resumes only after observed queues fall below their low watermarks and remain there through a recovery hold.
+The controller observes ready placements, already-spawned work, collision work, returned cell responses and available GPU preparation backlog. Cell-response counts include both the worker channel and deferred responses. Controlled cell requests are nearest first, limited per frame, and subject to an explicit outstanding count when configured. Canceled queries retain their generated-cell reservation until their terminal response is consumed; revisiting the same cell waits for that generation to drain. Reaching a high watermark pauses ordinary new scene intake and new cell requests. Intake resumes only after observed queues fall below their low watermarks and remain there through a recovery hold.
 
 Responses and loads already dispatched continue toward completion. Activation, collision work, cell commitment and uploads retain finite drain budgets. Queue pressure alone preserves useful drain throughput; it does not force a healthy renderer to process a large ready backlog two placements at a time. Timing or memory pressure reduces drain budgets until those signals recover through a separate hold. Healthy drain budgets then return even while a large queue keeps intake paused.
 

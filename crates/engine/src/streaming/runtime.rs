@@ -158,7 +158,7 @@ impl FromWorld for StreamingRuntime {
             None => StreamingCostCatalog::empty(fingerprint.clone()),
         };
         let hard = configured_budgets(config);
-        let limit = config.streaming_backlog_limit();
+        let limit = config.max_streaming_backlog;
         let mut settings = ControllerSettings {
             adaptive: config.adaptive_streaming,
             fixed: hard,
@@ -175,6 +175,7 @@ impl FromWorld for StreamingRuntime {
             settings.low_watermarks.collider_jobs = limit / 4;
             settings.low_watermarks.gpu_assets = limit;
         } else {
+            // With no explicit queue cap, leave admission to frame timing and memory.
             settings.high_watermarks = default();
             settings.low_watermarks = default();
         }
