@@ -166,6 +166,11 @@ mode with stand-in IDs may be considered later, but is not decided and is not
 implemented. Stand-ins cannot promise Skyrim's top-byte owner semantics and
 would need collision/lifetime rules. The default does not invent synthetic IDs.
 
+**Planned change (ADR-0016, proposed).** For script and other numeric interfaces, a saved pool
+of reusable 32-bit views replaces this default error for plugins beyond the limits. The current
+code still returns the error. The pool lands in a later step of #542, which updates this section.
+See the [forms and records contract](../../adr/0016-modular-engine-systems.md#forms-and-records-contract).
+
 ## Non-goals
 
 No file format/schema/cache version bump, writer/reader change, admission-cap
