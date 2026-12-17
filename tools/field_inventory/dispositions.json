@@ -78398,7 +78398,7 @@
         },
         {
           "path": "crates/engine/src/streaming/lod_object_material.rs",
-          "anchor": "if let Some(sunlight) = weather.color(\"sunlight\", time) {"
+          "anchor": "let weather_lighting = match weather_lighting_at(weather, timing, hour) {"
         }
       ],
       "spec": "SPEC-4 2.3-d, 4.1-a, 6.1-b, 6.5-a, 9.1-g, 11-a; SPEC-1 2.3-b, 2.4-e; SPEC-2 9-a"
@@ -78434,7 +78434,7 @@
         },
         {
           "path": "crates/engine/src/streaming/lod_object_material.rs",
-          "anchor": "if let Some(sunlight) = weather.color(\"sunlight\", time) {"
+          "anchor": "let weather_lighting = match weather_lighting_at(weather, timing, hour) {"
         }
       ],
       "spec": "SPEC-4 2.3-d, 4.1-a, 6.1-b, 6.5-a, 9.1-g, 11-a; SPEC-1 2.3-b, 2.4-e; SPEC-2 9-a"
@@ -78470,7 +78470,7 @@
         },
         {
           "path": "crates/engine/src/streaming/lod_object_material.rs",
-          "anchor": "if let Some(sunlight) = weather.color(\"sunlight\", time) {"
+          "anchor": "let weather_lighting = match weather_lighting_at(weather, timing, hour) {"
         }
       ],
       "spec": "SPEC-4 2.3-d, 4.1-a, 6.1-b, 6.5-a, 9.1-g, 11-a; SPEC-1 2.3-b, 2.4-e; SPEC-2 9-a"
@@ -78517,7 +78517,7 @@
         },
         {
           "path": "crates/engine/src/streaming/lod_object_material.rs",
-          "anchor": "if let Some(sunlight) = weather.color(\"sunlight\", time) {"
+          "anchor": "let weather_lighting = match weather_lighting_at(weather, timing, hour) {"
         }
       ],
       "spec": "SPEC-4 2.3-d, 4.1-a, 6.1-b, 6.5-a, 9.1-g, 11-a; SPEC-1 2.3-b, 2.4-e; SPEC-2 9-a"
@@ -78553,7 +78553,7 @@
         },
         {
           "path": "crates/engine/src/streaming/lod_object_material.rs",
-          "anchor": "if let Some(sunlight) = weather.color(\"sunlight\", time) {"
+          "anchor": "let weather_lighting = match weather_lighting_at(weather, timing, hour) {"
         }
       ],
       "spec": "SPEC-4 2.3-d, 4.1-a, 6.1-b, 6.5-a, 9.1-g, 11-a; SPEC-1 2.3-b, 2.4-e; SPEC-2 9-a"
@@ -78589,7 +78589,7 @@
         },
         {
           "path": "crates/engine/src/streaming/lod_object_material.rs",
-          "anchor": "if let Some(sunlight) = weather.color(\"sunlight\", time) {"
+          "anchor": "let weather_lighting = match weather_lighting_at(weather, timing, hour) {"
         }
       ],
       "spec": "SPEC-4 2.3-d, 4.1-a, 6.1-b, 6.5-a, 9.1-g, 11-a; SPEC-1 2.3-b, 2.4-e; SPEC-2 9-a"
@@ -78636,7 +78636,7 @@
         },
         {
           "path": "crates/engine/src/streaming/lod_object_material.rs",
-          "anchor": "if let Some(sunlight) = weather.color(\"sunlight\", time) {"
+          "anchor": "let weather_lighting = match weather_lighting_at(weather, timing, hour) {"
         }
       ],
       "spec": "SPEC-4 2.3-d, 4.1-a, 6.1-b, 6.5-a, 9.1-g, 11-a; SPEC-1 2.3-b, 2.4-e; SPEC-2 9-a"
@@ -78672,7 +78672,7 @@
         },
         {
           "path": "crates/engine/src/streaming/lod_object_material.rs",
-          "anchor": "if let Some(sunlight) = weather.color(\"sunlight\", time) {"
+          "anchor": "let weather_lighting = match weather_lighting_at(weather, timing, hour) {"
         }
       ],
       "spec": "SPEC-4 2.3-d, 4.1-a, 6.1-b, 6.5-a, 9.1-g, 11-a; SPEC-1 2.3-b, 2.4-e; SPEC-2 9-a"
@@ -78708,7 +78708,7 @@
         },
         {
           "path": "crates/engine/src/streaming/lod_object_material.rs",
-          "anchor": "if let Some(sunlight) = weather.color(\"sunlight\", time) {"
+          "anchor": "let weather_lighting = match weather_lighting_at(weather, timing, hour) {"
         }
       ],
       "spec": "SPEC-4 2.3-d, 4.1-a, 6.1-b, 6.5-a, 9.1-g, 11-a; SPEC-1 2.3-b, 2.4-e; SPEC-2 9-a"
@@ -78755,7 +78755,7 @@
         },
         {
           "path": "crates/engine/src/streaming/lod_object_material.rs",
-          "anchor": "if let Some(sunlight) = weather.color(\"sunlight\", time) {"
+          "anchor": "let weather_lighting = match weather_lighting_at(weather, timing, hour) {"
         }
       ],
       "spec": "SPEC-4 2.3-d, 4.1-a, 6.1-b, 6.5-a, 9.1-g, 11-a; SPEC-1 2.3-b, 2.4-e; SPEC-2 9-a"
@@ -78791,7 +78791,7 @@
         },
         {
           "path": "crates/engine/src/streaming/lod_object_material.rs",
-          "anchor": "if let Some(sunlight) = weather.color(\"sunlight\", time) {"
+          "anchor": "let weather_lighting = match weather_lighting_at(weather, timing, hour) {"
         }
       ],
       "spec": "SPEC-4 2.3-d, 4.1-a, 6.1-b, 6.5-a, 9.1-g, 11-a; SPEC-1 2.3-b, 2.4-e; SPEC-2 9-a"
@@ -78827,7 +78827,7 @@
         },
         {
           "path": "crates/engine/src/streaming/lod_object_material.rs",
-          "anchor": "if let Some(sunlight) = weather.color(\"sunlight\", time) {"
+          "anchor": "let weather_lighting = match weather_lighting_at(weather, timing, hour) {"
         }
       ],
       "spec": "SPEC-4 2.3-d, 4.1-a, 6.1-b, 6.5-a, 9.1-g, 11-a; SPEC-1 2.3-b, 2.4-e; SPEC-2 9-a"
