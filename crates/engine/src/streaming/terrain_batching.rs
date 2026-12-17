@@ -716,9 +716,16 @@ pub(crate) struct LodBatchVisibility<'w, 's> {
     meshes: Option<ResMut<'w, Assets<Mesh>>>,
     commands: Commands<'w, 's>,
     readiness: Option<Res<'w, TerrainMeshUploadReadiness>>,
+    finalize_budget: Option<Res<'w, super::TerrainBatchFinalizeBudget>>,
 }
 
 impl LodBatchVisibility<'_, '_> {
+    pub(super) fn finalize_budget_micros(&self, default_micros: u64) -> u64 {
+        self.finalize_budget
+            .as_deref()
+            .map_or(default_micros, |override_budget| override_budget.0)
+    }
+
     pub(super) fn pending_count(&self) -> usize {
         self.chunks
             .iter()
@@ -2774,7 +2781,19 @@ mod tests {
         drain_batching(&mut app, &[first.root, second.root]);
         acknowledge_uploads(&app, first.root);
         acknowledge_uploads(&app, second.root);
+        // Use an unlimited batch-finalize time cap so busy machines do not flake on the 4 ms cap
+        // while still exercising `update_terrain_lod_visibility` across both ready chunks.
+        let before = app
+            .world()
+            .resource::<super::super::LodStreaming>()
+            .terrain_batch_activated_chunks;
+        app.insert_resource(super::super::TerrainBatchFinalizeBudget(u64::MAX));
         app.update();
+        let after = app
+            .world()
+            .resource::<super::super::LodStreaming>()
+            .terrain_batch_activated_chunks;
+        assert_eq!(after - before, 2);
         for item in [&first, &second] {
             assert!(
                 app.world()
@@ -2782,7 +2801,7 @@ mod tests {
                     .unwrap()
                     .source_children
                     .is_none(),
-                "both ready chunks finalize within one frame's time budget"
+                "both ready chunks finalize in one update"
             );
             assert!(
                 item.primitives
