@@ -1,6 +1,7 @@
 //! Feature-gated, opt-in probe of two authored placements in streamed game cells.
 use crate::{
     config::EngineConfig,
+    exit_reason::ExitReason,
     physics::{MoveMode, PlayerBody},
     sky::CameraSpace,
     streaming::{
@@ -164,6 +165,7 @@ fn inspect(
     physics: ReadRapierContext,
     hierarchy: Query<(Option<&FormId>, Option<&Name>, Option<&ChildOf>)>,
     mut exit: MessageWriter<AppExit>,
+    exit_reason: Option<Res<ExitReason>>,
 ) {
     if state.done {
         return;
@@ -185,6 +187,10 @@ fn inspect(
     {
         let result = serde_json::json!({"form_id":format!("{:08x}",state.id),"interior":state.interior,"policy_off":policy_off,"passed":false,"reason":reason});
         std::fs::write(&state.output, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+        info!(target: "scene_placement_probe", reason, "scene placement probe timed out; exiting");
+        if let Some(exit_reason) = exit_reason.as_deref() {
+            exit_reason.set(format!("scene placement probe timed out: {reason}"));
+        }
         exit.write(AppExit::Success);
         state.done = true;
         return;
@@ -302,13 +308,38 @@ fn inspect(
     }
     let result = serde_json::json!({"form_id":format!("{:08x}",state.id),"interior":state.interior,"resident_cells":metrics.resident_cells,"assets_ready":metrics.assets_ready,"asset_failures":metrics.asset_load_failures,"transform_max_error":transform_error,"matched_rays":matched,"mismatched_rays":misses,"rays_blocked_by_other_scene_colliders":blocked,"policy_off":policy_off,"ray_hits":ray_hits,"passed":transform_error<0.05&&(policy_off||matched>=4&&misses==0)&&metrics.asset_load_failures==0});
     std::fs::write(&state.output, serde_json::to_vec_pretty(&result).unwrap()).unwrap();
+    info!(target: "scene_placement_probe", "scene placement probe finished; exiting");
+    if let Some(exit_reason) = exit_reason.as_deref() {
+        exit_reason.set("scene placement probe complete");
+    }
     exit.write(AppExit::Success);
     state.done = true;
 }
 
 #[cfg(test)]
 mod tests {
-    use super::timeout_reason;
+    use super::{Probe, inspect, timeout_reason};
+    use crate::{
+        exit_reason::ExitReason,
+        streaming::{RenderOrigin, StreamingMetrics},
+        world::components::FormId,
+    };
+    use bevy::prelude::*;
+    use bevy_rapier3d::prelude::{
+        Collider, DefaultRapierContext, RapierContextColliders, RapierContextJoints,
+        RapierContextSimulation, RapierRigidBodySet,
+    };
+    use std::time::Duration;
+
+    fn run_until_exit(mut app: App) -> AppExit {
+        for _ in 0..8 {
+            app.update();
+            if let Some(exit) = app.should_exit() {
+                return exit;
+            }
+        }
+        panic!("probe test app did not emit AppExit within 8 frames");
+    }
 
     #[test]
     fn deadline_identifies_incomplete_probe_state() {
@@ -329,5 +360,99 @@ mod tests {
             timeout_reason(120.0, true, true, true),
             Some("probe did not stabilize")
         );
+    }
+
+    #[test]
+    fn inspect_records_timeout_exit_reason_across_app_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = dir.path().join("probe-timeout.json");
+        let mut time = Time::<Real>::default();
+        time.advance_by(Duration::from_secs(121));
+
+        let mut app = App::new();
+        app.add_message::<AppExit>()
+            .init_resource::<ExitReason>()
+            .insert_resource(time)
+            .insert_resource(StreamingMetrics::default())
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(Probe {
+                id: 0x12df8,
+                interior: true,
+                position: Vec3::ZERO,
+                rotation: [0.0; 3],
+                vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                triangles: vec![[0, 1, 2]],
+                initialized: false,
+                done: false,
+                started_at: Some(0.0),
+                stable_since: None,
+                output: output.to_string_lossy().into_owned(),
+            })
+            .add_systems(Last, inspect)
+            .set_runner(run_until_exit);
+
+        let exit_reason = app.world().resource::<ExitReason>().clone();
+        let exit = app.run();
+        assert_eq!(exit, AppExit::Success);
+        assert_eq!(
+            exit_reason.get().as_deref(),
+            Some("scene placement probe timed out: probe initialization did not complete")
+        );
+        assert!(output.exists());
+    }
+
+    #[test]
+    fn inspect_records_completion_exit_reason_across_app_run() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let output = dir.path().join("probe-complete.json");
+        let mut time = Time::<Real>::default();
+        time.advance_by(Duration::from_secs(6));
+
+        let mut app = App::new();
+        app.add_message::<AppExit>()
+            .init_resource::<ExitReason>()
+            .insert_resource(time)
+            .insert_resource(StreamingMetrics {
+                resident_cells: 1,
+                ..default()
+            })
+            .insert_resource(RenderOrigin(IVec2::ZERO))
+            .insert_resource(Probe {
+                id: 0x12df8,
+                interior: true,
+                position: Vec3::ZERO,
+                rotation: [0.0; 3],
+                vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                triangles: vec![[0, 1, 2]],
+                initialized: true,
+                done: false,
+                started_at: Some(0.0),
+                stable_since: Some(0.0),
+                output: output.to_string_lossy().into_owned(),
+            })
+            .add_systems(Last, inspect)
+            .set_runner(run_until_exit);
+
+        app.world_mut().spawn((
+            DefaultRapierContext,
+            RapierContextSimulation::default(),
+            RapierContextColliders::default(),
+            RapierContextJoints::default(),
+            RapierRigidBodySet::default(),
+        ));
+        app.world_mut().spawn((
+            FormId(0x12df8),
+            GlobalTransform::IDENTITY,
+            Collider::cuboid(1.0, 1.0, 1.0),
+        ));
+
+        let exit_reason = app.world().resource::<ExitReason>().clone();
+        let exit = app.run();
+        assert_eq!(exit, AppExit::Success);
+        assert_eq!(
+            exit_reason.get().as_deref(),
+            Some("scene placement probe complete")
+        );
+        assert!(output.exists());
     }
 }

@@ -2,6 +2,7 @@ use crate::{
     color_pipeline::{SceneGradeSource, SkyrimCinematicPostPlugin},
     config::{EngineConfig, MAX_IO_THREADS},
     console::{ConsolePlugin, console_closed},
+    exit_reason::ExitReason,
     extensions::{open_features, read_data_extensions},
     metrics::{AcceptanceCapture, AcceptanceMetricsPlugin, save_acceptance_screenshot},
     pacing::{StreamingBenchmarkPhase, StreamingBenchmarkRoute},
@@ -47,7 +48,10 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
     render::view::screenshot::Screenshot,
     tasks::{IoTaskPool, TaskPoolBuilder},
-    window::{MonitorSelection, PresentMode, WindowLevel, WindowPlugin, WindowPosition},
+    window::{
+        ClosingWindow, MonitorSelection, PresentMode, WindowCloseRequested, WindowClosed,
+        WindowLevel, WindowPlugin, WindowPosition,
+    },
     winit::WinitSettings,
 };
 use color_eyre::Result;
@@ -55,6 +59,7 @@ use color_eyre::eyre::WrapErr;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Deserialize;
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -327,7 +332,33 @@ fn open_world_catalogs_serial(
 }
 
 /// Prepare the selected world or fixture and run the engine with its available optional resources.
-pub fn run(mut config: EngineConfig) -> Result<()> {
+pub fn run(config: EngineConfig) -> Result<()> {
+    match run_inner(config) {
+        Ok(exit) => {
+            log_engine_exit(&exit.exit, &exit.reason);
+            finished(&exit.exit)
+        }
+        Err(EarlyRunFailure(error)) => {
+            eprintln!("engine exiting: startup failed: {error}");
+            Err(error)
+        }
+    }
+}
+
+struct CompletedRun {
+    exit: AppExit,
+    reason: String,
+}
+
+struct EarlyRunFailure(color_eyre::Report);
+
+impl<E: Into<color_eyre::Report>> From<E> for EarlyRunFailure {
+    fn from(error: E) -> Self {
+        Self(error.into())
+    }
+}
+
+fn run_inner(mut config: EngineConfig) -> std::result::Result<CompletedRun, EarlyRunFailure> {
     validate_fixture_selection(&config)?;
     // Before any asset or database file opens: macOS starts the engine with a soft limit of 256.
     crate::open_file_limit::raise_and_report();
@@ -581,7 +612,8 @@ pub fn run(mut config: EngineConfig) -> Result<()> {
                 {
                     return Err(color_eyre::eyre::eyre!(
                         "--visual-profile skyrim takes its sky and fog from a weather record: {error}"
-                    ));
+                    )
+                    .into());
                 }
                 Err(error) => {
                     eprintln!(
@@ -926,16 +958,166 @@ pub fn run(mut config: EngineConfig) -> Result<()> {
     }
     // `RenderPlugin` only `init_resource`s its default handler, so this one wins wherever it is
     // inserted.
+    install_exit_reason_tracking(&mut app);
     app.insert_resource(RenderErrorHandler(handle_render_error));
     let missing_nif_alpha = app
         .world()
         .resource::<crate::nif_material::MissingNifAlphaData>()
         .clone();
-    let exit = app.run();
+    let (exit, reason) = run_app_with_exit_reason(&mut app, shots_active, benchmark_active);
     drop(app);
     missing_nif_alpha.report();
     drop(streaming_fixture_dir);
-    finished(&exit)
+    Ok(CompletedRun { exit, reason })
+}
+
+/// Process exit code Bevy's `TerminalCtrlCHandlerPlugin` emits on Ctrl+C / SIGINT.
+const EXIT_SIGINT: u8 = 130;
+
+const REASON_CLOSE_REQUESTED: &str = "window close requested";
+const REASON_ALL_CLOSED: &str = "all windows closed";
+
+fn install_exit_reason_tracking(app: &mut App) {
+    app.init_resource::<ExitReason>()
+        .add_systems(Last, record_exit_reason.after(bevy::window::ExitSystems));
+}
+
+fn run_app_with_exit_reason(
+    app: &mut App,
+    shots_active: bool,
+    benchmark_active: bool,
+) -> (AppExit, String) {
+    // Clone the shared handle before `App::run` moves the populated `App` into its runner and
+    // replaces `app` with `App::empty()`.
+    let exit_reason = app.world().get_resource::<ExitReason>().cloned();
+    let exit = app.run();
+    let reason = exit_reason
+        .and_then(|recorded| recorded.get())
+        // A closed window does not explain a failed run: an error can arrive in the same frame,
+        // after the window reason is recorded.
+        .filter(|reason| {
+            exit.is_success()
+                || ![REASON_CLOSE_REQUESTED, REASON_ALL_CLOSED].contains(&reason.as_str())
+        })
+        .unwrap_or_else(|| default_exit_reason(&exit, shots_active, benchmark_active));
+    (exit, reason)
+}
+
+#[derive(Default)]
+struct WindowCloseState {
+    /// Windows that received [`WindowCloseRequested`] (or [`ClosingWindow`]) and have not yet been
+    /// removed.
+    pending_close_requests: HashSet<Entity>,
+    /// True once the last open window closed after a close request; cleared if a window is open.
+    all_closed_after_request: bool,
+    /// True once the last open window closed without a close request; cleared if a window is open.
+    all_closed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_exit_reason(
+    mut close_requests: MessageReader<WindowCloseRequested>,
+    mut closed: MessageReader<WindowClosed>,
+    mut removed_windows: RemovedComponents<Window>,
+    closing_windows: Query<Entity, With<ClosingWindow>>,
+    open_windows: Query<(), With<Window>>,
+    mut exits: MessageReader<AppExit>,
+    mut state: Local<WindowCloseState>,
+    reason: Res<ExitReason>,
+) {
+    let mut close_requested_now = false;
+    for event in close_requests.read() {
+        state.pending_close_requests.insert(event.window);
+        close_requested_now = true;
+    }
+    for window in closing_windows.iter() {
+        state.pending_close_requests.insert(window);
+    }
+
+    let mut requested_window_closed_now = false;
+    let mut any_window_closed_now = false;
+    for window in removed_windows.read() {
+        any_window_closed_now = true;
+        if state.pending_close_requests.remove(&window) {
+            requested_window_closed_now = true;
+        }
+    }
+    for event in closed.read() {
+        any_window_closed_now = true;
+        if state.pending_close_requests.remove(&event.window) {
+            requested_window_closed_now = true;
+        }
+    }
+
+    let no_open_windows = open_windows.is_empty();
+    if no_open_windows {
+        if requested_window_closed_now {
+            state.all_closed_after_request = true;
+        } else if any_window_closed_now {
+            state.all_closed = true;
+        }
+    } else {
+        state.all_closed_after_request = false;
+        state.all_closed = false;
+    }
+
+    let mut saw_success_exit = false;
+    for exit in exits.read() {
+        if exit.is_success() {
+            saw_success_exit = true;
+        }
+    }
+    if !saw_success_exit {
+        return;
+    }
+
+    if close_requested_now
+        || requested_window_closed_now
+        || state.all_closed_after_request
+        || (no_open_windows && !state.pending_close_requests.is_empty())
+    {
+        reason.set(REASON_CLOSE_REQUESTED);
+    } else if (any_window_closed_now && no_open_windows) || state.all_closed {
+        reason.set(REASON_ALL_CLOSED);
+    }
+}
+
+fn default_exit_reason(exit: &AppExit, shots_active: bool, benchmark_active: bool) -> String {
+    match exit {
+        AppExit::Success => {
+            if shots_active {
+                "shots run complete".to_owned()
+            } else if benchmark_active {
+                "benchmark complete".to_owned()
+            } else {
+                "application exit requested".to_owned()
+            }
+        }
+        AppExit::Error(code) if code.get() == EXIT_DEVICE_LOST => {
+            format!("GPU device lost (exit code {})", code.get())
+        }
+        AppExit::Error(code) if code.get() == EXIT_SIGINT => {
+            format!("interrupted by Ctrl+C / SIGINT (exit code {})", code.get())
+        }
+        AppExit::Error(code) => {
+            if shots_active {
+                format!("shots run failed (exit code {})", code.get())
+            } else if benchmark_active {
+                format!("benchmark failed (exit code {})", code.get())
+            } else {
+                format!("run failed (exit code {})", code.get())
+            }
+        }
+    }
+}
+
+fn log_engine_exit(exit: &AppExit, reason: &str) {
+    match exit {
+        AppExit::Success => info!(reason, "engine exiting: {reason}"),
+        AppExit::Error(code) => {
+            error!(exit_code = code.get(), reason, "engine exiting: {reason}")
+        }
+    }
 }
 
 /// Process exit code for a run that ended because the GPU device was lost.
@@ -983,13 +1165,18 @@ fn handle_render_error(
     main_world: &mut World,
     _render_world: &mut World,
 ) -> RenderErrorPolicy {
-    if matches!(error.ty, ErrorType::DeviceLost) {
+    let reason = if matches!(error.ty, ErrorType::DeviceLost) {
         error!(
             description = %error.description,
             "the GPU device was lost; quitting"
         );
+        format!("GPU device lost: {}", error.description)
     } else {
         error!("Quitting the application due to {:?} RenderError", error.ty);
+        format!("render error ({:?}): {}", error.ty, error.description)
+    };
+    if let Some(exit_reason) = main_world.get_resource::<ExitReason>() {
+        exit_reason.set(reason);
     }
     main_world.write_message(exit_for_render_error(error));
     RenderErrorPolicy::StopRendering
@@ -3122,6 +3309,7 @@ fn capture_acceptance_screenshot(
     grass: Option<Res<crate::grass::GrassMetrics>>,
     grass_renderer: Option<Res<crate::grass_render::GrassRenderMetrics>>,
     mut exit: MessageWriter<AppExit>,
+    exit_reason: Option<Res<ExitReason>>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
 ) {
     let Some(path) = &config.acceptance_screenshot else {
@@ -3137,6 +3325,9 @@ fn capture_acceptance_screenshot(
         error!(
             "grass failed to prepare the requested acceptance screenshot; inspect grass diagnostics and upload/cache budgets"
         );
+        if let Some(reason) = exit_reason.as_deref() {
+            reason.set("grass failed before acceptance screenshot");
+        }
         exit.write(AppExit::error());
         return;
     }
@@ -4115,6 +4306,252 @@ mod tests {
         assert!(error.to_string().contains("GPU device was lost"), "{error}");
         let other = finished(&AppExit::error()).expect_err("a failed run is an error");
         assert!(other.downcast_ref::<DeviceLost>().is_none());
+    }
+
+    fn bounded_test_runner(
+        frames: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> impl FnOnce(App) -> AppExit {
+        move |mut app: App| {
+            for _ in 0..16 {
+                frames.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                app.update();
+                if let Some(exit) = app.should_exit() {
+                    return exit;
+                }
+            }
+            panic!("test runner did not observe AppExit within 16 frames");
+        }
+    }
+
+    #[test]
+    fn exit_reason_records_first_reason_and_defaults_cover_every_exit_code() {
+        let recorded = ExitReason::default();
+        assert_eq!(recorded.get(), None);
+        recorded.set("window close requested");
+        recorded.set("later reason ignored");
+        assert_eq!(recorded.get().as_deref(), Some("window close requested"));
+
+        assert_eq!(
+            default_exit_reason(&AppExit::Success, false, false),
+            "application exit requested"
+        );
+        assert_eq!(
+            default_exit_reason(&AppExit::Success, true, false),
+            "shots run complete"
+        );
+        assert_eq!(
+            default_exit_reason(&AppExit::Success, false, true),
+            "benchmark complete"
+        );
+        assert!(
+            default_exit_reason(&AppExit::from_code(EXIT_DEVICE_LOST), false, false)
+                .contains("GPU device lost")
+        );
+        assert!(
+            default_exit_reason(&AppExit::from_code(EXIT_SIGINT), false, false)
+                .contains("Ctrl+C / SIGINT")
+        );
+        assert!(default_exit_reason(&AppExit::error(), true, false).contains("shots run failed"));
+        assert!(default_exit_reason(&AppExit::error(), false, true).contains("benchmark failed"));
+    }
+
+    #[test]
+    fn an_error_in_the_window_close_frame_keeps_the_error_reason() {
+        let frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut app = App::new();
+        app.add_message::<WindowCloseRequested>()
+            .add_message::<WindowClosed>();
+        install_exit_reason_tracking(&mut app);
+        app.add_systems(
+            Update,
+            |mut close: MessageWriter<WindowCloseRequested>, mut exit: MessageWriter<AppExit>| {
+                close.write(WindowCloseRequested {
+                    window: Entity::PLACEHOLDER,
+                });
+                exit.write(AppExit::Success);
+            },
+        )
+        // The error arrives after the window reason is recorded.
+        .add_systems(
+            Last,
+            (|mut exit: MessageWriter<AppExit>| {
+                exit.write(AppExit::error());
+            })
+            .after(record_exit_reason),
+        );
+        app.set_runner(bounded_test_runner(frames));
+
+        let (exit, reason) = run_app_with_exit_reason(&mut app, false, true);
+        assert!(exit.is_error());
+        assert!(reason.contains("benchmark failed"), "{reason}");
+    }
+
+    #[test]
+    fn recorded_exit_reason_survives_app_run() {
+        let frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut app = App::new();
+        app.add_plugins(WindowPlugin {
+            primary_window: None,
+            exit_condition: bevy::window::ExitCondition::DontExit,
+            ..default()
+        });
+        install_exit_reason_tracking(&mut app);
+        app.set_runner(bounded_test_runner(frames.clone()))
+            .add_systems(Update, |world: &mut World| {
+                let mut render_world = World::new();
+                let _ = handle_render_error(
+                    &render_error(ErrorType::OutOfMemory),
+                    world,
+                    &mut render_world,
+                );
+            });
+
+        let (exit, reason) = run_app_with_exit_reason(&mut app, true, true);
+        assert_eq!(frames.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(exit, AppExit::error());
+        assert!(
+            app.world().get_resource::<ExitReason>().is_none(),
+            "Bevy replaces the caller App with App::empty() during App::run()"
+        );
+        assert!(
+            reason.contains("render error (OutOfMemory)"),
+            "expected recorded render error to survive App::run(), got: {reason}"
+        );
+    }
+
+    #[test]
+    fn unrecorded_exit_falls_back_to_default_reason_across_app_run() {
+        let frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut app = App::new();
+        app.add_plugins(WindowPlugin {
+            primary_window: None,
+            exit_condition: bevy::window::ExitCondition::DontExit,
+            ..default()
+        });
+        install_exit_reason_tracking(&mut app);
+        app.set_runner(bounded_test_runner(frames.clone()))
+            .add_systems(Update, |mut exit: MessageWriter<AppExit>| {
+                exit.write(AppExit::Success);
+            });
+
+        let (exit, reason) = run_app_with_exit_reason(&mut app, false, true);
+        assert_eq!(frames.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(exit, AppExit::Success);
+        assert_eq!(reason, "benchmark complete");
+    }
+
+    #[test]
+    fn window_close_requested_survives_two_frame_close_across_app_run() {
+        let frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut app = App::new();
+        app.add_plugins(WindowPlugin {
+            primary_window: Some(Window::default()),
+            ..default()
+        });
+        install_exit_reason_tracking(&mut app);
+        app.set_runner(bounded_test_runner(frames.clone()))
+            .add_systems(
+                Update,
+                |mut sent: Local<bool>,
+                 windows: Query<Entity, With<Window>>,
+                 mut close_requests: MessageWriter<WindowCloseRequested>| {
+                    if !*sent && let Some(window) = windows.iter().next() {
+                        close_requests.write(WindowCloseRequested { window });
+                        *sent = true;
+                    }
+                },
+            );
+
+        // Pass `benchmark_active = true` so losing the window-close reason would fall back to
+        // `"benchmark complete"`. No winit backend is registered, so `WindowClosed` is never
+        // emitted.
+        let (exit, reason) = run_app_with_exit_reason(&mut app, false, true);
+        assert_eq!(
+            frames.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "Bevy close_when_requested marks ClosingWindow on frame 1 and despawns on frame 2"
+        );
+        assert_eq!(exit, AppExit::Success);
+        assert_eq!(reason, "window close requested");
+    }
+
+    #[test]
+    fn direct_window_despawn_records_all_windows_closed_across_app_run() {
+        let frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut app = App::new();
+        app.add_plugins(WindowPlugin {
+            primary_window: Some(Window::default()),
+            ..default()
+        });
+        install_exit_reason_tracking(&mut app);
+        app.set_runner(bounded_test_runner(frames.clone()))
+            .add_systems(
+                Update,
+                |mut commands: Commands, windows: Query<Entity, With<Window>>| {
+                    for window in &windows {
+                        commands.entity(window).despawn();
+                    }
+                },
+            );
+
+        let (exit, reason) = run_app_with_exit_reason(&mut app, false, true);
+        assert_eq!(frames.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(exit, AppExit::Success);
+        assert_eq!(reason, "all windows closed");
+    }
+
+    #[test]
+    fn closing_secondary_window_does_not_mislabel_later_benchmark_exit() {
+        let frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut app = App::new();
+        app.add_plugins(WindowPlugin {
+            primary_window: Some(Window::default()),
+            ..default()
+        });
+        install_exit_reason_tracking(&mut app);
+        let secondary = app.world_mut().spawn(Window::default()).id();
+        app.set_runner(bounded_test_runner(frames.clone()))
+            .add_systems(
+                Update,
+                move |mut tick: Local<u8>,
+                      mut close_requests: MessageWriter<WindowCloseRequested>,
+                      mut exit: MessageWriter<AppExit>| {
+                    *tick += 1;
+                    match *tick {
+                        1 => {
+                            close_requests.write(WindowCloseRequested { window: secondary });
+                        }
+                        3 => {
+                            exit.write(AppExit::Success);
+                        }
+                        _ => {}
+                    }
+                },
+            );
+
+        let (exit, reason) = run_app_with_exit_reason(&mut app, false, true);
+        assert_eq!(frames.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(exit, AppExit::Success);
+        assert_eq!(reason, "benchmark complete");
+    }
+
+    #[test]
+    fn handle_render_error_records_exit_reason_on_main_world() {
+        let mut main_world = World::new();
+        main_world.init_resource::<Messages<AppExit>>();
+        main_world.init_resource::<ExitReason>();
+        let mut render_world = World::new();
+        let _ = handle_render_error(
+            &render_error(ErrorType::DeviceLost),
+            &mut main_world,
+            &mut render_world,
+        );
+        assert!(
+            main_world
+                .resource::<ExitReason>()
+                .get()
+                .is_some_and(|reason| reason.contains("GPU device lost"))
+        );
     }
 
     /// The streaming fixture's own systems over its own fixture database, with no window, GPU or
