@@ -863,6 +863,39 @@ class ScenarioFileTest(unittest.TestCase):
             self.assertEqual(args[args.index("--grid-x") + 1], defaults[f"{prefix}GridX"], scenario)
             self.assertEqual(args[args.index("--grid-y") + 1], defaults[f"{prefix}GridY"], scenario)
 
+    def test_phase2_acceptance_keeps_screenshot_flag_out_of_timed_runs(self):
+        script = (REPO / "scripts" / "phase2-acceptance.ps1").read_text(encoding="utf-8")
+        self.assertIn('"--acceptance-screenshot"', script)
+        before_screenshot_block, screenshot_block = script.split("# Capture the scenario screenshot", 1)
+        self.assertNotIn("--acceptance-screenshot", before_screenshot_block)
+        # Only the untimed screenshot run itself should carry --acceptance-screenshot, skip
+        # streaming, use a short duration, and relax the --accept-* thresholds so engine defaults
+        # cannot fail a visual-only capture.
+        screenshot_run = re.search(
+            r'if\s*\(\s*\$scenario\.name\s*-ne\s*"streaming"\s*\)\s*\{(?P<body>.*?\n                \})',
+            screenshot_block,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(screenshot_run)
+        body = screenshot_run.group("body")
+        self.assertIn("$commonArguments", body)
+        self.assertNotIn("$baseArguments", body)
+        self.assertIn('"--acceptance-screenshot"', body)
+        for flag, value in (
+            ("--accept-min-fps", "0"),
+            ("--accept-p95-ms", "1000000"),
+            ("--accept-max-memory-growth-gib", "1000000"),
+        ):
+            self.assertIn(f'"{flag}", "{value}"', body)
+        self.assertRegex(
+            screenshot_block,
+            r'\$performance\.Keys\s*\|\s*Where-Object\s*\{\s*\$_\s*-ne\s*"streaming"\s*\}',
+        )
+        close_script = (REPO / "scripts" / "phase2-close.ps1").read_text(encoding="utf-8")
+        visual_block, profiling_block = close_script.split("$minimumDurations =", 1)
+        self.assertRegex(visual_block, r'if\s*\(\s*\$scenario\s*-eq\s*"streaming"\s*\)')
+        self.assertNotIn("streaming", profiling_block.split("foreach ($scenario", 1)[1])
+
     def test_route_scenarios_point_at_route_files_and_get_long_enough_windows(self):
         for name in ("travel", "check"):
             scenario = self.scenarios[name]

@@ -300,19 +300,24 @@ else {
             }
             foreach ($scenario in $scenarios) {
                 $runs = @()
+                $commonArguments = @("--no-grass") + $scenario.arguments + @(
+                    "--profile-scenario", $scenario.name,
+                    "--profile-commit", $commit, "--profile-hardware", $hardware
+                )
+                if ($dirty) { $commonArguments += "--profile-dirty-worktree" }
+                $baseArguments = $commonArguments + @(
+                    "--benchmark-duration", "$($scenario.seconds)",
+                    "--accept-min-fps", "$MinimumFps", "--accept-p95-ms", "$MaximumP95Ms",
+                    "--accept-max-memory-growth-gib", "$MaximumMemoryGrowthGiB"
+                )
                 for ($run = 1; $run -le $Repetitions; $run++) {
                     $runDirectory = Join-Path $directories.profiling "$($scenario.name)\run-$run"
                     New-Item -ItemType Directory -Force -Path $runDirectory | Out-Null
-                    $screenshot = Join-Path $directories.screenshots "$($scenario.name).png"
-                    $arguments = @("--no-grass") + $scenario.arguments + @(
-                        "--benchmark-duration", "$($scenario.seconds)", "--benchmark-output", (Join-Path $runDirectory "acceptance.json"),
-                        "--profile-output", $runDirectory, "--profile-scenario", $scenario.name, "--profile-run-id", "run-$run",
-                        "--profile-commit", $commit, "--profile-hardware", $hardware,
-                        "--accept-min-fps", "$MinimumFps", "--accept-p95-ms", "$MaximumP95Ms",
-                        "--accept-max-memory-growth-gib", "$MaximumMemoryGrowthGiB"
+                    $arguments = $baseArguments + @(
+                        "--benchmark-output", (Join-Path $runDirectory "acceptance.json"),
+                        "--profile-output", $runDirectory,
+                        "--profile-run-id", "run-$run"
                     )
-                    if ($dirty) { $arguments += "--profile-dirty-worktree" }
-                    if ($run -eq 1) { $arguments += @("--acceptance-screenshot", $screenshot) }
                     $execution = Invoke-RecordedCommand "$($scenario.name)-run-$run" $engine $arguments $directories.logs
                     $runtimeLogLines = if (Test-Path -LiteralPath $execution.log) { @(Get-Content -LiteralPath $execution.log) } else { @() }
                     $relevantLogLines = @($runtimeLogLines | Where-Object {
@@ -362,6 +367,30 @@ else {
                         $functional += [ordered]@{ scenario = $scenario.name; run = $run; engine_exit_code = $execution.exit_code; report_present = $false; streaming_failures = $null; runtime_log_clean = $runtimeLogClean; bundle_complete = $bundleComplete; passed = $false }
                     }
                 }
+                # Capture the scenario screenshot in one extra untimed run (except streaming, whose
+                # fixture verifies moving origin/camera and fails when --acceptance-screenshot
+                # freezes them) so timed runs keep their normal streaming origin, camera pose, and
+                # baseline comparability without tripping acceptance limits.
+                if ($scenario.name -ne "streaming") {
+                    $screenshotSeconds = [Math]::Min(2, [Math]::Max(1, [int]$scenario.seconds))
+                    $screenshotDirectory = Join-Path $directories.profiling "$($scenario.name)\screenshot"
+                    New-Item -ItemType Directory -Force -Path $screenshotDirectory | Out-Null
+                    $screenshot = Join-Path $directories.screenshots "$($scenario.name).png"
+                    $screenshotArguments = $commonArguments + @(
+                        "--benchmark-duration", "$screenshotSeconds",
+                        "--benchmark-output", (Join-Path $screenshotDirectory "acceptance.json"),
+                        "--profile-output", $screenshotDirectory,
+                        "--profile-run-id", "screenshot",
+                        "--accept-min-fps", "0",
+                        "--accept-p95-ms", "1000000",
+                        "--accept-max-memory-growth-gib", "1000000",
+                        "--acceptance-screenshot", $screenshot
+                    )
+                    $screenshotExecution = Invoke-RecordedCommand "$($scenario.name)-screenshot" $engine $screenshotArguments $directories.logs
+                    if ($screenshotExecution.exit_code -ne 0) {
+                        [void]$failures.Add("screenshot run failed for scenario $($scenario.name) (exit $($screenshotExecution.exit_code))")
+                    }
+                }
                 if ($runs.Count -gt 0) {
                     $performance[$scenario.name] = [ordered]@{
                         # Where these medians were measured, stored beside them in the baseline (see
@@ -395,7 +424,7 @@ foreach ($scenario in $expectedScenarios) {
     }
 }
 $screenshotEvidence = @()
-foreach ($scenario in $performance.Keys) {
+foreach ($scenario in ($performance.Keys | Where-Object { $_ -ne "streaming" })) {
     $path = Join-Path $directories.screenshots "$scenario.png"
     $present = Test-Path -LiteralPath $path -PathType Leaf
     $screenshotEvidence += [ordered]@{
