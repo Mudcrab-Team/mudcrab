@@ -6394,4 +6394,211 @@ mod tests {
         );
         assert!(!disabled.grass);
     }
+
+    /// RF-TIME-001 / RF-CAM-007: camera follow and HDR eye adaptation read one shared
+    /// `RetailFrameClock` updated once per frame in `First`, so running both does not
+    /// double-advance frame history and focus-loss pauses keep huge wall deltas out of it.
+    #[test]
+    fn camera_and_hdr_share_one_frame_timer() {
+        use crate::config::EngineConfig;
+        use crate::physics::{MoveMode, PHYSICS_TIMESTEP, PlayerBody, headless};
+        use crate::retail_hdr::{RetailHdr, add_headless_retail_hdr};
+        use crate::retail_hdr_chain::{RetailFrameClock, register_retail_frame_clock};
+        use crate::world::components::StreamingCamera;
+        use bevy::prelude::*;
+        use bevy::time::TimeUpdateStrategy;
+        use std::time::Duration;
+
+        let mut shared_app = headless::fixture_app_with(|app| {
+            add_headless_retail_hdr(app);
+        });
+        shared_app.insert_resource(EngineConfig::default());
+        let (body, camera) = {
+            let mut bodies = shared_app
+                .world_mut()
+                .query_filtered::<Entity, With<PlayerBody>>();
+            let body = bodies.single(shared_app.world()).unwrap();
+            let mut cameras = shared_app
+                .world_mut()
+                .query_filtered::<Entity, With<StreamingCamera>>();
+            (body, cameras.single(shared_app.world()).unwrap())
+        };
+        shared_app
+            .world_mut()
+            .entity_mut(camera)
+            .insert(RetailHdr::default());
+        let feet = Vec3::new(1_000.0, 300.0, -500.0);
+        shared_app.insert_resource(MoveMode::Walk);
+        shared_app
+            .world_mut()
+            .get_mut::<Transform>(body)
+            .unwrap()
+            .translation = feet;
+
+        // Control app running only `RetailFrameClockPlugin` + `drive_retail_hdr` over the exact
+        // same frame sequence.
+        let mut solo_hdr_app = App::new();
+        solo_hdr_app.add_plugins(MinimalPlugins);
+        register_retail_frame_clock(&mut solo_hdr_app);
+        solo_hdr_app
+            .insert_resource(EngineConfig::default())
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+                PHYSICS_TIMESTEP,
+            )));
+        add_headless_retail_hdr(&mut solo_hdr_app);
+        let solo_camera = solo_hdr_app.world_mut().spawn(RetailHdr::default()).id();
+        solo_hdr_app.update();
+
+        for _ in 0..8 {
+            shared_app.update();
+            solo_hdr_app.update();
+        }
+        let cam_before = shared_app
+            .world()
+            .get::<Transform>(camera)
+            .unwrap()
+            .translation;
+
+        // Move the body smoothly within snap range so the camera follow spring actively steps on
+        // the next spike frame, and check both the camera spring response and HDR adaptation.
+        let shifted = feet + Vec3::new(2.0, 0.0, 0.0);
+        shared_app
+            .world_mut()
+            .get_mut::<Transform>(body)
+            .unwrap()
+            .translation = shifted;
+        shared_app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            100,
+        )));
+        solo_hdr_app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+            100,
+        )));
+        shared_app.update();
+        solo_hdr_app.update();
+
+        let shared_clock = shared_app.world().resource::<RetailFrameClock>();
+        let solo_clock = solo_hdr_app.world().resource::<RetailFrameClock>();
+        assert_eq!(
+            shared_clock, solo_clock,
+            "sharing RetailFrameClock across camera follow and HDR must record each frame once"
+        );
+        let shared_hdr = shared_app.world().get::<RetailHdr>(camera).unwrap().adapt;
+        let solo_hdr = solo_hdr_app
+            .world()
+            .get::<RetailHdr>(solo_camera)
+            .unwrap()
+            .adapt;
+        assert_eq!(
+            shared_hdr, solo_hdr,
+            "HDR adaptation must match a standalone clock when camera follow also reads it"
+        );
+        let cam_after = shared_app
+            .world()
+            .get::<Transform>(camera)
+            .unwrap()
+            .translation;
+        assert!(
+            cam_after.x > cam_before.x && cam_after.x < shifted.x,
+            "camera follow spring should step partway toward shifted body using shared clock: before={}, after={}, target={}",
+            cam_before.x,
+            cam_after.x,
+            shifted.x
+        );
+    }
+
+    /// Focus loss pauses simulation and refocus consumes one returning frame whose `Time<Real>`
+    /// delta covers unfocused wall time; `RetailFrameClock` must skip both so background time
+    /// neither shifts eye adaptation nor pollutes the trimmed-mean history.
+    #[test]
+    fn focus_loss_and_return_skip_retail_frame_clock() {
+        use crate::config::EngineConfig;
+        use crate::focus_pause::FocusPause;
+        use crate::physics::{MoveMode, PHYSICS_TIMESTEP, PlayerBody, headless};
+        use crate::retail_hdr::{RetailHdr, add_headless_retail_hdr};
+        use crate::retail_hdr_chain::RetailFrameClock;
+        use crate::world::components::StreamingCamera;
+        use bevy::prelude::*;
+        use bevy::time::TimeUpdateStrategy;
+        use bevy::window::PrimaryWindow;
+        use std::time::Duration;
+
+        let mut app = headless::fixture_app_with(|app| {
+            add_headless_retail_hdr(app);
+        });
+        app.insert_resource(EngineConfig::default());
+        let window = app
+            .world_mut()
+            .spawn((
+                Window {
+                    focused: true,
+                    ..default()
+                },
+                PrimaryWindow,
+            ))
+            .id();
+        let (body, camera) = {
+            let mut bodies = app.world_mut().query_filtered::<Entity, With<PlayerBody>>();
+            let body = bodies.single(app.world()).unwrap();
+            let mut cameras = app
+                .world_mut()
+                .query_filtered::<Entity, With<StreamingCamera>>();
+            (body, cameras.single(app.world()).unwrap())
+        };
+        app.world_mut()
+            .entity_mut(camera)
+            .insert(RetailHdr::default());
+        let feet = Vec3::new(1_000.0, 300.0, -500.0);
+        app.insert_resource(MoveMode::Walk);
+        app.world_mut()
+            .get_mut::<Transform>(body)
+            .unwrap()
+            .translation = feet;
+
+        for _ in 0..8 {
+            app.update();
+        }
+        let steady_clock = app.world().resource::<RetailFrameClock>().clone();
+        let shifted = feet + Vec3::new(2.0, 0.0, 0.0);
+        app.world_mut()
+            .get_mut::<Transform>(body)
+            .unwrap()
+            .translation = shifted;
+
+        // Lose focus with a large background delta: virtual time pauses and clock skips it.
+        app.world_mut().get_mut::<Window>(window).unwrap().focused = false;
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs(5)));
+        app.update();
+        assert!(app.world().resource::<FocusPause>().blocks_frame_clock());
+        assert_eq!(app.world().resource::<RetailFrameClock>(), &steady_clock);
+        let cam_while_unfocused = app.world().get::<Transform>(camera).unwrap().translation;
+
+        // Refocus frame: its real delta still covers unfocused time, so returning frame skips too.
+        app.world_mut().get_mut::<Window>(window).unwrap().focused = true;
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs(5)));
+        app.update();
+        assert!(app.world().resource::<FocusPause>().blocks_frame_clock());
+        assert_eq!(app.world().resource::<RetailFrameClock>(), &steady_clock);
+        assert_eq!(
+            app.world().get::<Transform>(camera).unwrap().translation,
+            cam_while_unfocused
+        );
+
+        // Next focused frame resumes normal simulation and records cleanly without the 5s spike.
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
+            PHYSICS_TIMESTEP,
+        )));
+        app.update();
+        assert!(!app.world().resource::<FocusPause>().blocks_frame_clock());
+        let mut expected_clock = steady_clock;
+        expected_clock.advance(PHYSICS_TIMESTEP, &EngineConfig::default().retail_hdr);
+        assert_eq!(app.world().resource::<RetailFrameClock>(), &expected_clock);
+        let cam_resumed = app.world().get::<Transform>(camera).unwrap().translation;
+        assert!(
+            cam_resumed.x > cam_while_unfocused.x && cam_resumed.x < shifted.x,
+            "resumed camera should step partway toward target: unfocused={}, resumed={}, target={}",
+            cam_while_unfocused.x,
+            cam_resumed.x,
+            shifted.x
+        );
+    }
 }

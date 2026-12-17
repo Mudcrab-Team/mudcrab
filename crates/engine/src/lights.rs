@@ -627,6 +627,7 @@ fn activate_deferred_lights(
 
 impl Plugin for LightsPlugin {
     fn build(&self, app: &mut App) {
+        crate::retail_hdr_chain::register_retail_frame_clock(app);
         app.init_resource::<LightBudget>()
             .init_resource::<LightInputCoverage>()
             .add_systems(Update, record_light_coverage)

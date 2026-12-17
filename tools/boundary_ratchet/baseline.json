@@ -255,7 +255,6 @@
     "console|physics|foreign_write|CursorCapture": 1,
     "console|physics|non_pub_reach|MotionReset": 1,
     "console|physics|non_pub_reach|SprintLatch": 1,
-    "console|platform_infra|non_pub_reach|focus_pause::FocusPause": 2,
     "console|render_passes|foreign_field_reach|SceneToneMapSource.mode": 1,
     "console|room_culling|non_pub_reach|RoomGraphReadiness": 1,
     "console|shots|foreign_field_reach|CaptureFrame.work": 3,
@@ -705,7 +704,6 @@
     "settings|physics|foreign_write|CursorCapture": 2,
     "settings|physics|non_pub_reach|MotionReset": 1,
     "settings|physics|non_pub_reach|SprintLatch": 1,
-    "settings|platform_infra|non_pub_reach|focus_pause::FocusPause": 4,
     "settings|platform_infra|non_pub_reach|focus_pause::FocusPausePlugin": 1,
     "settings|render_passes|foreign_field_reach|SceneGradeOverrides.brightness": 1,
     "settings|render_passes|foreign_field_reach|SceneGradeOverrides.contrast": 1,
@@ -965,5 +963,5 @@
     "world|streaming|non_pub_reach|creation_to_bevy": 2,
     "world|streaming|non_pub_reach|streaming::lod::verify_payload_hash": 2
   },
-  "revision": 8
+  "revision": 9
 }
