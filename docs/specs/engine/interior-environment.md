@@ -55,8 +55,10 @@ repository; ask in #264 for a row. This spec states each fact it relies on.
    - Colour `Color::srgb_u8(directional)`, the same conversion as the exterior sun.
    - Illuminance `PI * AMBIENT_ILLUMINANCE * SunlightScale(XCIM)` (RF-LIGHT-GPU-006: retail
      `DirLightColor = colour x fade 1.0 x SunlightScale`). Alvor's house: 6428.6 lux. An interior
-     on the weather image space, or with a missing image space, uses `SUNLIGHT_SCALE`; this
-     fallback is a Mudcrab decision.
+     without `XCIM` takes `0x167` `DefaultImageSpace` (RF-IMGS-001); an interior on the weather
+     image space, or whose image space or finite `HNAM` `sunlight_scale` is missing, falls back
+     to the `IMGS` constructor default `1.8` (`HdrBlock::IMGS_CONSTRUCTOR_DEFAULT.sunlight_scale`;
+     SPEC-1 §2.4, SPEC-2 §2.1–2.2, [near-lighting.md](near-lighting.md)).
    - Direction (RF-LIGHT-CPU-012): angles converted as unsigned integers, Creation travel
      `(cos a cos b, -sin a cos b, sin b)`, engine travel `(cos a cos b, sin b, sin a cos b)`.
    - No exposure change (RF-LIGHT-GPU-004, RF-IMGS-003). The directional fade is never applied
@@ -77,11 +79,13 @@ repository; ask in #264 for a row. This spec states each fact it relies on.
    at `near + max * (far - near)`, which gives `min(ramp, max)`. Max 0 draws no fog.
    Retail scene fog is `min(saturate((d - near)/(far - near))^power, max)` with a near-to-far
    colour lerp (RF-WATER-011). Bevy has no power term and one colour, so power and the far
-   colour are reported only. A near that is not usable (<= 0 or beyond far) becomes 0.17 of
-   far, as in retail (RF-FOG-001, RF-LIGHT-CPU-023): near 0, far 5000 starts at 850. Near equal to
-   far draws no fog (RF-LIGHT-CPU-021). `far <= 0`
-   draws no fog (retail's far clamp would put the fog's start at 27,853 units, so the picture is
-   the same). The far clamp above 163,840 and the clip distance are not applied.
+   colour are reported only. Both profiles share the SPEC-1 §8.2 normalization
+   ([near-lighting.md](near-lighting.md)): a `far` that is missing, `<= 0`, or above `163,840`
+   clamps to `163,840` (RF-FOG-001), a near that is not usable (missing, `<= 0`, or beyond `far`)
+   becomes `0.17` of `far` (RF-FOG-001, RF-LIGHT-CPU-023: near 0, far 5000 starts at 850), a
+   missing or `[0; 3]` far colour takes the near colour, and missing `power` or `max` default to
+   `1.0`. Near equal to far (RF-LIGHT-CPU-021), `max <= 0`, or non-positive/non-finite `power`
+   draws no fog. The clip distance is reported only and is not applied.
    A short XCLL (72 to 91 bytes) has no fog max field. Retail behaviour for a short block is
    unverified (RF-LIGHT-CPU-014 covers a cell without XCLL only). Mudcrab keeps the authored fog
    distances and applies no cap. No shipped interior has a short XCLL, but six take fog

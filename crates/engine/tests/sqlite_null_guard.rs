@@ -64,27 +64,7 @@ const KNOWN: &[(&str, &str, &str)] = &[
         "light.fade.filter(|fade| fade.is_finite() && *fade >= 0.0).unwrap_or(1.0)",
     ),
     // RF-LIGHT-CPU-014 (as the source comments cite it): a missing interior lighting field
-    // applies as 0. The missing fog maximum of 1.0 is marked UNVERIFIED there.
-    (
-        "crates/engine/src/world/environment/interior.rs",
-        "from_lighting",
-        "let near = lighting.fog_near.unwrap_or(0.0);",
-    ),
-    (
-        "crates/engine/src/world/environment/interior.rs",
-        "from_lighting",
-        "let far = lighting.fog_far.unwrap_or(0.0);",
-    ),
-    (
-        "crates/engine/src/world/environment/interior.rs",
-        "from_lighting",
-        "let max = lighting.fog_max.unwrap_or(1.0);",
-    ),
-    (
-        "crates/engine/src/world/environment/interior.rs",
-        "from_lighting",
-        "power: lighting.fog_power.unwrap_or(0.0),",
-    ),
+    // applies as 0.
     (
         "crates/engine/src/world/environment/interior.rs",
         "new",

@@ -487,9 +487,12 @@ fn lerp_bytes(from: [u8; 3], to: [u8; 3], w: f32) -> [u8; 3] {
 /// and `end = near + max * (far - near)` it is `min(saturate((d - near) / (far - near)), max)`,
 /// the retail factor for `power = 1`. Bevy has no power term and one colour, so `power` and
 /// `far_color` are reported only.
-/// The near distance is clamped as retail does ([`FOG_NEAR_CLAMP_FRACTION`]). Retail's far clamp
-/// (far <= 0 or above 163,840 becomes 163,840, `RF-FOG-001`) is not applied: a far of 163,840 puts
-/// the fog's near at 27,853 units, far past any interior, so "no fog" is the same picture.
+/// Resolves via [`FogFields::resolved`], sharing the `SPEC-1 §8.2` normalization across both
+/// profiles ([near-lighting.md](../../../../docs/specs/engine/near-lighting.md)): `far <= 0.0` or
+/// `far > 163_840.0` (or missing) becomes `163_840.0` (`RF-FOG-001`), `near <= 0.0` or
+/// `near > far` (or missing) becomes [`FOG_NEAR_CLAMP_FRACTION`] (`0.17`) of `far` (`RF-FOG-001`),
+/// a missing or `[0; 3]` `far_color` takes `near_color`, and missing `power` / `max` default to
+/// `1.0`.
 /// Clip distance is reported in [`InteriorLighting`] only.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub(crate) struct CellFog {
@@ -502,38 +505,42 @@ pub(crate) struct CellFog {
 }
 
 impl CellFog {
-    /// A missing field is 0, as the retail getter returns for a cell without XCLL
-    /// (RF-LIGHT-CPU-014). Fog with `far <= 0` has no ramp worth drawing (retail's far clamp puts
-    /// it at 163,840), and fog with an authored `max <= 0` has a factor of 0 everywhere, so the
-    /// engine draws no fog for either. A near that is not usable (<= 0 or beyond far) becomes
-    /// [`FOG_NEAR_CLAMP_FRACTION`] of far, as in retail (`RF-FOG-001`), so fog is drawn for those.
-    /// A near equal to far is usable but leaves a zero-width ramp: retail draws no fog there
-    /// (`RF-LIGHT-CPU-021`, the "no fog" constant block), so this returns `None`.
+    /// Resolves interior fog via [`FogFields::from_lighting`] and [`FogFields::resolved`], sharing
+    /// the `SPEC-1 §8.2` normalization across both profiles
+    /// ([near-lighting.md](../../../../docs/specs/engine/near-lighting.md)):
+    /// - missing, `<= 0`, or `> 163_840` `far` clamps to `163_840` (`RF-FOG-001`);
+    /// - missing, `<= 0`, or `> far` `near` clamps to [`FOG_NEAR_CLAMP_FRACTION`] (`0.17`) of
+    ///   `far` (`RF-FOG-001`);
+    /// - missing or `[0; 3]` `far_color` takes `near_color`;
+    /// - missing `power` or `max` default to `1.0` (short `XCLL` or template; retail behaviour for
+    ///   a short block is unverified, `RF-LIGHT-CPU-014` covers a cell without `XCLL` only).
     ///
-    /// A missing `max` with an authored near and far is different: it comes from a short XCLL
-    /// (72 to 91 bytes, which ends before the max field) or a short template. What retail does
-    /// with a short block is UNVERIFIED (CPU-014 covers a cell without XCLL only). Mudcrab
-    /// treats the missing max as no cap (1.0) so that authored fog distances are not lost.
-    /// No shipped interior has a short XCLL. Six of the 786 take fog near and far from a short
-    /// (72-byte) lighting template without a max, and now get that fog with no cap.
+    /// Returns `None` when every fog field is absent (e.g. a cell without `XCLL`, `RF-LIGHT-CPU-014`,
+    /// where every retail getter returns 0), or when the ramp is empty (`near == far`,
+    /// `RF-LIGHT-CPU-021`) or disabled (`max <= 0.0` or non-positive/non-finite `power`).
+    /// Otherwise returns `Some` whenever `near.is_finite() && far.is_finite() && near < far &&
+    /// max > 0.0 && power.is_finite() && power > 0.0` (matching
+    /// [`crate::retail_fog::RetailFogParams::is_drawn`]).
     fn from_lighting(lighting: &Lighting) -> Option<Self> {
-        let far = lighting.fog_far.unwrap_or(0.0);
-        // retail-default: RF-LIGHT-CPU-014, the getter reads a missing field as 0.
-        let near = lighting.fog_near.unwrap_or(0.0);
-        let near = if near <= 0.0 || near > far {
-            FOG_NEAR_CLAMP_FRACTION * far
-        } else {
-            near
-        };
-        let max = lighting.fog_max.unwrap_or(1.0);
-        (far > 0.0 && near < far && max > 0.0).then(|| Self {
-            near_color: lighting.fog_near_color.unwrap_or([0; 3]),
-            far_color: lighting.fog_far_color.unwrap_or([0; 3]),
-            near,
-            far,
-            power: lighting.fog_power.unwrap_or(0.0),
-            max,
-        })
+        let fields = FogFields::from_lighting(lighting);
+        if fields.is_empty() {
+            return None;
+        }
+        let (near_color, far_color, near, far, power, max) = fields.resolved();
+        (near.is_finite()
+            && far.is_finite()
+            && near < far
+            && max > 0.0
+            && power.is_finite()
+            && power > 0.0)
+            .then_some(Self {
+                near_color,
+                far_color,
+                near,
+                far,
+                power,
+                max,
+            })
     }
 
     /// The fog at weight `w` between `previous` and `current` (`RF-LIGHT-CPU-025`, `0x140416E30`):
@@ -758,6 +765,15 @@ impl FogFields {
             max: lighting.fog_max,
             far_color_blended: false,
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.near_color.is_none()
+            && self.far_color.is_none()
+            && self.near.is_none()
+            && self.far.is_none()
+            && self.power.is_none()
+            && self.max.is_none()
     }
 
     /// The fields with retail's clamps applied (SPEC-1 section 8.2): colour bytes, a stored far
@@ -1092,10 +1108,11 @@ impl RoomBlend {
     }
 }
 
-/// The XCIM image space's SunlightScale (RF-LIGHT-GPU-006, RF-IMGS-001; Alvor's house: 1.5).
-/// An interior that takes the weather image space (flags 0x101 != 0x001, only the maze in the
-/// shipped data) or whose image space is missing from the database gets the engine's exterior
-/// scale `SUNLIGHT_SCALE`. That fallback is a Mudcrab decision, not a retail trace.
+/// The XCIM image space's SunlightScale (RF-LIGHT-GPU-006, RF-IMGS-001; Alvor's house: 1.5), or
+/// `0x167` `DefaultImageSpace` when XCIM is absent. An interior on `WeatherGlobal` (flags
+/// `0x101 != 0x001`), or whose resolved image space or finite `HNAM` `sunlight_scale` is missing
+/// from the database, falls back to `IMGS_CONSTRUCTOR_DEFAULT.sunlight_scale` (`1.8`, `SPEC-1 §2.4`
+/// / `SPEC-2 §2.1–2.2`, [near-lighting.md](../../../../docs/specs/engine/near-lighting.md)).
 fn interior_sunlight_scale(
     catalog: &EnvironmentCatalog,
     image_space: Option<ImageSpaceSelection>,
@@ -1104,7 +1121,9 @@ fn interior_sunlight_scale(
         .and_then(|selection| selection.form_id)
         .and_then(|form| catalog.image_space(form))
         .and_then(|image_space| image_space.sunlight_scale)
-        .unwrap_or(crate::lights::SUNLIGHT_SCALE)
+        .filter(|scale| scale.is_finite())
+        // retail-default: SPEC-1 §2.4 / SPEC-2 §2.1–2.2 IMGS constructor default 1.8 ([near-lighting.md](../../../../docs/specs/engine/near-lighting.md)).
+        .unwrap_or(crate::retail_hdr::HdrBlock::IMGS_CONSTRUCTOR_DEFAULT.sunlight_scale)
 }
 
 /// The cell fog `crate::sky` gives every fog camera inside an interior in sky modes 1 and 2.
@@ -2891,8 +2910,9 @@ mod tests {
         assert_eq!(sun_light(&app, sun).color, Color::srgb_u8(44, 47, 48));
     }
 
-    /// Retail's fog near clamp (`RF-FOG-001`): near <= 0 or beyond far becomes 0.17 of far; a
-    /// usable near is kept; no far, or a max of 0, is no fog.
+    /// Retail's fog near and far clamps (`RF-FOG-001`, SPEC-1 §8.2): missing or `<= 0` or
+    /// `> 163_840` far clamps to `163_840`; near `<= 0` or beyond far becomes 0.17 of far; a
+    /// usable near is kept; `near == far`, or `max <= 0`, is no fog.
     #[test]
     fn the_fog_near_clamp_follows_retail() {
         let fog = |near: Option<f32>, far: Option<f32>| {
@@ -2917,9 +2937,11 @@ mod tests {
         // Near equal to far is a zero-width ramp, which retail draws as no fog
         // (RF-LIGHT-CPU-021); Bevy's linear fog would divide by zero.
         assert_eq!(fog(Some(5000.0), Some(5000.0)), None);
-        // No far: nothing to ramp to.
-        assert_eq!(fog(Some(100.0), None), None);
-        assert_eq!(fog(Some(0.0), Some(0.0)), None);
+        // Unusable far (missing or <= 0): retail clamps far to 163_840 (SPEC-1 §8.2).
+        let missing_far = fog(Some(100.0), None).unwrap();
+        assert_eq!((missing_far.near, missing_far.far), (100.0, 163_840.0));
+        let zero_far = fog(Some(0.0), Some(0.0)).unwrap();
+        assert_eq!((zero_far.near, zero_far.far), (0.17 * 163_840.0, 163_840.0));
         // The Bevy ramp starts at the clamped near: no fog there, a full ramp at far.
         let bevy = zero_near.distance_fog();
         assert_eq!(bevy_linear_factor(&bevy, 850.0), 0.0);
@@ -2927,8 +2949,9 @@ mod tests {
     }
 
     /// A room template supplies fog near, far, power and max, not only the colours
-    /// (`RF-LIGHT-CPU-023`), and the cell's inherit bits do not apply to a room: a template
-    /// with no fog ramp makes a room without fog in a cell that has one.
+    /// (`RF-LIGHT-CPU-023`), and the cell's inherit bits do not apply to a room: a default
+    /// template replaces the cell's fog with the normalized retail default (`near = 0.17 *
+    /// 163_840`, `far = 163_840`), while `near == far` draws no fog (`RF-LIGHT-CPU-021`).
     #[test]
     fn a_room_template_supplies_the_whole_fog() {
         let cell = InteriorRender::new(
@@ -2967,8 +2990,8 @@ mod tests {
             ..default()
         }));
         assert_eq!(short.fog.unwrap().max, 1.0);
-        // No fog ramp in the template: no room fog, whatever the cell has. Near equal to far is
-        // no ramp either (RF-LIGHT-CPU-021).
+        // A template with no fog fields at all, or near equal to far (RF-LIGHT-CPU-021), replaces
+        // the cell's 9000-unit fog with no fog.
         assert_eq!(cell.with_room_template(&template(default())).fog, None);
         let equal = template(Lighting {
             fog_near: Some(2000.0),
@@ -3502,6 +3525,168 @@ mod tests {
             SkyMode::CellLightingWithSky
         );
         assert!(app.world().resource::<InteriorFog>().0.is_some());
+    }
+
+    #[test]
+    fn interior_sunlight_scale_uses_0x167_when_xcim_is_absent_and_falls_back_to_1_8() {
+        let constructor_default =
+            crate::retail_hdr::HdrBlock::IMGS_CONSTRUCTOR_DEFAULT.sunlight_scale;
+        assert_eq!(constructor_default, 1.8);
+        assert_ne!(constructor_default, crate::lights::SUNLIGHT_SCALE);
+
+        // Cell without XCIM resolves 0x167 DefaultImageSpace when present in the database.
+        let connection = Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO cell_environment(cell_id,data_flags,image_space_id)
+                 VALUES(10,1,NULL),(11,1,500),(12,257,NULL);
+                 INSERT INTO cell_lighting(cell_id,xcll_size) VALUES(10,92),(11,92),(12,92);
+                 INSERT INTO image_spaces(id,sunlight_scale) VALUES(359,1.25),(500,NULL);",
+            )
+            .unwrap();
+        let mut catalog = EnvironmentCatalog::from_connection(&connection);
+        let default_sel =
+            ImageSpaceSelection::for_interior(catalog.cell_flags(10), catalog.cell_image_space(10));
+        assert_eq!(interior_sunlight_scale(&catalog, default_sel), 1.25);
+
+        // SceneEnvironment::select carries 0x167's scale into cell_render.
+        let scene_with_0x167 = SceneEnvironment::select(
+            &catalog,
+            &ActiveSpace {
+                interior: Some(10),
+                ..default()
+            },
+        );
+        assert_eq!(scene_with_0x167.cell_render.unwrap().sunlight_scale, 1.25);
+
+        // Missing HNAM (sunlight_scale NULL) falls back to 1.8, never 2.8.
+        let null_hnam_sel =
+            ImageSpaceSelection::for_interior(catalog.cell_flags(11), catalog.cell_image_space(11));
+        assert_eq!(interior_sunlight_scale(&catalog, null_hnam_sel), 1.8);
+
+        // WeatherGlobal (flags 0x101) has form_id None and falls back to 1.8.
+        let weather_sel =
+            ImageSpaceSelection::for_interior(catalog.cell_flags(12), catalog.cell_image_space(12));
+        assert_eq!(interior_sunlight_scale(&catalog, weather_sel), 1.8);
+
+        // NaN sunlight_scale falls back to 1.8, never 2.8.
+        catalog.image_spaces.insert(
+            0x167,
+            super::super::ImageSpace {
+                sunlight_scale: Some(f32::NAN),
+                ..default()
+            },
+        );
+        assert_eq!(interior_sunlight_scale(&catalog, default_sel), 1.8);
+
+        // Missing 0x167 record from image_spaces falls back to 1.8, never 2.8.
+        catalog.image_spaces.remove(&0x167);
+        assert_eq!(interior_sunlight_scale(&catalog, default_sel), 1.8);
+        let scene_missing_0x167 = SceneEnvironment::select(
+            &catalog,
+            &ActiveSpace {
+                interior: Some(10),
+                ..default()
+            },
+        );
+        let render = scene_missing_0x167.cell_render.unwrap();
+        assert_eq!(render.sunlight_scale, 1.8);
+        assert_ne!(render.sunlight_scale, crate::lights::SUNLIGHT_SCALE);
+        assert_eq!(render.key_illuminance, interior_key_illuminance(1.8));
+    }
+
+    #[test]
+    fn cell_fog_shares_spec1_8_2_normalization_with_retail_fog() {
+        // No fog fields at all (e.g. a cell without XCLL): no fog (RF-LIGHT-CPU-014).
+        assert_eq!(CellFog::from_lighting(&Lighting::default()), None);
+
+        // Missing fog_power -> 1.0; missing fog_far_color -> near_color.
+        let missing_power_and_far_color = CellFog::from_lighting(&Lighting {
+            fog_near_color: Some([12, 34, 56]),
+            fog_far_color: None,
+            fog_near: Some(200.0),
+            fog_far: Some(4000.0),
+            fog_power: None,
+            fog_max: Some(0.8),
+            ..default()
+        })
+        .unwrap();
+        assert_eq!(missing_power_and_far_color.power, 1.0);
+        assert_eq!(missing_power_and_far_color.far_color, [12, 34, 56]);
+
+        // Stored [0; 3] fog_far_color -> near_color.
+        let zero_far_color = CellFog::from_lighting(&Lighting {
+            fog_near_color: Some([70, 80, 90]),
+            fog_far_color: Some([0; 3]),
+            fog_near: Some(100.0),
+            fog_far: Some(2000.0),
+            fog_power: Some(1.5),
+            fog_max: Some(1.0),
+            ..default()
+        })
+        .unwrap();
+        assert_eq!(zero_far_color.far_color, [70, 80, 90]);
+
+        // fog_far > 163_840.0 clamps to 163_840.0.
+        let clamped_far = CellFog::from_lighting(&Lighting {
+            fog_near: Some(500.0),
+            fog_far: Some(500_000.0),
+            ..default()
+        })
+        .unwrap();
+        assert_eq!((clamped_far.near, clamped_far.far), (500.0, 163_840.0));
+
+        // fog_far <= 0.0 or None -> 0.17 * 163_840.0 .. 163_840.0.
+        for far in [None, Some(0.0), Some(-100.0)] {
+            let fog = CellFog::from_lighting(&Lighting {
+                fog_near: Some(0.0),
+                fog_far: far,
+                ..default()
+            })
+            .unwrap();
+            assert_eq!((fog.near, fog.far), (0.17 * 163_840.0, 163_840.0));
+            assert_eq!((fog.power, fog.max), (1.0, 1.0));
+        }
+
+        // near == far, max <= 0.0, or non-positive/NaN power -> None (matching is_drawn()).
+        assert_eq!(
+            CellFog::from_lighting(&Lighting {
+                fog_near: Some(2000.0),
+                fog_far: Some(2000.0),
+                ..default()
+            }),
+            None
+        );
+        assert_eq!(
+            CellFog::from_lighting(&Lighting {
+                fog_near: Some(100.0),
+                fog_far: Some(2000.0),
+                fog_max: Some(0.0),
+                ..default()
+            }),
+            None
+        );
+        assert_eq!(
+            CellFog::from_lighting(&Lighting {
+                fog_near: Some(100.0),
+                fog_far: Some(2000.0),
+                fog_max: Some(-0.5),
+                ..default()
+            }),
+            None
+        );
+        for bad_power in [0.0, -1.0, f32::NAN] {
+            assert_eq!(
+                CellFog::from_lighting(&Lighting {
+                    fog_near: Some(100.0),
+                    fog_far: Some(2000.0),
+                    fog_power: Some(bad_power),
+                    ..default()
+                }),
+                None
+            );
+        }
     }
 }
 
