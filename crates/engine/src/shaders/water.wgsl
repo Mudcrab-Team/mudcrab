@@ -67,6 +67,8 @@ struct WaterSettings {
     sky_elevations: array<vec4<f32>, 4>,
     sky_colours: array<vec4<f32>, 16>,
     sky_brightness: vec4<f32>,
+    // The `skyrim` sky pixel: x = 1 to draw it, y = `k`, z = `SkyScale`.
+    sky_retail: vec4<f32>,
 }
 
 @group(#{MATERIAL_BIND_GROUP}) @binding(100) var<uniform> water: WaterSettings;
@@ -210,6 +212,14 @@ fn sky_dome_colour(elevation: f32) -> vec3<f32> {
                 break;
             }
         }
+    }
+    if water.sky_retail.x > 0.5 {
+        return clamp(
+            water.sky_retail.y * (colour * water.sky_brightness.x)
+                + vec3<f32>(water.sky_retail.y * water.sky_retail.z),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
     }
     return sky_srgb_to_linear(colour) * water.sky_brightness.x;
 }
