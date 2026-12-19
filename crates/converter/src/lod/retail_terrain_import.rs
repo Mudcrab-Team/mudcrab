@@ -471,6 +471,8 @@ fn compile_one(
             detail: format!("the file has {} land shapes, expected 1", lands.len()),
         });
     };
+    let water: Vec<&crate::lod::retail::btr::TerrainLodShape> =
+        parsed.shapes_of(TerrainLodShapeKind::Water).collect();
     if let Some(ancestor) = land.transformed_ancestor {
         return Err(Skipped {
             class: "non_identity_land_ancestor",
@@ -483,6 +485,7 @@ fn compile_one(
         level: id.1,
         cell: (id.2, id.3),
         land,
+        water: &water,
         colour_dds: &bytes.colour,
         normal_dds: &bytes.normal,
     })

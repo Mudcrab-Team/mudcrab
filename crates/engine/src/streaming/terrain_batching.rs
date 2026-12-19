@@ -579,18 +579,33 @@ fn compatible_vertex_streams(left: &Mesh, right: &Mesh) -> bool {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn install(
     root: Entity,
     source: Handle<WorldAsset>,
     prepared: Vec<PreparedBatch>,
     children: &Query<&Children>,
+    names: Option<&Query<&Name>>,
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     readiness: Option<&TerrainMeshUploadReadiness>,
 ) {
     let source_children = children
         .get(root)
-        .map(|children| children.iter().collect())
+        .map(|children| {
+            children
+                .iter()
+                .filter(|child| {
+                    !names.is_some_and(|names| {
+                        names.get(*child).is_ok_and(|name| {
+                            let s = name.as_str();
+                            shared::lod::nodes::parse_water_cell(s).is_some()
+                                || s == shared::lod::nodes::water_block()
+                        })
+                    })
+                })
+                .collect()
+        })
         .unwrap_or_default();
     let batches = prepared
         .into_iter()
@@ -1301,6 +1316,7 @@ mod tests {
                         source.clone(),
                         std::mem::take(&mut batches),
                         &children,
+                        None,
                         &mut commands,
                         &mut meshes,
                         Some(&readiness),
