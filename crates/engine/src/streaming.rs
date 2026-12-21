@@ -3939,7 +3939,9 @@ fn track_asset_readiness(
                 );
                 metrics.diagnostic_fallbacks = metrics.diagnostic_fallbacks.saturating_add(1);
             }
-            commands.entity(entity).remove::<PendingAssetProfile>();
+            commands
+                .entity(entity)
+                .remove::<(PendingAssetProfile, ActorScaleFallback)>();
             completed_this_scan += 1;
         } else if pending.scene_spawned && asset_server.is_loaded_with_dependencies(root.0.id()) {
             let transform_validation = validate_spawned_transforms_and_bounds(
@@ -4029,7 +4031,9 @@ fn track_asset_readiness(
                 metrics.empty_model_references = metrics.empty_model_references.saturating_add(1);
                 profiler.increment("assets/empty_model_references", 1);
                 profiler.event(&pending.path, "asset_empty", None);
-                commands.entity(entity).remove::<PendingAssetProfile>();
+                commands
+                    .entity(entity)
+                    .remove::<(PendingAssetProfile, ActorScaleFallback)>();
                 completed_this_scan += 1;
                 continue;
             }
@@ -4062,7 +4066,9 @@ fn track_asset_readiness(
                         metrics.diagnostic_fallbacks =
                             metrics.diagnostic_fallbacks.saturating_add(1);
                     }
-                    commands.entity(entity).remove::<PendingAssetProfile>();
+                    commands
+                        .entity(entity)
+                        .remove::<(PendingAssetProfile, ActorScaleFallback)>();
                     completed_this_scan += 1;
                     continue;
                 }
@@ -4261,7 +4267,7 @@ fn track_asset_readiness(
             commands
                 .entity(entity)
                 .insert(lod_trees::DrawableReplacementReady)
-                .remove::<PendingAssetProfile>();
+                .remove::<(PendingAssetProfile, ActorScaleFallback)>();
             completed_this_scan += 1;
         }
     }
