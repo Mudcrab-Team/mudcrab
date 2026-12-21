@@ -253,30 +253,103 @@ fn is_row_get(call: &ExprMethodCall) -> bool {
 
 /// Whether the expression is a row read, directly or through methods that keep absence.
 fn reads_a_row(expr: &Expr) -> bool {
+    reads_a_row_with_locals(expr, &HashSet::new())
+}
+
+fn reads_a_row_with_locals(expr: &Expr, locals: &HashSet<String>) -> bool {
     match expr {
         Expr::MethodCall(call) => {
             is_row_get(call)
                 || (KEEPS_ABSENCE.iter().any(|name| call.method == name)
-                    && reads_a_row(&call.receiver))
+                    && reads_a_row_with_locals(&call.receiver, locals))
                 || (call.method == "or"
-                    && reads_a_row(&call.receiver)
-                    && call.args.first().is_some_and(reads_a_row))
+                    && reads_a_row_with_locals(&call.receiver, locals)
+                    && call
+                        .args
+                        .first()
+                        .is_some_and(|arg| reads_a_row_with_locals(arg, locals)))
                 || (call.method == "or_else"
-                    && reads_a_row(&call.receiver)
+                    && reads_a_row_with_locals(&call.receiver, locals)
                     && matches!(
                         call.args.first(),
-                        Some(Expr::Closure(closure)) if reads_a_row(&closure.body)
+                        Some(Expr::Closure(closure)) if reads_a_row_with_locals(&closure.body, locals)
                     ))
         }
-        Expr::Try(inner) => reads_a_row(&inner.expr),
-        Expr::Paren(inner) => reads_a_row(&inner.expr),
-        Expr::Group(inner) => reads_a_row(&inner.expr),
-        Expr::Reference(inner) => reads_a_row(&inner.expr),
-        Expr::Block(block) => match block.block.stmts.last() {
-            Some(syn::Stmt::Expr(inner, None)) => reads_a_row(inner),
-            _ => false,
-        },
+        Expr::Try(inner) => reads_a_row_with_locals(&inner.expr, locals),
+        Expr::Paren(inner) => reads_a_row_with_locals(&inner.expr, locals),
+        Expr::Group(inner) => reads_a_row_with_locals(&inner.expr, locals),
+        Expr::Reference(inner) => reads_a_row_with_locals(&inner.expr, locals),
+        Expr::Path(_) => local_name(expr).is_some_and(|name| locals.contains(&name)),
+        Expr::Block(block) => {
+            let Some((last, init_stmts)) = block.block.stmts.split_last() else {
+                return false;
+            };
+            let syn::Stmt::Expr(inner, None) = last else {
+                return false;
+            };
+            let mut inner_locals = locals.clone();
+            for stmt in init_stmts {
+                match stmt {
+                    syn::Stmt::Local(local) if !is_test_only(&local.attrs) => {
+                        let is_row = local
+                            .init
+                            .as_ref()
+                            .is_some_and(|init| reads_a_row_with_locals(&init.expr, &inner_locals));
+                        let mut names = Vec::new();
+                        collect_pat_names(&local.pat, &mut names);
+                        for name in names {
+                            if is_row {
+                                inner_locals.insert(name);
+                            } else {
+                                inner_locals.remove(&name);
+                            }
+                        }
+                    }
+                    syn::Stmt::Expr(Expr::Assign(assign), _) => {
+                        if let Some(name) = local_name(&assign.left) {
+                            if reads_a_row_with_locals(&assign.right, &inner_locals) {
+                                inner_locals.insert(name);
+                            } else {
+                                inner_locals.remove(&name);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            reads_a_row_with_locals(inner, &inner_locals)
+        }
         _ => false,
+    }
+}
+
+fn collect_pat_names(pat: &Pat, out: &mut Vec<String>) {
+    match pat {
+        Pat::Ident(ident) => out.push(ident.ident.to_string()),
+        Pat::Type(typed) => collect_pat_names(&typed.pat, out),
+        Pat::Reference(reference) => collect_pat_names(&reference.pat, out),
+        Pat::Paren(paren) => collect_pat_names(&paren.pat, out),
+        Pat::Tuple(tuple) => {
+            for elem in &tuple.elems {
+                collect_pat_names(elem, out);
+            }
+        }
+        Pat::TupleStruct(tuple) => {
+            for elem in &tuple.elems {
+                collect_pat_names(elem, out);
+            }
+        }
+        Pat::Struct(st) => {
+            for field in &st.fields {
+                collect_pat_names(&field.pat, out);
+            }
+        }
+        Pat::Slice(slice) => {
+            for elem in &slice.elems {
+                collect_pat_names(elem, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -471,7 +544,7 @@ fn collect_use_tree(
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct LocalScope {
     imports: HashMap<String, Vec<String>>,
     globs: Vec<Vec<String>>,
@@ -491,45 +564,51 @@ impl StructIndex {
     fn resolve_target(
         &self,
         path: &[String],
-        visited: &mut HashSet<Vec<String>>,
+        depth: usize,
+        active: &mut HashSet<Vec<String>>,
     ) -> Option<StructKey> {
-        if path.is_empty() || visited.len() >= 16 || !visited.insert(path.to_vec()) {
+        if path.is_empty() || depth >= 16 || !active.insert(path.to_vec()) {
             return None;
         }
+        let mut found_key = None;
         if let Some((last, head)) = path.split_last() {
             let mod_key = join_module(head);
             let key = (mod_key.clone(), last.clone());
             if self.defined.contains(&key) {
-                return Some(key);
+                found_key = Some(key);
+            } else if let Some(target) = self.imports.get(&mod_key).and_then(|map| map.get(last)) {
+                found_key = self.resolve_target(target, depth + 1, active);
             }
-            if let Some(target) = self.imports.get(&mod_key).and_then(|map| map.get(last))
-                && let Some(found) = self.resolve_target(target, visited)
+            if found_key.is_none()
+                && let Some(glob_mods) = self.globs.get(&mod_key)
             {
-                return Some(found);
-            }
-            if let Some(glob_mods) = self.globs.get(&mod_key) {
                 for glob_mod in glob_mods {
                     let mut candidate = glob_mod.clone();
                     candidate.push(last.clone());
-                    if let Some(found) = self.resolve_target(&candidate, visited) {
-                        return Some(found);
+                    if let Some(found) = self.resolve_target(&candidate, depth + 1, active) {
+                        found_key = Some(found);
+                        break;
                     }
                 }
             }
         }
-        // Expand module-prefix reexports such as `pub use crate::model as api;`.
-        for split in (1..path.len()).rev() {
-            let parent_mod = join_module(&path[..split - 1]);
-            let alias = &path[split - 1];
-            if let Some(target) = self.imports.get(&parent_mod).and_then(|map| map.get(alias)) {
-                let mut expanded = target.clone();
-                expanded.extend(path[split..].iter().cloned());
-                if let Some(found) = self.resolve_target(&expanded, visited) {
-                    return Some(found);
+        if found_key.is_none() {
+            // Expand module-prefix reexports such as `pub use crate::model as api;`.
+            for split in (1..path.len()).rev() {
+                let parent_mod = join_module(&path[..split - 1]);
+                let alias = &path[split - 1];
+                if let Some(target) = self.imports.get(&parent_mod).and_then(|map| map.get(alias)) {
+                    let mut expanded = target.clone();
+                    expanded.extend(path[split..].iter().cloned());
+                    if let Some(found) = self.resolve_target(&expanded, depth + 1, active) {
+                        found_key = Some(found);
+                        break;
+                    }
                 }
             }
         }
-        None
+        active.remove(path);
+        found_key
     }
 
     fn resolve_segments(
@@ -542,33 +621,35 @@ impl StructIndex {
         if segments.is_empty() {
             return None;
         }
-        let mut visited = HashSet::new();
+        let mut active = HashSet::new();
         if segments.len() == 1 {
             let name = &segments[0];
             if name == "Self" {
                 return self_struct.cloned();
             }
-            let mod_key = join_module(current_mod);
-            let local = (mod_key.clone(), name.clone());
-            if self.defined.contains(&local) {
-                return Some(local);
-            }
+            // Check block-local explicit imports and globs before module-level definitions so
+            // shadowed block imports resolve to the imported type.
             for scope in local_scopes.iter().rev() {
                 if let Some(target) = scope.imports.get(name)
-                    && let Some(found) = self.resolve_target(target, &mut visited)
+                    && let Some(found) = self.resolve_target(target, 0, &mut active)
                 {
                     return Some(found);
                 }
                 for glob_mod in &scope.globs {
                     let mut candidate = glob_mod.clone();
                     candidate.push(name.clone());
-                    if let Some(found) = self.resolve_target(&candidate, &mut visited) {
+                    if let Some(found) = self.resolve_target(&candidate, 0, &mut active) {
                         return Some(found);
                     }
                 }
             }
+            let mod_key = join_module(current_mod);
+            let local = (mod_key.clone(), name.clone());
+            if self.defined.contains(&local) {
+                return Some(local);
+            }
             if let Some(target) = self.imports.get(&mod_key).and_then(|map| map.get(name))
-                && let Some(found) = self.resolve_target(target, &mut visited)
+                && let Some(found) = self.resolve_target(target, 0, &mut active)
             {
                 return Some(found);
             }
@@ -576,7 +657,7 @@ impl StructIndex {
                 for glob_mod in glob_mods {
                     let mut candidate = glob_mod.clone();
                     candidate.push(name.clone());
-                    if let Some(found) = self.resolve_target(&candidate, &mut visited) {
+                    if let Some(found) = self.resolve_target(&candidate, 0, &mut active) {
                         return Some(found);
                     }
                 }
@@ -601,7 +682,7 @@ impl StructIndex {
                 }
             }
         };
-        if let Some(found) = self.resolve_target(&expanded, &mut visited) {
+        if let Some(found) = self.resolve_target(&expanded, 0, &mut active) {
             return Some(found);
         }
         for glob_mod in local_scopes
@@ -612,7 +693,7 @@ impl StructIndex {
         {
             let mut candidate = glob_mod.clone();
             candidate.extend(segments.iter().cloned());
-            if let Some(found) = self.resolve_target(&candidate, &mut visited) {
+            if let Some(found) = self.resolve_target(&candidate, 0, &mut active) {
                 return Some(found);
             }
         }
@@ -641,9 +722,26 @@ impl StructIndex {
     }
 }
 
+fn collect_block_uses(block: &Block, mods: &[String], scope: &mut LocalScope) {
+    for stmt in &block.stmts {
+        if let syn::Stmt::Item(Item::Use(item_use)) = stmt
+            && !is_test_only(&item_use.attrs)
+        {
+            collect_use_tree(
+                &item_use.tree,
+                &[],
+                mods,
+                &mut scope.imports,
+                &mut scope.globs,
+            );
+        }
+    }
+}
+
 struct StructCollector<'a> {
     index: &'a mut StructIndex,
     mods: Vec<String>,
+    block_depth: usize,
 }
 
 impl<'ast> Visit<'ast> for StructCollector<'_> {
@@ -660,18 +758,22 @@ impl<'ast> Visit<'ast> for StructCollector<'_> {
     }
 
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        // Only collect module-level `use` items so block-local imports never leak into module
+        // tables, while still indexing structs defined inside function/block bodies.
+        if self.block_depth > 0 {
+            return;
+        }
         let mod_key = join_module(&self.mods);
         let imports = self.index.imports.entry(mod_key.clone()).or_default();
         let globs = self.index.globs.entry(mod_key).or_default();
         collect_use_tree(&item.tree, &[], &self.mods, imports, globs);
     }
 
-    // Do not walk function, impl, trait, or block bodies so block-local `use` items never leak
-    // into module-level `StructIndex` tables.
-    fn visit_item_fn(&mut self, _: &'ast syn::ItemFn) {}
-    fn visit_item_impl(&mut self, _: &'ast syn::ItemImpl) {}
-    fn visit_item_trait(&mut self, _: &'ast syn::ItemTrait) {}
-    fn visit_block(&mut self, _: &'ast Block) {}
+    fn visit_block(&mut self, block: &'ast Block) {
+        self.block_depth += 1;
+        visit::visit_block(self, block);
+        self.block_depth -= 1;
+    }
 
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
         let key = (join_module(&self.mods), item.ident.to_string());
@@ -725,7 +827,9 @@ impl<'ast> Visit<'ast> for RowStructs<'_> {
     }
 
     fn visit_block(&mut self, block: &'ast Block) {
-        self.local_imports.push(LocalScope::default());
+        let mut scope = LocalScope::default();
+        collect_block_uses(block, &self.mods, &mut scope);
+        self.local_imports.push(scope);
         visit::visit_block(self, block);
         self.local_imports.pop();
     }
@@ -779,105 +883,166 @@ impl<'ast> Visit<'ast> for RowStructs<'_> {
     }
 }
 
-/// Checks whether `line` contains an actual `// null-ok: <reason>` comment outside literals.
-fn has_null_ok_comment(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut i = 0;
+/// Computes the set of 1-based line numbers containing a real `// null-ok: <reason>` comment
+/// outside string literals, raw string literals, char literals, and nested `/* ... */` block
+/// comments, tracking lexical state across multiline tokens.
+fn null_ok_lines(source: &str) -> HashSet<usize> {
+    #[derive(Clone, Copy)]
+    enum LexState {
+        Normal,
+        BlockComment(usize),
+        StringLit,
+        RawStringLit(usize),
+    }
+
+    let bytes = source.as_bytes();
+    let mut state = LexState::Normal;
+    let mut line = 1usize;
+    let mut i = 0usize;
+    let mut out = HashSet::new();
+
     while i < bytes.len() {
-        // Line comment outside any literal.
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            return line[i..]
-                .split_once("// null-ok:")
-                .is_some_and(|(_, reason)| !reason.trim().is_empty());
-        }
-        // Single-line block comment `/* ... */`.
-        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        // Raw string literal `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
-        let is_raw = (bytes[i] == b'r' && matches!(bytes.get(i + 1), Some(b'"' | b'#')))
-            || (matches!(bytes[i], b'b' | b'c')
-                && bytes.get(i + 1) == Some(&b'r')
-                && matches!(bytes.get(i + 2), Some(b'"' | b'#')));
-        if is_raw {
-            let mut probe = if bytes[i] == b'r' { i + 1 } else { i + 2 };
-            let mut hashes = 0usize;
-            while bytes.get(probe) == Some(&b'#') {
-                hashes += 1;
-                probe += 1;
-            }
-            if bytes.get(probe) == Some(&b'"') {
-                i = probe + 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'"' {
-                        let mut matched = 0;
-                        while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
-                            matched += 1;
-                        }
-                        if matched == hashes {
-                            i += 1 + hashes;
-                            break;
-                        }
-                    }
+        match state {
+            LexState::BlockComment(depth) => {
+                if bytes[i] == b'\n' {
+                    line += 1;
                     i += 1;
-                }
-                continue;
-            }
-        }
-        // Normal / byte / C string literal `"..."`, `b"..."`, `c"..."`.
-        let is_string = bytes[i] == b'"'
-            || (matches!(bytes[i], b'b' | b'c') && bytes.get(i + 1) == Some(&b'"'));
-        if is_string {
-            if bytes[i] != b'"' {
-                i += 1;
-            }
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
+                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = LexState::BlockComment(depth + 1);
                     i += 2;
-                } else if bytes[i] == b'"' {
-                    i += 1;
-                    break;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    state = if depth == 1 {
+                        LexState::Normal
+                    } else {
+                        LexState::BlockComment(depth - 1)
+                    };
+                    i += 2;
                 } else {
                     i += 1;
                 }
             }
-            continue;
-        }
-        // Char / byte literal `'x'`, `'\''`, `b'x'` (distinguished from lifetimes `'a`).
-        let char_start = if bytes[i] == b'\'' {
-            Some(i)
-        } else if bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'\'') {
-            Some(i + 1)
-        } else {
-            None
-        };
-        if let Some(start) = char_start {
-            if bytes.get(start + 1) == Some(&b'\\') {
-                let mut end = start + 2;
-                if end < bytes.len() {
-                    end += 1;
-                    while end < bytes.len() && bytes[end] != b'\'' && end - start <= 10 {
-                        end += 1;
+            LexState::StringLit => {
+                if bytes[i] == b'\\' {
+                    if bytes.get(i + 1) == Some(&b'\n') {
+                        line += 1;
                     }
-                    if bytes.get(end) == Some(&b'\'') {
-                        i = end + 1;
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    state = LexState::Normal;
+                    i += 1;
+                } else {
+                    if bytes[i] == b'\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+            }
+            LexState::RawStringLit(hashes) => {
+                if bytes[i] == b'"' {
+                    let mut matched = 0;
+                    while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
+                        matched += 1;
+                    }
+                    if matched == hashes {
+                        state = LexState::Normal;
+                        i += 1 + hashes;
                         continue;
                     }
                 }
-            } else if bytes.get(start + 2) == Some(&b'\'') {
-                i = start + 3;
-                continue;
+                if bytes[i] == b'\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
+            LexState::Normal => {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                    continue;
+                }
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                    let end = bytes[i..]
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(bytes.len(), |offset| i + offset);
+                    if let Some((_, reason)) = source[i..end].split_once("// null-ok:")
+                        && !reason.trim().is_empty()
+                    {
+                        out.insert(line);
+                    }
+                    i = end;
+                    continue;
+                }
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    state = LexState::BlockComment(1);
+                    i += 2;
+                    continue;
+                }
+                let is_raw = (bytes[i] == b'r' && matches!(bytes.get(i + 1), Some(b'"' | b'#')))
+                    || (matches!(bytes[i], b'b' | b'c')
+                        && bytes.get(i + 1) == Some(&b'r')
+                        && matches!(bytes.get(i + 2), Some(b'"' | b'#')));
+                if is_raw {
+                    let mut probe = if bytes[i] == b'r' { i + 1 } else { i + 2 };
+                    let mut hashes = 0usize;
+                    while bytes.get(probe) == Some(&b'#') {
+                        hashes += 1;
+                        probe += 1;
+                    }
+                    if bytes.get(probe) == Some(&b'"') {
+                        state = LexState::RawStringLit(hashes);
+                        i = probe + 1;
+                        continue;
+                    }
+                }
+                let is_string = bytes[i] == b'"'
+                    || (matches!(bytes[i], b'b' | b'c') && bytes.get(i + 1) == Some(&b'"'));
+                if is_string {
+                    state = LexState::StringLit;
+                    i += if bytes[i] == b'"' { 1 } else { 2 };
+                    continue;
+                }
+                let char_start = if bytes[i] == b'\'' {
+                    Some(i)
+                } else if bytes[i] == b'b' && bytes.get(i + 1) == Some(&b'\'') {
+                    Some(i + 1)
+                } else {
+                    None
+                };
+                if let Some(start) = char_start {
+                    if bytes.get(start + 1) == Some(&b'\\') {
+                        let mut end = start + 2;
+                        if end < bytes.len() {
+                            end += 1;
+                            while end < bytes.len()
+                                && bytes[end] != b'\''
+                                && bytes[end] != b'\n'
+                                && end - start <= 10
+                            {
+                                end += 1;
+                            }
+                            if bytes.get(end) == Some(&b'\'') {
+                                i = end + 1;
+                                continue;
+                            }
+                        }
+                    } else if bytes.get(start + 1).is_some_and(|&b| b != b'\n')
+                        && bytes.get(start + 2) == Some(&b'\'')
+                    {
+                        i = start + 3;
+                        continue;
+                    }
+                }
+                i += 1;
             }
         }
-        i += 1;
     }
-    false
+    out
+}
+
+#[cfg(test)]
+fn has_null_ok_comment(line: &str) -> bool {
+    null_ok_lines(line).contains(&1)
 }
 
 // ---- The scan ----------------------------------------------------------------------------
@@ -899,6 +1064,7 @@ enum BoundSource<'a> {
 
 struct Scanner<'a> {
     lines: Vec<&'a str>,
+    null_ok_lines: HashSet<usize>,
     index: &'a StructIndex,
     fields: &'a HashSet<(StructKey, String)>,
     mods: Vec<String>,
@@ -973,7 +1139,14 @@ impl Scanner<'_> {
         let syn::Stmt::Expr(tail, None) = last else {
             return false;
         };
+        // Snapshot outer scopes/imports so receiver classification never mutates outer bindings
+        // (e.g. `{ keep(x.unwrap_or(0)); x = row.get(...)?; x }.unwrap_or(0)`).
+        let saved_scopes = self.scopes.clone();
+        let saved_imports = self.local_imports.clone();
         self.push_scope();
+        if let Some(scope) = self.local_imports.last_mut() {
+            collect_block_uses(block, &self.mods, scope);
+        }
         for stmt in init_stmts {
             match stmt {
                 syn::Stmt::Local(local) if !is_test_only(&local.attrs) => {
@@ -985,23 +1158,12 @@ impl Scanner<'_> {
                         self.reassign(&name, binding);
                     }
                 }
-                syn::Stmt::Item(Item::Use(item_use))
-                    if !is_test_only(&item_use.attrs)
-                        && let Some(scope) = self.local_imports.last_mut() =>
-                {
-                    collect_use_tree(
-                        &item_use.tree,
-                        &[],
-                        &self.mods,
-                        &mut scope.imports,
-                        &mut scope.globs,
-                    );
-                }
                 _ => {}
             }
         }
         let result = self.nullable(tail);
-        self.pop_scope();
+        self.scopes = saved_scopes;
+        self.local_imports = saved_imports;
         result
     }
 
@@ -1217,10 +1379,10 @@ impl Scanner<'_> {
         parts.join("::")
     }
 
-    /// Visit a function body with its own scopes: it cannot see the caller's locals.
+    /// Visit a function body with its own local variable scopes (it cannot see the caller's
+    /// locals) while keeping enclosing block `use` imports visible to the signature and body.
     fn function(&mut self, signature: &syn::Signature, body: &Block) {
         let outer = std::mem::take(&mut self.scopes);
-        let outer_imports = std::mem::take(&mut self.local_imports);
         self.push_scope();
         self.functions
             .push(self.function_key(&signature.ident.to_string()));
@@ -1238,12 +1400,15 @@ impl Scanner<'_> {
         }
         self.visit_nested_block(body);
         self.functions.pop();
-        self.local_imports = outer_imports;
+        self.pop_scope();
         self.scopes = outer;
     }
 
     fn visit_nested_block(&mut self, block: &Block) {
         self.push_scope();
+        if let Some(scope) = self.local_imports.last_mut() {
+            collect_block_uses(block, &self.mods, scope);
+        }
         for statement in &block.stmts {
             <Self as Visit<'_>>::visit_stmt(self, statement);
         }
@@ -1253,11 +1418,8 @@ impl Scanner<'_> {
     fn record(&mut self, start: Span, end: Span) {
         let first = start.start().line;
         let last = end.start().line.max(first);
-        let exempt = (first.saturating_sub(1)..=last).any(|line| {
-            line.checked_sub(1)
-                .and_then(|index| self.lines.get(index))
-                .is_some_and(|text| has_null_ok_comment(text))
-        });
+        let exempt =
+            (first.saturating_sub(1)..=last).any(|line| self.null_ok_lines.contains(&line));
         if exempt {
             return;
         }
@@ -1460,6 +1622,7 @@ fn scan(
     }
     let mut scanner = Scanner {
         lines: source.lines().collect(),
+        null_ok_lines: null_ok_lines(source),
         index,
         fields,
         mods: file_module_segments(relative),
@@ -1486,6 +1649,7 @@ fn scan_sources(sources: &[(&str, &str, File)]) -> Vec<(String, Site)> {
             let mut collector = StructCollector {
                 index: &mut index,
                 mods: file_module_segments(relative),
+                block_depth: 0,
             };
             collector.visit_file(file);
         }
@@ -1898,4 +2062,89 @@ fn block_with_local(row: &Row) {
     assert!(!has_null_ok_comment("r#"));
     assert!(!has_null_ok_comment("br#foo"));
     assert!(has_null_ok_comment("r# // null-ok: retail default"));
+
+    // 12. Receiver `block_nullable` must not mutate outer scopes before earlier statements run.
+    let receiver_block_isolation = "
+fn check(row: &Row) -> Result<(), Error> {
+    let mut x: Option<u32> = None;
+    let _ = {
+        keep(x.unwrap_or(0));
+        x = row.get(0)?;
+        x
+    }.unwrap_or(0);
+    Ok(())
+}
+";
+    // Line 4 is the `{ ... }.unwrap_or(0)` receiver span start; line 5 (`keep(x.unwrap_or(0))`)
+    // must NOT be reported because `x` is still `None` before line 6.
+    assert_eq!(coercions(receiver_block_isolation), vec![4]);
+
+    // 13. File-level lexical tracking for multiline strings, raw strings, and nested block comments.
+    let multiline_lex = r####"
+fn multiline_comments(row: &Row) -> Result<(), Error> {
+    let _s = "first line
+// null-ok: inside multiline string";
+    let a: u32 = row.get::<_, Option<u32>>(0)?.unwrap_or(0);
+    let _b = "close line
+"; // null-ok: real comment after closing multiline string
+    let c: u32 = row.get::<_, Option<u32>>(1)?.unwrap_or(0);
+    /* outer /* nested */ still comment
+    // null-ok: inside nested block comment
+    */
+    let d: u32 = row.get::<_, Option<u32>>(2)?.unwrap_or(0);
+    let _r = r#"raw
+// null-ok: inside raw string
+"#;
+    let e: u32 = row.get::<_, Option<u32>>(3)?.unwrap_or(0);
+    let _ = (a, c, d, e);
+    Ok(())
+}
+"####;
+    assert_eq!(coercions(multiline_lex), vec![5, 12, 16]);
+
+    // 14. Block-local struct definitions, shadowed/late block-local `use`, nested `fn` seeing
+    // enclosing block imports, struct initializer block locals, and >16 sibling glob candidates.
+    let block_structs_and_imports = "
+mod m_row {
+    pub struct Item { pub v: Option<u32> }
+    pub fn load(row: &Row) -> Item {
+        Item { v: { let tmp = row.get::<_, Option<u32>>(0)?; tmp } }
+    }
+}
+struct Item { v: Option<u32> }
+fn block_local_struct(row: &Row) -> Result<(), Error> {
+    struct LocalRow { v: Option<u32> }
+    let r = LocalRow { v: row.get(0)? };
+    keep(r.v.unwrap_or(0));
+    Ok(())
+}
+fn shadowed_and_late_import() {
+    let a: Item = make();
+    keep(a.v.unwrap_or(0));
+    fn nested(y: Item) {
+        keep(y.v.unwrap_or(0));
+    }
+    let _ = nested;
+    use m_row::Item;
+}
+";
+    assert_eq!(coercions(block_structs_and_imports), vec![12, 17, 19]);
+
+    let many_globs = "
+mod g01 {} mod g02 {} mod g03 {} mod g04 {} mod g05 {} mod g06 {}
+mod g07 {} mod g08 {} mod g09 {} mod g10 {} mod g11 {} mod g12 {}
+mod g13 {} mod g14 {} mod g15 {} mod g16 {} mod g17 {} mod g18 {}
+mod target {
+    pub struct Found { pub v: Option<u32> }
+    pub fn read(row: &Row) -> Found { Found { v: row.get(0)? } }
+}
+use g01::*; use g02::*; use g03::*; use g04::*; use g05::*; use g06::*;
+use g07::*; use g08::*; use g09::*; use g10::*; use g11::*; use g12::*;
+use g13::*; use g14::*; use g15::*; use g16::*; use g17::*; use g18::*;
+use target::*;
+fn use_found(f: Found) {
+    keep(f.v.unwrap_or(0));
+}
+";
+    assert_eq!(coercions(many_globs), vec![14]);
 }
