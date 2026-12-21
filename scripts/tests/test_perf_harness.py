@@ -891,6 +891,14 @@ class ScenarioFileTest(unittest.TestCase):
             screenshot_block,
             r'\$performance\.Keys\s*\|\s*Where-Object\s*\{\s*\$_\s*-ne\s*"streaming"\s*\}',
         )
+        visual_template_block = script.split("$visualTemplate = [ordered]@{", 1)[1].split(
+            "Write-JsonFile $visualTemplate", 1
+        )[0]
+        self.assertNotIn('scenario = "streaming"', visual_template_block)
+        self.assertRegex(
+            script,
+            r'\$requiredVisualScenarios\s*=\s*@\(\$expectedScenarios\s*\|\s*Where-Object\s*\{\s*\$_\s*-ne\s*"streaming"\s*\}\)',
+        )
         close_script = (REPO / "scripts" / "phase2-close.ps1").read_text(encoding="utf-8")
         visual_block, profiling_block = close_script.split("$minimumDurations =", 1)
         self.assertRegex(visual_block, r'if\s*\(\s*\$scenario\s*-eq\s*"streaming"\s*\)')

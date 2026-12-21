@@ -510,7 +510,6 @@ $visualTemplate = [ordered]@{
         [ordered]@{ scenario = "terrain-water"; status = "pending"; notes = "four coherent quadrants, six layers, seams, flow normal and non-recursive reflection" },
         [ordered]@{ scenario = "transform-bounds"; status = "pending"; notes = "assembled hierarchy, rotations, non-uniform scales and eight-corner aggregate bounds" },
         [ordered]@{ scenario = "renderer"; status = "pending"; notes = "front/occluded objects, camera turns, non-uniform scales, HZB and indirect rendering" },
-        [ordered]@{ scenario = "streaming"; status = "pending"; notes = "rapid traversal, teleport, stale discard, unload and repeated rebasing" },
         [ordered]@{ scenario = "synthetic"; status = "pending"; notes = "250k-instance indirect rendering and stable visibility" },
         [ordered]@{ scenario = "rural"; status = "pending"; notes = "terrain seams, object visibility, terrain layers" },
         [ordered]@{ scenario = "dense"; status = "pending"; notes = "dense references, materials, shadows" },
@@ -529,7 +528,7 @@ if ($VisualReview) {
     try {
         $reviewPath = (Resolve-Path -LiteralPath $VisualReview).Path; $review = Get-Content -LiteralPath $reviewPath -Raw | ConvertFrom-Json
         $visualResult.supplied = $true; $visualResult.reviewer = $review.reviewer; $visualResult.reviewed_at = $review.reviewed_at; $visualResult.signature = $review.signature; $visualResult.checkpoints = $review.checkpoints
-        $requiredVisualScenarios = $expectedScenarios
+        $requiredVisualScenarios = @($expectedScenarios | Where-Object { $_ -ne "streaming" })
         $reviewedScenarios = @($review.checkpoints | Where-Object { $_.status -eq "pass" } | ForEach-Object { $_.scenario })
         $missingVisualScenarios = @($requiredVisualScenarios | Where-Object { $_ -notin $reviewedScenarios })
         $visualResult.passed = [bool]$review.reviewer -and [bool]$review.reviewed_at -and [bool]$review.signature -and $missingVisualScenarios.Count -eq 0
