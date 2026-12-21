@@ -506,7 +506,7 @@ struct NativeMaterialHandler {
     /// Whether this load has logged a surface that the material values file does not cover.
     reported_missing_values: bool,
     /// Preloaded raw-texel handles for external palette/greyscale textures under `skyrim`, kept
-    /// alive until `bevy_gltf::process_loaded_texture` reuses them.
+    /// alive until bevy_gltf reuses them while loading the glTF textures.
     raw_palette_handles: Vec<Handle<Image>>,
 }
 

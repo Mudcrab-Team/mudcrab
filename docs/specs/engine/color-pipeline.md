@@ -410,11 +410,13 @@ Community Shaders, revision `4d6ac751a05f2e0a10f8add4cc1ba5a0b80ea9e5`,
 - otherwise texture × base colour × vertex colour, as before. The result is unlit, like the game's
   effect shader, and goes through the usual fog and output transform.
 
-Colour spaces: the game looks up the stored grey level, so the shader re-encodes the
-sRGB-decoded source sample. Bevy loads a texture with no standard glTF slot names through an sRGB
-view, so the palette colour is decoded once on sampling; spawn validation requires that view. The
-base colour scale is recovered from the published emission (`emissive / base colour`, see the
-emission publication above); a black base colour publishes none and falls back to 1.
+Colour spaces: under `mudcrab`, the game looks up the stored grey level, so the shader re-encodes
+the sRGB-decoded source sample and samples the palette through an sRGB view; under `skyrim`, both
+source and palette textures load as raw UNORM texels so the shader reads the stored bytes directly
+without a hardware sRGB decode. Spawn validation requires the palette view to match the active
+visual profile (`Rgba8UnormSrgb` under `mudcrab`, UNORM under `skyrim`). The base colour scale is
+recovered from the published emission (`emissive / base colour`, see the emission publication
+above); a black base colour publishes none and falls back to 1.
 
 The depth prepass and shadow passes use `shaders/effect_palette_prepass.wgsl`, which tests the
 same alpha as the colour pass (`shaders/effect_palette_functions.wgsl` holds the shared lookup).
@@ -458,7 +460,7 @@ embers instead of the white disc. Unit regressions:
 `palette_lookup_reads_effect_flags_and_the_greyscale_slot`,
 `handler_hands_out_the_palette_by_gltf_texture_index`,
 `base_color_scale_is_recovered_from_the_published_emission`,
-`effect_palette_material_needs_its_palette_loaded_through_an_srgb_view`,
+`effect_palette_material_follows_the_profile_colour_space`,
 `the_fade_in_waits_for_an_effect_palette_materials_source_texture_and_palette`.
 
 ## Local verification, 2026-10-02
