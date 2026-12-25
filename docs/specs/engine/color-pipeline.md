@@ -411,12 +411,15 @@ Community Shaders, revision `4d6ac751a05f2e0a10f8add4cc1ba5a0b80ea9e5`,
   effect shader, and goes through the usual fog and output transform.
 
 Colour spaces: under `mudcrab`, the game looks up the stored grey level, so the shader re-encodes
-the sRGB-decoded source sample and samples the palette through an sRGB view; under `skyrim`, both
-source and palette textures load as raw UNORM texels so the shader reads the stored bytes directly
-without a hardware sRGB decode. Spawn validation requires the palette view to match the active
-visual profile (`Rgba8UnormSrgb` under `mudcrab`, UNORM under `skyrim`). The base colour scale is
-recovered from the published emission (`emissive / base colour`, see the emission publication
-above); a black base colour publishes none and falls back to 1.
+the sRGB-decoded source sample and samples the palette through an sRGB view; under `skyrim`,
+external palette textures (and palette-retagged embedded images) load as raw UNORM texels so the
+shader reads the stored bytes directly without a hardware sRGB decode (limit: for a non-LOD glTF
+with distinct embedded source and palette images, the source image is not retagged and may remain
+sRGB). Spawn validation requires the palette view's colour space to match the active visual
+profile (`format.is_srgb()` under `mudcrab`, e.g. `Rgba8UnormSrgb` or `Bc3RgbaUnormSrgb`; UNORM
+under `skyrim`). The base colour scale is recovered from the published emission
+(`emissive / base colour`, see the emission publication above); a black base colour publishes none
+and falls back to 1.
 
 The depth prepass and shadow passes use `shaders/effect_palette_prepass.wgsl`, which tests the
 same alpha as the colour pass (`shaders/effect_palette_functions.wgsl` holds the shared lookup).
