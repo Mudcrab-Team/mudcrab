@@ -869,8 +869,8 @@ class ScenarioFileTest(unittest.TestCase):
         before_screenshot_block, screenshot_block = script.split("# Capture the scenario screenshot", 1)
         self.assertNotIn("--acceptance-screenshot", before_screenshot_block)
         # Only the untimed screenshot run itself should carry --acceptance-screenshot, skip
-        # streaming, use a short duration, and relax the --accept-* thresholds so engine defaults
-        # cannot fail a visual-only capture.
+        # streaming, keep the full scenario duration for asset settlement, and relax the --accept-*
+        # thresholds so engine defaults cannot fail a visual-only capture.
         screenshot_run = re.search(
             r'if\s*\(\s*\$scenario\.name\s*-ne\s*"streaming"\s*\)\s*\{(?P<body>.*?\n                \})',
             screenshot_block,
@@ -880,6 +880,8 @@ class ScenarioFileTest(unittest.TestCase):
         body = screenshot_run.group("body")
         self.assertIn("$commonArguments", body)
         self.assertNotIn("$baseArguments", body)
+        self.assertIn('"$screenshotSeconds = [Math]::Max(1, [int]$scenario.seconds)"'.strip('"'), body)
+        self.assertNotIn("[Math]::Min(2,", body)
         self.assertIn('"--acceptance-screenshot"', body)
         for flag, value in (
             ("--accept-min-fps", "0"),

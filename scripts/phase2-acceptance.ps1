@@ -372,7 +372,9 @@ else {
                 # freezes them) so timed runs keep their normal streaming origin, camera pose, and
                 # baseline comparability without tripping acceptance limits.
                 if ($scenario.name -ne "streaming") {
-                    $screenshotSeconds = [Math]::Min(2, [Math]::Max(1, [int]$scenario.seconds))
+                    # Preserve the scenario's full duration so real-asset worlds have the same
+                    # loading and settlement window the former first repetition provided.
+                    $screenshotSeconds = [Math]::Max(1, [int]$scenario.seconds)
                     $screenshotDirectory = Join-Path $directories.profiling "$($scenario.name)\screenshot"
                     New-Item -ItemType Directory -Force -Path $screenshotDirectory | Out-Null
                     $screenshot = Join-Path $directories.screenshots "$($scenario.name).png"
