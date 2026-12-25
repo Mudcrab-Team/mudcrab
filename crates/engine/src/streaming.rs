@@ -3886,6 +3886,7 @@ fn track_asset_readiness(
     // count it here so the readiness gates keep waiting for every queued model.
     metrics.pending_asset_instances = pending.iter().count() + unarmed.iter().count();
     let mut completed_this_scan = 0usize;
+    let mut attempted_this_scan = 0usize;
     // Live dynamic clutter bodies, including the ones this scan spawns (their commands are
     // deferred, so the query cannot see them yet). The cap bounds what a cell arrival can create.
     let mut live_clutter = clutter.iter().count();
@@ -3901,7 +3902,7 @@ fn track_asset_readiness(
         actor_scale_fallback,
     ) in &mut pending
     {
-        if completed_this_scan != 0
+        if (completed_this_scan != 0 || attempted_this_scan != 0)
             && runtime
                 .as_ref()
                 .and_then(|runtime| runtime.decision)
@@ -3988,6 +3989,7 @@ fn track_asset_readiness(
                             min_relative_det,
                             "actor child node fell below transform validation floor; falling back to reference scale"
                         );
+                        attempted_this_scan += 1;
                         continue;
                     }
                     let reason = error.into_reason();
