@@ -896,7 +896,24 @@ fn open_readonly_world_db(assets: &Path) -> Result<rusqlite::Connection, &'stati
 #[derive(Clone, Default)]
 struct LocationNames {
     editor_id: Option<String>,
+    editor_id_truncated: bool,
     full_name: Option<String>,
+    full_name_truncated: bool,
+}
+
+fn read_bounded_col(
+    row: &rusqlite::Row<'_>,
+    text_idx: usize,
+    len_idx: usize,
+) -> rusqlite::Result<(Option<String>, bool)> {
+    let text = row.get::<_, Option<String>>(text_idx)?;
+    let byte_len = row.get::<_, Option<i64>>(len_idx)?;
+    let truncated = match (&text, byte_len) {
+        (Some(s), Some(len)) => len > MAX_FIELD_BYTES as i64 || s.len() > MAX_FIELD_BYTES,
+        (Some(s), None) => s.len() > MAX_FIELD_BYTES,
+        _ => false,
+    };
+    Ok((text, truncated))
 }
 
 fn table_has_column(
@@ -924,12 +941,18 @@ fn query_worldspace_names(
     if table_has_column(connection, "worldspaces", "full_name")? {
         connection
             .query_row(
-                "SELECT editor_id, full_name FROM worldspaces WHERE id=?1 LIMIT 1",
+                "SELECT substr(editor_id, 1, 1024), length(CAST(editor_id AS BLOB)), \
+                        substr(full_name, 1, 1024), length(CAST(full_name AS BLOB)) \
+                 FROM worldspaces WHERE id=?1 LIMIT 1",
                 [worldspace_id],
                 |row| {
+                    let (editor_id, editor_id_truncated) = read_bounded_col(row, 0, 1)?;
+                    let (full_name, full_name_truncated) = read_bounded_col(row, 2, 3)?;
                     Ok(LocationNames {
-                        editor_id: row.get::<_, Option<String>>(0)?,
-                        full_name: row.get::<_, Option<String>>(1)?,
+                        editor_id,
+                        editor_id_truncated,
+                        full_name,
+                        full_name_truncated,
                     })
                 },
             )
@@ -938,12 +961,16 @@ fn query_worldspace_names(
     } else {
         connection
             .query_row(
-                "SELECT editor_id FROM worldspaces WHERE id=?1 LIMIT 1",
+                "SELECT substr(editor_id, 1, 1024), length(CAST(editor_id AS BLOB)) \
+                 FROM worldspaces WHERE id=?1 LIMIT 1",
                 [worldspace_id],
                 |row| {
+                    let (editor_id, editor_id_truncated) = read_bounded_col(row, 0, 1)?;
                     Ok(LocationNames {
-                        editor_id: row.get::<_, Option<String>>(0)?,
+                        editor_id,
+                        editor_id_truncated,
                         full_name: None,
+                        full_name_truncated: false,
                     })
                 },
             )
@@ -960,12 +987,18 @@ fn query_cell_names(
     if table_has_column(connection, "cells", "full_name")? {
         connection
             .query_row(
-                "SELECT interior_name, full_name FROM cells WHERE id=?1 LIMIT 1",
+                "SELECT substr(interior_name, 1, 1024), length(CAST(interior_name AS BLOB)), \
+                        substr(full_name, 1, 1024), length(CAST(full_name AS BLOB)) \
+                 FROM cells WHERE id=?1 LIMIT 1",
                 [cell_id],
                 |row| {
+                    let (editor_id, editor_id_truncated) = read_bounded_col(row, 0, 1)?;
+                    let (full_name, full_name_truncated) = read_bounded_col(row, 2, 3)?;
                     Ok(LocationNames {
-                        editor_id: row.get::<_, Option<String>>(0)?,
-                        full_name: row.get::<_, Option<String>>(1)?,
+                        editor_id,
+                        editor_id_truncated,
+                        full_name,
+                        full_name_truncated,
                     })
                 },
             )
@@ -974,12 +1007,16 @@ fn query_cell_names(
     } else {
         connection
             .query_row(
-                "SELECT interior_name FROM cells WHERE id=?1 LIMIT 1",
+                "SELECT substr(interior_name, 1, 1024), length(CAST(interior_name AS BLOB)) \
+                 FROM cells WHERE id=?1 LIMIT 1",
                 [cell_id],
                 |row| {
+                    let (editor_id, editor_id_truncated) = read_bounded_col(row, 0, 1)?;
                     Ok(LocationNames {
-                        editor_id: row.get::<_, Option<String>>(0)?,
+                        editor_id,
+                        editor_id_truncated,
                         full_name: None,
+                        full_name_truncated: false,
                     })
                 },
             )
@@ -1022,9 +1059,14 @@ fn record_truncated(object: &mut Map<String, Value>, key: &str) {
     }
 }
 
-fn insert_bounded_text(object: &mut Map<String, Value>, key: &str, value: &str) {
+fn insert_bounded_text_truncated(
+    object: &mut Map<String, Value>,
+    key: &str,
+    value: &str,
+    already_truncated: bool,
+) {
     clear_object_unknown(object, key);
-    if value.len() > MAX_FIELD_BYTES {
+    if already_truncated || value.len() > MAX_FIELD_BYTES {
         record_truncated(object, key);
     }
     object.insert(
@@ -1070,12 +1112,17 @@ fn apply_names(object: &mut Map<String, Value>, names: &LocationNames, fallback:
         .filter(|s| !s.is_empty());
     let label = format_named_id(clean_full, clean_edid, fallback);
     if let Some(edid) = clean_edid {
-        insert_bounded_text(object, "editor_id", edid);
+        insert_bounded_text_truncated(object, "editor_id", edid, names.editor_id_truncated);
     }
     if let Some(full) = clean_full {
-        insert_bounded_text(object, "full_name", full);
+        insert_bounded_text_truncated(object, "full_name", full, names.full_name_truncated);
     }
-    insert_bounded_text(object, "name", &label);
+    insert_bounded_text_truncated(
+        object,
+        "name",
+        &label,
+        names.editor_id_truncated || names.full_name_truncated,
+    );
 }
 
 fn mark_exterior_cell_unavailable(target: &mut Value, reason: &str) {
@@ -1242,7 +1289,12 @@ fn enrich_location_with_connection(snapshot: &mut Value, connection: &rusqlite::
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                insert_bounded_text(pose, "worldspace_editor_id", edid);
+                insert_bounded_text_truncated(
+                    pose,
+                    "worldspace_editor_id",
+                    edid,
+                    names.editor_id_truncated,
+                );
             }
             if let Some(full) = names
                 .full_name
@@ -1250,7 +1302,12 @@ fn enrich_location_with_connection(snapshot: &mut Value, connection: &rusqlite::
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                insert_bounded_text(pose, "worldspace_name", full);
+                insert_bounded_text_truncated(
+                    pose,
+                    "worldspace_name",
+                    full,
+                    names.full_name_truncated,
+                );
             }
         }
         if let Some(cell_id) = resolved_cell_id {
