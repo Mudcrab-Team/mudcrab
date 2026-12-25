@@ -548,6 +548,7 @@ fn collect_use_tree(
 struct LocalScope {
     imports: HashMap<String, Vec<String>>,
     globs: Vec<Vec<String>>,
+    structs: HashMap<String, StructKey>,
 }
 
 /// All non-test struct definitions, `Option` fields, and per-module `use` tables.
@@ -627,9 +628,12 @@ impl StructIndex {
             if name == "Self" {
                 return self_struct.cloned();
             }
-            // Check block-local explicit imports and globs before module-level definitions so
-            // shadowed block imports resolve to the imported type.
+            // Check block-local struct definitions and imports/globs before module-level
+            // definitions so local items shadow properly without leaking across functions.
             for scope in local_scopes.iter().rev() {
+                if let Some(local_key) = scope.structs.get(name) {
+                    return Some(local_key.clone());
+                }
                 if let Some(target) = scope.imports.get(name)
                     && let Some(found) = self.resolve_target(target, 0, &mut active)
                 {
@@ -722,20 +726,56 @@ impl StructIndex {
     }
 }
 
-fn collect_block_uses(block: &Block, mods: &[String], scope: &mut LocalScope) {
+fn collect_block_items(
+    block: &Block,
+    mods: &[String],
+    scope: &mut LocalScope,
+    local_optional: Option<&mut HashSet<(StructKey, String)>>,
+) {
+    let mut local_optional = local_optional;
     for stmt in &block.stmts {
-        if let syn::Stmt::Item(Item::Use(item_use)) = stmt
-            && !is_test_only(&item_use.attrs)
-        {
-            collect_use_tree(
-                &item_use.tree,
-                &[],
-                mods,
-                &mut scope.imports,
-                &mut scope.globs,
-            );
+        match stmt {
+            syn::Stmt::Item(Item::Use(item_use)) if !is_test_only(&item_use.attrs) => {
+                collect_use_tree(
+                    &item_use.tree,
+                    &[],
+                    mods,
+                    &mut scope.imports,
+                    &mut scope.globs,
+                );
+            }
+            syn::Stmt::Item(Item::Struct(item_struct)) if !is_test_only(&item_struct.attrs) => {
+                let name = item_struct.ident.to_string();
+                let start = item_struct.ident.span().start();
+                let key = (
+                    format!(
+                        "{}@local:{}:{}",
+                        join_module(mods),
+                        start.line,
+                        start.column
+                    ),
+                    name.clone(),
+                );
+                scope.structs.insert(name, key.clone());
+                if let Some(optional) = local_optional.as_deref_mut()
+                    && let Fields::Named(fields) = &item_struct.fields
+                {
+                    for field in &fields.named {
+                        if is_option(&field.ty)
+                            && let Some(field_name) = &field.ident
+                        {
+                            optional.insert((key.clone(), field_name.to_string()));
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
+}
+
+fn collect_block_uses(block: &Block, mods: &[String], scope: &mut LocalScope) {
+    collect_block_items(block, mods, scope, None);
 }
 
 struct StructCollector<'a> {
@@ -776,6 +816,11 @@ impl<'ast> Visit<'ast> for StructCollector<'_> {
     }
 
     fn visit_item_struct(&mut self, item: &'ast syn::ItemStruct) {
+        // Keep function/block-local structs out of the module-level `defined` set so they cannot
+        // shadow module imports for unrelated functions in the same module.
+        if self.block_depth > 0 {
+            return;
+        }
         let key = (join_module(&self.mods), item.ident.to_string());
         self.index.defined.insert(key.clone());
         if let Fields::Named(fields) = &item.fields {
@@ -799,6 +844,7 @@ struct RowStructs<'a> {
     local_imports: Vec<LocalScope>,
     self_struct: Option<StructKey>,
     filled: HashSet<(StructKey, String)>,
+    local_optional: HashSet<(StructKey, String)>,
 }
 
 impl<'ast> Visit<'ast> for RowStructs<'_> {
@@ -828,7 +874,12 @@ impl<'ast> Visit<'ast> for RowStructs<'_> {
 
     fn visit_block(&mut self, block: &'ast Block) {
         let mut scope = LocalScope::default();
-        collect_block_uses(block, &self.mods, &mut scope);
+        collect_block_items(
+            block,
+            &self.mods,
+            &mut scope,
+            Some(&mut self.local_optional),
+        );
         self.local_imports.push(scope);
         visit::visit_block(self, block);
         self.local_imports.pop();
@@ -1545,12 +1596,15 @@ impl<'ast> Visit<'ast> for Scanner<'_> {
     }
 
     fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+        // Save and restore enclosing bindings so assignments inside an unexecuted or `move`
+        // closure never mutate the enclosing function's bindings.
+        let saved_scopes = self.scopes.clone();
         self.push_scope();
         for input in &closure.inputs {
             self.bind(input, None, None);
         }
         self.visit_expr(&closure.body);
-        self.pop_scope();
+        self.scopes = saved_scopes;
     }
 
     fn visit_arm(&mut self, arm: &'ast syn::Arm) {
@@ -1655,6 +1709,7 @@ fn scan_sources(sources: &[(&str, &str, File)]) -> Vec<(String, Site)> {
         }
     }
     let mut filled = HashSet::new();
+    let mut local_optional = HashSet::new();
     for (relative, _, file) in sources {
         if !is_test_only(&file.attrs) {
             let mut structs = RowStructs {
@@ -1663,13 +1718,19 @@ fn scan_sources(sources: &[(&str, &str, File)]) -> Vec<(String, Site)> {
                 local_imports: Vec::new(),
                 self_struct: None,
                 filled: std::mem::take(&mut filled),
+                local_optional: std::mem::take(&mut local_optional),
             };
             structs.visit_file(file);
             filled = structs.filled;
+            local_optional = structs.local_optional;
         }
     }
-    let fields: HashSet<(StructKey, String)> =
-        index.optional.intersection(&filled).cloned().collect();
+    let fields: HashSet<(StructKey, String)> = index
+        .optional
+        .union(&local_optional)
+        .filter(|pair| filled.contains(*pair))
+        .cloned()
+        .collect();
     sources
         .iter()
         .flat_map(|(relative, source, file)| {
@@ -2147,4 +2208,32 @@ fn use_found(f: Found) {
 }
 ";
     assert_eq!(coercions(many_globs), vec![14]);
+
+    // 15. Unused/move closures must not mutate enclosing function bindings, and a local struct
+    // in one function must not shadow a module import in another function.
+    let unused_closure = "
+fn check(row: &Row) -> Result<(), Error> {
+    let mut x = None::<u32>;
+    let _unused = move || { x = row.get::<_, Option<u32>>(0).unwrap(); };
+    keep(x.unwrap_or(0));
+    Ok(())
+}
+";
+    assert_eq!(coercions(unused_closure), Vec::<usize>::new());
+
+    let local_struct_no_shadow = "
+mod model {
+    pub struct Entry { pub v: Option<u32> }
+    pub fn read(row: &Row) -> Entry { Entry { v: row.get(0)? } }
+}
+use model::Entry;
+fn unrelated() {
+    struct Entry;
+    let _ = Entry;
+}
+fn uses_import(e: Entry) {
+    keep(e.v.unwrap_or(0));
+}
+";
+    assert_eq!(coercions(local_struct_no_shadow), vec![12]);
 }
