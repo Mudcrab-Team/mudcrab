@@ -5,9 +5,11 @@ use std::fmt;
 use crate::item::{Comparison, ConditionItem, Flags, FormId, RunOn};
 use crate::verdict::{Verdict, combine};
 
-/// The references that a condition list is about. `None` means that there is none.
+/// What a condition list is about. `None` means that there is none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Scope {
+    /// The quest that owns the conditions. Alias numbers belong to it.
+    pub quest: Option<FormId>,
     /// The reference that the conditions are checked for.
     pub subject: Option<FormId>,
     /// The other reference, for example the one that a spell hits.
@@ -51,7 +53,17 @@ pub enum UnknownReason {
     Function,
     /// The function is implemented, but this fact is not available. The text names the fact.
     Fact(&'static str),
-    /// The global in the comparison cannot be read.
+    /// The function needs a subject, but there is none. The retail result is unverified, so none is
+    /// assumed.
+    NoSubject,
+    /// The function needs the quest that owns the conditions, but there is none.
+    NoQuest,
+    /// This parameter, 0 or 1, did not survive conversion.
+    ParameterMissing(usize),
+    /// The facts are available, but the rule for this case is unverified. The text names the open
+    /// question.
+    Unsettled(&'static str),
+    /// A global, in the comparison or asked for by the function, cannot be read.
     Global(FormId),
     /// The authored comparison value did not survive conversion.
     ComparisonMissing,
@@ -71,6 +83,10 @@ impl fmt::Display for UnknownReason {
         match self {
             Self::Function => write!(f, "the function is not implemented"),
             Self::Fact(fact) => write!(f, "{fact} is not available"),
+            Self::NoSubject => write!(f, "there is no subject"),
+            Self::NoQuest => write!(f, "there is no quest that owns the conditions"),
+            Self::ParameterMissing(slot) => write!(f, "parameter {slot} is missing"),
+            Self::Unsettled(question) => write!(f, "it is not settled {question}"),
             Self::Global(FormId(id)) => write!(f, "global {id:08X} cannot be read"),
             Self::ComparisonMissing => write!(f, "the comparison value is missing"),
             Self::Operator(number) => write!(f, "comparison operator {number} is not known"),
@@ -190,6 +206,7 @@ fn resolve_scope(
         RunOn::Target => Scope {
             subject: scope.target,
             target: scope.subject,
+            ..scope
         },
         RunOn::Reference => Scope {
             subject: Some(item.reference.ok_or(UnknownReason::ReferenceMissing)?),
@@ -212,9 +229,11 @@ fn resolve_scope(
         Scope {
             subject: Some(subject),
             target: Some(target),
+            quest,
         } => Ok(Scope {
             subject: Some(target),
             target: Some(subject),
+            quest,
         }),
         Scope { .. } => Err(UnknownReason::SwapWithoutBoth),
     }

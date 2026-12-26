@@ -39,7 +39,11 @@ impl Operator {
     }
 
     /// Compare `answer` with `expected`. The error is the number of an operator that has no known
-    /// meaning.
+    /// meaning. The comparison is exact; whether retail allows a small difference is unverified.
+    #[allow(
+        clippy::float_cmp,
+        reason = "authored conditions compare flags and whole numbers for equality"
+    )]
     pub fn compare(self, answer: f32, expected: f32) -> Result<bool, u8> {
         match self {
             Self::Equal => Ok(answer == expected),
