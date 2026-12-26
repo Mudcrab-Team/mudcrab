@@ -23,7 +23,7 @@ mod report;
 mod verdict;
 
 pub use evaluate::{Call, Evaluation, Facts, Scope, Strict, Unknown, UnknownReason, evaluate};
-pub use functions::{ConditionFunction, Functions, GameState, ItemCount};
+pub use functions::{ConditionFunction, Functions, GameState, ItemCount, Sex};
 pub use item::{Comparison, ConditionItem, Flags, FormId, Operator, Parameter, RunOn};
 pub use report::{UnknownKey, UnknownReport};
 pub use verdict::{Verdict, combine};

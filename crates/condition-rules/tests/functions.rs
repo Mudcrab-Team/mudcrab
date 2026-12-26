@@ -1,10 +1,10 @@
-//! The first ten condition functions over a fake game state.
+//! The condition functions over a fake game state.
 
 use std::collections::HashMap;
 
 use condition_rules::{
     Call, Comparison, ConditionFunction, ConditionItem, Facts, Flags, FormId, Functions, GameState,
-    ItemCount, Operator, Parameter, RunOn, Scope, UnknownReason, evaluate,
+    ItemCount, Operator, Parameter, RunOn, Scope, Sex, UnknownReason, evaluate,
 };
 
 const ACTOR: FormId = FormId(0x100);
@@ -139,20 +139,52 @@ fn ask_both(
     })
 }
 
-/// One well-formed condition for each of the ten functions.
-fn all_ten() -> Vec<ConditionItem> {
+/// One well-formed condition for each function, by number.
+fn every_function() -> Vec<ConditionItem> {
     let none = Parameter::default;
     vec![
+        condition(1, form(RECORD), none()),
+        condition(14, number(1), none()),
+        condition(18, none(), none()),
+        condition(35, none(), none()),
+        condition(46, none(), none()),
         condition(47, form(RECORD), none()),
-        condition(58, form(QUEST), none()),
+        condition(56, form(RECORD), none()),
+        condition(58, form(RECORD), none()),
         condition(59, form(QUEST), number(10)),
+        condition(67, form(RECORD), none()),
+        condition(69, form(RECORD), none()),
+        condition(70, number(1), none()),
         condition(71, form(RECORD), none()),
         condition(72, form(RECORD), none()),
+        condition(73, form(RECORD), none()),
         condition(74, form(RECORD), none()),
+        condition(77, none(), none()),
+        condition(131, number(1), none()),
+        condition(136, form(RECORD), none()),
+        condition(159, none(), none()),
+        condition(182, form(RECORD), none()),
+        condition(249, none(), none()),
+        condition(264, form(RECORD), none()),
+        condition(310, form(RECORD), none()),
+        condition(359, form(RECORD), none()),
+        condition(360, number(1), none()),
+        condition(403, form(RECORD), none()),
         condition(426, form(RECORD), none()),
+        condition(448, form(RECORD), number(0)),
+        condition(543, form(RECORD), none()),
+        condition(550, form(RECORD), number(2)),
         condition(560, form(RECORD), none()),
-        condition(566, number(3), none()),
+        condition(561, form(RECORD), none()),
+        condition(562, form(RECORD), none()),
+        condition(566, number(1), none()),
+        condition(567, number(1), none()),
+        condition(576, number(1), none()),
+        condition(579, form(RECORD), none()),
+        condition(597, number(1), none()),
+        condition(606, form(RECORD), form(OTHER)),
         condition(629, form(QUEST), text("::Ready_var")),
+        condition(659, none(), none()),
     ]
 }
 
@@ -277,9 +309,11 @@ fn get_vm_quest_variable_passes_the_authored_name() {
 
 #[test]
 fn a_missing_fact_is_never_answered_as_zero() {
-    let items = all_ten();
+    let items = every_function();
     let result = evaluate(&items, SCOPE, &Functions(&Empty));
-    assert_eq!(result.unknowns.len(), items.len());
+    // GetIsReference compares two known references, so it needs no fact.
+    assert_eq!(result.unknowns.len(), items.len() - 1);
+    assert!(result.unknowns.iter().all(|gap| gap.function != 136));
     for unknown in result.unknowns {
         assert!(
             matches!(
@@ -293,7 +327,7 @@ fn a_missing_fact_is_never_answered_as_zero() {
 
 #[test]
 fn a_missing_parameter_is_reported() {
-    for mut item in all_ten() {
+    for mut item in every_function() {
         // The answer must name the slot that was emptied.
         for slot in 0..2 {
             let used = item.parameters[slot] != Parameter::default();
@@ -320,20 +354,25 @@ fn a_missing_subject_or_quest_is_reported() {
         quest: None,
         ..SCOPE
     };
-    for item in &all_ten() {
-        let about_subject = [47, 71, 72, 426, 560, 566].contains(&item.function);
+    for item in &every_function() {
+        let about_subject =
+            ![18, 56, 58, 59, 74, 77, 131, 543, 550, 576, 606, 629, 659].contains(&item.function);
         let answer = Functions(&Empty).function(Call {
             item,
             scope: nobody,
         });
-        assert_eq!(answer == Err(UnknownReason::NoSubject), about_subject);
+        assert_eq!(
+            answer == Err(UnknownReason::NoSubject),
+            about_subject,
+            "{item:?}"
+        );
         let answer = Functions(&Empty).function(Call {
             item,
             scope: no_quest,
         });
         assert_eq!(
             answer == Err(UnknownReason::NoQuest),
-            item.function == 566,
+            [360, 566, 567].contains(&item.function),
             "{item:?}"
         );
     }
@@ -342,26 +381,34 @@ fn a_missing_subject_or_quest_is_reported() {
 #[test]
 fn the_alias_and_package_data_flags_are_reported() {
     for flags in [Flags::USE_ALIASES, Flags::USE_PACKAGE_DATA] {
-        for mut item in all_ten() {
+        for mut item in every_function() {
             item.flags = flags;
             let answer = Functions(&Empty).function(Call {
                 item: &item,
                 scope: SCOPE,
             });
-            assert!(matches!(answer, Err(UnknownReason::Unsettled(_))));
+            // The flags change a reference parameter; for the others their effect is open.
+            if [1, 136, 403].contains(&item.function) {
+                assert!(matches!(answer, Err(UnknownReason::Fact(_))), "{item:?}");
+            } else {
+                assert!(
+                    matches!(answer, Err(UnknownReason::Unsettled(_))),
+                    "{item:?}"
+                );
+            }
         }
     }
 }
 
 #[test]
-fn exactly_ten_functions_are_answered() {
+fn exactly_the_tested_functions_are_answered() {
     let known: Vec<u16> = (0..=u16::MAX)
         .filter(|function| ConditionFunction::from_number(*function).is_some())
         .collect();
-    let tested: Vec<u16> = all_ten().iter().map(|item| item.function).collect();
+    let tested: Vec<u16> = every_function().iter().map(|item| item.function).collect();
     assert_eq!(known, tested);
     assert_eq!(
-        ask(&Game::default(), 73, form(RECORD)),
+        ask(&Game::default(), 0, form(RECORD)),
         Err(UnknownReason::Function)
     );
 }
@@ -380,4 +427,217 @@ fn a_list_uses_the_functions_and_a_global_comparison() {
     past_stage.comparison = Comparison::Global(OTHER);
     let result = evaluate(&[is_id, past_stage], SCOPE, &Functions(&game));
     assert_eq!(result.strict(), Ok(true));
+}
+
+/// Facts about [`ACTOR`] for the functions after the first ten.
+struct World;
+
+impl GameState for World {
+    fn alias_reference(&self, quest: FormId, alias: i32) -> Option<Option<FormId>> {
+        (quest == QUEST).then_some(match alias {
+            1 => Some(ACTOR),
+            2 => Some(OTHER),
+            _ => None,
+        })
+    }
+    fn alias_location(&self, quest: FormId, alias: i32) -> Option<Option<FormId>> {
+        (quest == QUEST).then_some(match alias {
+            1 => Some(RECORD),
+            2 => Some(OTHER),
+            _ => None,
+        })
+    }
+    fn form_list(&self, record: FormId) -> Option<Vec<FormId>> {
+        Game::default().form_list(record)
+    }
+    fn faction_rank(&self, reference: FormId, faction: FormId) -> Option<Option<i8>> {
+        (reference == ACTOR).then_some((faction == RECORD).then_some(3))
+    }
+    fn distance(&self, from: FormId, to: FormId) -> Option<f32> {
+        (from == ACTOR && to == OTHER).then_some(128.5)
+    }
+    fn actor_value(&self, reference: FormId, value: i32) -> Option<f32> {
+        (reference == ACTOR && value == 24).then_some(75.0)
+    }
+    fn hour(&self) -> Option<f32> {
+        Some(13.5)
+    }
+    fn random_percent(&self) -> Option<f32> {
+        Some(42.0)
+    }
+    fn is_disabled(&self, reference: FormId) -> Option<bool> {
+        Some(reference != ACTOR)
+    }
+    fn is_dead(&self, reference: FormId) -> Option<bool> {
+        Some(reference == ACTOR)
+    }
+    fn race(&self, reference: FormId) -> Option<Option<FormId>> {
+        (reference == ACTOR).then_some(Some(RECORD))
+    }
+    fn sex(&self, reference: FormId) -> Option<Sex> {
+        match reference {
+            ACTOR => Some(Sex::Male),
+            FormId(0x14) => Some(Sex::Female),
+            _ => None,
+        }
+    }
+    fn sitting(&self, reference: FormId) -> Option<u8> {
+        (reference == ACTOR).then_some(3)
+    }
+    fn is_talking_to_player(&self, reference: FormId) -> Option<bool> {
+        Some(reference == ACTOR)
+    }
+    fn cell(&self, reference: FormId) -> Option<FormId> {
+        (reference == ACTOR).then_some(RECORD)
+    }
+    fn worldspace(&self, reference: FormId) -> Option<Option<FormId>> {
+        (reference == ACTOR).then_some(Some(OTHER))
+    }
+    fn is_in_location(&self, reference: FormId, location: FormId) -> Option<bool> {
+        (reference == ACTOR).then_some(location == RECORD)
+    }
+    fn is_placed_in_location(&self, reference: FormId, location: FormId) -> Option<bool> {
+        (reference == ACTOR).then_some(location == OTHER)
+    }
+    fn location_has_keyword(&self, reference: FormId, keyword: FormId) -> Option<bool> {
+        (reference == ACTOR).then_some(keyword == RECORD)
+    }
+    fn location_keyword_data(&self, location: FormId, keyword: FormId) -> Option<f32> {
+        (location == RECORD && keyword == OTHER).then_some(7.0)
+    }
+    fn has_reference_type(&self, reference: FormId, kind: FormId) -> Option<bool> {
+        (reference == ACTOR).then_some(kind == RECORD)
+    }
+    fn is_equipped(&self, reference: FormId, item: FormId) -> Option<bool> {
+        (reference == ACTOR).then_some(item == OTHER)
+    }
+    fn equipped_item_type(&self, reference: FormId, source: i32) -> Option<u8> {
+        (reference == ACTOR && source == 1).then_some(5)
+    }
+    fn equipped_shout(&self, reference: FormId) -> Option<Option<FormId>> {
+        (reference == ACTOR).then_some(Some(RECORD))
+    }
+    fn has_spell(&self, reference: FormId, spell: FormId) -> Option<bool> {
+        (reference == ACTOR).then_some(spell == RECORD)
+    }
+    fn has_perk(&self, reference: FormId, perk: FormId) -> Option<bool> {
+        (reference == ACTOR).then_some(perk == RECORD)
+    }
+    fn relationship_rank(&self, reference: FormId, other: FormId) -> Option<i8> {
+        (reference == ACTOR && other == OTHER).then_some(-4)
+    }
+    fn is_quest_running(&self, quest: FormId) -> Option<bool> {
+        Some(quest == QUEST)
+    }
+    fn is_quest_completed(&self, quest: FormId) -> Option<bool> {
+        Some(quest != QUEST)
+    }
+    fn is_scene_action_complete(&self, scene: FormId, action: i32) -> Option<bool> {
+        (scene == RECORD).then_some(action == 2)
+    }
+    fn is_tempering_enchanted_item(&self) -> Option<bool> {
+        Some(true)
+    }
+    fn event_data(&self, parameters: &[Parameter; 2]) -> Option<f32> {
+        (parameters[1].form == Some(OTHER)).then_some(1.0)
+    }
+}
+
+fn ask_world(item: &ConditionItem) -> Result<f32, UnknownReason> {
+    Functions(&World).function(Call { item, scope: SCOPE })
+}
+
+#[test]
+fn every_later_function_passes_its_own_fact_through() {
+    let none = Parameter::default;
+    let vectors = [
+        (1, form(OTHER), none(), 128.5),
+        (14, number(24), none(), 75.0),
+        (18, none(), none(), 13.5),
+        (35, none(), none(), 0.0),
+        (46, none(), none(), 1.0),
+        (56, form(QUEST), none(), 1.0),
+        (56, form(OTHER), none(), 0.0),
+        (67, form(RECORD), none(), 1.0),
+        (67, form(OTHER), none(), 0.0),
+        (69, form(RECORD), none(), 1.0),
+        (69, form(OTHER), none(), 0.0),
+        (70, number(0), none(), 1.0),
+        (70, number(1), none(), 0.0),
+        (73, form(RECORD), none(), 3.0),
+        (77, none(), none(), 42.0),
+        // The player is asked, not the subject.
+        (131, number(1), none(), 1.0),
+        (131, number(0), none(), 0.0),
+        (136, form(ACTOR), none(), 1.0),
+        (136, form(OTHER), none(), 0.0),
+        (159, none(), none(), 3.0),
+        (182, form(OTHER), none(), 1.0),
+        (182, form(RECORD), none(), 0.0),
+        (182, form(LIST), none(), 1.0),
+        (249, none(), none(), 1.0),
+        (264, form(RECORD), none(), 1.0),
+        (264, form(OTHER), none(), 0.0),
+        (310, form(OTHER), none(), 1.0),
+        (310, form(RECORD), none(), 0.0),
+        (310, form(LIST), none(), 1.0),
+        (359, form(RECORD), none(), 1.0),
+        (359, form(OTHER), none(), 0.0),
+        (360, number(1), none(), 1.0),
+        (360, number(2), none(), 0.0),
+        (403, form(OTHER), none(), -4.0),
+        (448, form(RECORD), number(0), 1.0),
+        (448, form(OTHER), number(0), 0.0),
+        (543, form(QUEST), none(), 0.0),
+        (550, form(RECORD), number(2), 1.0),
+        (550, form(RECORD), number(3), 0.0),
+        (561, form(RECORD), none(), 1.0),
+        (562, form(RECORD), none(), 1.0),
+        (562, form(OTHER), none(), 0.0),
+        (567, number(1), none(), 0.0),
+        (567, number(2), none(), 1.0),
+        (576, number(1), form(OTHER), 1.0),
+        (579, form(RECORD), none(), 1.0),
+        (579, form(OTHER), none(), 0.0),
+        (597, number(1), none(), 5.0),
+        (606, form(RECORD), form(OTHER), 7.0),
+        (659, none(), none(), 1.0),
+    ];
+    for (function, first, second, expected) in vectors {
+        let item = condition(function, first, second);
+        assert_eq!(ask_world(&item), Ok(expected), "{item:?}");
+    }
+}
+
+#[test]
+fn an_alias_can_name_the_reference_parameter() {
+    for (alias, expected) in [(1, 1.0), (2, 0.0)] {
+        let mut item = condition(136, number(alias), Parameter::default());
+        item.flags = Flags::USE_ALIASES;
+        assert_eq!(ask_world(&item), Ok(expected));
+    }
+    let mut distance = condition(1, number(2), Parameter::default());
+    distance.flags = Flags::USE_ALIASES;
+    assert_eq!(ask_world(&distance), Ok(128.5));
+}
+
+#[test]
+fn open_cases_are_reported_as_unsettled() {
+    let none = Parameter::default;
+    let mut empty_alias = condition(136, number(9), none());
+    empty_alias.flags = Flags::USE_ALIASES;
+    for item in [
+        empty_alias,
+        // Not in the faction.
+        condition(73, form(OTHER), none()),
+        condition(360, number(9), none()),
+        condition(567, number(9), none()),
+        condition(70, number(2), none()),
+        condition(448, form(RECORD), number(1)),
+    ] {
+        assert!(
+            matches!(ask_world(&item), Err(UnknownReason::Unsettled(_))),
+            "{item:?}"
+        );
+    }
 }
