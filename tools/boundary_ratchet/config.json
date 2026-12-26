@@ -3,15 +3,18 @@
   "crates": {
     "engine": "crates/engine",
     "shared": "crates/shared",
-    "retail-rules": "crates/retail-rules"
+    "retail-rules": "crates/retail-rules",
+    "condition-rules": "crates/condition-rules"
   },
   "l0_crates": [
     "shared",
-    "retail-rules"
+    "retail-rules",
+    "condition-rules"
   ],
   "crate_layers": {
     "shared": 0,
     "retail-rules": 0,
+    "condition-rules": 0,
     "engine": 4
   },
   "exempt_write_systems": [
@@ -36,6 +39,17 @@
       "modules": [],
       "paths": [
         "crates/retail-rules/src"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": []
+    },
+    "condition_rules": {
+      "layer": 0,
+      "owner": "condition-rules",
+      "modules": [],
+      "paths": [
+        "crates/condition-rules/src"
       ],
       "api": [],
       "enforce_api": false,
