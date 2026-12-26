@@ -16,9 +16,11 @@ const UNKNOWN: u16 = 9999;
 const SUBJECT: FormId = FormId(0x14);
 const TARGET: FormId = FormId(0x20);
 const OTHER: FormId = FormId(0x30);
+const QUEST: FormId = FormId(0x40);
 const BOTH: Scope = Scope {
     subject: Some(SUBJECT),
     target: Some(TARGET),
+    quest: Some(QUEST),
 };
 
 /// Fake game state that remembers which references the function was asked about.
@@ -215,7 +217,11 @@ fn run_on_and_swap_choose_the_references() {
         assert_eq!(evaluate(&[item], BOTH, &facts).strict(), Ok(true));
         assert_eq!(
             facts.asked.into_inner(),
-            [Scope { subject, target }],
+            [Scope {
+                subject,
+                target,
+                quest: Some(QUEST)
+            }],
             "run-on {run_on}, swap {swap}"
         );
     }
@@ -242,6 +248,7 @@ fn a_missing_target_stops_a_swap_but_not_a_plain_call() {
     let alone = Scope {
         subject: Some(SUBJECT),
         target: None,
+        quest: None,
     };
     let facts = answering(1.0);
     assert_eq!(
