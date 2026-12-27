@@ -102,7 +102,7 @@ impl QuestState {
 }
 
 /// Everything the natives read and write. Public so tests can seed and inspect it.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct WorldState {
     /// References a script disabled, and references a script enabled although they start disabled.
     pub disabled: HashSet<u32>,

@@ -1,11 +1,13 @@
 //! What an actor can talk about, from the dialogue records and the condition lists.
 //!
 //! [`Dialogue`] finds the topics that an actor offers to the player, the lines that can answer a
-//! topic and the topics that follow a line. The console command `Topics` shows them. There is no
-//! dialogue menu, voice or state of a conversation yet. See `docs/specs/engine/dialogue.md`.
+//! topic and the topics that follow a line. [`Dialogue::start`], [`Dialogue::say`] and
+//! [`Dialogue::leave`] are the steps of a conversation, which [`crate::conversation`] shows in the
+//! game. The console command `Topics` lists the answers. There is no voice, and nothing remembers
+//! what was said. See `docs/specs/engine/dialogue.md`.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 use condition_rules::{
@@ -29,6 +31,8 @@ const FAREWELL: [u8; 4] = *b"GBYE";
 const GOODBYE: u16 = 0x1;
 const RANDOM: u16 = 0x2;
 const RANDOM_END: u16 = 0x20;
+const INVISIBLE_CONTINUE: u16 = 0x40;
+const WALK_AWAY: u16 = 0x80;
 const WALK_AWAY_INVISIBLE: u16 = 0x100;
 /// The subrecords that can come before the dialogue conditions of a quest. The conditions for its
 /// event follow `NEXT`, and the others belong to stages, objectives and aliases.
@@ -85,6 +89,25 @@ pub struct Line {
     pub goodbye: bool,
     /// The topics that can follow, in the order of the links.
     pub links: Vec<u32>,
+    /// The first of these topics follows without a choice.
+    pub continues: bool,
+    /// The topic that the actor answers when the player leaves instead of choosing.
+    pub walk_away: Option<u32>,
+}
+
+/// What an actor says at one point of a conversation, and what the player can choose then.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Step {
+    /// The sentences in their order.
+    pub said: Vec<String>,
+    /// The topics with their texts.
+    pub choices: Vec<(u32, String)>,
+    /// The topic that the actor answers when the player leaves instead of choosing.
+    pub walk_away: Option<u32>,
+    /// The conversation is over.
+    pub ends: bool,
+    /// What is missing to be certain, and why nothing was said.
+    pub notes: Vec<String>,
 }
 
 /// The dialogue of one actor with the player.
@@ -239,6 +262,114 @@ impl<'a> Dialogue<'a> {
         })
     }
 
+    /// The name of the actor. `None` when a leveled list picks it, and an error for an actor that
+    /// has none, because the player cannot speak to it.
+    pub fn name(&self) -> Result<Option<String>, String> {
+        let Some(fields) = self.facts.naming_record(self.speaker) else {
+            return Ok(None);
+        };
+        let name = fields.find(b"FULL").and_then(text);
+        name.map(Some)
+            .ok_or_else(|| format!("{:08X} has no name", self.speaker.0))
+    }
+
+    /// The player speaks to the actor.
+    pub fn start(&self) -> Result<Step, String> {
+        if self.facts.is_dead(self.speaker) == Some(true) {
+            return Err(format!("{:08X} is dead", self.speaker.0));
+        }
+        let menu = self.menu()?;
+        let mut step = match &menu.blocking {
+            Some(topic) => self.tell(&topic.lines)?,
+            None => self.tell_answer(self.greeting(&menu)?)?,
+        };
+        self.offer(&menu, &mut step);
+        Ok(step)
+    }
+
+    /// The player chooses a topic.
+    pub fn say(&self, topic: u32) -> Result<Step, String> {
+        let mut step = self.tell_answer(self.answer(topic)?)?;
+        if !step.ends && step.choices.is_empty() {
+            self.offer(&self.menu()?, &mut step);
+        }
+        Ok(step)
+    }
+
+    /// The player leaves, maybe from choices with a topic for that.
+    pub fn leave(&self, walk_away: Option<u32>) -> Result<Step, String> {
+        let answer = match walk_away {
+            Some(topic) => self.answer(topic)?,
+            None => self.farewell()?,
+        };
+        Ok(Step {
+            choices: Vec::new(),
+            walk_away: None,
+            ends: true,
+            ..self.tell_answer(answer)?
+        })
+    }
+
+    /// Offer the topics of the menu after a line without choices. Without any topic the
+    /// conversation is over.
+    fn offer(&self, menu: &Menu, step: &mut Step) {
+        if step.ends || !step.choices.is_empty() {
+            return;
+        }
+        let topics = match &menu.blocking {
+            Some(topic) => std::slice::from_ref(topic),
+            None => &menu.topics,
+        };
+        step.choices = topics.iter().map(choice).collect();
+        step.ends = topics.is_empty();
+        let maybe = menu.maybe_blocking.iter().chain(&menu.maybe);
+        step.notes
+            .extend(maybe.map(|(topic, open)| note(*topic, open)));
+    }
+
+    fn tell_answer(&self, answer: Answer) -> Result<Step, String> {
+        match answer {
+            Answer::Nothing => Ok(Step::default()),
+            Answer::Lines(lines) => self.tell(&lines),
+            Answer::Unknown(Open { line, reason }) => Ok(Step {
+                notes: vec![format!("line {line:08X}: {reason}")],
+                ..Step::default()
+            }),
+        }
+    }
+
+    /// Say one of these lines and those that follow without a choice.
+    fn tell(&self, lines: &[u32]) -> Result<Step, String> {
+        let pick = |lines: &[u32]| self.facts.pick(lines).ok_or("no line can be picked");
+        let mut step = Step::default();
+        let mut told = HashSet::new();
+        let mut next = pick(lines)?;
+        while told.insert(next) {
+            let line = self.line(next)?;
+            step.said.extend(line.responses);
+            if line.goodbye {
+                step.ends = true;
+                break;
+            }
+            let links = line
+                .links
+                .iter()
+                .take(if line.continues { 1 } else { line.links.len() });
+            for topic in links {
+                match self.answer(*topic)? {
+                    Answer::Nothing => {}
+                    Answer::Unknown(open) => step.notes.push(note(*topic, &open)),
+                    Answer::Lines(lines) if line.continues => next = pick(&lines)?,
+                    Answer::Lines(lines) => {
+                        step.choices.push(choice(&self.topic(*topic, lines)?));
+                    }
+                }
+            }
+            step.walk_away = line.walk_away.filter(|_| !step.choices.is_empty());
+        }
+        Ok(step)
+    }
+
     /// The menu entry of a topic with known lines.
     pub fn topic(&self, id: u32, lines: Vec<u32>) -> Result<Topic, String> {
         let fields = self.record(id, "DIAL")?;
@@ -269,9 +400,11 @@ impl<'a> Dialogue<'a> {
             .map(|shared| self.record(shared, "INFO"))
             .transpose()?;
         let source = shared.as_ref().unwrap_or(&fields); // silent-ok: a line that shares nothing has its own responses.
-        let hidden = (flags & WALK_AWAY_INVISIBLE != 0)
+        let walk_away = (flags & WALK_AWAY != 0)
             .then(|| fields.link(b"TWAT"))
-            .flatten();
+            .flatten()
+            .filter(|topic| *topic != 0);
+        let hidden = walk_away.filter(|_| flags & WALK_AWAY_INVISIBLE != 0);
         // silent-ok: a link of another size names nothing.
         let links = fields.all(b"TCLT").filter_map(|data| data.try_into().ok());
         Ok(Line {
@@ -281,6 +414,8 @@ impl<'a> Dialogue<'a> {
                 .map(u32::from_le_bytes)
                 .filter(|topic| *topic != 0 && Some(*topic) != hidden)
                 .collect(),
+            continues: flags & INVISIBLE_CONTINUE != 0,
+            walk_away,
         })
     }
 
@@ -377,6 +512,16 @@ impl<'a> Dialogue<'a> {
             format!("cannot read the dialogue (a pack from an older converter has none): {error}")
         })
     }
+}
+
+fn choice(topic: &Topic) -> (u32, String) {
+    let prompt = topic.prompt.clone();
+    (topic.id, prompt.unwrap_or_else(|| "(no text)".into())) // silent-ok: the menu says that the text is missing.
+}
+
+fn note(topic: u32, open: &Open) -> String {
+    let Open { line, reason } = open;
+    format!("topic {topic:08X}, line {line:08X}: {reason}")
 }
 
 /// Two texts about what is missing. Each can be empty.
@@ -553,7 +698,8 @@ mod tests {
             connection
                 .execute_batch(
                     "CREATE TABLE records(form_id INTEGER PRIMARY KEY, record_type TEXT, data BLOB);
-                     CREATE TABLE \"references\"(id INTEGER PRIMARY KEY, base_form_id INTEGER);
+                     CREATE TABLE \"references\"(id INTEGER PRIMARY KEY, base_form_id INTEGER,
+                        header_flags INTEGER);
                      CREATE TABLE info_topics(info_id INTEGER PRIMARY KEY, topic_id INTEGER,
                         position INTEGER);
                      CREATE TABLE perks(id INTEGER PRIMARY KEY, conditions_complete INTEGER);
@@ -565,7 +711,7 @@ mod tests {
                         param1_raw INTEGER, param1_form_id INTEGER, param1_string TEXT,
                         param2_raw INTEGER, param2_form_id INTEGER, param2_string TEXT,
                         run_on INTEGER, reference_id INTEGER, param3 INTEGER);
-                     INSERT INTO \"references\" VALUES (512, 513);",
+                     INSERT INTO \"references\" VALUES (512, 513, 0);",
                 )
                 .unwrap();
             let pack = Self(connection);
@@ -806,7 +952,7 @@ mod tests {
     fn a_line_has_its_own_or_shared_responses_and_the_topics_that_follow() {
         let pack = Pack::new();
         pack.branch(0x300, TOP_LEVEL, RUNNING, 50.0);
-        let mut own = flags(GOODBYE | WALK_AWAY_INVISIBLE);
+        let mut own = flags(GOODBYE | WALK_AWAY | WALK_AWAY_INVISIBLE);
         own.extend([
             (*b"TCLT", link(0x311)),
             (*b"TCLT", link(0x321)),
@@ -822,11 +968,14 @@ mod tests {
             responses: vec!["Hello.".into(), "Übel.".into()],
             goodbye: true,
             links: vec![0x311],
+            continues: false,
+            walk_away: Some(0x321),
         };
         assert_eq!(line(0x302), expected);
         let expected = Line {
             goodbye: false,
             links: vec![],
+            walk_away: None,
             ..expected
         };
         assert_eq!(line(0x303), expected);
@@ -837,6 +986,122 @@ mod tests {
         };
         assert_eq!(prompt(0x302).as_deref(), Some("Another text"));
         assert_eq!(prompt(0x303).as_deref(), Some("Topic 300"));
+    }
+
+    /// A line that says its own number.
+    fn spoken(id: u32, flag: u16, more: Vec<([u8; 4], Vec<u8>)>) -> Vec<([u8; 4], Vec<u8>)> {
+        let text = (*b"NAM1", format!("{id:X}\0").into_bytes());
+        [flags(flag), vec![text], more].concat()
+    }
+
+    /// What was said and the topics that can be chosen.
+    fn outcome(step: &Step) -> (String, Vec<u32>, bool) {
+        assert_eq!(step.notes, Vec::<String>::new());
+        let topics = step.choices.iter().map(|(topic, _)| *topic).collect();
+        (step.said.join(" "), topics, step.ends)
+    }
+
+    #[test]
+    fn a_choice_leads_to_a_line_and_its_choices_or_back_to_the_menu() {
+        let pack = Pack::new();
+        for (branch, kind) in [(0x300, TOP_LEVEL), (0x310, 0), (0x320, 0), (0x330, 0)] {
+            pack.branch(branch, kind, RUNNING, 50.0);
+        }
+        let links = |topics: &[u32]| topics.iter().map(|id| (*b"TCLT", link(*id))).collect();
+        let more = [links(&[0x311, 0x321, 0x331]), vec![(*b"TWAT", link(0x321))]];
+        let flag = WALK_AWAY | WALK_AWAY_INVISIBLE;
+        pack.line(0x302, 0x301, 0, spoken(0x302, flag, more.concat()));
+        pack.line(0x312, 0x311, 0, spoken(0x312, 0, vec![]));
+        pack.line(0x322, 0x321, 0, spoken(0x322, 0, vec![]));
+        pack.line(0x332, 0x331, 0, spoken(0x332, GOODBYE, links(&[0x311])));
+
+        let start = pack.ask(|dialogue| dialogue.start());
+        assert_eq!(outcome(&start), (String::new(), vec![0x301], false));
+        assert_eq!(start.choices[0].1, "Topic 300");
+        let choices = pack.ask(|dialogue| dialogue.say(0x301));
+        assert_eq!(outcome(&choices), ("302".into(), vec![0x311, 0x331], false));
+        assert_eq!(choices.walk_away, Some(0x321));
+        let back = pack.ask(|dialogue| dialogue.say(0x311));
+        assert_eq!(outcome(&back), ("312".into(), vec![0x301], false));
+        assert_eq!(back.walk_away, None);
+        let goodbye = pack.ask(|dialogue| dialogue.say(0x331));
+        assert_eq!(outcome(&goodbye), ("332".into(), vec![], true));
+        let left = pack.ask(|dialogue| dialogue.leave(Some(0x321)));
+        assert_eq!(outcome(&left), ("322".into(), vec![], true));
+        // Nobody has a farewell.
+        let left = pack.ask(|dialogue| dialogue.leave(None));
+        assert_eq!(outcome(&left), (String::new(), vec![], true));
+    }
+
+    #[test]
+    fn a_line_can_go_on_without_a_choice() {
+        let pack = Pack::new();
+        for branch in [0x300, 0x310] {
+            pack.branch(branch, TOP_LEVEL, RUNNING, 50.0);
+        }
+        let next = |id| vec![(*b"TCLT", link(id))];
+        let first = spoken(0x302, INVISIBLE_CONTINUE, next(0x311));
+        pack.line(0x302, 0x301, 0, first);
+        pack.line(0x312, 0x311, 0, spoken(0x312, 0, vec![]));
+        let say = |pack: &Pack| outcome(&pack.ask(|dialogue| dialogue.say(0x301))).0;
+        assert_eq!(say(&pack), "302 312");
+        // Lines that lead to each other are said once.
+        let pack = Pack::new();
+        pack.branch(0x300, TOP_LEVEL, RUNNING, 50.0);
+        let circle = spoken(0x302, INVISIBLE_CONTINUE, next(0x301));
+        pack.line(0x302, 0x301, 0, circle);
+        assert_eq!(say(&pack), "302");
+    }
+
+    #[test]
+    fn a_blocking_topic_is_the_greeting_and_the_only_choice() {
+        let pack = Pack::new();
+        pack.branch(0x300, TOP_LEVEL, RUNNING, 50.0);
+        pack.line(0x302, 0x301, 0, vec![]);
+        pack.branch(0x310, BLOCKING, RUNNING, 50.0);
+        pack.line(0x312, 0x311, 0, spoken(0x312, 0, vec![]));
+        let start = pack.ask(|dialogue| dialogue.start());
+        assert_eq!(outcome(&start), ("312".into(), vec![0x311], false));
+
+        // The first line of the topic is now one that ends the conversation.
+        pack.branch(0x320, BLOCKING, RUNNING, 50.0);
+        pack.line(0x322, 0x321, 0, spoken(0x322, GOODBYE, vec![]));
+        pack.passes(0x312, false);
+        let start = pack.ask(|dialogue| dialogue.start());
+        assert_eq!(outcome(&start), ("322".into(), vec![], true));
+    }
+
+    #[test]
+    fn who_has_nothing_to_offer_ends_the_conversation() {
+        let pack = Pack::new();
+        let start = pack.ask(|dialogue| dialogue.start());
+        assert_eq!(outcome(&start), (String::new(), vec![], true));
+        // What is missing is told.
+        pack.branch(0x300, TOP_LEVEL, RUNNING, 50.0);
+        pack.line(0x302, 0x301, 0, vec![]);
+        pack.condition((0x302, "INFO"), "ENAM", NO_FUNCTION, 0, 1.0);
+        let start = pack.ask(|dialogue| dialogue.start());
+        assert!(
+            start.ends && start.notes[0].contains("00000302"),
+            "{start:?}"
+        );
+    }
+
+    #[test]
+    fn the_dead_do_not_speak_and_a_name_is_needed() {
+        let pack = Pack::new();
+        let name = |pack: &Pack| pack.ask(|dialogue| Ok(dialogue.name()));
+        assert!(name(&pack).is_err());
+        pack.0
+            .execute("DELETE FROM records WHERE form_id = ?1", [ACTOR_RECORD])
+            .unwrap();
+        let fields = vec![(*b"ACBS", vec![0; 24]), (*b"FULL", b"Someone\0".to_vec())];
+        pack.record(ACTOR_RECORD, "NPC_", fields);
+        assert_eq!(name(&pack), Ok(Some("Someone".into())));
+        pack.0
+            .execute("UPDATE \"references\" SET header_flags = 512", [])
+            .unwrap();
+        assert!(pack.ask(|dialogue| Ok(dialogue.start())).is_err());
     }
 
     /// Print the menu of one actor, and how many menus of named actors are certain.

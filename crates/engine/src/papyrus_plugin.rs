@@ -114,7 +114,9 @@ pub(crate) fn install(app: &mut App, host: PapyrusHost) {
                 apply_effects,
                 keep_disabled_references_off,
             )
-                .chain(),
+                .chain()
+                // One press of E does one thing.
+                .after(crate::conversation::ConversationStartSet),
         );
 }
 

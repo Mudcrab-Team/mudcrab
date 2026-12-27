@@ -901,6 +901,7 @@ fn run_inner(mut config: EngineConfig) -> std::result::Result<CompletedRun, Earl
             crate::cell_commands::register_cell_commands(&mut app);
             crate::conditions::register_condition_commands(&mut app);
             crate::dialogue::register_dialogue_commands(&mut app);
+            app.add_plugins(crate::conversation::ConversationPlugin);
         }
         if app.world().resource::<EngineConfig>().streaming_fixture {
             app.init_resource::<StreamingFixtureState>()

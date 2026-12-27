@@ -10,6 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use bevy::prelude::*;
@@ -644,6 +645,30 @@ impl<'a> EngineFacts<'a> {
     /// The actor record that provides race, sex and voice.
     fn traits(&self, reference: FormId) -> Option<Fields> {
         self.actor_part(self.authored_base(reference)?, USE_TRAITS)
+    }
+
+    /// The actor record that provides the name of an actor. `None` when a leveled list picks it.
+    pub fn naming_record(&self, reference: FormId) -> Option<Fields> {
+        self.actor_part(self.authored_base(reference)?, USE_BASE_DATA)
+    }
+
+    /// The next random number. `None` without a source of them.
+    fn random_number(&self) -> Option<u64> {
+        let state = self.random.get()?.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.random.set(Some(state));
+        let mut mixed = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        Some(mixed ^ (mixed >> 31))
+    }
+
+    /// One of some records at random. `None` without a source of random numbers.
+    pub fn pick(&self, records: &[u32]) -> Option<u32> {
+        if let [only] = records {
+            return Some(*only);
+        }
+        let count = u64::try_from(records.len()).ok()?; // silent-ok: a length always fits.
+        let at = self.random_number()?.checked_rem(count)?;
+        records.get(usize::try_from(at).ok()?).copied() // silent-ok: it is less than the length.
     }
 
     /// Whether a leveled list picks the actor for this actor record.
@@ -1926,11 +1951,7 @@ impl GameState for EngineFacts<'_> {
 
     /// SplitMix64, which needs nothing but a seed.
     fn random_percent(&self) -> Option<f32> {
-        let state = self.random.get()?.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        self.random.set(Some(state));
-        let mut mixed = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        let [percent, ..] = ((mixed ^ (mixed >> 31)) % 100).to_le_bytes();
+        let [percent, ..] = (self.random_number()? % 100).to_le_bytes();
         Some(f32::from(percent))
     }
 
@@ -2359,7 +2380,8 @@ fn coverage_command() -> ConsoleCommand {
         "ConditionCoverage",
         "count the conditions of the pack whose function the evaluator has",
         |world, _| {
-            let coverage = coverage(&open_database(world)?).map_err(|error| error.to_string())?;
+            let coverage = coverage(&open_database(&pack_directory(world)?)?)
+                .map_err(|error| error.to_string())?;
             let missing: Vec<_> = coverage
                 .missing
                 .iter()
@@ -2419,27 +2441,83 @@ pub fn with_facts<T>(
     world: &mut World,
     ask: impl FnOnce(EngineFacts<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
-    let player = player_place(world);
-    let connection = open_database(world)?;
-    let clock = world.get_resource::<GameClock>().copied();
-    let hour = clock.map(|clock| clock.hour());
-    let defaults = open_script_defaults(world)?;
-    let scripts = crate::papyrus_plugin::script_state(world);
-    let weather = world
-        .get_resource::<crate::color_pipeline::SceneGradeSource>()
-        .and_then(|source| source.weather.as_ref())
-        .map(|weather| weather.form_id);
-    let since_start = std::time::UNIX_EPOCH.elapsed();
-    let seed = since_start.map_or(0, |time| u64::from(time.subsec_nanos()));
-    let mut facts = EngineFacts::new(&connection, scripts.as_deref(), hour)
-        .with_days(clock.map(|clock| clock.days()))
-        .with_player(player)
-        .with_weather(weather)
-        .with_random_numbers(seed);
-    if let Some(defaults) = &defaults {
-        facts = facts.with_script_defaults(defaults);
+    let sources = FactSources::open(&pack_directory(world)?)?;
+    let moment = Moment::now(world);
+    ask(sources.facts(&moment))
+}
+
+/// What the answers depend on besides the pack, as it was at one moment. Another thread can use it
+/// while the game goes on.
+#[derive(Debug, Default)]
+pub struct Moment {
+    player: Option<PlayerPlace>,
+    hour: Option<f64>,
+    days: Option<f64>,
+    weather: Option<u32>,
+    scripts: Option<WorldState>,
+    /// Where the random numbers start.
+    seed: u64,
+}
+
+impl Moment {
+    /// The state of the running game.
+    pub fn now(world: &mut World) -> Self {
+        let clock = world.get_resource::<GameClock>().copied();
+        let weather = world
+            .get_resource::<crate::color_pipeline::SceneGradeSource>()
+            .and_then(|source| source.weather.as_ref())
+            .map(|weather| weather.form_id);
+        let since_start = std::time::UNIX_EPOCH.elapsed();
+        Self {
+            player: player_place(world),
+            hour: clock.map(|clock| clock.hour()),
+            days: clock.map(|clock| clock.days()),
+            weather,
+            scripts: crate::papyrus_plugin::script_state(world).map(|state| state.clone()),
+            seed: since_start.map_or(0, |time| u64::from(time.subsec_nanos())),
+        }
     }
-    ask(facts)
+}
+
+/// The files of a pack that answers come from, and what was worked out from them. They stay on the
+/// thread that opened them.
+pub struct FactSources {
+    connection: Connection,
+    /// The converted scripts. `None` when the pack has none.
+    script_defaults: Option<ScriptDefaults>,
+    cache: Rc<RecordCache>,
+}
+
+impl FactSources {
+    /// Open the pack in a folder of converted assets.
+    pub fn open(pack: &Path) -> Result<Self, String> {
+        let connection = open_database(pack)?;
+        let scripts = pack.join("scripts");
+        let script_defaults = scripts
+            .is_dir()
+            .then(|| ScriptDefaults::new(scripts))
+            .transpose()
+            .map_err(|error| format!("cannot read the scripts of the pack: {error}"))?;
+        Ok(Self {
+            connection,
+            script_defaults,
+            cache: Rc::default(),
+        })
+    }
+
+    /// Answer questions about one moment.
+    pub fn facts<'a>(&'a self, moment: &'a Moment) -> EngineFacts<'a> {
+        let facts = EngineFacts::new(&self.connection, moment.scripts.as_ref(), moment.hour)
+            .with_days(moment.days)
+            .with_player(moment.player)
+            .with_weather(moment.weather)
+            .with_random_numbers(moment.seed)
+            .with_cache(Rc::clone(&self.cache));
+        match &self.script_defaults {
+            Some(defaults) => facts.with_script_defaults(defaults),
+            None => facts,
+        }
+    }
 }
 
 /// Read the record and the references of `EvaluateConditions`.
@@ -2521,28 +2599,17 @@ fn player_place(world: &mut World) -> Option<PlayerPlace> {
     })
 }
 
-fn open_database(world: &World) -> Result<Connection, String> {
-    let config = world
-        .get_resource::<EngineConfig>()
-        .ok_or("no world is loaded in this run")?;
-    let path = config.assets_dir().join("skyrim_world.db");
+fn open_database(pack: &Path) -> Result<Connection, String> {
+    let path = pack.join("skyrim_world.db");
     Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| format!("cannot open {}: {error}", path.display()))
 }
 
-/// The converted scripts of the pack. `None` when it has none.
-fn open_script_defaults(world: &World) -> Result<Option<ScriptDefaults>, String> {
-    let config = world
-        .get_resource::<EngineConfig>()
-        .ok_or("no world is loaded in this run")?;
-    let scripts = config.assets_dir().join("scripts");
-    if !scripts.is_dir() {
-        return Ok(None);
-    }
-    let defaults = ScriptDefaults::new(scripts);
-    defaults
-        .map(Some)
-        .map_err(|error| format!("cannot read the scripts of the pack: {error}"))
+/// The folder of the converted assets.
+pub fn pack_directory(world: &World) -> Result<PathBuf, String> {
+    let config = world.get_resource::<EngineConfig>();
+    let config = config.ok_or("no world is loaded in this run")?;
+    Ok(config.assets_dir().to_owned())
 }
 
 #[cfg(test)]

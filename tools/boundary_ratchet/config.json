@@ -268,8 +268,11 @@
     "dialogue": {
       "layer": 2,
       "owner": "dialogue",
-      "modules": ["dialogue"],
-      "paths": ["crates/engine/src/dialogue.rs"],
+      "modules": ["conversation", "dialogue"],
+      "paths": [
+        "crates/engine/src/conversation.rs",
+        "crates/engine/src/dialogue.rs"
+      ],
       "api": [],
       "enforce_api": false,
       "allowed_deps": ["*"]

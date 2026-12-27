@@ -7,7 +7,13 @@ start of a conversation, the lines that can answer a topic and the topics that f
 the [conditions](conditions.md) with the actor as the subject, the player as the target and the quest
 of the topic. `crates/condition-rules/src/dialogue.rs` picks the line from the answers.
 
-Nothing in the game shows a dialogue yet. The console command `Topics` shows the answers:
+`crates/engine/src/conversation.rs` is the conversation in the game. E at an actor in reach starts it:
+the words of the actor are at the bottom of the screen and the topics on the right. The arrow keys, W
+and S or the mouse mark a topic, E, Enter or a click chooses it, and Tab or Escape leaves. The player
+stands still meanwhile, and the time goes on. The example `conversation_menu` shows it without the
+world.
+
+The console command `Topics` lists the answers:
 
 - `Topics <actor>` lists the greeting, the topics that the actor offers and the farewell.
 - `Topics <actor> <topic>` shows the line that answers the topic and the topics that follow.
@@ -31,16 +37,35 @@ the running game.
 | The line of a valid blocking branch is the greeting | Dialogue Branch, 23509 |
 | The prompt of a line replaces the text of its topic | Topic Info, 23817 |
 | A line that shares a response has the text of that line | SharedInfo, 15832 |
+| After a line its linked topics are the choices. Without a valid one the list comes back | Topic Info, 23817 |
+| A line with `Invisible Continue` leads to its linked topic without a choice | Topic Info, 23817 |
+| A line with `Goodbye` ends the conversation | Topic Info, 23817 |
+| A blocking line without choices leaves its own topic as the only one | Dialogue Branch, 23509 |
+| Who leaves from choices with a `Walk Away` topic hears its line | Topic Info, 23817 |
+| Who leaves otherwise hears a farewell | Misc Tab, 13180 |
+| An actor without a name cannot be spoken to | Category:Dialogue, 23358 |
 
 The list is sorted by the priority of the topics (Topic/Choice Lists, 16779). The page does not say
 which end comes first: the highest first is unverified. The order of equal topics, and the winner of
 two blocking topics or greetings of quests with the same priority, are unverified too.
 
+This engine's own choices, all unverified: an actor with nothing to offer says its greeting and the
+conversation is over; a dead actor cannot be spoken to; an actor is aimed at through a box of a
+person's size; and the last words stay for three seconds and a twentieth of a second per letter,
+because nothing speaks them.
+
+## The thread
+
+A menu takes too long for a frame, so a thread of its own works out each step. It gets a copy of what
+the answers depend on, `Moment`: the clock, the place of the player, the weather and what scripts
+changed. It keeps the pack open and what it read from it. The screen shows dots until the answer is
+there, and the answer to a question that is no longer the last one is dropped.
+
 ## Unknown answers
 
 A condition without an answer makes a line unknown, and an unknown line before the first passing one
 makes the topic unknown: another line could be said instead. Such a topic is listed as "maybe" with
-the line and what is missing. A line that certainly fails is skipped whatever is missing around it.
+the line and what is missing, and the conversation leaves it out and writes it to the log. A line that certainly fails is skipped whatever is missing around it.
 
 ## Not covered
 
@@ -49,7 +74,7 @@ the line and what is missing. A line that certainly fails is skipped whatever is
   records and lines that were read stay in memory.
 - When an actor says a greeting, the other lines without a question (`Idle`, combat and more), and the
   default text of the topics without one.
-- What was said before: `Say Once`, the reset time and the walk-away state.
-- That an exclusive branch keeps the conversation, and that an actor without a name cannot be spoken
-  to.
-- The menu, voice files, lip movement, and the scripts of a line.
+- What was said before: `Say Once` and the reset time.
+- That an exclusive branch keeps the conversation.
+- That the actor turns to the player and stops what it does.
+- Voice files, lip movement, and the scripts of a line.
