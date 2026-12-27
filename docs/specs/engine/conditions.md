@@ -300,6 +300,22 @@ and compares selectors 6, 18, 19 and 20 to the second parameter. The selector nu
 from the converter's `vats_function` enum. Other selectors remain unresolved.
 MenuMode (13129) has no documented consistent value and stays unknown.
 
+### Replaying the clock and player view
+
+Record the three readings in the same paused session. Supply them as trailing arguments
+to `EvaluateConditions` or as a separate measurement scenario. A synthetic example is
+`weekday=6 hour=18.25 first-person=0`.
+
+- GetDayOfWeek (10623) supplies an integer from 0 for Sunday to 6 for Saturday. This
+  reading applies directly to the observed moment without establishing a calendar epoch.
+- GetCurrentTime (10618) supplies a decimal hour from 0 up to but excluding 24. The
+  clock, GameHour and elapsed time calculations share this reading. It leaves the
+  simulated count of elapsed days unchanged. A displayed value may be rounded.
+- IsPC1stPerson (12480) supplies 1 for first person and 0 otherwise, regardless of subject.
+
+The numbers in parentheses identify Creation Kit XML revisions. Supplying these values
+does not load the rest of the save. Keep observations out of the fixed starting benchmark.
+
 ## Measuring a pack
 
 ```text

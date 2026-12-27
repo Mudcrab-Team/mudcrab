@@ -68,6 +68,12 @@ pub struct CameraObservation {
 /// State for a single condition invocation. Actor keys refer to placed references.
 #[derive(Clone, Debug, Default)]
 pub struct ConditionScenario {
+    /// Observed day of the week, zero for Sunday. Independent of the calendar anchor.
+    pub weekday: Option<super::Weekday>,
+    /// Observed player camera mode, independent of the actor being evaluated.
+    pub first_person: Option<bool>,
+    /// Decimal hour within the current day. Only validated values can be applied.
+    pub hour: Option<f64>,
     /// Opponent by subject.
     pub opponents: HashMap<FormId, FormId>,
     /// Event references by signed run-on argument.
@@ -150,6 +156,11 @@ impl ConditionScenario {
                     .filter(|v| v.is_finite())
                     .ok_or(missing)
             }
+            // GetDayOfWeek (10623). A direct observation does not change day zero.
+            170 => self
+                .weekday
+                .map(|day| f32::from(day as u8))
+                .ok_or(UnknownReason::Function),
             // MenuMode (13129) has no reliable result even when a menu is visible.
             36 => Err(UnknownReason::Unsettled("what the MenuMode no-op returns")),
             // GetVATSValue (11623). Selector numbers from the converter's vats_function enum.
@@ -270,6 +281,28 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
         };
         let parts: Vec<_> = key.split('.').collect();
         let repeated = match parts.as_slice() {
+            ["first-person"] => state.first_person.replace(flag()?).is_some(),
+            ["hour"] => {
+                let hour: f64 = value.parse().map_err(|_| bad())?;
+                if !(0.0..24.0).contains(&hour) || super::single(hour) >= 24.0 {
+                    return Err(bad());
+                }
+                state.hour.replace(hour).is_some()
+            }
+            ["weekday"] => {
+                use super::Weekday;
+                let day = match value {
+                    "0" => Weekday::Sunday,
+                    "1" => Weekday::Monday,
+                    "2" => Weekday::Tuesday,
+                    "3" => Weekday::Wednesday,
+                    "4" => Weekday::Thursday,
+                    "5" => Weekday::Friday,
+                    "6" => Weekday::Saturday,
+                    _ => return Err(bad()),
+                };
+                state.weekday.replace(day).is_some()
+            }
             ["camera"] => state.camera.target.replace(id(value)?).is_some(),
             ["distance"] => {
                 let number: f32 = value.parse().map_err(|_| bad())?;

@@ -882,3 +882,58 @@ fn camera_event_uses_explicit_target_and_separates_categories_from_distance() {
         assert!(scenario::console_scenario(&[bad]).is_err());
     }
 }
+
+#[test]
+fn observed_clock_and_view_are_scoped_to_one_evaluation() {
+    let sources = sources();
+    let mut providers = RuntimeConditions::default();
+    providers.inputs_mut().set_calendar(Weekday::Monday, 2.0);
+    let base = || {
+        EngineFacts::new(&sources.connection, None, Some(9.0))
+            .with_providers(&providers)
+            .with_days(Some(2.0))
+    };
+    let observed = scenario::console_scenario(&["hour=18.25", "weekday=6", "first-person=0"])
+        .unwrap()
+        .unwrap();
+    let facts = base().with_scenario(observed);
+    let query = |facts: &EngineFacts<'_>, id| {
+        condition_rules::Facts::function(
+            &Functions(facts),
+            Call {
+                item: &item(id),
+                scope: Scope::default(),
+            },
+        )
+    };
+    assert_eq!(query(&facts, 170), Ok(6.0));
+    assert_eq!(query(&facts, 391), Ok(0.0));
+    assert_eq!(query(&facts, 18), Ok(18.25));
+    assert_eq!(facts.global_value(FormId(GAME_HOUR)), Some(18.25));
+    assert_eq!(facts.hours(), Some(66.25));
+    let next = facts.with_scenario(ConditionScenario::default());
+    assert_eq!(query(&next, 170), Ok(3.0));
+    assert!(query(&next, 391).is_err());
+    assert_eq!(next.hours(), Some(57.0));
+    let midnight = scenario::console_scenario(&["weekday=0", "hour=0", "first-person=1"])
+        .unwrap()
+        .unwrap();
+    let other = base().with_scenario(midnight);
+    assert_eq!(query(&other, 170), Ok(0.0));
+    assert_eq!(query(&other, 391), Ok(1.0));
+    assert_eq!(other.hour(), Some(0.0));
+    for arg in [
+        "weekday=7",
+        "weekday=-1",
+        "hour=NaN",
+        "hour=-1",
+        "hour=24",
+        "hour=23.99999999",
+        "first-person=3",
+    ] {
+        assert!(scenario::console_scenario(&[arg]).is_err(), "{arg}");
+    }
+    for arg in ["weekday=2", "hour=3", "first-person=1"] {
+        assert!(scenario::console_scenario(&[arg, arg]).is_err());
+    }
+}

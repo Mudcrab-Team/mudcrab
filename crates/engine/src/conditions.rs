@@ -584,9 +584,16 @@ impl<'a> EngineFacts<'a> {
         &self.memory
     }
 
+    fn observed_hour(&self) -> Option<f64> {
+        match self.scenario.as_ref().and_then(|state| state.hour) {
+            Some(value) => ((0.0..24.0).contains(&value) && single(value) < 24.0).then_some(value),
+            None => self.hour,
+        }
+    }
+
     /// The hours since the first midnight of the game.
     pub fn hours(&self) -> Option<f64> {
-        Some(self.days? * 24.0 + self.hour?)
+        Some(self.days? * 24.0 + self.observed_hour()?)
     }
 
     /// The actor is in a conversation with the player.
@@ -1993,7 +2000,10 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn first_person(&self) -> Option<bool> {
-        self.view?.first_person
+        self.scenario
+            .as_ref()
+            .and_then(|state| state.first_person)
+            .or_else(|| self.view?.first_person)
     }
 
     fn base_record(&self, reference: FormId) -> Option<FormId> {
@@ -2464,7 +2474,7 @@ impl GameState for EngineFacts<'_> {
             // Creation Kit wiki, `GetCurrentGameTime - Utility` (revision 25107): the days passed,
             // whose fraction is the time of the day.
             let start = f64::from(self.authored_global(global.0)?).floor();
-            return Some(single(start + self.days? + self.hour? / 24.0));
+            return Some(single(start + self.days? + self.observed_hour()? / 24.0));
         }
         if CALENDAR.contains(&global.0) && self.days != Some(0.0) {
             return None;
@@ -2476,7 +2486,7 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn hour(&self) -> Option<f32> {
-        self.hour.map(single)
+        self.observed_hour().map(single)
     }
 
     // Apart from conversations, nothing in the engine makes an actor act yet. The player moves, but
