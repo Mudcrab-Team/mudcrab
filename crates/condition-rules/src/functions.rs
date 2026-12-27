@@ -4,12 +4,9 @@
 //! vanilla records. Every other function is reported as [`UnknownReason::Function`].
 //!
 //! The rules follow the Creation Kit wiki, whose pages are listed at
-//! <https://ck.uesp.net/wiki/Condition_Functions>. The pages of `GetInFaction`, `GetItemCount` and
-//! `HasKeyword` were read in full. `GetSitting`, `GetRelationshipRank`, `GetKeywordDataForLocation`
-//! and most of the first ten functions rest on search summaries of their pages. The other rules are
-//! taken from the names and parameter types of the functions. All of them are unverified: none has
-//! been compared with the running game. Cases that the sources leave open answer with
-//! [`UnknownReason::Unsettled`].
+//! <https://ck.uesp.net/wiki/Condition_Functions>. The page of every function was read in full on
+//! 2026-12-26. All rules are unverified: none has been compared with the running game. Cases that
+//! the pages leave open answer with [`UnknownReason::Unsettled`].
 //!
 //! The wiki notes that `GetInFaction` may not work as a condition, for example of a message box.
 //! The vanilla records use it often, so it is answered here.
@@ -256,7 +253,8 @@ pub trait GameState {
         None
     }
 
-    /// The current value of an actor value, by its number.
+    /// The current value of an actor value, by its number. The wiki says that health stopped working
+    /// in this function with update 1.5, but not what it gives, so return `None` for health.
     fn actor_value(&self, _reference: FormId, _value: i32) -> Option<f32> {
         None
     }
@@ -267,7 +265,7 @@ pub trait GameState {
     }
 
     /// The next number for `GetRandomPercent`. The caller chooses the source, so that tests and
-    /// replays can repeat it. Its retail range and seed are unverified.
+    /// replays can repeat it. The wiki gives a whole number from 0 to 99.
     fn random_percent(&self) -> Option<f32> {
         None
     }
@@ -292,7 +290,9 @@ pub trait GameState {
         None
     }
 
-    /// 0 not sitting, 1 loading the sitting idle, 2 getting ready to sit, 3 sitting.
+    /// 0 not sitting, 1 loading the sitting idle, 2 getting ready to sit, 3 sitting, 4 getting ready
+    /// to stand up. On a horse 11 to 14 stand for the same four steps, but the wiki warns that the
+    /// game does not always give them. The player never has 1 or 11.
     fn sitting(&self, _reference: FormId) -> Option<u8> {
         None
     }
@@ -337,12 +337,15 @@ pub trait GameState {
         None
     }
 
-    /// Whether a reference has an item equipped. The item is never a form list.
+    /// Whether a reference has an item equipped. The item is never a form list. The wiki says that
+    /// the function misses items in the left hand, so return `None` for an item that is only there.
     fn is_equipped(&self, _reference: FormId, _item: FormId) -> Option<bool> {
         None
     }
 
-    /// The number for the kind of item in a hand, by the number of the casting source.
+    /// The number for the kind of item in a hand, by the number of the casting source: 0 nothing,
+    /// 1 sword, 2 dagger, 3 axe, 4 mace, 5 two-handed sword, 6 two-handed axe or mace, 7 bow,
+    /// 8 staff, 9 spell, 10 shield, 11 torch, 12 crossbow.
     fn equipped_item_type(&self, _reference: FormId, _source: i32) -> Option<u8> {
         None
     }
@@ -533,11 +536,8 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                 fact(
                     game.faction_rank(subject(call)?, faction),
                     "the faction rank",
-                )?
-                .map(f32::from)
-                .ok_or(UnknownReason::Unsettled(
-                    "which rank stands for no membership",
-                ))
+                )
+                .map(|rank| rank.map_or(-1.0, f32::from))
             }
             ConditionFunction::GetIsReference => {
                 let subject = subject(call)?;
@@ -624,9 +624,15 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                 .map(f32::from)
             }
             ConditionFunction::GetEquippedShout => {
-                let expected = record(call, 0)?;
+                // An empty parameter asks for any shout. A lost one has no number at all.
+                let expected = match number(call, 0)? {
+                    0 => None,
+                    _ => Some(record(call, 0)?),
+                };
                 let shout = fact(game.equipped_shout(subject(call)?), "the equipped shout")?;
-                Ok(truth(shout == Some(expected)))
+                Ok(truth(shout.is_some_and(|shout| {
+                    expected.is_none_or(|expected| shout == expected)
+                })))
             }
             ConditionFunction::HasSpell => {
                 let spell = record(call, 0)?;
