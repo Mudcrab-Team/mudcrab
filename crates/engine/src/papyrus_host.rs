@@ -635,7 +635,19 @@ impl PapyrusHost {
         if self.is_attached(quest) || self.forms.record_type(quest).as_deref() != Some("QUST") {
             return;
         }
+        if self.depth.get() >= MAX_STAGE_DEPTH {
+            self.note_once(
+                "warn",
+                format!(
+                    "quest {quest:08X} attaches inside {MAX_STAGE_DEPTH} nested calls; its scripts are left out"
+                ),
+            );
+            return;
+        }
+        let depth = self.depth.get();
+        self.depth.set(depth + 1);
         let report = self.attach_form(quest, &[quest], "Quest", &["OnInit"], &|_| true);
+        self.depth.set(depth);
         for (script, reason) in report.skipped {
             self.note_once(
                 "warn",
@@ -1557,7 +1569,12 @@ fn bind_plain_values(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Res
 
     let source = forms.clone();
     native(lua, runtime, "Game", "GetForm", move |lua, target, args| {
-        let form = int_arg(args.first()).and_then(|form| u32::try_from(form).ok()); // silent-ok: no form has such an id.
+        let form = int_arg(args.first()).and_then(|form| {
+            i32::try_from(form)
+                .ok()
+                .map(|signed| signed as u32)
+                .or_else(|| u32::try_from(form).ok())
+        }); // silent-ok: no form has such an id.
         let record = form.and_then(|form| Some((form, source.record_type(form)?)));
         match record {
             Some((form, record)) => {
@@ -2412,9 +2429,8 @@ fn start_quest<'a>(
         state.running = true;
         if let Some(start) = forms.quest_start(quest) {
             start.begin(&mut state);
-            for (alias, reference) in start.filled_references() {
-                // Whether a disabled reference may fill it was checked for the authored state only.
-                if !world.disabled.contains(&reference) {
+            for (alias, reference, allows_disabled) in start.filled_references() {
+                if allows_disabled || !world.disabled.contains(&reference) {
                     world
                         .aliases
                         .entry((quest, alias))
@@ -2678,8 +2694,11 @@ impl SqliteForms {
         question: impl FnOnce(&EngineFacts<'_>) -> T,
     ) -> T {
         let clock = scripts.and_then(|scripts| scripts.clock);
+        let since_start = std::time::UNIX_EPOCH.elapsed();
+        let seed = since_start.map_or(0, |time| u64::from(time.subsec_nanos()));
         let facts = EngineFacts::new(&self.connection, scripts, clock.map(|(_, hour)| hour))
             .with_days(clock.map(|(days, _)| days))
+            .with_random_numbers(seed)
             .with_cache(self.cache.clone());
         let answer = question(&facts);
         self.faults.borrow_mut().extend(facts.take_faults());
@@ -2898,10 +2917,20 @@ impl FormSource for SqliteForms {
                     true => Vec::new(),
                     false => load_lists(facts.connection(), quest)?,
                 };
+                let has_unanchored_loss = lists
+                    .iter()
+                    .any(|list| list.items.is_none() && list.after.is_none());
                 let passes = |function: &StageFunction| {
                     let entry = entries.get(function.entry);
                     let list = entry
                         .and_then(|entry| lists.iter().find(|list| list.is_of_log_entry(*entry)));
+                    if list.is_none() && has_unanchored_loss {
+                        self.faults.borrow_mut().push(format!(
+                            "quest {quest:08X} lost condition fields; stage {} {} does not run",
+                            function.stage, function.function
+                        ));
+                        return false;
+                    }
                     self.stage_entry_passes(facts, quest, function, list)
                 };
                 functions.retain(passes);

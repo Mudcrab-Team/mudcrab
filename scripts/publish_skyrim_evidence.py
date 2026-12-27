@@ -301,11 +301,11 @@ def publication_record(changes):
 
 def write_publication_file(path, data, *, create=False):
     # Install complete files. The first publisher owns the immutable acquisition mapping.
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
-        temporary = Path(output.name)
-    # Windows cannot rename or delete an open file, so the writer reopens and closes it first.
+    temporary = None
     try:
-        with temporary.open('wb') as output:
+        # Windows cannot rename or delete an open file, so close the handle before linking or replacing.
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            temporary = Path(output.name)
             output.write(data)
             output.flush()
             os.fsync(output.fileno())
@@ -315,7 +315,8 @@ def write_publication_file(path, data, *, create=False):
             os.chmod(temporary, stat.S_IMODE(path.stat().st_mode))
             os.replace(temporary, path)
     finally:
-        temporary.unlink(missing_ok=True)
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
     if not hasattr(os, 'O_DIRECTORY'):  # Windows cannot open a directory to sync it.
         return
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)

@@ -12,7 +12,10 @@ import tempfile
 import textwrap
 import unittest
 
-from host_support import bash, symlink
+try:
+    from .host_support import bash, symlink
+except ImportError:
+    from host_support import bash, symlink
 
 
 SPEC = importlib.util.spec_from_file_location(

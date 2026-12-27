@@ -13,7 +13,10 @@ import time
 import unittest
 from unittest.mock import patch
 
-from host_support import symlink
+try:
+    from .host_support import symlink
+except ImportError:
+    from host_support import symlink
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "workspace.py"

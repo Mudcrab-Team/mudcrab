@@ -695,7 +695,7 @@ fn sanitize_legacy_perk_condition_links(
     }
     let mut invalid_offsets: Vec<InvalidConditionLink> = Vec::new();
     {
-        let links = gameplay_common::Links { master: merged };
+        let links = gameplay_common::Links::new(merged);
         for &perk_id in &perk_ids {
             let Some(record) = merged.get(&perk_id) else {
                 continue;

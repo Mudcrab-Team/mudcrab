@@ -217,7 +217,8 @@ end
 function Runtime:sibling_with(target, name)
     local found = nil
     for _, script in ipairs(self:scripts_of(target)) do
-        if script ~= target and self:find_method(script, "", name) ~= nil then
+        local state = script.__state or script.__autoState or ""
+        if script ~= target and self:find_method(script, state, name) ~= nil then
             if found ~= nil then
                 return self:fault("two scripts of one form have " .. name .. ": "
                     .. tostring(found.__name) .. " and " .. tostring(script.__name))

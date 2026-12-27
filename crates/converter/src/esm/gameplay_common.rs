@@ -11,6 +11,12 @@ use crate::records::deciders::conditions::parameter_kinds;
 use rusqlite::{Result, Transaction, params};
 use std::collections::HashMap;
 
+/// Record types a `RunOn::Reference` (`run_on == 2`) condition reference may name.
+pub(crate) const CONDITION_REFERENCE_TARGETS: &[&[u8; 4]] = &[
+    b"PLYR", b"ACHR", b"REFR", b"PGRE", b"PHZD", b"PMIS", b"PARW", b"PBAR", b"PBEA", b"PCON",
+    b"PFLA",
+];
+
 /// Tables owned by this module. A complete snapshot drops and recreates them.
 pub(crate) const GAMEPLAY_COMMON_TABLES: [&str; 1] = ["record_conditions"];
 
@@ -44,19 +50,94 @@ CREATE INDEX IF NOT EXISTS idx_record_conditions_owner ON record_conditions(owne
 /// Target-checked FormID resolver matching the in-house schema's link-retention rules.
 pub(crate) struct Links<'a> {
     pub(crate) master: &'a HashMap<u32, RawRecord>,
+    /// Database transaction for subset exports (`order.is_none()`), where unchanged targets
+    /// live in the `records` table instead of `master`.
+    pub(crate) stored: Option<&'a Transaction<'a>>,
 }
 
-impl Links<'_> {
+enum TargetState {
+    Live([u8; 4]),
+    Deleted,
+    Hardcoded,
+    Absent,
+}
+
+impl<'a> Links<'a> {
+    pub(crate) fn new(master: &'a HashMap<u32, RawRecord>) -> Self {
+        Self {
+            master,
+            stored: None,
+        }
+    }
+
+    pub(crate) fn with_stored(
+        master: &'a HashMap<u32, RawRecord>,
+        stored: Option<&'a Transaction<'a>>,
+    ) -> Self {
+        Self { master, stored }
+    }
+
+    fn target_state(&self, id: u32) -> TargetState {
+        if let Some(record) = self.master.get(&id) {
+            return if record.is_deleted() {
+                TargetState::Deleted
+            } else {
+                TargetState::Live(record.record_type)
+            };
+        }
+        if let Some(tx) = self.stored
+            && let Ok((kind, placed, deleted, placement_deleted)) = tx
+                .prepare_cached(
+                    "SELECT (SELECT record_type FROM records WHERE form_id=?1),
+                            EXISTS(SELECT 1 FROM [references] WHERE id=?1),
+                            EXISTS(SELECT 1 FROM subset_nonplacement_deletions WHERE form_id=?1),
+                            EXISTS(SELECT 1 FROM subset_placement_deletions WHERE form_id=?1)",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_row([id], |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, bool>(1)?,
+                            row.get::<_, bool>(2)?,
+                            row.get::<_, bool>(3)?,
+                        ))
+                    })
+                })
+        {
+            if deleted || placement_deleted {
+                return TargetState::Deleted;
+            }
+            if let Some(kind) = kind {
+                if let Ok(signature) = <[u8; 4]>::try_from(kind.as_bytes()) {
+                    if placed || !super::is_placed_record_type(&signature) {
+                        return TargetState::Live(signature);
+                    }
+                    return TargetState::Deleted;
+                }
+            } else if placed {
+                return TargetState::Live(*b"REFR");
+            }
+        }
+        if id < 0x800 {
+            TargetState::Hardcoded
+        } else {
+            TargetState::Absent
+        }
+    }
+
     /// Keep a non-zero FormID when it names an existing non-deleted record of an allowed type,
     /// or when it is a hardcoded engine ID (`< 0x800`, e.g. `0x14` for the player) with no
     /// overriding plugin record.
     pub(crate) fn resolve(&self, id: Option<u32>, targets: &[&[u8; 4]]) -> Option<u32> {
-        id.filter(|id| {
-            *id != 0
-                && self.master.get(id).map_or(*id < 0x800, |record| {
-                    !record.is_deleted()
-                        && (targets.contains(&b"ANY_") || targets.contains(&&record.record_type))
-                })
+        id.filter(|&id| {
+            id != 0
+                && match self.target_state(id) {
+                    TargetState::Live(kind) => {
+                        targets.contains(&b"ANY_") || targets.contains(&&kind)
+                    }
+                    TargetState::Hardcoded => true,
+                    TargetState::Deleted | TargetState::Absent => false,
+                }
         })
     }
     /// Explain why a non-zero FormID failed `resolve`, for bounded warning diagnostics.
@@ -64,18 +145,20 @@ impl Links<'_> {
         if id == 0 || self.resolve(Some(id), targets).is_some() {
             return None;
         }
-        Some(match self.master.get(&id) {
-            Some(record) if record.is_deleted() => "references a deleted record".to_owned(),
-            Some(record) => format!(
+        Some(match self.target_state(id) {
+            TargetState::Deleted => "references a deleted record".to_owned(),
+            TargetState::Live(kind) => format!(
                 "has wrong record type {} (expected {})",
-                String::from_utf8_lossy(&record.record_type),
+                String::from_utf8_lossy(&kind),
                 targets
                     .iter()
                     .map(|tag| String::from_utf8_lossy(*tag))
                     .collect::<Vec<_>>()
                     .join("|")
             ),
-            None => "references an absent record".to_owned(),
+            TargetState::Absent | TargetState::Hardcoded => {
+                "references an absent record".to_owned()
+            }
         })
     }
 }
@@ -465,10 +548,7 @@ pub(crate) fn insert_conditions(
                 );
                 None
             } else {
-                const REFR_TARGETS: &[&[u8; 4]] = &[
-                    b"PLYR", b"ACHR", b"REFR", b"PGRE", b"PHZD", b"PMIS", b"PARW", b"PBAR",
-                    b"PBEA", b"PCON", b"PFLA",
-                ];
+                const REFR_TARGETS: &[&[u8; 4]] = CONDITION_REFERENCE_TARGETS;
                 let resolved = links.resolve(Some(reference_raw), REFR_TARGETS);
                 if resolved.is_none()
                     && let Some(reason) = links.mismatch_reason(reference_raw, REFR_TARGETS)
