@@ -14,6 +14,8 @@ pub struct Scope {
     pub subject: Option<FormId>,
     /// The other reference, for example the one that a spell hits.
     pub target: Option<FormId>,
+    /// The package that owns the conditions. The numbers of package data belong to it.
+    pub package: Option<FormId>,
 }
 
 /// One question to the game: the answer of a condition function.
@@ -229,11 +231,11 @@ fn resolve_scope(
         Scope {
             subject: Some(subject),
             target: Some(target),
-            quest,
+            ..
         } => Ok(Scope {
             subject: Some(target),
             target: Some(subject),
-            quest,
+            ..resolved
         }),
         Scope { .. } => Err(UnknownReason::SwapWithoutBoth),
     }

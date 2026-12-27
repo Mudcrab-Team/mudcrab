@@ -344,6 +344,7 @@ impl QuestStart {
         find: &impl Fn(Candidate, AliasFlags) -> Option<u32>,
     ) -> Fill {
         let is_free = self.with_game || alias.flags.has(AliasFlags::ALLOW_RESERVED);
+        // silent-ok: a count outside the range is no answer.
         match find(candidate, alias.flags).and_then(|count| usize::try_from(count).ok()) {
             Some(count) if is_free && count > self.aliases.len() => Fill::OneOfSeveral,
             _ => Fill::Unknown,

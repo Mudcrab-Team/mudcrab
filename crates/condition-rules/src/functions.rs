@@ -11,8 +11,8 @@
 //! The wiki notes that `GetInFaction` may not work as a condition, for example of a message box.
 //! The vanilla records use it often, so it is answered here.
 
-use crate::evaluate::{Call, Facts, UnknownReason};
-use crate::item::{Flags, FormId, Parameter};
+use crate::evaluate::{Call, Facts, Scope, UnknownReason};
+use crate::item::{Flags, FormId, Parameter, RunOn};
 
 /// Something that an actor does or that is done to it, which one condition function reports. The
 /// numbers are the ones of the function. 0 always means that nothing of the kind goes on.
@@ -100,6 +100,14 @@ pub enum Activity {
     EnteringInteractionQuick,
     /// Whether the actor follows a path.
     Pathing,
+    /// Whether the actor has a light in the hand.
+    TorchOut,
+    /// Whether the actor has a shield in the hand.
+    ShieldOut,
+    /// How fast the actor moves.
+    MovementSpeed,
+    /// Number of friendly hits that the actor got.
+    FriendHits,
 }
 
 impl Activity {
@@ -147,6 +155,10 @@ impl Activity {
             255 => Self::OffersServices,
             631 => Self::EnteringInteractionQuick,
             704 => Self::Pathing,
+            102 => Self::TorchOut,
+            103 => Self::ShieldOut,
+            623 => Self::MovementSpeed,
+            288 => Self::FriendHits,
             _ => return None,
         })
     }
@@ -346,6 +358,14 @@ pub enum ConditionFunction {
     IsFurnitureAnimType,
     /// Value of a script variable of a reference.
     GetVMScriptVariable,
+    /// Number, or yes or no, in the data of the package that owns the condition.
+    GetNumericPackageData,
+    /// Whether the subject has a spell equipped at a casting source.
+    HasEquippedSpell,
+    /// Part of its health that the subject has, from 0 to 1.
+    GetHealthPercentage,
+    /// Whether the player is in a loading screen on the way to another place.
+    IsPlayerMovingIntoNewSpace,
 }
 
 impl ConditionFunction {
@@ -437,6 +457,10 @@ impl ConditionFunction {
             596 => Self::SpellHasKeyword,
             613 => Self::IsFurnitureAnimType,
             630 => Self::GetVMScriptVariable,
+            612 => Self::GetNumericPackageData,
+            570 => Self::HasEquippedSpell,
+            430 => Self::GetHealthPercentage,
+            358 => Self::IsPlayerMovingIntoNewSpace,
             _ => return Activity::from_number(number).map(Self::Activity),
         })
     }
@@ -478,6 +502,9 @@ pub enum Sex {
 
 /// The reference of the player. Every load order has it under this id.
 const PLAYER: FormId = FormId(0x14);
+
+/// The number of the health among the actor values.
+const HEALTH: i32 = 24;
 
 /// The record of a gold coin.
 const GOLD: FormId = FormId(0xF);
@@ -812,6 +839,28 @@ pub trait GameState {
         None
     }
 
+    /// Whether a reference has a spell equipped at a casting source.
+    fn has_equipped_spell(&self, _reference: FormId, _source: i32) -> Option<bool> {
+        None
+    }
+
+    /// Whether the player is in a loading screen on the way to another place.
+    fn is_player_changing_place(&self) -> Option<bool> {
+        None
+    }
+
+    /// The number in an input of a package: the value of a whole or a decimal number, 1 or 0 for
+    /// yes or no, and 0 for an input of another kind.
+    fn package_number(&self, _package: FormId, _input: i32) -> Option<f32> {
+        None
+    }
+
+    /// The reference in an input of the package in the scope. The subject of the scope is the actor
+    /// that runs the package. `Some(None)` when the input names no reference.
+    fn package_reference(&self, _scope: Scope, _input: i32) -> Option<Option<FormId>> {
+        None
+    }
+
     /// Whether the class of a reference is one of guards.
     fn is_guard(&self, _reference: FormId) -> Option<bool> {
         None
@@ -980,6 +1029,32 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             ConditionFunction::IsGuard => {
                 yes_no(game.is_guard(subject(call)?), "the class of the subject")
             }
+            // Creation Kit wiki, `GetNumericPackageData` (revision 24711).
+            ConditionFunction::GetNumericPackageData => {
+                let input = number(call, 0)?;
+                let package = package(call)?;
+                fact(game.package_number(package, input), "the package data")
+            }
+            // Creation Kit wiki, `HasEquippedSpell` (revision 23531). The condition cannot name the
+            // spell, and the page calls it broken for that, so only "no spell" has an answer.
+            ConditionFunction::HasEquippedSpell => {
+                let source = number(call, 0)?;
+                let has = game.has_equipped_spell(subject(call)?, source);
+                match fact(has, "the equipped spell")? {
+                    false => Ok(truth(false)),
+                    true => Err(UnknownReason::Unsettled("which spell the condition means")),
+                }
+            }
+            // Creation Kit wiki, `GetHealthPercentage` (revision 10816).
+            ConditionFunction::GetHealthPercentage => {
+                let part = game.actor_value_part(subject(call)?, HEALTH);
+                fact(part, "the part of the health")
+            }
+            // Creation Kit wiki, `IsPlayerMovingIntoNewSpace` (revision 12504).
+            ConditionFunction::IsPlayerMovingIntoNewSpace => yes_no(
+                game.is_player_changing_place(),
+                "whether the player changes the place",
+            ),
             // Creation Kit wiki, `SpellHasKeyword` (revision 16048).
             ConditionFunction::SpellHasKeyword => {
                 let (source, keyword) = (number(call, 0)?, record(call, 1)?);
@@ -1412,6 +1487,11 @@ fn subject(call: Call<'_>) -> Result<FormId, UnknownReason> {
     call.scope.subject.ok_or(UnknownReason::NoSubject)
 }
 
+/// The package that owns the condition. Only its own conditions can ask for its data.
+fn package(call: Call<'_>) -> Result<FormId, UnknownReason> {
+    fact(call.scope.package, "the package of the condition")
+}
+
 /// Parameter 0 or 1.
 fn parameter(call: Call<'_>, slot: usize) -> &Parameter {
     &call.item.parameters[slot]
@@ -1464,7 +1544,18 @@ fn reference(game: &(impl GameState + ?Sized), call: Call<'_>) -> Result<FormId,
         .ok_or(EMPTY_ALIAS);
     }
     if flags.contains(Flags::USE_PACKAGE_DATA) {
-        return Err(UnknownReason::Fact("the package data"));
+        let input = number(call, 0)?;
+        package(call)?;
+        // A run-on or a swap puts someone else in the place of the actor that runs the package.
+        let is_owner =
+            call.item.run_on == RunOn::Subject && !flags.contains(Flags::SWAP_SUBJECT_TARGET);
+        let scope = Scope {
+            subject: call.scope.subject.filter(|_| is_owner),
+            ..call.scope
+        };
+        return fact(game.package_reference(scope, input), "the package data")?.ok_or(
+            UnknownReason::Unsettled("what package data without a reference gives"),
+        );
     }
     record(call, 0)
 }

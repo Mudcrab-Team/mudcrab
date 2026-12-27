@@ -410,6 +410,7 @@ mod tests {
             .insert_resource(config)
             .insert_resource(GameClock {
                 hour: 12.0,
+                days: 0.0,
                 timescale: 0.0,
             })
             .insert_resource(test_catalog(Vec::new()))

@@ -5,8 +5,8 @@
 //!
 //! [`EngineFacts`] answers from the records of the pack, the state that scripts changed and the
 //! game clock. The engine has no combat, dialogue, scenes or AI yet, so an actor does nothing. What
-//! the records leave open has no answer, and the evaluator reports it. The place of a reference is the one that
-//! was authored. See `docs/specs/engine/conditions.md`.
+//! the records leave open has no answer, and the evaluator reports it. The place of a reference is
+//! the one that was authored, and the player is where the caller says. See `docs/specs/engine/conditions.md`.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -19,6 +19,7 @@ use condition_rules::{
     Verdict, WeatherKind, evaluate,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use shared::coordinates::runtime_to_creation_vector;
 use shared::initial_enable::{EnableDecisionInput, EnableStateResolver, InitialEnableInputs};
 
 use crate::config::EngineConfig;
@@ -27,16 +28,21 @@ use crate::papyrus_host::{
     PropertyStatus, PropertyValue, QuestState, ScriptDefaults, ScriptVariable, WorldState,
     authored_properties,
 };
+use crate::physics::{MoveMode, MovementTuning, PlayerBody, body_height_above_feet};
 use crate::quests::{AliasFlags, Candidate, Fill, Gift, Holder, QuestStart};
+use crate::shots::shot_camera_translation;
+use crate::streaming::{ActiveSpace, RenderOrigin};
 use crate::sun::GameClock;
 
 const PLAYER_REFERENCE: u32 = 0x14;
 const PLAYER_BASE: u32 = 0x7;
 /// The `GameHour` global, which follows the game clock.
 const GAME_HOUR: u32 = 0x38;
-/// `GameYear`, `GameMonth`, `GameDay` and `GameDaysPassed`. The game changes them, but the engine
-/// keeps no calendar, so their authored values say nothing about now.
-const CALENDAR: [u32; 4] = [0x35, 0x36, 0x37, 0x39];
+/// `GameYear`, `GameMonth` and `GameDay`. The game changes them, but the engine only counts the
+/// days, so their authored values hold until the first midnight.
+const CALENDAR: [u32; 3] = [0x35, 0x36, 0x37];
+/// The `GameDaysPassed` global, which follows the game clock.
+const GAME_DAYS_PASSED: u32 = 0x39;
 /// Side of an exterior cell in game units.
 const CELL_SIDE: f64 = 4096.0;
 /// Header flag of a placed actor that starts dead. Other references use it for something else.
@@ -256,12 +262,64 @@ pub struct RecordCache {
     enable_states: RefCell<EnableStateResolver>,
 }
 
+/// Where the player stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlayerPlace {
+    /// The interior cell. `None` outside.
+    pub interior: Option<u32>,
+    /// The worldspace. It says nothing about an interior.
+    pub worldspace: u32,
+    /// The feet in game units.
+    pub position: [f32; 3],
+}
+
+/// An input of a package.
+struct PackageInput {
+    /// `Bool`, `Int`, `Float`, `SingleRef` and others.
+    kind: Vec<u8>,
+    /// The tag of the value and its bytes.
+    value: Option<([u8; 4], Vec<u8>)>,
+}
+
+impl PackageInput {
+    fn value(&self, tag: &[u8; 4]) -> Option<&[u8]> {
+        let (kind, data) = self.value.as_ref()?;
+        (kind == tag).then_some(data.as_slice())
+    }
+}
+
+/// The inputs of a package by their numbers. They follow after `PKCU`, first all of them as `ANAM`
+/// with the kind and one subrecord with the value, then the number of each one as `UNAM`. `XNAM`
+/// ends them. In the measured pack that holds for all 7,633 packages.
+fn package_inputs(fields: &Fields) -> Option<HashMap<u8, PackageInput>> {
+    let mut after = fields.0.iter().skip_while(|field| field.tag != *b"PKCU");
+    after.next()?;
+    let (mut inputs, mut numbers) = (Vec::new(), Vec::new());
+    for field in after.take_while(|field| field.tag != *b"XNAM") {
+        match &field.tag {
+            b"ANAM" => inputs.push(PackageInput {
+                kind: field.data.strip_suffix(b"\0")?.to_vec(),
+                value: None,
+            }),
+            b"UNAM" => numbers.push(*field.data.first()?),
+            b"CNAM" | b"PLDT" | b"PTDA" => {
+                inputs.last_mut()?.value = Some((field.tag, field.data.clone()));
+            }
+            _ => {}
+        }
+    }
+    (inputs.len() == numbers.len()).then(|| numbers.into_iter().zip(inputs).collect())
+}
+
 /// The game state as far as the engine knows it.
 pub struct EngineFacts<'a> {
     connection: &'a Connection,
     /// What scripts changed. `None` when scripts are off, and then nothing was changed.
     scripts: Option<&'a WorldState>,
     hour: Option<f64>,
+    /// Midnights since the start of the game.
+    days: Option<f64>,
+    player: Option<PlayerPlace>,
     weather: Option<u32>,
     /// State of the random numbers. `None` without a source of them.
     random: Cell<Option<u64>>,
@@ -282,6 +340,8 @@ impl<'a> EngineFacts<'a> {
             connection,
             scripts,
             hour,
+            days: None,
+            player: None,
             weather: None,
             random: Cell::default(),
             script_defaults: None,
@@ -293,6 +353,18 @@ impl<'a> EngineFacts<'a> {
     /// Share what was worked out from the records of the same pack.
     pub fn with_cache(mut self, cache: Rc<RecordCache>) -> Self {
         self.cache = cache;
+        self
+    }
+
+    /// Answer questions about the days since the start of the game.
+    pub fn with_days(mut self, days: Option<f64>) -> Self {
+        self.days = days;
+        self
+    }
+
+    /// Answer questions about the place of the player.
+    pub fn with_player(mut self, player: Option<PlayerPlace>) -> Self {
+        self.player = player;
         self
     }
 
@@ -350,6 +422,10 @@ impl<'a> EngineFacts<'a> {
 
     /// The interior cell or the worldspace of a reference, and its place there.
     fn position(&self, reference: FormId) -> Option<(u32, [f32; 3])> {
+        if reference.0 == PLAYER_REFERENCE {
+            let place = self.player?;
+            return Some((place.interior.unwrap_or(place.worldspace), place.position)); // silent-ok: outside of interiors the worldspace is the space.
+        }
         let row = self
             .connection
             .prepare_cached(
@@ -971,8 +1047,7 @@ impl<'a> EngineFacts<'a> {
     /// reference after its base record, changes the properties of an earlier one.
     fn authored_variable(&self, owners: &[u32], name: &str) -> Option<f32> {
         // A script that ran can have changed the variable.
-        let ran =
-            |scripts: &WorldState| owners.iter().any(|owner| scripts.attached.contains(owner));
+        let ran = |scripts: &WorldState| owners.iter().any(|owner| scripts.has_attached(*owner));
         if self.scripts.is_some_and(ran) {
             return None;
         }
@@ -1026,8 +1101,51 @@ impl<'a> EngineFacts<'a> {
         answer
     }
 
-    /// The location of the place where a reference was put. `Some(None)` when that place has none.
-    fn authored_location(&self, reference: FormId) -> Option<Option<u32>> {
+    /// The number and the value of a package input. What the package leaves out comes from its
+    /// template.
+    fn package_input(&self, package: FormId, input: i32) -> Option<PackageInput> {
+        let input = u8::try_from(input).ok()?; // silent-ok: no input has such a number.
+        let mut seen = HashSet::new();
+        let mut current = package.0;
+        while seen.insert(current) {
+            let fields = self.fields(current, "PACK")?;
+            if let Some(found) = package_inputs(&fields)?.remove(&input) {
+                return Some(found);
+            }
+            // The number of inputs, the template and a version.
+            let template = fields.find(b"PKCU")?.get(4..8)?;
+            current = linked(template)?;
+        }
+        None
+    }
+
+    /// The exterior cell at a place of a worldspace. A `stored` cell wins over others there. The
+    /// persistent cell of the worldspace claims the place 0, 0 as well, but it is the last choice.
+    fn exterior_cell(&self, world: u32, (x, y): (f64, f64), stored: Option<u32>) -> Option<u32> {
+        let row = self
+            .connection
+            .prepare_cached(
+                "SELECT id FROM cells WHERE worldspace_id = ?1 AND grid_x = ?2 AND grid_y = ?3
+                 ORDER BY flags & 1024, id = ?4 DESC, id LIMIT 1",
+            )
+            .and_then(|mut statement| {
+                let (grid_x, grid_y) = ((x / CELL_SIDE).floor(), (y / CELL_SIDE).floor());
+                statement
+                    .query_row(params![world, grid_x, grid_y, stored], |row| row.get(0))
+                    .optional()
+            });
+        self.read(row)
+    }
+
+    /// The authored value of a global.
+    fn authored_global(&self, global: u32) -> Option<f32> {
+        let value = self.fields(global, "GLOB")?;
+        let bytes = value.find(b"FLTV")?.try_into().ok()?; // silent-ok: a value of another size cannot be read.
+        Some(f32::from_le_bytes(bytes))
+    }
+
+    /// The location of the place where a reference is. `Some(None)` when that place has none.
+    fn current_location(&self, reference: FormId) -> Option<Option<u32>> {
         let cell = self.cell(reference)?;
         let of_cell = self.column(
             "SELECT location_id FROM cell_environment WHERE cell_id = ?1",
@@ -1040,6 +1158,11 @@ impl<'a> EngineFacts<'a> {
         let world = self.worldspace(reference)?;
         Some(world.and_then(|world| self.fields(world.0, "WRLD")?.link(b"XLCN")))
     }
+}
+
+/// The number in the precision that conditions compare with.
+fn single(number: f64) -> f32 {
+    number as f32
 }
 
 impl GameState for EngineFacts<'_> {
@@ -1167,6 +1290,58 @@ impl GameState for EngineFacts<'_> {
         self.is_actor(reference)?.then_some(false)
     }
 
+    fn has_equipped_spell(&self, reference: FormId, _source: i32) -> Option<bool> {
+        self.is_actor(reference)?.then_some(false)
+    }
+
+    // Creation Kit wiki, `IsPlayerMovingIntoNewSpace` (revision 12504): 1 only in the loading
+    // screen. The engine asks no conditions there.
+    fn is_player_changing_place(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    fn package_number(&self, package: FormId, input: i32) -> Option<f32> {
+        let input = self.package_input(package, input)?;
+        match input.kind.as_slice() {
+            b"Bool" => input
+                .value(b"CNAM")?
+                .first()
+                .map(|yes| f32::from(*yes != 0)),
+            b"Int" => {
+                let bytes = input.value(b"CNAM")?.try_into().ok()?; // silent-ok: a value of another size cannot be read.
+                // silent-ok: a larger number has no exact answer.
+                Some(f32::from(i16::try_from(i32::from_le_bytes(bytes)).ok()?))
+            }
+            b"Float" => {
+                let bytes = input.value(b"CNAM")?.try_into().ok()?; // silent-ok: a value of another size cannot be read.
+                Some(f32::from_le_bytes(bytes))
+            }
+            _ => Some(0.0),
+        }
+    }
+
+    fn package_reference(&self, scope: Scope, input: i32) -> Option<Option<FormId>> {
+        let input = self.package_input(scope.package?, input)?;
+        if input.kind != b"SingleRef" {
+            return None;
+        }
+        // The kind of the target, the target and a number that has no part in this.
+        let (words, _) = input.value(b"PTDA")?.as_chunks::<4>();
+        let [kind, target, ..] = words else {
+            return None;
+        };
+        let id = u32::from_le_bytes(*target);
+        // The numbers of the kinds are the ones of xEdit (`wbPTDA`), and unverified.
+        match u32::from_le_bytes(*kind) {
+            0 => (id != 0).then_some(Some(FormId(id))),
+            3 => self.linked_reference(scope.subject?, (id != 0).then_some(FormId(id))),
+            4 => self.alias_reference(scope.quest?, id.cast_signed()),
+            6 => scope.subject.map(Some),
+            // Any object of a kind. The engine runs no packages, so none was picked.
+            _ => None,
+        }
+    }
+
     // Creation Kit wiki, `EPTemperingItemIsEnchanted` (revision 23512): 0 outside of tempering, and
     // the engine has no tempering yet.
     fn is_tempering_enchanted_item(&self) -> Option<bool> {
@@ -1251,22 +1426,29 @@ impl GameState for EngineFacts<'_> {
         if global.0 == GAME_HOUR {
             return self.hour();
         }
-        if CALENDAR.contains(&global.0) {
+        if global.0 == GAME_DAYS_PASSED {
+            // Creation Kit wiki, `GetCurrentGameTime - Utility` (revision 25107): the days passed,
+            // whose fraction is the time of the day.
+            let start = f64::from(self.authored_global(global.0)?).floor();
+            return Some(single(start + self.days? + self.hour? / 24.0));
+        }
+        if CALENDAR.contains(&global.0) && self.days != Some(0.0) {
             return None;
         }
         // No script can change a global yet, so the authored value is the current one.
-        let value = self.fields(global.0, "GLOB")?;
-        let bytes = value.find(b"FLTV")?.try_into().ok()?; // silent-ok: a value of another size cannot be read.
-        Some(f32::from_le_bytes(bytes))
+        self.authored_global(global.0)
     }
 
     fn hour(&self) -> Option<f32> {
-        self.hour.map(|hour| hour as f32)
+        self.hour.map(single)
     }
 
     // Nothing in the engine makes an actor act yet. The player moves, but not through this module.
     fn activity(&self, reference: FormId, activity: Activity) -> Option<f32> {
-        let moves = matches!(activity, Activity::Moving | Activity::Sprinting);
+        let moves = matches!(
+            activity,
+            Activity::Moving | Activity::Sprinting | Activity::MovementSpeed
+        );
         let known = self.is_actor(reference)? && !(moves && reference.0 == PLAYER_REFERENCE);
         known.then_some(0.0)
     }
@@ -1409,7 +1591,7 @@ impl GameState for EngineFacts<'_> {
         let location = if self.record_type(subject.0).as_deref() == Some("LCTN") {
             subject.0
         } else {
-            match self.authored_location(subject)? {
+            match self.current_location(subject)? {
                 Some(location) => location,
                 None => return Some(false),
             }
@@ -1446,6 +1628,15 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn cell(&self, reference: FormId) -> Option<FormId> {
+        if reference.0 == PLAYER_REFERENCE {
+            let place = self.player?;
+            let [x, y, _] = place.position.map(f64::from);
+            let cell = match place.interior {
+                Some(interior) => Some(interior),
+                None => self.exterior_cell(place.worldspace, (x, y), None),
+            };
+            return cell.map(FormId);
+        }
         let row = self
             .connection
             .prepare_cached(
@@ -1469,22 +1660,15 @@ impl GameState for EngineFacts<'_> {
         };
         // A persistent reference is stored in one cell for the whole worldspace, so the position
         // decides.
-        let row = self
-            .connection
-            .prepare_cached(
-                "SELECT id FROM cells WHERE worldspace_id = ?1 AND grid_x = ?2 AND grid_y = ?3
-                 ORDER BY id = ?4 DESC, id LIMIT 1",
-            )
-            .and_then(|mut statement| {
-                let (grid_x, grid_y) = ((x / CELL_SIDE).floor(), (y / CELL_SIDE).floor());
-                statement
-                    .query_row(params![world, grid_x, grid_y, cell], |row| row.get(0))
-                    .optional()
-            });
-        self.read(row).map(FormId)
+        self.exterior_cell(world?, (x, y), Some(cell)).map(FormId)
     }
 
     fn worldspace(&self, reference: FormId) -> Option<Option<FormId>> {
+        if reference.0 == PLAYER_REFERENCE {
+            let place = self.player?;
+            let outside = place.interior.is_none();
+            return Some(outside.then_some(FormId(place.worldspace)));
+        }
         let row = self
             .connection
             .prepare_cached("SELECT worldspace_id FROM \"references\" WHERE id = ?1")
@@ -1498,7 +1682,7 @@ impl GameState for EngineFacts<'_> {
 
     fn is_in_location(&self, reference: FormId, location: FormId) -> Option<bool> {
         let mut seen = HashSet::new();
-        let mut current = self.authored_location(reference)?;
+        let mut current = self.current_location(reference)?;
         while let Some(id) = current {
             if id == location.0 {
                 return Some(true);
@@ -1511,16 +1695,22 @@ impl GameState for EngineFacts<'_> {
         Some(false)
     }
 
-    // The engine moves nobody yet, so a reference is still where it was placed.
+    // The engine moves only the player, so any other reference is still where it was placed.
     fn location(&self, reference: FormId) -> Option<Option<FormId>> {
-        self.placed_location(reference)
+        Some(self.current_location(reference)?.map(FormId))
     }
 
     fn placed_location(&self, reference: FormId) -> Option<Option<FormId>> {
-        Some(self.authored_location(reference)?.map(FormId))
+        if reference.0 == PLAYER_REFERENCE {
+            return None;
+        }
+        self.location(reference)
     }
 
     fn is_placed_in_location(&self, reference: FormId, location: FormId) -> Option<bool> {
+        if reference.0 == PLAYER_REFERENCE {
+            return None;
+        }
         self.is_in_location(reference, location)
     }
 
@@ -1553,6 +1743,9 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn is_in_interior(&self, reference: FormId) -> Option<bool> {
+        if reference.0 == PLAYER_REFERENCE {
+            return Some(self.player?.interior.is_some());
+        }
         let exterior = self.column(
             "SELECT is_exterior FROM \"references\" WHERE id = ?1",
             reference.0,
@@ -1667,7 +1860,7 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn location_has_keyword(&self, reference: FormId, keyword: FormId) -> Option<bool> {
-        let Some(location) = self.authored_location(reference)? else {
+        let Some(location) = self.current_location(reference)? else {
             return Some(false);
         };
         let keywords = self.fields(location, "LCTN")?.links(b"KWDA");
@@ -1681,6 +1874,10 @@ impl GameState for EngineFacts<'_> {
                 let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;
                 self.alias_reference(quest, call.item.run_on_argument)
                     .map_or(unknown, Ok)
+            }
+            RunOn::PackageData => {
+                let reference = self.package_reference(call.scope, call.item.run_on_argument);
+                reference.map_or(unknown, Ok)
             }
             // No condition of the measured pack names a keyword for the link.
             RunOn::LinkedReference if call.item.reference.is_none() => {
@@ -1761,12 +1958,14 @@ fn evaluate_command() -> ConsoleCommand {
         "answer the condition lists of a record; the subject is the player unless named",
         |world, args| {
             let (owner, mut scope) = parse_evaluate_args(args)?;
+            let player = player_place(world);
             let connection = open_database(world)?;
             let lists = load_lists(&connection, owner)?;
             if lists.is_empty() {
                 return Err(format!("{owner:08X} has no condition lists"));
             }
-            let hour = world.get_resource::<GameClock>().map(|clock| clock.hour);
+            let clock = world.get_resource::<GameClock>().copied();
+            let hour = clock.map(|clock| clock.hour());
             let defaults = open_script_defaults(world)?;
             let scripts = crate::papyrus_plugin::script_state(world);
             let weather = world
@@ -1777,6 +1976,8 @@ fn evaluate_command() -> ConsoleCommand {
             let since_start = std::time::UNIX_EPOCH.elapsed();
             let seed = since_start.map_or(0, |time| u64::from(time.subsec_nanos()));
             let mut facts = EngineFacts::new(&connection, scripts.as_deref(), hour)
+                .with_days(clock.map(|clock| clock.days()))
+                .with_player(player)
                 .with_weather(weather)
                 .with_random_numbers(seed);
             if let Some(defaults) = &defaults {
@@ -1786,6 +1987,7 @@ fn evaluate_command() -> ConsoleCommand {
             if scope.quest.is_none() {
                 scope.quest = facts.owning_quest(owner, &lists[0].owner_kind);
             }
+            scope.package = (lists[0].owner_kind == "PACK").then_some(FormId(owner));
             let mut lines: Vec<_> = lists
                 .iter()
                 .flat_map(|list| describe(owner, list, scope, &facts))
@@ -1820,6 +2022,7 @@ fn parse_evaluate_args(args: &[&str]) -> Result<(u32, Scope), String> {
         subject: reference(0, Some(PLAYER_REFERENCE))?,
         target: reference(1, None)?,
         quest: reference(2, None)?,
+        package: None,
     };
     Ok((id(owner)?, scope))
 }
@@ -1853,6 +2056,30 @@ fn describe(
         )
     }));
     lines
+}
+
+/// Where the player stands. `None` while the camera flies, because the player is nowhere then.
+fn player_place(world: &mut World) -> Option<PlayerPlace> {
+    if *world.get_resource::<MoveMode>()? != MoveMode::Walk {
+        return None;
+    }
+    let mut bodies = world.query_filtered::<&Transform, With<PlayerBody>>();
+    let body = bodies.iter(world).next()?.translation;
+    let feet = body - Vec3::Y * body_height_above_feet(world.get_resource::<MovementTuning>()?);
+    let space = *world.get_resource::<ActiveSpace>()?;
+    // Interiors use absolute coordinates.
+    let interior = space.interior_cell();
+    let origin = match interior {
+        Some(_) => IVec2::ZERO,
+        None => world.get_resource::<RenderOrigin>()?.0,
+    };
+    let configured = world.get_resource::<EngineConfig>()?.worldspace_id;
+    let absolute = feet - shot_camera_translation([0.0; 3], origin);
+    Some(PlayerPlace {
+        interior,
+        worldspace: space.exterior_worldspace(configured),
+        position: runtime_to_creation_vector(absolute.to_array()),
+    })
 }
 
 fn open_database(world: &World) -> Result<Connection, String> {
@@ -1942,7 +2169,7 @@ mod tests {
                     pos_y REAL, header_flags INTEGER, enable_parent_id INTEGER,
                     enable_parent_flags INTEGER);
                  CREATE TABLE cells(id INTEGER PRIMARY KEY, worldspace_id INTEGER, grid_x INTEGER,
-                    grid_y INTEGER);
+                    grid_y INTEGER, flags INTEGER);
                  CREATE TABLE cell_environment(cell_id INTEGER PRIMARY KEY, location_id INTEGER);
                  CREATE TABLE perks(id INTEGER PRIMARY KEY, conditions_complete INTEGER);
                  CREATE TABLE info_topics(info_id INTEGER PRIMARY KEY, topic_id INTEGER);
@@ -1961,7 +2188,8 @@ mod tests {
                     (512, 40, NULL, 273, 0, 0, 0, 0, NULL, NULL),
                     (513, 50, 264, 272, 1, -10, 5000, 2048, NULL, NULL),
                     (514, 40, NULL, 274, 0, 0, 0, 0, 513, 0);
-                 INSERT INTO cells VALUES (40, NULL, NULL, NULL), (50, 264, 0, 0), (51, 264, -1, 1);
+                 INSERT INTO cells VALUES (40, NULL, NULL, NULL, 0), (50, 264, 0, 0, 1024),
+                    (51, 264, -1, 1, 0), (52, 264, 0, 0, 0);
                  INSERT INTO cell_environment VALUES (40, 262), (51, NULL);
                  INSERT INTO perks VALUES (289, 0), (290, 1);
                  INSERT INTO condition_lists VALUES
@@ -2770,7 +2998,7 @@ mod tests {
 
         // Their scripts ran.
         let mut scripts = WorldState::default();
-        scripts.attached.extend([INSIDE, RUNNING]);
+        scripts.attach([INSIDE, RUNNING]);
         let changed =
             EngineFacts::new(&connection, Some(&scripts), None).with_script_defaults(&defaults);
         let [inside, running, waiting] = [INSIDE, RUNNING, WAITING].map(FormId);
@@ -2951,6 +3179,121 @@ mod tests {
     }
 
     #[test]
+    fn the_calendar_follows_the_clock() {
+        let connection = pack();
+        let value = |number: f32| vec![(*b"FLTV", number.to_le_bytes().to_vec())];
+        insert(&connection, CALENDAR[2], "GLOB", value(17.0));
+        insert(&connection, GAME_DAYS_PASSED, "GLOB", value(1.0));
+        let at = |days, hour| EngineFacts::new(&connection, None, Some(hour)).with_days(days);
+        let [day, passed] = [CALENDAR[2], GAME_DAYS_PASSED].map(FormId);
+        assert_eq!(at(Some(0.0), 6.0).global_value(day), Some(17.0));
+        assert_eq!(at(Some(0.0), 6.0).global_value(passed), Some(1.25));
+        assert_eq!(at(Some(3.0), 12.0).global_value(passed), Some(4.5));
+        // The engine does not know how long a month is.
+        assert_eq!(at(Some(3.0), 12.0).global_value(day), None);
+        assert_eq!(at(None, 12.0).global_value(passed), None);
+    }
+
+    #[test]
+    fn the_player_is_where_the_caller_says() {
+        let connection = pack();
+        let player = FormId(PLAYER_REFERENCE);
+        let at = |interior, position| {
+            EngineFacts::new(&connection, None, None).with_player(Some(PlayerPlace {
+                interior,
+                worldspace: WORLD,
+                position,
+            }))
+        };
+        let outside = at(None, [-10.0, 5000.0, 0.0]);
+        assert_eq!(outside.cell(player), Some(FormId(51)));
+        assert_eq!(outside.worldspace(player), Some(Some(FormId(WORLD))));
+        assert_eq!(outside.location(player), Some(Some(FormId(HOLD))));
+        assert_eq!(outside.is_in_interior(player), Some(false));
+        assert_eq!(
+            outside.position(player),
+            Some((WORLD, [-10.0, 5000.0, 0.0]))
+        );
+        let inside = at(Some(40), [1.0, 2.0, 3.0]);
+        assert_eq!(inside.cell(player), Some(FormId(40)));
+        assert_eq!(inside.worldspace(player), Some(None));
+        assert_eq!(inside.is_in_location(player, FormId(TOWN)), Some(true));
+        assert_eq!(inside.is_in_interior(player), Some(true));
+        assert_eq!(inside.position(player), Some((40, [1.0, 2.0, 3.0])));
+        // Nobody placed the player there.
+        assert_eq!(inside.placed_location(player), None);
+        assert_eq!(inside.is_placed_in_location(player, FormId(TOWN)), None);
+        // The persistent cell claims this place as well.
+        assert_eq!(at(None, [9.0, 9.0, 0.0]).cell(player), Some(FormId(52)));
+        // No cell of the pack is that far away.
+        assert_eq!(at(None, [9e6, 0.0, 0.0]).cell(player), None);
+    }
+
+    #[test]
+    fn package_data_comes_from_the_package_or_its_template() {
+        const TEMPLATE: u32 = 0x700;
+        const PACKAGE: u32 = 0x701;
+        let connection = pack();
+        let counted =
+            |count: u32, template: u32| [count, template, 1].map(u32::to_le_bytes).concat();
+        let target = |kind: u32, id: u32| [kind, id, 0].map(u32::to_le_bytes).concat();
+        let kind = |name: &str| (*b"ANAM", [name.as_bytes(), b"\0"].concat());
+        let tail = (*b"XNAM", vec![0]);
+        // Before `PKCU` the tags mean something else.
+        let of_template = vec![
+            (*b"CNAM", link(NORD)),
+            (*b"PKCU", counted(5, 0)),
+            kind("Bool"),
+            (*b"CNAM", vec![1]),
+            kind("Int"),
+            (*b"CNAM", 7_i32.to_le_bytes().to_vec()),
+            kind("Location"),
+            (*b"PLDT", vec![0; 12]),
+            kind("SingleRef"),
+            (*b"PTDA", target(6, 0)),
+            kind("SingleRef"),
+            (*b"PTDA", target(2, 5)),
+            (*b"UNAM", vec![2]),
+            (*b"UNAM", vec![4]),
+            (*b"UNAM", vec![5]),
+            (*b"UNAM", vec![6]),
+            (*b"UNAM", vec![7]),
+            tail.clone(),
+            (*b"UNAM", vec![9]),
+        ];
+        let own = vec![
+            (*b"PKCU", counted(2, TEMPLATE)),
+            kind("Float"),
+            (*b"CNAM", 1.5_f32.to_le_bytes().to_vec()),
+            kind("SingleRef"),
+            (*b"PTDA", target(0, 0x201)),
+            (*b"UNAM", vec![4]),
+            (*b"UNAM", vec![8]),
+            tail,
+        ];
+        insert(&connection, TEMPLATE, "PACK", of_template);
+        insert(&connection, PACKAGE, "PACK", own);
+        let facts = EngineFacts::new(&connection, None, None);
+        let package = FormId(PACKAGE);
+        let numbers = [2, 4, 5, 9, -1].map(|input| facts.package_number(package, input));
+        // The package replaces the whole number of its template.
+        assert_eq!(numbers, [Some(1.0), Some(1.5), Some(0.0), None, None]);
+        assert_eq!(facts.package_number(FormId(TEMPLATE), 4), Some(7.0));
+        let actor = FormId(0x200);
+        let scope = Scope {
+            subject: Some(actor),
+            package: Some(package),
+            ..Scope::default()
+        };
+        let references = [6, 7, 8, 2].map(|input| facts.package_reference(scope, input));
+        assert_eq!(
+            references,
+            [Some(Some(actor)), None, Some(Some(FormId(0x201))), None]
+        );
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
     fn script_state_wins_over_the_authored_state() {
         let connection = pack();
         let authored = EngineFacts::new(&connection, None, None);
@@ -3100,8 +3443,15 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        // `SkyrimClear` in the morning.
+        // `SkyrimClear` in the first morning, with the player where the engine starts by default.
+        let start = EngineConfig::default();
         let mut facts = EngineFacts::new(&connection, None, Some(8.0))
+            .with_days(Some(0.0))
+            .with_player(Some(PlayerPlace {
+                interior: None,
+                worldspace: start.worldspace_id,
+                position: [2048.0, 2048.0, 0.0],
+            }))
             .with_weather(Some(0x81A))
             .with_random_numbers(1);
         let defaults = std::env::var("MUDCRAB_CONDITION_SCRIPTS")
@@ -3120,6 +3470,7 @@ mod tests {
                     subject: Some(FormId(u32::from_str_radix(&subject, 16).unwrap())),
                     target: Some(FormId(PLAYER_REFERENCE)),
                     quest: facts.owning_quest(owner, &list.owner_kind),
+                    package: (list.owner_kind == "PACK").then_some(FormId(owner)),
                 };
                 let evaluation = evaluate(&items, scope, &Functions(&facts));
                 match evaluation.verdict {

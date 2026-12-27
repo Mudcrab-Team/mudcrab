@@ -1142,6 +1142,11 @@ pub struct ActiveSpace {
 }
 
 impl ActiveSpace {
+    /// The interior cell that the player is in. `None` outside.
+    pub fn interior_cell(&self) -> Option<u32> {
+        self.interior
+    }
+
     pub fn exterior_worldspace(&self, configured: u32) -> u32 {
         self.worldspace_id.unwrap_or(configured)
     }

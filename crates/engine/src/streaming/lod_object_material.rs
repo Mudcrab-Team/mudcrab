@@ -1080,6 +1080,7 @@ mod tests {
             })
             .insert_resource(GameClock {
                 hour: 12.0,
+                days: 0.0,
                 timescale: 0.0,
             })
             .add_systems(Update, update_object_lighting)

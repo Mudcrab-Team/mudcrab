@@ -20,6 +20,7 @@ const SCOPE: Scope = Scope {
     subject: Some(ACTOR),
     target: None,
     quest: Some(QUEST),
+    package: Some(RECORD),
 };
 
 /// Facts about [`ACTOR`] and [`QUEST`]. An absent entry is a fact that is not available.
@@ -270,6 +271,14 @@ fn every_function() -> Vec<ConditionItem> {
         condition(702, none(), none()),
         condition(714, none(), none()),
         condition(730, none(), none()),
+        condition(102, none(), none()),
+        condition(103, none(), none()),
+        condition(288, none(), none()),
+        condition(358, none(), none()),
+        condition(430, none(), none()),
+        condition(570, number(0), none()),
+        condition(612, number(3), none()),
+        condition(623, none(), none()),
     ]
 }
 
@@ -442,7 +451,7 @@ fn a_missing_subject_or_quest_is_reported() {
     for item in &every_function() {
         let about_subject = ![
             18, 56, 58, 59, 62, 74, 75, 77, 84, 130, 131, 149, 248, 266, 543, 550, 576, 605, 606,
-            610, 629, 659, 591, 592, 600, 601, 630,
+            610, 629, 659, 591, 592, 600, 601, 630, 358, 612,
         ]
         .contains(&item.function);
         let answer = Functions(&Empty).function(Call {
@@ -900,6 +909,22 @@ impl GameState for Camp {
     fn equipped_spell_has_keyword(&self, _: FormId, source: i32, keyword: FormId) -> Option<bool> {
         Some(source == 1 && keyword == RECORD)
     }
+    fn has_equipped_spell(&self, _reference: FormId, source: i32) -> Option<bool> {
+        Some(source == 1)
+    }
+    fn is_player_changing_place(&self) -> Option<bool> {
+        Some(true)
+    }
+    fn package_number(&self, package: FormId, input: i32) -> Option<f32> {
+        (package == RECORD && input == 3).then_some(2.5)
+    }
+    fn package_reference(&self, scope: Scope, input: i32) -> Option<Option<FormId>> {
+        match input {
+            4 => scope.subject.map(Some),
+            5 => Some(None),
+            _ => None,
+        }
+    }
     fn script_variable(&self, reference: FormId, name: &str) -> Option<f32> {
         (reference == OTHER && name == "::Open_var").then_some(2.0)
     }
@@ -936,6 +961,10 @@ fn functions_about_an_actor_and_its_camp() {
         (277, number(1), none(), 4.0),
         (640, number(24), none(), 0.5),
         (715, none(), none(), 1.0),
+        (430, none(), none(), 0.5),
+        (570, number(0), none(), 0.0),
+        (358, none(), none(), 1.0),
+        (612, number(3), none(), 2.5),
         (125, none(), none(), 1.0),
         (596, number(1), form(RECORD), 1.0),
         (596, number(0), form(RECORD), 0.0),
@@ -958,10 +987,33 @@ fn functions_about_an_actor_and_its_camp() {
     }
     // The player never counts as undead.
     assert_eq!(ask(FormId(0x14), 715, none(), none()), Ok(0.0));
+    let which = ask(ACTOR, 570, number(1), none());
+    assert!(matches!(which, Err(UnknownReason::Unsettled(_))));
     let seated = ask(OTHER, 613, number(1), none());
     assert!(matches!(seated, Err(UnknownReason::Unsettled(_))));
     let empty = ask(ACTOR, 601, number(2), form(RECORD));
     assert!(matches!(empty, Err(UnknownReason::Unsettled(_))));
+}
+
+#[test]
+fn package_data_can_name_the_reference() {
+    let ask = |input, change: fn(&mut ConditionItem, &mut Scope)| {
+        let mut item = condition(136, number(input), Parameter::default());
+        item.flags = Flags::USE_PACKAGE_DATA;
+        let mut scope = SCOPE;
+        change(&mut item, &mut scope);
+        Functions(&Camp).function(Call { item: &item, scope })
+    };
+    assert_eq!(ask(4, |_, _| {}), Ok(1.0));
+    assert!(matches!(
+        ask(5, |_, _| {}),
+        Err(UnknownReason::Unsettled(_))
+    ));
+    // The subject is not the actor that runs the package.
+    let other = ask(4, |item, _| item.run_on = RunOn::Target);
+    assert!(matches!(other, Err(UnknownReason::Fact(_))));
+    let nothing = ask(4, |_, scope| scope.package = None);
+    assert!(matches!(nothing, Err(UnknownReason::Fact(_))));
 }
 
 /// The actor fights and sneaks, and it rains.

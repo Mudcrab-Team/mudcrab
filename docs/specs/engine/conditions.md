@@ -17,7 +17,12 @@ rules has been compared with the running game.
 | --- | --- |
 | Base record, race, sex, voice type, keywords | Record of the actor, through its templates; for a keyword also its race |
 | Cell, worldspace, location and its keywords | The place where the reference was authored |
-| Global, form list | Their records; `GameHour` follows the game clock |
+| Place of the player | The active space and the body of the player. The camera that flies has no player |
+| Global, form list | Their records; `GameHour` and `GameDaysPassed` follow the game clock |
+| `GameDay`, `GameMonth`, `GameYear` | Their records, until the first midnight |
+| Loading screen between two places | "No", because no condition is asked there (IsPlayerMovingIntoNewSpace, 12504) |
+| Number, or yes or no, in package data | The input of the package, then the one of its template (GetNumericPackageData, 24711) |
+| Reference in package data | The same input: a named reference, a linked one, a quest alias or the actor itself |
 | Hour | Game clock |
 | Disabled | Script state, then the authored flag or the enable parent |
 | Faction rank | Script state, then the record of the actor, through its templates |
@@ -53,7 +58,7 @@ rules has been compared with the running game.
 These cases have no answer:
 
 - An actor that a leveled list picks, because the engine does not record the choice.
-- The place of the player, and the date.
+- The place where the player was put at first, and the date after the first midnight.
 - A reference whose enable parent was enabled or disabled by a script.
 - The number of living references of a type when one of them is disabled.
 - A quest that starts with the game, when it is not certain that all its aliases can be filled.
@@ -69,7 +74,7 @@ These cases have no answer:
 - The skills of every actor but the player, and the other actor values.
 - An actor value that an ability changes.
 - Clothes that an actor has. It is open which of them the actor wears.
-- The data of packages and story events.
+- The data of story events, and package data that asks for any object of a kind.
 
 The answers "nothing goes on" describe this engine and not the original game, where some actors are
 busy from the first moment. A system that makes actors act has to give its state to `EngineFacts`.
@@ -82,6 +87,17 @@ actors for keywords that only races have.
 The meaning of the bit for guards comes from the records. Four classes have it, and those are the ones
 whose editor id starts with `Guard`. Two other classes say in their name that they are no guards, and
 they do not have it.
+
+`GameDaysPassed` starts at the whole number in its record. The fraction is the time of the day, as the
+wiki says for the same number in scripts (GetCurrentGameTime - Utility, 25107).
+
+The inputs of a package follow after `PKCU`: every input with its kind (`ANAM`) and its value, and then
+the number of each one (`UNAM`). `XNAM` ends them. All 7,633 packages of the measured pack agree with
+that. A condition names an input by its number, and only the conditions of the package itself can ask.
+The numbers for the kinds of a target are the ones of xEdit.
+
+The persistent cell of a worldspace claims the place 0, 0 as well as the cell that is really there. A
+reference that stands there is in the other one.
 
 An empty alias is not the location of a reference that has one, and not the subject itself. It is
 open how the game compares it with a reference that has no location either.
@@ -119,6 +135,9 @@ conditions of perk effects are not included, because they need the actors of the
 MUDCRAB_CONDITION_PACK=<path of skyrim_world.db> MUDCRAB_CONDITION_SUBJECT=<reference id> \
   cargo test -p engine --lib measure_a_real_pack -- --ignored --nocapture
 ```
+
+The measurement asks in the first morning, in clear weather, with the player at the default start of the
+engine.
 
 `MUDCRAB_CONDITION_SCRIPTS=<folder of converted scripts>` adds the values that scripts give their
 variables.

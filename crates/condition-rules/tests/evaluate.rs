@@ -21,6 +21,7 @@ const BOTH: Scope = Scope {
     subject: Some(SUBJECT),
     target: Some(TARGET),
     quest: Some(QUEST),
+    package: None,
 };
 
 /// Fake game state that remembers which references the function was asked about.
@@ -220,7 +221,8 @@ fn run_on_and_swap_choose_the_references() {
             [Scope {
                 subject,
                 target,
-                quest: Some(QUEST)
+                quest: Some(QUEST),
+                package: None,
             }],
             "run-on {run_on}, swap {swap}"
         );
@@ -249,6 +251,7 @@ fn a_missing_target_stops_a_swap_but_not_a_plain_call() {
         subject: Some(SUBJECT),
         target: None,
         quest: None,
+        package: None,
     };
     let facts = answering(1.0);
     assert_eq!(

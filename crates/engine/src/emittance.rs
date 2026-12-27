@@ -835,6 +835,7 @@ mod tests {
             })
             .insert_resource(crate::sun::GameClock {
                 hour: 12.0,
+                days: 0.0,
                 timescale: 0.0,
             })
             .add_systems(Update, drive_emittance_by_hour);

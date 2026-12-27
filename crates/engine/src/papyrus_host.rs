@@ -118,10 +118,22 @@ pub struct WorldState {
     pub quests: HashMap<u32, QuestState>,
     pub map_markers: BTreeSet<u32>,
     /// References and quests whose scripts were attached. Their variables can have changed.
-    pub attached: HashSet<u32>,
+    attached: HashSet<u32>,
     /// Reference bound to each (quest, alias id).
     pub aliases: HashMap<(u32, u16), u32>,
     pub effects: Vec<Effect>,
+}
+
+impl WorldState {
+    /// Whether the scripts of a reference or a quest were attached.
+    pub fn has_attached(&self, form: u32) -> bool {
+        self.attached.contains(&form)
+    }
+
+    /// Note that the scripts of these forms were attached.
+    pub(crate) fn attach(&mut self, forms: impl IntoIterator<Item = u32>) {
+        self.attached.extend(forms);
+    }
 }
 
 /// A log line from the VM or the host.
@@ -483,7 +495,7 @@ impl PapyrusHost {
             return report;
         }
         report.first_attach = true;
-        self.world().attached.insert(form_id);
+        self.world().attach([form_id]);
         let instantiate: Function = match self.runtime.get("instantiate") {
             Ok(function) => function,
             Err(_) => return report,
@@ -1005,7 +1017,7 @@ impl PapyrusHost {
     }
 
     pub fn is_attached(&self, reference: u32) -> bool {
-        self.world().attached.contains(&reference)
+        self.world().has_attached(reference)
     }
 }
 
