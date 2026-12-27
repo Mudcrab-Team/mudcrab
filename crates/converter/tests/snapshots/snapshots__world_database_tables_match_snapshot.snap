@@ -71,6 +71,7 @@ formid_map|form_id=65537|plugin_name="skyrim.esm"|internal_id=65537|record_type=
 formid_map|form_id=219149|plugin_name="skyrim.esm"|internal_id=219149|record_type="MOVT"
 ## grass_types (0 rows)
 ## image_spaces (0 rows)
+## info_topics (0 rows)
 ## inhouse_localized_fields (0 rows)
 ## inhouse_plugin_masters (0 rows)
 ## inhouse_schema_addons (0 rows)

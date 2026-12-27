@@ -341,6 +341,7 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::esm::gameplay_common::GAMEPLAY_COMMON_TABLES_SQL)?;
     conn.execute_batch(crate::esm::perks::PERK_TABLES_SQL)?;
     conn.execute_batch(crate::esm::condition_lists::CONDITION_LIST_TABLES_SQL)?;
+    conn.execute_batch(crate::esm::info_topics::INFO_TOPIC_TABLES_SQL)?;
     // `CREATE TABLE IF NOT EXISTS` leaves a reused older table as it was; give it the columns
     // later exports added, so a subset export can still insert into it.
     add_missing_columns(conn, "lights", LIGHT_DETAIL_COLUMNS)?;
@@ -458,6 +459,8 @@ struct ExportOptions<'a> {
     room_link_sources: Option<RoomLinkSources<'a>>,
     subset_sources: Option<(&'a HashMap<u32, DecodedRecord>, &'a LoadOrder)>,
     damaged_placement_cells: Option<&'a HashSet<u32>>,
+    /// Decoded records that know the topic of each `INFO`; `None` for the legacy reader.
+    topic_sources: Option<&'a HashMap<u32, DecodedRecord>>,
 }
 
 /// Export selected records without changing existing provenance. Grass records
@@ -483,6 +486,7 @@ pub fn export_to_db(conn: &Connection, master: &HashMap<u32, RawRecord>) -> Resu
             room_link_sources: None,
             subset_sources: None,
             damaged_placement_cells: None,
+            topic_sources: None,
         },
     )
 }
@@ -558,6 +562,7 @@ pub fn export_placed_subset_with_sources(
             room_link_sources: None,
             subset_sources: Some((records, order)),
             damaged_placement_cells: None,
+            topic_sources: None,
         },
     )
 }
@@ -592,6 +597,7 @@ pub fn export_to_db_with_load_order(
             room_link_sources: None,
             subset_sources: None,
             damaged_placement_cells: None,
+            topic_sources: None,
         },
     )
 }
@@ -624,6 +630,7 @@ pub(super) fn export_plugins_to_db(
             room_link_sources: Some(RoomLinkSources::Legacy(&merged.room_link_layouts)),
             subset_sources: None,
             damaged_placement_cells: Some(&merged.damaged_cells),
+            topic_sources: None,
         },
     )
 }
@@ -664,6 +671,7 @@ pub(crate) fn export_inhouse_to_db(
             room_link_sources: Some(RoomLinkSources::Typed(context.decoded)),
             subset_sources: None,
             damaged_placement_cells: None,
+            topic_sources: Some(&context.decoded.records),
         },
     )
 }
@@ -695,6 +703,7 @@ pub(crate) fn export_inhouse_record_archive_to_db(
             room_link_sources: None,
             subset_sources: None,
             damaged_placement_cells: None,
+            topic_sources: None,
         },
     )
 }
@@ -768,6 +777,7 @@ fn replace_complete_snapshot(tx: &Transaction<'_>) -> Result<()> {
         .chain(crate::esm::gameplay_common::GAMEPLAY_COMMON_TABLES.iter())
         .chain(crate::esm::perks::PERK_TABLES.iter())
         .chain(crate::esm::condition_lists::CONDITION_LIST_TABLES.iter())
+        .chain(crate::esm::info_topics::INFO_TOPIC_TABLES.iter())
         .chain(std::iter::once(&super::object_materials::TABLE))
     {
         tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
@@ -858,6 +868,7 @@ fn export_records(
         room_link_sources,
         subset_sources,
         damaged_placement_cells,
+        topic_sources,
     } = options;
     conn.set_prepared_statement_cache_capacity(64);
     if conn.is_autocommit() {
@@ -1164,6 +1175,12 @@ fn export_records(
                 perk_rejections.and_then(|map| map.get(&form_id)),
                 &mut omissions,
             )?;
+        }
+        let topic = topic_sources
+            .and_then(|sources| sources.get(&form_id))
+            .and_then(|source| source.topic_form_id);
+        if let Some(topic) = topic {
+            crate::esm::info_topics::insert(&tx, form_id, topic)?;
         }
 
         match type_str {
@@ -2502,6 +2519,7 @@ mod tests {
             INSERT INTO perk_entry_points(perk_id,effect_index,entry_point,function,condition_tab_count) VALUES (5,0,0,3,0);
             INSERT INTO record_conditions(owner_id,owner_kind,parent_index,position,operator,flags,function_index,param1_raw,param2_raw,run_on,param3) VALUES (5,'PERK',0,0,0,0,0,0,0,0,0);
             INSERT INTO condition_lists(owner_id,owner_kind,parent_index,complete) VALUES (6,'QUST',0,1);
+            INSERT INTO info_topics(info_id,topic_id) VALUES (7,8);
             CREATE TABLE caller_owned(value INTEGER);
             INSERT INTO caller_owned VALUES (3);",
         )
@@ -2514,6 +2532,7 @@ mod tests {
             .chain(crate::esm::gameplay_common::GAMEPLAY_COMMON_TABLES.iter())
             .chain(crate::esm::perks::PERK_TABLES.iter())
             .chain(crate::esm::condition_lists::CONDITION_LIST_TABLES.iter())
+            .chain(crate::esm::info_topics::INFO_TOPIC_TABLES.iter())
             .chain(["door_links"].iter())
         {
             let count: i64 = tx
@@ -2531,6 +2550,7 @@ mod tests {
             "perk_entry_points",
             "record_conditions",
             "condition_lists",
+            "info_topics",
             "caller_owned",
         ] {
             let count: i64 = conn
@@ -3557,6 +3577,7 @@ mod tests {
                 room_link_sources: None,
                 subset_sources: None,
                 damaged_placement_cells: None,
+                topic_sources: None,
             },
         )
         .unwrap();

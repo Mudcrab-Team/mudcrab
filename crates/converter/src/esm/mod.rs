@@ -24,6 +24,7 @@ pub mod exporter;
 pub mod extractors;
 mod gameplay_common;
 pub mod grass_cache;
+mod info_topics;
 pub mod inhouse;
 mod inhouse_script_properties;
 mod inhouse_terrain_diagnostics;

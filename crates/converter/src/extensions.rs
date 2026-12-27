@@ -60,6 +60,7 @@ const MAIN_CORE_TABLES: &[&str] = &[
     "formid_map",
     "grass_types",
     "image_spaces",
+    "info_topics",
     "inhouse_localized_fields",
     "inhouse_plugin_masters",
     "inhouse_schema_addons",
