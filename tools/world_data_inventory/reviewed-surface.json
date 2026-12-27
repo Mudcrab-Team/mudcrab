@@ -380,6 +380,8 @@
     "image_spaces.tint_g",
     "image_spaces.tint_r",
     "image_spaces.white",
+    "info_topics.info_id",
+    "info_topics.topic_id",
     "inhouse_localized_fields.field_index",
     "inhouse_localized_fields.field_name",
     "inhouse_localized_fields.form_id",

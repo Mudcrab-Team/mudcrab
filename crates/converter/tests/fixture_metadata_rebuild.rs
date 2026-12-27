@@ -3596,7 +3596,8 @@ async fn metadata_rebuild_populates_perk_tables_while_reusing_assets() {
              DROP TABLE perk_effects;
              DROP TABLE perk_entry_points;
              DROP TABLE record_conditions;
-             DROP TABLE condition_lists;",
+             DROP TABLE condition_lists;
+             DROP TABLE info_topics;",
         )
         .unwrap();
     let dropped_tables: i64 = source_db

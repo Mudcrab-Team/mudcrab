@@ -153,6 +153,7 @@ const DEFERRED_RUNTIME_TABLES: &[&str] = &[
     "perk_entry_points",
     "record_conditions",
     "condition_lists",
+    "info_topics",
 ];
 
 /// Diagnostic timings do not participate in producer identity or asset reuse.

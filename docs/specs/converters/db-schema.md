@@ -2435,7 +2435,7 @@ required for new columns; registered packs remain immutable.
 
 ---
 
-### 22. Perks, Entry Points, and Decoded Conditions (`perks`, `perk_effects`, `perk_entry_points`, `record_conditions`, `condition_lists`)
+### 22. Perks, Entry Points, and Decoded Conditions (`perks`, `perk_effects`, `perk_entry_points`, `record_conditions`, `condition_lists`, `info_topics`)
 
 Optional perk and condition projections (`#599`, `#580`), projected from canonical winning
 records without changing `records/schema.json` or `shared::WORLD_DATABASE_SCHEMA_VERSION` (`9`).
@@ -2522,6 +2522,11 @@ CREATE TABLE IF NOT EXISTS condition_lists (
     complete INTEGER NOT NULL,     -- 0 when a condition could not be decoded
     PRIMARY KEY (owner_id, owner_kind, parent_index)
 );
+
+CREATE TABLE IF NOT EXISTS info_topics (
+    info_id INTEGER PRIMARY KEY,   -- INFO record
+    topic_id INTEGER NOT NULL      -- DIAL record whose group holds the INFO
+);
 ```
 
 A record other than `PERK` can hold several condition lists, for example one per quest stage. Each
@@ -2535,6 +2540,11 @@ When a condition of a list cannot be decoded, the list has `complete = 0` and no
 reader dropped a condition field and its position is unknown, this applies to every list of the
 record. A link without a live target of an allowed type is `NULL`, as for perks, and counts under
 `condition_cleared_link`; its list stays complete, and only that condition cannot be answered.
+
+`info_topics` names the topic of each dialogue line. The plugin stores this only as the group that
+the `INFO` record is in, so `records` cannot tell it. The topic names its quest in `DIAL/QNAM`. A
+line without a live `DIAL` topic has no row. The legacy reader does not keep the groups and leaves
+the table empty.
 
 Top-level `PERK` `CTDA` conditions (even on perks with zero effects) and effects (`PRKE`..`PRKF`)
 whose `PRKE`, effect `DATA`, `EPFT`, `EPF2`, `EPF3`, `EPFD`, `PRKF`, or `CTDA` payload cannot be
