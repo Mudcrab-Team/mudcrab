@@ -190,6 +190,8 @@ fn identity_with_program(
             "name": plugin.file_name().unwrap_or_default().to_string_lossy(),
             "size": fs::metadata(plugin)?.len(),
             "sha256": hash_file(plugin)?,
+            // Published `inhouse_plugin_inputs.source_path` must match on a cache hit.
+            "source_path": plugin.canonicalize()?.to_string_lossy(),
         }));
         for bank in ["strings", "dlstrings", "ilstrings"] {
             // The same resolver as both readers: the loose winner, else the archive VFS.
@@ -1138,6 +1140,47 @@ mod tests {
             restore(&fixture.cache, &fixture.identity, &target, &cancellation)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn database_identity_misses_moved_data_folder_and_still_hits_original() {
+        let fixture = fixture();
+        let cancellation = Cancellation::new();
+        let vfs = fixture.staging.join("vfs");
+        store(
+            &fixture.cache,
+            &fixture.identity,
+            &fixture.staging,
+            &cancellation,
+        )
+        .unwrap();
+        let moved = destination(&fixture, "moved").join("Skyrim.esm");
+        fs::copy(&fixture.plugins[0], &moved).unwrap();
+        let key = |plugins: &[PathBuf]| {
+            identity(
+                &fixture.config,
+                plugins,
+                test_sources(&fixture.config, &vfs),
+                &cancellation,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let moved = key(&[moved]);
+        assert_ne!(moved.key, fixture.identity.key);
+        let missed = destination(&fixture, "missed");
+        assert!(
+            restore(&fixture.cache, &moved, &missed, &cancellation)
+                .unwrap()
+                .is_none()
+        );
+        let original = key(&fixture.plugins);
+        let restored = destination(&fixture, "restored");
+        assert!(
+            restore(&fixture.cache, &original, &restored, &cancellation)
+                .unwrap()
+                .is_some()
         );
     }
 
