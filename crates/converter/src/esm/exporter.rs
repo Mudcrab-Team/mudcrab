@@ -340,6 +340,7 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
     // Optional perk and condition tables (db-schema.md section 22, #599).
     conn.execute_batch(crate::esm::gameplay_common::GAMEPLAY_COMMON_TABLES_SQL)?;
     conn.execute_batch(crate::esm::perks::PERK_TABLES_SQL)?;
+    conn.execute_batch(crate::esm::condition_lists::CONDITION_LIST_TABLES_SQL)?;
     // `CREATE TABLE IF NOT EXISTS` leaves a reused older table as it was; give it the columns
     // later exports added, so a subset export can still insert into it.
     add_missing_columns(conn, "lights", LIGHT_DETAIL_COLUMNS)?;
@@ -766,6 +767,7 @@ fn replace_complete_snapshot(tx: &Transaction<'_>) -> Result<()> {
         .chain(crate::esm::reference_links::REFERENCE_LINK_TABLES.iter())
         .chain(crate::esm::gameplay_common::GAMEPLAY_COMMON_TABLES.iter())
         .chain(crate::esm::perks::PERK_TABLES.iter())
+        .chain(crate::esm::condition_lists::CONDITION_LIST_TABLES.iter())
         .chain(std::iter::once(&super::object_materials::TABLE))
     {
         tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
@@ -898,13 +900,11 @@ fn export_records(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='script_properties')",
         [], |row| row.get::<_, bool>(0),
     )?;
-    let has_perk_tables = if order.is_some() {
-        true
-    } else {
-        crate::esm::perks::PERK_TABLES
+    let has_tables = |names: &[&str]| -> Result<bool> {
+        names
             .iter()
             .chain(crate::esm::gameplay_common::GAMEPLAY_COMMON_TABLES.iter())
-            .try_fold(true, |all_present, name| -> Result<bool> {
+            .try_fold(true, |all_present, name| {
                 if !all_present {
                     return Ok(false);
                 }
@@ -913,8 +913,11 @@ fn export_records(
                     [name],
                     |row| row.get::<_, bool>(0),
                 )
-            })?
+            })
     };
+    let has_perk_tables = order.is_some() || has_tables(&crate::esm::perks::PERK_TABLES)?;
+    let has_condition_tables =
+        order.is_some() || has_tables(&crate::esm::condition_lists::CONDITION_LIST_TABLES)?;
     if runtime_views && (order.is_some() || subset_sources.is_none()) {
         tx.prepare_cached("DELETE FROM movement_types")?
             .execute([])?;
@@ -1148,6 +1151,19 @@ fn export_records(
                     vmad_bytes.len()
                 );
             }
+        }
+
+        if has_condition_tables && record.record_type != *b"PERK" {
+            if order.is_none() {
+                crate::esm::condition_lists::delete_record(&tx, form_id)?;
+            }
+            crate::esm::condition_lists::insert_record(
+                &tx,
+                &crate::esm::gameplay_common::Links { master },
+                record,
+                perk_rejections.and_then(|map| map.get(&form_id)),
+                &mut omissions,
+            )?;
         }
 
         match type_str {
@@ -2485,6 +2501,7 @@ mod tests {
             INSERT INTO perk_effects(perk_id,effect_index,effect_type,rank,priority) VALUES (5,0,2,0,0);
             INSERT INTO perk_entry_points(perk_id,effect_index,entry_point,function,condition_tab_count) VALUES (5,0,0,3,0);
             INSERT INTO record_conditions(owner_id,owner_kind,parent_index,position,operator,flags,function_index,param1_raw,param2_raw,run_on,param3) VALUES (5,'PERK',0,0,0,0,0,0,0,0,0);
+            INSERT INTO condition_lists(owner_id,owner_kind,parent_index,complete) VALUES (6,'QUST',0,1);
             CREATE TABLE caller_owned(value INTEGER);
             INSERT INTO caller_owned VALUES (3);",
         )
@@ -2496,6 +2513,7 @@ mod tests {
             .chain(crate::esm::reference_links::REFERENCE_LINK_TABLES.iter())
             .chain(crate::esm::gameplay_common::GAMEPLAY_COMMON_TABLES.iter())
             .chain(crate::esm::perks::PERK_TABLES.iter())
+            .chain(crate::esm::condition_lists::CONDITION_LIST_TABLES.iter())
             .chain(["door_links"].iter())
         {
             let count: i64 = tx
@@ -2512,6 +2530,7 @@ mod tests {
             "perk_effects",
             "perk_entry_points",
             "record_conditions",
+            "condition_lists",
             "caller_owned",
         ] {
             let count: i64 = conn

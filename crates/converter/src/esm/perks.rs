@@ -329,6 +329,41 @@ fn collect_cleared_ctda_links(
     }
 }
 
+/// What the in-house reader dropped or cleared in the conditions of a record that is not a
+/// `PERK`. All conditions of the record count as one section, `None`, with `top_level` set when one
+/// was dropped.
+pub(crate) fn inhouse_rejected_conditions(
+    raw_payload: &[u8],
+    canonical: &RawRecord,
+    rejected_fields: &[[u8; 4]],
+    payload_complete: bool,
+) -> PerkRejectedSections {
+    let is_condition = |tag: &[u8]| matches!(tag, b"CTDA" | b"CIS1" | b"CIS2");
+    let mut sections = PerkRejectedSections::default();
+    let has_zero_link = canonical
+        .subrecords
+        .iter()
+        .any(|(tag, data)| tag.as_slice() == b"CTDA" && has_zero_ctda_link(data));
+    let has_rejected = rejected_fields.iter().any(|tag| is_condition(tag));
+    if !has_rejected && payload_complete && !has_zero_link {
+        return sections;
+    }
+    let (raw, truncated_tag, _) = extract_raw_subrecords(raw_payload);
+    sections.top_level = has_rejected
+        || (!payload_complete
+            && (raw.iter().any(|(tag, _)| tag == b"CTDA")
+                || truncated_tag.is_some_and(|tag| is_condition(&tag))));
+    if has_zero_link && !sections.top_level {
+        collect_cleared_ctda_links(
+            &raw,
+            &canonical.subrecords,
+            None,
+            &mut sections.cleared_condition_links,
+        );
+    }
+    sections
+}
+
 /// Map in-house `rejected_fields` (already stripped from `DecodedRecord::fields`), truncated
 /// payloads, and link-cleared references back to `PERK` sections.
 pub(crate) fn inhouse_rejected_sections(
@@ -525,7 +560,7 @@ fn function_allows_parameter_type(function: u8, parameter_type: Option<u8>) -> b
 
 /// Collect `CTDA` (+ `CIS1`/`CIS2`, and optional `PRKC` tab) entries from a subrecord slice.
 /// Returns `Err(reason)` if any `CTDA` is not 32 bytes.
-fn collect_conditions<'a>(
+pub(crate) fn collect_conditions<'a>(
     subs: &'a [(Vec<u8>, Vec<u8>)],
     section: Option<usize>,
     rejected: Option<&PerkRejectedSections>,

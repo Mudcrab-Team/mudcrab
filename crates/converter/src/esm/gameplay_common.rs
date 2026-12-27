@@ -302,6 +302,14 @@ struct ConditionParam<'a> {
     reader_cleared: bool,
 }
 
+/// Perk links keep their own category, because other perk fields count there too.
+fn cleared_link_category(owner_kind: &str) -> OmissionCategory {
+    match owner_kind {
+        "PERK" | "PERK_EFFECT" => OmissionCategory::PerkClearedLink,
+        _ => OmissionCategory::ConditionClearedLink,
+    }
+}
+
 fn resolve_condition_param(
     links: &Links<'_>,
     param: ConditionParam<'_>,
@@ -311,7 +319,7 @@ fn resolve_condition_param(
         Some(targets) => {
             if param.reader_cleared && param.raw == 0 {
                 omissions.record(
-                    OmissionCategory::PerkClearedLink,
+                    cleared_link_category(param.owner_kind),
                     param.owner_id,
                     format!(
                         "{} {:08X} CTDA[{}] {} target cleared by reader",
@@ -330,7 +338,7 @@ fn resolve_condition_param(
                         .mismatch_reason(param.raw, targets)
                         .unwrap_or_else(|| "could not be resolved".to_owned());
                     omissions.record(
-                        OmissionCategory::PerkClearedLink,
+                        cleared_link_category(param.owner_kind),
                         param.owner_id,
                         format!(
                             "{} {:08X} CTDA[{}] {} target {:08X} {reason}",
@@ -389,7 +397,7 @@ pub(crate) fn insert_conditions(
         let (comparison_value, comparison_global_id) = if flags & 0x04 != 0 {
             let resolved = if entry.cleared.comparison_global && comparison_word == 0 {
                 omissions.record(
-                    OmissionCategory::PerkClearedLink,
+                    cleared_link_category(owner_kind),
                     owner_id,
                     format!(
                         "{owner_kind} {owner_id:08X} CTDA[{position}] comparison_global target cleared by reader"
@@ -402,7 +410,7 @@ pub(crate) fn insert_conditions(
                     && let Some(reason) = links.mismatch_reason(comparison_word, &[b"GLOB"])
                 {
                     omissions.record(
-                        OmissionCategory::PerkClearedLink,
+                        cleared_link_category(owner_kind),
                         owner_id,
                         format!(
                             "{owner_kind} {owner_id:08X} CTDA[{position}] comparison_global target {comparison_word:08X} {reason}"
@@ -449,7 +457,7 @@ pub(crate) fn insert_conditions(
         let reference_id = if run_on == 2 {
             if entry.cleared.reference && reference_raw == 0 {
                 omissions.record(
-                    OmissionCategory::PerkClearedLink,
+                    cleared_link_category(owner_kind),
                     owner_id,
                     format!(
                         "{owner_kind} {owner_id:08X} CTDA[{position}] reference target cleared by reader"
@@ -466,7 +474,7 @@ pub(crate) fn insert_conditions(
                     && let Some(reason) = links.mismatch_reason(reference_raw, REFR_TARGETS)
                 {
                     omissions.record(
-                        OmissionCategory::PerkClearedLink,
+                        cleared_link_category(owner_kind),
                         owner_id,
                         format!(
                             "{owner_kind} {owner_id:08X} CTDA[{position}] reference target {reference_raw:08X} {reason}"

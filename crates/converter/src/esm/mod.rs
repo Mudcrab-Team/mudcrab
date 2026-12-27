@@ -16,6 +16,7 @@ use std::{
 };
 pub mod binary;
 pub mod cell_cache;
+mod condition_lists;
 pub mod doors;
 pub mod emittance;
 mod environment;
@@ -1661,7 +1662,7 @@ fn remap_record_form_ids(
     let mut rejected_perk_effects = std::collections::BTreeSet::new();
     let mut cleared_perk_next = false;
     let mut cleared_perk_effect_links = std::collections::BTreeSet::new();
-    let mut cleared_perk_condition_links: std::collections::BTreeMap<
+    let mut cleared_condition_links: std::collections::BTreeMap<
         (Option<usize>, usize),
         gameplay_common::ClearedConditionSlots,
     > = std::collections::BTreeMap::new();
@@ -1672,6 +1673,7 @@ fn remap_record_form_ids(
     let mut saw_perk_nnam = false;
     let mut saw_perk_effect_data = false;
     let mut perk_top_ctda = 0usize;
+    let mut record_ctda = 0usize;
     let mut perk_effect_ctda = 0usize;
     for (index, (tag, data)) in record.subrecords.iter_mut().enumerate() {
         if record_type == *b"PERK" {
@@ -1778,7 +1780,7 @@ fn remap_record_form_ids(
                             if value != 0
                                 && let Some((section, ctda_idx)) = section_and_idx
                             {
-                                cleared_perk_condition_links
+                                cleared_condition_links
                                     .entry((section, ctda_idx))
                                     .or_default()
                                     .mark_slot(desc.slot);
@@ -1791,6 +1793,34 @@ fn remap_record_form_ids(
                 }
                 _ => {}
             }
+        }
+        if record_type != *b"PERK" && tag.as_slice() == b"CTDA" {
+            let position = record_ctda;
+            record_ctda += 1;
+            // Empty for any other length; the projection reports those.
+            for desc in gameplay_common::condition_link_slots(data) {
+                let word = desc.offset..desc.offset + 4;
+                let value = u32::from_le_bytes(data[word.clone()].try_into().unwrap());
+                let resolved = remap_with_validation(value, true).unwrap_or_else(|error| {
+                    warnings.skipped_optional(
+                        plugin_name,
+                        format!(
+                            "{} record source {source_id:08X} (load-order {:08X}) CTDA reference {value:08X}: {error}",
+                            String::from_utf8_lossy(&record_type),
+                            record.form_id
+                        ),
+                    );
+                    if value != 0 {
+                        cleared_condition_links
+                            .entry((None, position))
+                            .or_default()
+                            .mark_slot(desc.slot);
+                    }
+                    0
+                });
+                data[word].copy_from_slice(&resolved.to_le_bytes());
+            }
+            continue;
         }
         if object_materials::is_world_swap(&record_type, tag) {
             let owner = format!("{} {source_id:08X}", record_type.escape_ascii());
@@ -1994,7 +2024,7 @@ fn remap_record_form_ids(
             || !rejected_perk_effects.is_empty()
             || cleared_perk_next
             || !cleared_perk_effect_links.is_empty()
-            || !cleared_perk_condition_links.is_empty())
+            || !cleared_condition_links.is_empty())
     {
         let mut sections = perks::remap_rejected_sections(
             &record.subrecords,
@@ -2003,8 +2033,13 @@ fn remap_record_form_ids(
         );
         sections.cleared_next_perk = cleared_perk_next;
         sections.cleared_effect_links = cleared_perk_effect_links;
-        sections.cleared_condition_links = cleared_perk_condition_links;
+        sections.cleared_condition_links = cleared_condition_links;
         (!sections.is_empty()).then_some(sections)
+    } else if !cleared_condition_links.is_empty() {
+        Some(perks::PerkRejectedSections {
+            cleared_condition_links,
+            ..perks::PerkRejectedSections::default()
+        })
     } else {
         None
     };
