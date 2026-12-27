@@ -6350,6 +6350,9 @@ mod tests {
         );
         assert!(parallel.database.is_ok() && serial.database.is_ok());
 
+        // Windows refuses to overwrite a file that is still mapped, so close the caches first.
+        drop((serial_cells, parallel_cells, serial_grass, parallel_grass));
+
         // Corrupt cell_cache.rkyv is still rejected with the exact same error message.
         std::fs::write(&cell_cache_path, [0_u8; 7]).unwrap();
         let serial_err = open_world_catalogs_serial(&config, &database_path, features, true, false)
