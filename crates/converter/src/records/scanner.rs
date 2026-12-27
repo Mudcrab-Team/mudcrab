@@ -425,7 +425,7 @@ mod tests {
     fn group_boundaries_terminate_and_keep_siblings() {
         let group = |size: usize, body: &[u8]| {
             let mut bytes = frame(b"GRUP", 0, 0, body);
-            bytes[4..8].copy_from_slice(&(size as u32).to_le_bytes());
+            bytes[4..8].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
             bytes
         };
         let record = frame(b"STAT", 1, 0, &[]);
