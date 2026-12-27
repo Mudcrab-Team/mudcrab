@@ -91,7 +91,7 @@ entry into script code is a coroutine, so a wait suspends one script and nothing
 | ObjectReference | `Disable`, `Enable`, `IsDisabled` | script state, plus an effect the plugin applies |
 | ObjectReference | `Lock` | records the lock state; no lock system yet |
 | ObjectReference | `GetLinkedRef` | reads `reference_linked_refs` |
-| ObjectReference | `AddItem`, `GetItemCount` | per-container counts in memory |
+| ObjectReference | `AddItem`, `GetItemCount` | what the reference has in a new game ([conditions](conditions.md)), plus what scripts added. An unknown start counts as 0 and is logged once |
 | ObjectReference | `PlayAnimation` | returns false and logs once: no animation graph yet |
 | ObjectReference | `AddToMap` | records the marker; no map yet |
 | Actor | `IsInFaction`, `SetFactionRank`, `RemoveFromFaction` | ranks scripts set, then the factions of the actor record. An unknown membership is false. `RemoveFromFaction` does not clear a crime faction |

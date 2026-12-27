@@ -15,7 +15,7 @@ use std::rc::Rc;
 use bevy::prelude::*;
 use condition_rules::{
     Call, Comparison, ConditionFunction, ConditionItem, Flags, FormId, Functions, GameState,
-    Operator, Parameter, RunOn, Scope, Sex, UnknownReason, Verdict, evaluate,
+    ItemCount, Operator, Parameter, RunOn, Scope, Sex, UnknownReason, Verdict, evaluate,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 
@@ -25,7 +25,7 @@ use crate::papyrus_host::{
     PropertyStatus, PropertyValue, QuestState, ScriptDefaults, ScriptVariable, WorldState,
     authored_properties,
 };
-use crate::quests::{AliasFlags, Candidate, Fill, QuestStart};
+use crate::quests::{AliasFlags, Candidate, Fill, Gift, Holder, QuestStart};
 use crate::sun::GameClock;
 
 const PLAYER_REFERENCE: u32 = 0x14;
@@ -47,7 +47,14 @@ const ACBS_FEMALE: u32 = 0x1;
 const ACBS_TEMPLATE_FLAGS: usize = 18;
 const USE_TRAITS: u16 = 0x0001;
 const USE_FACTIONS: u16 = 0x0004;
+const USE_SPELLS_AND_PERKS: u16 = 0x0008;
+const USE_INVENTORY: u16 = 0x0100;
 const USE_KEYWORDS: u16 = 0x1000;
+/// Record types of items. An actor can wear or hold the first ones.
+const WEARABLE: [&str; 4] = ["AMMO", "ARMO", "LIGH", "WEAP"];
+const OTHER_ITEMS: [&str; 8] = [
+    "ALCH", "APPA", "BOOK", "INGR", "KEYM", "MISC", "SCRL", "SLGM",
+];
 
 /// One condition list of a record.
 #[derive(Debug, Clone, PartialEq)]
@@ -187,6 +194,29 @@ fn linked(data: &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(id)).filter(|id| *id != 0)
 }
 
+/// A quest alias that gives something.
+struct Giver {
+    quest: u32,
+    alias: u16,
+    with_game: bool,
+    holder: Holder,
+}
+
+type Givers = HashMap<Gift, Vec<Giver>>;
+
+/// What [`EngineFacts`] worked out from the records. It depends on nothing else, so it stays valid
+/// as long as the pack is the same.
+#[derive(Default)]
+pub struct RecordCache {
+    quest_starts: RefCell<HashMap<u32, Option<Rc<QuestStart>>>>,
+    /// The placed references of each actor record, read when a unique actor is first needed.
+    placed_actors: RefCell<Option<HashMap<u32, Vec<u32>>>>,
+    /// The quest aliases that give a faction, keyword or item, read when one is first needed.
+    givers: RefCell<Option<Rc<Givers>>>,
+    /// The items that a leveled list can give.
+    leveled_items: RefCell<HashMap<u32, Rc<HashSet<u32>>>>,
+}
+
 /// The game state as far as the engine knows it.
 pub struct EngineFacts<'a> {
     connection: &'a Connection,
@@ -194,9 +224,7 @@ pub struct EngineFacts<'a> {
     scripts: Option<&'a WorldState>,
     hour: Option<f64>,
     script_defaults: Option<&'a ScriptDefaults>,
-    quest_starts: RefCell<HashMap<u32, Option<Rc<QuestStart>>>>,
-    /// The placed references of each actor record, read when a unique actor is first needed.
-    placed_actors: RefCell<Option<HashMap<u32, Vec<u32>>>>,
+    cache: Rc<RecordCache>,
     /// Errors of the database and the scripts. The question has no answer then, and the caller must
     /// show them.
     faults: RefCell<Vec<String>>,
@@ -213,10 +241,15 @@ impl<'a> EngineFacts<'a> {
             scripts,
             hour,
             script_defaults: None,
-            quest_starts: RefCell::default(),
-            placed_actors: RefCell::default(),
+            cache: Rc::default(),
             faults: RefCell::default(),
         }
+    }
+
+    /// Share what was worked out from the records of the same pack.
+    pub fn with_cache(mut self, cache: Rc<RecordCache>) -> Self {
+        self.cache = cache;
+        self
     }
 
     /// Answer questions about script variables from the converted scripts as well.
@@ -355,7 +388,7 @@ impl<'a> EngineFacts<'a> {
 
     /// How a quest starts. `None` when the record is no quest.
     pub(crate) fn quest_start(&self, quest: u32) -> Option<Rc<QuestStart>> {
-        if let Some(known) = self.quest_starts.borrow().get(&quest) {
+        if let Some(known) = self.cache.quest_starts.borrow().get(&quest) {
             return known.clone();
         }
         let start = self.fields(quest, "QUST").and_then(|fields| {
@@ -364,7 +397,10 @@ impl<'a> EngineFacts<'a> {
             })
         });
         let start = start.map(Rc::new);
-        self.quest_starts.borrow_mut().insert(quest, start.clone());
+        self.cache
+            .quest_starts
+            .borrow_mut()
+            .insert(quest, start.clone());
         start
     }
 
@@ -397,7 +433,7 @@ impl<'a> EngineFacts<'a> {
 
     /// The placed reference of an actor record, when there is exactly one.
     fn placed_actor(&self, actor: u32) -> Option<u32> {
-        let mut placed = self.placed_actors.borrow_mut();
+        let mut placed = self.cache.placed_actors.borrow_mut();
         let placed = placed.get_or_insert_with(|| {
             let rows = self
                 .connection
@@ -421,6 +457,133 @@ impl<'a> EngineFacts<'a> {
             [reference] => Some(*reference),
             _ => None,
         }
+    }
+
+    fn givers(&self) -> Rc<Givers> {
+        if let Some(known) = &*self.cache.givers.borrow() {
+            return known.clone();
+        }
+        let quests = self
+            .connection
+            .prepare("SELECT form_id FROM records WHERE record_type = 'QUST'")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<u32>>>()
+            });
+        let mut givers = HashMap::<_, Vec<_>>::new();
+        for quest in self.read(quests.map(Some)).into_iter().flatten() {
+            let Some(start) = self.quest_start(quest) else {
+                continue;
+            };
+            for (alias, gift, holder) in start.gifts() {
+                givers.entry(*gift).or_default().push(Giver {
+                    quest,
+                    alias: *alias,
+                    with_game: start.starts_with_game(),
+                    holder: *holder,
+                });
+            }
+        }
+        let givers = Rc::new(givers);
+        *self.cache.givers.borrow_mut() = Some(givers.clone());
+        givers
+    }
+
+    /// Whether a quest that runs, or that may run, can have given something to a reference.
+    fn may_be_given(&self, reference: FormId, gift: Gift) -> bool {
+        let givers = self.givers();
+        // silent-ok: no alias gives it.
+        givers.get(&gift).into_iter().flatten().any(|giver| {
+            let changed = self
+                .scripts
+                .and_then(|scripts| scripts.quests.get(&giver.quest));
+            if !giver.with_game && !changed.is_some_and(|quest| quest.running) {
+                return false;
+            }
+            let forced = self
+                .scripts
+                .and_then(|scripts| scripts.aliases.get(&(giver.quest, giver.alias)));
+            if forced == Some(&reference.0) {
+                return true;
+            }
+            match giver.holder {
+                Holder::Reference(holder) => holder == reference.0,
+                Holder::Actor(actor) => self.authored_base(reference) == Some(actor),
+                Holder::Anyone => true,
+            }
+        })
+    }
+
+    /// The items that an entry of an inventory can turn into: itself, or what its leveled list
+    /// names.
+    fn possible_items(&self, entry: u32) -> Option<Rc<HashSet<u32>>> {
+        if let Some(known) = self.cache.leveled_items.borrow().get(&entry) {
+            return Some(known.clone());
+        }
+        let mut items = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut open = vec![entry];
+        while let Some(record) = open.pop() {
+            if !seen.insert(record) {
+                continue;
+            }
+            if self.record_type(record).as_deref() != Some("LVLI") {
+                items.insert(record);
+                continue;
+            }
+            for item in self.fields(record, "LVLI")?.all(b"LVLO") {
+                // The level, two unused bytes, the item and its count.
+                let id = item.get(4..8)?.try_into().ok()?; // silent-ok: a damaged list leaves the inventory unknown.
+                open.push(u32::from_le_bytes(id));
+            }
+        }
+        let items = Rc::new(items);
+        self.cache
+            .leveled_items
+            .borrow_mut()
+            .insert(entry, items.clone());
+        Some(items)
+    }
+
+    /// How many items of a kind a reference has before a script gives it some. `None` when a
+    /// leveled list, an outfit or a quest can add one.
+    pub(crate) fn start_items(&self, reference: FormId, item: FormId) -> Option<u32> {
+        let kind = self.record_type(item.0)?;
+        if !WEARABLE.contains(&kind.as_str()) && !OTHER_ITEMS.contains(&kind.as_str()) {
+            return None;
+        }
+        let base = self.authored_base(reference)?;
+        let owner = match self.record_type(base)?.as_str() {
+            "CONT" => self.fields(base, "CONT")?,
+            "NPC_" => self.actor_part(base, USE_INVENTORY)?,
+            _ => return None,
+        };
+        let mut total = 0_u32;
+        for entry in owner.all(b"CNTO") {
+            let entry: &[u8; 8] = entry.try_into().ok()?; // silent-ok: a damaged entry leaves the inventory unknown.
+            let [a, b, c, d, count @ ..] = *entry;
+            let id = u32::from_le_bytes([a, b, c, d]);
+            if id == item.0 {
+                total = total.checked_add(u32::from_le_bytes(count))?;
+            } else if self.possible_items(id)?.contains(&item.0) {
+                return None;
+            }
+        }
+        let mut more = Vec::new();
+        if let Some(outfit) = owner.link(b"DOFT") {
+            more.extend(self.fields(outfit, "OTFT")?.links(b"INAM"));
+        }
+        // An actor gets its death item when it dies.
+        if self.record_type(base)? == "NPC_" && self.is_dead(reference) != Some(false) {
+            more.extend(self.actor_part(base, USE_TRAITS)?.link(b"INAM"));
+        }
+        for entry in more {
+            if self.possible_items(entry)?.contains(&item.0) {
+                return None;
+            }
+        }
+        (!self.may_be_given(reference, Gift::Item(item.0))).then_some(total)
     }
 
     /// Whether a reference starts disabled. `None` with an enable parent, because the state depends
@@ -515,7 +678,10 @@ impl GameState for EngineFacts<'_> {
         let kind = self.record_type(base)?;
         if kind != "NPC_" {
             let fields = self.fields(base, &kind)?;
-            return Some(fields.links(b"KWDA").contains(&keyword.0));
+            if fields.links(b"KWDA").contains(&keyword.0) {
+                return Some(true);
+            }
+            return (!self.may_be_given(reference, Gift::Keyword(keyword.0))).then_some(false);
         }
         let own = self.actor_part(base, USE_KEYWORDS)?;
         if own.links(b"KWDA").contains(&keyword.0) {
@@ -523,7 +689,9 @@ impl GameState for EngineFacts<'_> {
         }
         let race = self.traits(reference)?.link(b"RNAM")?;
         let of_race = self.fields(race, "RACE")?.links(b"KWDA");
-        (!of_race.contains(&keyword.0)).then_some(false)
+        let open =
+            of_race.contains(&keyword.0) || self.may_be_given(reference, Gift::Keyword(keyword.0));
+        (!open).then_some(false)
     }
 
     fn form_list(&self, record: FormId) -> Option<Vec<FormId>> {
@@ -648,7 +816,51 @@ impl GameState for EngineFacts<'_> {
                 return Some(Some(i8::from_le_bytes([rank])));
             }
         }
-        Some(None)
+        // The rank that an alias gives is not known.
+        (!self.may_be_given(reference, Gift::Faction(faction.0))).then_some(None)
+    }
+
+    fn item_count(&self, reference: FormId, item: FormId) -> Option<ItemCount> {
+        let start = i64::from(self.start_items(reference, item)?);
+        let key = (reference.0, item.0);
+        let added = self
+            .scripts
+            .and_then(|scripts| scripts.items.get(&key).copied())
+            .unwrap_or(0); // silent-ok: no script added one.
+        // silent-ok: a count outside the format is no answer.
+        let carried = u32::try_from(start.checked_add(added)?).ok()?;
+        // The engine does not say here what an actor wears.
+        let can_wear = WEARABLE.contains(&self.record_type(item.0)?.as_str())
+            && self.record_type(self.authored_base(reference)?)? == "NPC_";
+        (carried == 0 || !can_wear).then_some(ItemCount { carried, worn: 0 })
+    }
+
+    fn has_perk(&self, reference: FormId, perk: FormId) -> Option<bool> {
+        // No script can add or remove a perk yet, so the authored list is the current one.
+        let actor = self.actor_part(self.authored_base(reference)?, USE_SPELLS_AND_PERKS)?;
+        for entry in actor.all(b"PRKR") {
+            // The perk, its rank and three unused bytes.
+            let id = entry.first_chunk::<4>()?;
+            if u32::from_le_bytes(*id) == perk.0 {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    // Nothing in the engine kills an actor yet.
+    fn is_dead(&self, reference: FormId) -> Option<bool> {
+        if reference.0 == PLAYER_REFERENCE {
+            return Some(false);
+        }
+        if self.record_type(reference.0)? != "ACHR" {
+            return None;
+        }
+        let header = self.column(
+            "SELECT header_flags FROM \"references\" WHERE id = ?1",
+            reference.0,
+        )?;
+        Some(header & STARTS_DEAD != 0)
     }
 
     fn global_value(&self, global: FormId) -> Option<f32> {
@@ -1261,6 +1473,158 @@ mod tests {
             facts.alias_reference(FormId(RUNNING), 0),
             Some(Some(FormId(GUARD)))
         );
+    }
+
+    const KEY: u32 = 0x150;
+    const SWORD: u32 = 0x151;
+    const GEM: u32 = 0x152;
+    const RING: u32 = 0x153;
+    const LETTER: u32 = 0x154;
+    const CHEST: u32 = 0x160;
+    const MERCHANT: u32 = 0x161;
+    const IN_CHEST: u32 = 0x210;
+    const CORPSE: u32 = 0x211;
+    const ALIVE: u32 = 0x212;
+
+    /// A chest, and an actor who is placed dead and alive. A gem comes from nested leveled lists, the
+    /// ring from the outfit and the letter is the death item.
+    fn pack_with_items() -> Connection {
+        let connection = pack_with_quests();
+        for (id, kind) in [
+            (KEY, "KEYM"),
+            (SWORD, "WEAP"),
+            (GEM, "MISC"),
+            (RING, "ARMO"),
+            (LETTER, "BOOK"),
+        ] {
+            insert(&connection, id, kind, vec![]);
+        }
+        let entry = |id: u32, count: u32| [link(id), link(count)].concat();
+        let leveled = |id: u32| (*b"LVLO", [link(1), link(id), link(1)].concat());
+        insert(&connection, 0x170, "LVLI", vec![leveled(0x171)]);
+        // A list that names itself does not hang the search.
+        let inner = vec![leveled(GEM), leveled(0x170)];
+        insert(&connection, 0x171, "LVLI", inner);
+        insert(&connection, 0x172, "OTFT", vec![(*b"INAM", link(RING))]);
+        let chest = vec![
+            (*b"CNTO", entry(KEY, 2)),
+            (*b"CNTO", entry(KEY, 1)),
+            (*b"CNTO", entry(SWORD, 1)),
+            (*b"CNTO", entry(0x170, 1)),
+        ];
+        insert(&connection, CHEST, "CONT", chest);
+        let merchant = vec![
+            (*b"ACBS", acbs(false, 0)),
+            (*b"CNTO", entry(KEY, 1)),
+            (*b"CNTO", entry(SWORD, 1)),
+            (*b"DOFT", link(0x172)),
+            (*b"INAM", link(LETTER)),
+            (*b"PRKR", entry(PERK, 1)),
+        ];
+        insert(&connection, MERCHANT, "NPC_", merchant);
+        insert(&connection, CORPSE, "ACHR", vec![]);
+        insert(&connection, ALIVE, "ACHR", vec![]);
+        connection
+            .execute_batch(
+                "INSERT INTO \"references\" VALUES
+                    (528, 40, NULL, 352, 0, 0, 0, 0, NULL),
+                    (529, 40, NULL, 353, 0, 0, 0, 512, NULL),
+                    (530, 40, NULL, 353, 0, 0, 0, 0, NULL);",
+            )
+            .unwrap();
+        connection
+    }
+
+    #[test]
+    fn items_come_from_the_inventory_unless_something_can_add_them() {
+        let connection = pack_with_items();
+        let facts = EngineFacts::new(&connection, None, None);
+        let count = |reference, item| {
+            let count = facts.item_count(FormId(reference), FormId(item))?;
+            assert_eq!(count.worn, 0);
+            Some(count.carried)
+        };
+        assert_eq!(count(IN_CHEST, KEY), Some(3));
+        assert_eq!(count(IN_CHEST, SWORD), Some(1));
+        assert_eq!(count(IN_CHEST, GEM), None);
+        assert_eq!(count(IN_CHEST, RING), Some(0));
+        // A keyword or a leveled list is no item.
+        assert_eq!(count(IN_CHEST, 0x170), None);
+
+        assert_eq!(count(ALIVE, KEY), Some(1));
+        // The actor can hold it.
+        assert_eq!(count(ALIVE, SWORD), None);
+        assert_eq!(count(ALIVE, RING), None);
+        assert_eq!(count(ALIVE, LETTER), Some(0));
+        assert_eq!(count(CORPSE, LETTER), None);
+        assert_eq!(count(ALIVE, GEM), Some(0));
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+
+        let mut scripts = WorldState::default();
+        scripts.items.insert((IN_CHEST, KEY), 4);
+        let changed = EngineFacts::new(&connection, Some(&scripts), None);
+        assert_eq!(
+            changed.item_count(FormId(IN_CHEST), FormId(KEY)),
+            Some(ItemCount {
+                carried: 7,
+                worn: 0
+            })
+        );
+    }
+
+    #[test]
+    fn perks_and_death_come_from_the_records() {
+        let connection = pack_with_items();
+        let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(facts.has_perk(FormId(ALIVE), FormId(PERK)), Some(true));
+        assert_eq!(facts.has_perk(FormId(ALIVE), FormId(PERK + 1)), Some(false));
+        assert_eq!(facts.has_perk(FormId(GUARD), FormId(PERK)), Some(false));
+        assert_eq!(facts.is_dead(FormId(CORPSE)), Some(true));
+        assert_eq!(facts.is_dead(FormId(ALIVE)), Some(false));
+        assert_eq!(facts.is_dead(FormId(PLAYER_REFERENCE)), Some(false));
+        assert_eq!(facts.is_dead(FormId(IN_CHEST)), None);
+    }
+
+    #[test]
+    fn an_alias_of_a_running_quest_can_give_a_faction_a_keyword_or_an_item() {
+        let connection = pack_with_items();
+        let gives = |reference| {
+            let mut fields = alias(0, 0x202, Some((*b"ALFR", reference)));
+            let gifts = [
+                (*b"ALFC", link(NORD)),
+                (*b"KWDA", link(VOICE)),
+                (*b"CNTO", [link(GEM), link(1)].concat()),
+            ];
+            fields.splice(2..2, gifts);
+            fields
+        };
+        let quest = |flags: u8, reference| {
+            let mut fields = vec![(*b"DNAM", vec![flags; 12])];
+            fields.extend(gives(reference));
+            fields
+        };
+        insert(&connection, 0x180, "QUST", quest(1, ALIVE));
+        insert(&connection, 0x181, "QUST", quest(0, CORPSE));
+        let answers = |facts: &EngineFacts<'_>, reference| {
+            let reference = FormId(reference);
+            let answers = (
+                facts.faction_rank(reference, FormId(NORD)),
+                facts.start_items(reference, FormId(GEM)),
+            );
+            assert_eq!(facts.take_faults(), Vec::<String>::new());
+            answers
+        };
+        let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(answers(&facts, ALIVE), (None, None));
+        assert_eq!(answers(&facts, CORPSE), (Some(None), Some(0)));
+        assert!(facts.may_be_given(FormId(ALIVE), Gift::Keyword(VOICE)));
+        assert!(!facts.may_be_given(FormId(ALIVE), Gift::Keyword(NORD)));
+
+        // A script started the second quest.
+        let mut scripts = WorldState::default();
+        scripts.quests.entry(0x181).or_default().running = true;
+        let facts = EngineFacts::new(&connection, Some(&scripts), None);
+        assert_eq!(answers(&facts, CORPSE), (None, None));
     }
 
     #[test]

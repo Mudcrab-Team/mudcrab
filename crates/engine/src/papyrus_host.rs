@@ -12,7 +12,7 @@
 //!   gives `None`. [`PapyrusHost::unbound_natives`] ranks them by call count.
 //! - Every entry into script code gets a fresh instruction budget.
 
-use crate::conditions::EngineFacts;
+use crate::conditions::{EngineFacts, RecordCache};
 use crate::papyrus_runtime::{
     self as runtime, DEFAULT_CALL_BUDGET, DEFAULT_FRAME_BUDGET, DEFAULT_MEMORY_LIMIT,
     ExecutionBudget,
@@ -108,7 +108,8 @@ pub struct WorldState {
     pub disabled: HashSet<u32>,
     pub enabled: HashSet<u32>,
     pub locked: HashMap<u32, bool>,
-    /// Item count per (container reference, item form).
+    /// Items that scripts added, per (container reference, item form). They come on top of what the
+    /// reference has in a new game.
     pub items: HashMap<(u32, u32), i64>,
     /// Faction rank per (actor reference, faction form). `None` when a script removed the actor.
     /// An absent entry leaves the membership of the actor record in force.
@@ -215,6 +216,10 @@ pub trait FormSource {
     fn initially_enabled(&self, reference: u32) -> bool;
     /// How a quest starts. `None` when the form is no quest or the source has no records.
     fn quest_start(&self, _quest: u32) -> Option<Rc<QuestStart>> {
+        None
+    }
+    /// How many items of a kind a reference has in a new game. `None` when the source cannot tell.
+    fn start_items(&self, _reference: u32, _item: u32) -> Option<u32> {
         None
     }
     /// The rank that the actor record gives a reference in a faction. `Some(None)` when the faction
@@ -1263,6 +1268,7 @@ fn bind_natives(
         },
     )?;
     let state = world.clone();
+    let source = forms.clone();
     native(
         lua,
         runtime,
@@ -1273,12 +1279,17 @@ fn bind_natives(
             let Some(item) = form_arg(args.first()) else {
                 return Err(mlua::Error::runtime("GetItemCount needs an item form"));
             };
-            let count = state
-                .borrow()
-                .items
-                .get(&(container, item))
-                .copied()
-                .unwrap_or(0);
+            let added = state.borrow().items.get(&(container, item)).copied();
+            let start = source.start_items(container, item);
+            if start.is_none() {
+                log_once(
+                    &runtime_of(target)?,
+                    "host::GetItemCount",
+                    "ObjectReference.GetItemCount cannot tell what a reference started with; it counts only what scripts added",
+                );
+            }
+            let known = [start.map(i64::from), added];
+            let count: i64 = known.into_iter().flatten().sum();
             Ok(Value::Number(count as f64))
         },
     )?;
@@ -1674,12 +1685,20 @@ fn decode_value(
 pub struct SqliteForms {
     connection: rusqlite::Connection,
     scripted: HashSet<u32>,
-    quest_starts: RefCell<HashMap<u32, Option<Rc<QuestStart>>>>,
+    cache: Rc<RecordCache>,
     /// Rows that could not be read, kept until the host takes them to log.
     faults: std::cell::RefCell<Vec<String>>,
 }
 
 impl SqliteForms {
+    /// Ask about the start of a new game, and keep the faults for the host's log.
+    fn ask<T>(&self, question: impl FnOnce(&EngineFacts<'_>) -> T) -> T {
+        let facts = EngineFacts::new(&self.connection, None, None).with_cache(self.cache.clone());
+        let answer = question(&facts);
+        self.faults.borrow_mut().extend(facts.take_faults());
+        answer
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         let connection = rusqlite::Connection::open_with_flags(
             path,
@@ -1730,7 +1749,7 @@ impl SqliteForms {
         Ok(Self {
             connection,
             scripted,
-            quest_starts: RefCell::default(),
+            cache: Rc::default(),
             faults: std::cell::RefCell::new(faults),
         })
     }
@@ -1871,21 +1890,15 @@ impl FormSource for SqliteForms {
     }
 
     fn quest_start(&self, quest: u32) -> Option<Rc<QuestStart>> {
-        if let Some(known) = self.quest_starts.borrow().get(&quest) {
-            return known.clone();
-        }
-        let facts = EngineFacts::new(&self.connection, None, None);
-        let start = facts.quest_start(quest);
-        self.faults.borrow_mut().extend(facts.take_faults());
-        self.quest_starts.borrow_mut().insert(quest, start.clone());
-        start
+        self.ask(|facts| facts.quest_start(quest))
+    }
+
+    fn start_items(&self, reference: u32, item: u32) -> Option<u32> {
+        self.ask(|facts| facts.start_items(FormId(reference), FormId(item)))
     }
 
     fn faction_rank(&self, reference: u32, faction: u32) -> Option<Option<i8>> {
-        let facts = EngineFacts::new(&self.connection, None, None);
-        let rank = GameState::faction_rank(&facts, FormId(reference), FormId(faction));
-        self.faults.borrow_mut().extend(facts.take_faults());
-        rank
+        self.ask(|facts| GameState::faction_rank(facts, FormId(reference), FormId(faction)))
     }
 
     fn base_form(&self, reference: u32) -> Option<u32> {
@@ -2004,11 +2017,16 @@ pub struct MemoryForms {
     pub initially_disabled: HashSet<u32>,
     pub quest_starts: HashMap<u32, Rc<QuestStart>>,
     pub factions: HashMap<(u32, u32), i8>,
+    pub items: HashMap<(u32, u32), u32>,
 }
 
 impl FormSource for MemoryForms {
     fn quest_start(&self, quest: u32) -> Option<Rc<QuestStart>> {
         self.quest_starts.get(&quest).cloned()
+    }
+
+    fn start_items(&self, reference: u32, item: u32) -> Option<u32> {
+        self.items.get(&(reference, item)).copied()
     }
 
     fn faction_rank(&self, reference: u32, faction: u32) -> Option<Option<i8>> {
@@ -3849,6 +3867,34 @@ return Script
         assert_eq!(on_player("IsInFaction", &[]), Value::Boolean(false));
         on_player("SetFactionRank", &[Value::Number(2.0)]);
         assert_eq!(on_player("IsInFaction", &[]), Value::Boolean(true));
+        assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn added_items_come_on_top_of_the_ones_from_the_record() {
+        const ITEM: u32 = 0x5001;
+        let dir = fixture_dir();
+        let mut forms = base_forms();
+        forms.records.insert(ITEM, "MISC".into());
+        forms.items.insert((PLAYER_REFERENCE, ITEM), 10);
+        let host = host_with(dir.path(), forms, true);
+        let item = proxy(host.lua(), host.runtime(), ITEM, "Form").unwrap();
+        let count = |reference| {
+            let args = std::slice::from_ref(&item);
+            call(&host, reference, "ObjectReference", "GetItemCount", args)
+        };
+        assert_eq!(count(PLAYER_REFERENCE), Value::Number(10.0));
+        for reference in [PLAYER_REFERENCE, REFERENCE] {
+            let args = [item.clone(), Value::Number(2.0), Value::Boolean(true)];
+            call(&host, reference, "ObjectReference", "AddItem", &args);
+        }
+        assert_eq!(count(PLAYER_REFERENCE), Value::Number(12.0));
+        assert_eq!(count(REFERENCE), Value::Number(2.0));
+        assert!(
+            host.log_lines()
+                .iter()
+                .any(|line| line.message.contains("counts only what scripts added"))
+        );
         assert_eq!(errors(&host), Vec::<String>::new());
     }
 

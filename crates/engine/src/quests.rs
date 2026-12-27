@@ -67,6 +67,24 @@ pub enum Fill {
     Unknown,
 }
 
+/// Who gets what an alias gives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    Reference(u32),
+    /// A placed reference of this actor record.
+    Actor(u32),
+    /// The engine cannot tell.
+    Anyone,
+}
+
+/// What an alias gives to the reference in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Gift {
+    Faction(u32),
+    Keyword(u32),
+    Item(u32),
+}
+
 /// The start of one quest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QuestStart {
@@ -77,6 +95,7 @@ pub struct QuestStart {
     aliases: BTreeMap<u16, Fill>,
     /// Stages with an item that completes the quest, and whether that item has conditions.
     ending: Vec<(i64, bool)>,
+    gifts: Vec<(u16, Gift, Holder)>,
 }
 
 /// An alias while its subrecords are read.
@@ -87,6 +106,22 @@ struct Alias {
     /// Tag and number of each fill subrecord. A tag that names no record keeps no number.
     fills: Vec<([u8; 4], Option<u32>)>,
     forces: Option<u16>,
+    gifts: Vec<Gift>,
+}
+
+impl Alias {
+    /// Who can be in the alias when its fill is not certain. `None` for a reference that the quest
+    /// creates, because no placed reference is in the alias then.
+    fn possible_holder(&self) -> Option<Holder> {
+        let fills = self.fills.iter().map(|(tag, record)| (tag, record));
+        let mut fills = fills.filter(|(tag, _)| *tag != b"CTDA");
+        match (fills.next(), fills.next()) {
+            (Some((b"ALFR", Some(reference))), None) => Some(Holder::Reference(*reference)),
+            (Some((b"ALUA", Some(actor))), None) => Some(Holder::Actor(*actor)),
+            (Some((b"ALCO", _)), None) => None,
+            _ => Some(Holder::Anyone),
+        }
+    }
 }
 
 /// The number in a subrecord of four bytes.
@@ -122,6 +157,7 @@ impl QuestStart {
         let mut stage = None;
         let mut in_ending = false;
         let mut alias: Option<Alias> = None;
+        let mut aliases = Vec::new();
         for field in fields {
             let data = field.data.as_slice();
             if let Some(open) = &mut alias {
@@ -129,6 +165,7 @@ impl QuestStart {
                     b"ALED" => {
                         if let Some(alias) = alias.take() {
                             start.fill(&alias, &find);
+                            aliases.push(alias);
                         }
                     }
                     b"FNAM" => {
@@ -138,6 +175,17 @@ impl QuestStart {
                     }
                     // No alias is -1.
                     b"ALFI" => open.forces = alias_id(data),
+                    b"ALFC" => open.gifts.extend(number(data).map(Gift::Faction)),
+                    b"KWDA" => {
+                        let (keywords, _) = data.as_chunks::<4>();
+                        let ids = keywords.iter().map(|id| u32::from_le_bytes(*id));
+                        open.gifts.extend(ids.map(Gift::Keyword));
+                    }
+                    // The item and its count.
+                    b"CNTO" => {
+                        let item = data.first_chunk::<4>().map(|id| u32::from_le_bytes(*id));
+                        open.gifts.extend(item.map(Gift::Item));
+                    }
                     tag if FILL_TAGS.contains(tag) => open.fills.push((*tag, number(data))),
                     _ => {}
                 }
@@ -176,6 +224,7 @@ impl QuestStart {
                         flags: AliasFlags::default(),
                         fills: Vec::new(),
                         forces: None,
+                        gifts: Vec::new(),
                     });
                 }
                 _ => {}
@@ -183,6 +232,7 @@ impl QuestStart {
         }
         // An alias can be filled by a later one, so the needs are checked at the end.
         start.check_needs(fields);
+        start.collect_gifts(&aliases);
         Some(start)
     }
 
@@ -232,6 +282,35 @@ impl QuestStart {
             return Fill::Unknown;
         }
         fill
+    }
+
+    /// Creation Kit wiki, Quest Alias Tab (revision 26283): the reference in an alias counts as a
+    /// member of its factions, has its keywords and gets its items.
+    fn collect_gifts(&mut self, aliases: &[Alias]) {
+        for alias in aliases {
+            let Some(id) = alias.id else { continue };
+            let forced = aliases.iter().any(|other| other.forces == Some(id));
+            let holder = match self.aliases.get(&id) {
+                Some(Fill::Reference(reference)) => Some(Holder::Reference(*reference)),
+                Some(Fill::Unknown) | None if forced => Some(Holder::Anyone),
+                Some(Fill::Unknown) | None => alias.possible_holder(),
+                Some(Fill::Empty | Fill::Location(_)) => None,
+            };
+            if let Some(holder) = holder {
+                let gifts = alias.gifts.iter().map(|gift| (id, *gift, holder));
+                self.gifts.extend(gifts);
+            }
+            // The quest can create the object in the inventory of another alias.
+            let created = alias.fills.iter().filter(|(tag, _)| tag == b"ALCO");
+            for object in created.filter_map(|(_, object)| *object) {
+                self.gifts.push((id, Gift::Item(object), Holder::Anyone));
+            }
+        }
+    }
+
+    /// What the aliases give, with the alias and who may get it.
+    pub fn gifts(&self) -> &[(u16, Gift, Holder)] {
+        &self.gifts
     }
 
     /// A quest does not start when an alias that is not optional stays empty.
@@ -453,6 +532,30 @@ mod tests {
         let start = read(&fields);
         assert_eq!(start.alias(1), Some(Fill::Reference(0x201)));
         assert!(start.new_game().is_some());
+    }
+
+    #[test]
+    fn aliases_give_factions_keywords_and_items() {
+        let mut fields = quest(1);
+        fields.extend(alias(
+            0,
+            0,
+            &[(b"ALFR", PLACED), (b"ALFC", 1), (b"KWDA", 2)],
+        ));
+        fields.extend(alias(1, 0x2, &[(b"ALUA", 0x301), (b"CNTO", 3)]));
+        fields.extend(alias(2, 0x2, &[(b"CTDA", 0), (b"ALFC", 4)]));
+        fields.extend(alias(3, 0x2, &[(b"ALCO", 5), (b"ALFC", 6)]));
+        fields.extend(alias(4, 0x2, &[(b"ALFC", 7)]));
+        assert_eq!(
+            read(&fields).gifts(),
+            [
+                (0, Gift::Faction(1), Holder::Reference(PLACED)),
+                (0, Gift::Keyword(2), Holder::Reference(PLACED)),
+                (1, Gift::Item(3), Holder::Actor(0x301)),
+                (2, Gift::Faction(4), Holder::Anyone),
+                (3, Gift::Item(5), Holder::Anyone),
+            ]
+        );
     }
 
     #[test]

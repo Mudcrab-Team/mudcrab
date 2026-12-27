@@ -21,6 +21,9 @@ rules has been compared with the running game.
 | Hour | Game clock |
 | Disabled | Script state, then the authored flag |
 | Faction rank | Script state, then the record of the actor, through its templates |
+| Item count | The inventory of the actor or container, plus what scripts added |
+| Perk | Record of the actor, through its templates |
+| Dead | The flag "starts dead" of the placed actor. The player is alive |
 | Quest stage, quest running, quest completed, quest alias | Script state, then the start of a new game ([quests](quests.md)) |
 | Script variable of a quest | The property in the record, then the value in the converted script |
 
@@ -32,8 +35,12 @@ These cases have no answer:
 - A reference with an enable parent, unless a script enabled or disabled it.
 - A quest that starts with the game, when it is not certain that all its aliases can be filled.
 - An alias with a fill that the engine does not follow, such as match conditions or a story event.
-- Everything about inventories, equipment, actor values, spells, perks, relationships, dialogue,
-  scenes, story events, death and distances.
+- An item that a leveled list, the outfit or, for a dead actor, the death item can add.
+- An item that an actor carries and could wear or hold. It is open whether worn items count.
+- A faction, a keyword or an item that an alias of a running quest can give, unless the record of the
+  actor has the faction or the keyword already ([quests](quests.md)).
+- Everything about equipment, actor values, spells, relationships, dialogue, scenes, story events and
+  distances.
 
 The answers about quests describe the start of a new game, until a script changes the quest. The
 engine does not run quest scripts by itself. The place of a reference is the authored one, also after

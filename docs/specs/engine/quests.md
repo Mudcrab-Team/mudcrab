@@ -49,6 +49,14 @@ A reference fills an alias only when it is certain that it may. These cases are 
 - The quest does not start with the game, and the alias does not have "allow reserved". Another quest
   can have reserved the reference by then.
 
+## What an alias gives
+
+The reference in an alias counts as a member of its factions (`ALFC`), has its keywords (`KWDA`) and
+gets its items (`CNTO`) (Quest Alias Tab, 26283). `ALCO` can create an object in the inventory of
+another alias. The engine does not add these things. It leaves the answer unknown for the references
+that can be in the alias, when the quest starts with the game or a script started it. When the fill
+of the alias is unknown, that can be every reference.
+
 ## What a script changes
 
 `Start` and `SetCurrentStageID` start a quest that is not running: its start-up stages are done, and
