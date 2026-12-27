@@ -494,10 +494,10 @@ impl AssetPipeline {
         }
         // Publication links staging into a sibling of the output, and cache persistence links it
         // into the cache directory. One warning covers both.
-        let output_parent = config.output_dir.parent().expect("checked above");
-        if let Some(message) = [output_parent, &config.ingestion_cache_dir()]
-            .into_iter()
-            .find_map(|destination| hard_link_warning(&staging, destination))
+        if let Some(output_parent) = config.output_dir.parent()
+            && let Some(message) = [output_parent, &config.ingestion_cache_dir()]
+                .into_iter()
+                .find_map(|destination| hard_link_warning(&staging, destination))
         {
             send_notice(&progress_tx, ProgressStage::Discovering, None, &message).await;
             manifest_notices.push(message);

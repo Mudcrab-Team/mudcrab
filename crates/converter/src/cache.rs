@@ -987,9 +987,12 @@ fn hard_link_warning_with(
     to: &Path,
     link: fn(&Path, &Path) -> std::io::Result<()>,
 ) -> Option<String> {
+    // silent-ok: a probe that cannot be set up says nothing; the real copy or link reports the error.
     let destination = std::path::absolute(to).ok()?;
     let existing = destination.ancestors().find(|path| path.is_dir())?;
+    // silent-ok: see above; this probe is advisory only.
     let source = tempfile::NamedTempFile::new_in(from).ok()?;
+    // silent-ok: see above; this probe is advisory only.
     let target = tempfile::tempdir_in(existing).ok()?;
     let error = link(source.path(), &target.path().join("link")).err()?;
     Some(format!(
