@@ -1517,7 +1517,7 @@ fn alias_reference(
     let start = forms.quest_start(quest)?;
     match start.new_game()?.running.then(|| start.alias(alias))?? {
         Fill::Reference(reference) => Some(reference),
-        Fill::Empty | Fill::Location(_) | Fill::Unknown => None,
+        Fill::Empty | Fill::Location(_) | Fill::Created | Fill::Unknown => None,
     }
 }
 

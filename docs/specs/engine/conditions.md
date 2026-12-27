@@ -15,11 +15,11 @@ rules has been compared with the running game.
 
 | Question | Source |
 | --- | --- |
-| Base record, race, sex, voice type, keywords | Record of the actor, through its templates |
+| Base record, race, sex, voice type, keywords | Record of the actor, through its templates; for a keyword also its race |
 | Cell, worldspace, location and its keywords | The place where the reference was authored |
 | Global, form list | Their records; `GameHour` follows the game clock |
 | Hour | Game clock |
-| Disabled | Script state, then the authored flag |
+| Disabled | Script state, then the authored flag or the enable parent |
 | Faction rank | Script state, then the record of the actor, through its templates |
 | Item count | The inventory of the actor or container, plus what scripts added |
 | Perk, spell | Record of the actor, through its templates; for a spell also its race |
@@ -32,6 +32,14 @@ rules has been compared with the running game.
 | Scene, crime gold | "No" and 0, because the engine plays no scenes and has no crimes yet |
 | Distance and height | The authored places, within one interior cell or one worldspace |
 | Weather | The weather that the engine draws, without transitions |
+| Aggression, confidence, energy, morality, mood, assistance | `AIDT` of the actor, unless one of its abilities changes the value |
+| Skills of the player | The record of the player, for a character at level 1 |
+| `Variable01` to `Variable10`, `WaitingForPlayer` | 0, because no script can set one yet. That they start at 0 is unverified |
+| Part of the health, magicka or stamina that is left | All of it, as long as nothing damages a living actor |
+| Undead | The keyword `ActorTypeUndead`. The player never is |
+| Magic effect | The abilities of the actor, of its race and of its perks, because no spell is cast yet |
+| Current package, and what it allows or offers | None, because the engine runs no packages yet |
+| Reference types of a location, and how many of them live | `LCSR` and `ACSR` of the location, and the placed references |
 | Random number | A generator with a seed from the caller |
 | Dead | The flag "starts dead" of the placed actor. The player is alive |
 | Quest stage, quest running, quest completed, quest alias | Script state, then the start of a new game ([quests](quests.md)) |
@@ -40,9 +48,9 @@ rules has been compared with the running game.
 These cases have no answer:
 
 - An actor that a leveled list picks, because the engine does not record the choice.
-- A keyword that only the race of an actor has. It is open whether it counts.
 - The place of the player, and the date.
-- A reference with an enable parent, unless a script enabled or disabled it.
+- A reference whose enable parent was enabled or disabled by a script.
+- The number of living references of a type when one of them is disabled.
 - A quest that starts with the game, when it is not certain that all its aliases can be filled.
 - An alias with a fill that the engine does not follow, such as match conditions or a story event.
 - An item that a leveled list, the outfit or, for a dead actor, the death item can add.
@@ -53,10 +61,17 @@ These cases have no answer:
 - The rank of two actors without a relationship.
 - The number of dead actors when a corpse of the record is placed. It is open whether it counts.
 - Whether the player walks or sprints.
-- Everything about equipment, actor values, AI packages and story events.
+- The skills of every actor but the player, and the other actor values.
+- An actor value that an ability changes.
+- Everything about equipment, the data of packages and story events.
 
 The answers "nothing goes on" describe this engine and not the original game, where some actors are
 busy from the first moment. A system that makes actors act has to give its state to `EngineFacts`.
+
+The keywords of a race count for its actors. The pages of the wiki do not say so for `HasKeyword`, but
+the page of the race (24677) calls them the keywords of all its actors, and the page of
+`GetIsCreature` (23364) uses `HasKeyword` for a keyword of this kind. The records agree: conditions ask
+actors for keywords that only races have.
 
 An empty alias is not the location of a reference that has one, and not the subject itself. It is
 open how the game compares it with a reference that has no location either.

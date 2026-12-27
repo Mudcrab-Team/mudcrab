@@ -90,6 +90,16 @@ pub enum Activity {
     Ridden,
     /// Whether the actor rides something that flies.
     OnFlyingMount,
+    /// Whether the actor trespasses.
+    Trespassing,
+    /// Whether the actor swims.
+    Swimming,
+    /// Whether the package that the actor runs offers services.
+    OffersServices,
+    /// Whether the actor is starting to use something, by its quick way in.
+    EnteringInteractionQuick,
+    /// Whether the actor follows a path.
+    Pathing,
 }
 
 impl Activity {
@@ -132,6 +142,11 @@ impl Activity {
             702 => Self::Recoiling,
             714 => Self::Ridden,
             730 => Self::OnFlyingMount,
+            145 => Self::Trespassing,
+            185 => Self::Swimming,
+            255 => Self::OffersServices,
+            631 => Self::EnteringInteractionQuick,
+            704 => Self::Pathing,
             _ => return None,
         })
     }
@@ -140,17 +155,32 @@ impl Activity {
 /// Kinds of weather that a condition function asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WeatherKind {
+    /// Neither rain nor snow.
     Pleasant,
+    /// It rains.
     Rainy,
+    /// It snows.
     Snowy,
 }
 
 /// Which crimes of the player are asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Crimes {
+    /// Every crime.
     All,
+    /// Only violent ones.
     Violent,
+    /// Only the others.
     Nonviolent,
+}
+
+/// Which references a function counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LifeState {
+    /// Living ones.
+    Alive,
+    /// Dead ones.
+    Dead,
 }
 
 /// A condition function that [`Functions`] answers.
@@ -290,6 +320,24 @@ pub enum ConditionFunction {
     GetInSameCell,
     /// How much higher a reference is than the subject.
     GetTargetHeight,
+    /// Actor value without its modifiers.
+    GetBaseActorValue,
+    /// Part of its maximum that an actor value has, from 0 to 1.
+    GetActorValuePercent,
+    /// Whether the subject is undead.
+    IsUndead,
+    /// Whether a spell with a magic effect works on the subject.
+    HasMagicEffect,
+    /// Whether the subject runs a package.
+    GetIsCurrentPackage,
+    /// Whether the package of the subject allows it to use the world.
+    GetAllowWorldInteractions,
+    /// Whether the location of the subject has a reference of a type.
+    LocationHasRefType,
+    /// Number of living or dead references of a type in a location.
+    GetRefTypeCount(LifeState),
+    /// Number of living or dead references of a type in the location that fills a quest alias.
+    GetLocAliasRefTypeCount(LifeState),
 }
 
 impl ConditionFunction {
@@ -366,6 +414,17 @@ impl ConditionFunction {
             376 => Self::GetCrimeGold(Crimes::Nonviolent),
             459 => Self::GetCrimeGold(Crimes::All),
             720 => Self::GetTargetHeight,
+            161 => Self::GetIsCurrentPackage,
+            214 => Self::HasMagicEffect,
+            277 => Self::GetBaseActorValue,
+            503 => Self::GetAllowWorldInteractions,
+            563 => Self::LocationHasRefType,
+            591 => Self::GetRefTypeCount(LifeState::Dead),
+            592 => Self::GetRefTypeCount(LifeState::Alive),
+            600 => Self::GetLocAliasRefTypeCount(LifeState::Dead),
+            601 => Self::GetLocAliasRefTypeCount(LifeState::Alive),
+            640 => Self::GetActorValuePercent,
+            715 => Self::IsUndead,
             _ => return Activity::from_number(number).map(Self::Activity),
         })
     }
@@ -483,6 +542,47 @@ pub trait GameState {
     /// The current value of an actor value, by its number. The wiki says that health stopped working
     /// in this function with update 1.5, but not what it gives, so return `None` for health.
     fn actor_value(&self, _reference: FormId, _value: i32) -> Option<f32> {
+        None
+    }
+
+    /// An actor value without its modifiers.
+    fn base_actor_value(&self, _reference: FormId, _value: i32) -> Option<f32> {
+        None
+    }
+
+    /// The part of its maximum that an actor value has, from 0 to 1.
+    fn actor_value_part(&self, _reference: FormId, _value: i32) -> Option<f32> {
+        None
+    }
+
+    /// Whether an actor other than the player has the keyword for undead or was reanimated.
+    fn is_undead(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether a spell that can apply the magic effect works on a reference.
+    fn has_magic_effect(&self, _reference: FormId, _effect: FormId) -> Option<bool> {
+        None
+    }
+
+    /// The package that an actor runs, or `None` when it runs none.
+    fn package(&self, _reference: FormId) -> Option<Option<FormId>> {
+        None
+    }
+
+    /// Whether the package of an actor allows it to use the world. True for everything else.
+    fn allows_world_interactions(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether a location has a reference of a type. The subject is the location itself, or a
+    /// reference in it.
+    fn location_has_reference_type(&self, _subject: FormId, _kind: FormId) -> Option<bool> {
+        None
+    }
+
+    /// How many references of a type a location has. Only the ones that were placed there count.
+    fn reference_count(&self, _location: FormId, _kind: FormId, _state: LifeState) -> Option<u32> {
         None
     }
 
@@ -840,6 +940,55 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             ConditionFunction::GetActorValue => {
                 let value = number(call, 0)?;
                 fact(game.actor_value(subject(call)?, value), "the actor value")
+            }
+            ConditionFunction::GetBaseActorValue => {
+                let value = number(call, 0)?;
+                let base = game.base_actor_value(subject(call)?, value);
+                fact(base, "the base actor value")
+            }
+            ConditionFunction::GetActorValuePercent => {
+                let value = number(call, 0)?;
+                let part = game.actor_value_part(subject(call)?, value);
+                fact(part, "the part of the actor value")
+            }
+            ConditionFunction::IsUndead => {
+                let subject = subject(call)?;
+                // Creation Kit wiki, `IsUndead` (revision 12602).
+                if subject == PLAYER {
+                    return Ok(truth(false));
+                }
+                yes_no(game.is_undead(subject), "whether the subject is undead")
+            }
+            ConditionFunction::HasMagicEffect => yes_no(
+                game.has_magic_effect(subject(call)?, record(call, 0)?),
+                "the magic effects on the subject",
+            ),
+            ConditionFunction::GetIsCurrentPackage => {
+                let expected = record(call, 0)?;
+                let package = fact(game.package(subject(call)?), "the current package")?;
+                Ok(truth(package == Some(expected)))
+            }
+            ConditionFunction::GetAllowWorldInteractions => yes_no(
+                game.allows_world_interactions(subject(call)?),
+                "whether the subject may use the world",
+            ),
+            ConditionFunction::LocationHasRefType => yes_no(
+                game.location_has_reference_type(subject(call)?, record(call, 0)?),
+                "the reference types of the location",
+            ),
+            ConditionFunction::GetRefTypeCount(state) => {
+                let count = game.reference_count(record(call, 0)?, record(call, 1)?, state);
+                fact(count, "the references of the location")
+                    .map(|count| whole_number(count.into()))
+            }
+            ConditionFunction::GetLocAliasRefTypeCount(state) => {
+                let kind = record(call, 1)?;
+                let location = alias_location(game, call)?.ok_or(EMPTY_LOCATION_ALIAS)?;
+                fact(
+                    game.reference_count(location, kind, state),
+                    "the references of the location",
+                )
+                .map(|count| whole_number(count.into()))
             }
             ConditionFunction::GetCurrentTime => fact(game.hour(), "the game hour"),
             ConditionFunction::GetRandomPercent => fact(game.random_percent(), "a random number"),
@@ -1232,6 +1381,9 @@ fn optional_record(call: Call<'_>, slot: usize) -> Result<Option<FormId>, Unknow
     }
 }
 
+const EMPTY_LOCATION_ALIAS: UnknownReason =
+    UnknownReason::Unsettled("what an empty location alias gives");
+
 const EMPTY_ALIAS: UnknownReason =
     UnknownReason::Unsettled("what an empty alias in a parameter gives");
 
@@ -1274,9 +1426,7 @@ fn not_in_empty_alias(
 ) -> Result<f32, UnknownReason> {
     match fact(location, name)? {
         Some(_) => Ok(truth(false)),
-        None => Err(UnknownReason::Unsettled(
-            "what an empty location alias gives",
-        )),
+        None => Err(EMPTY_LOCATION_ALIAS),
     }
 }
 

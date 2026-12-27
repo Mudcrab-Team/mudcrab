@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use condition_rules::{
     Activity, Call, Comparison, ConditionFunction, ConditionItem, Crimes, Facts, Flags, FormId,
-    Functions, GameState, ItemCount, Operator, Parameter, RunOn, Scope, Sex, UnknownReason,
-    WeatherKind, evaluate,
+    Functions, GameState, ItemCount, LifeState, Operator, Parameter, RunOn, Scope, Sex,
+    UnknownReason, WeatherKind, evaluate,
 };
 
 const ACTOR: FormId = FormId(0x100);
@@ -168,6 +168,22 @@ fn every_function() -> Vec<ConditionItem> {
         condition(131, number(1), none()),
         condition(136, form(RECORD), none()),
         condition(159, none(), none()),
+        condition(145, none(), none()),
+        condition(161, form(RECORD), none()),
+        condition(185, none(), none()),
+        condition(214, form(RECORD), none()),
+        condition(255, none(), none()),
+        condition(277, number(1), none()),
+        condition(503, none(), none()),
+        condition(563, form(RECORD), none()),
+        condition(591, form(RECORD), form(OTHER)),
+        condition(592, form(RECORD), form(OTHER)),
+        condition(600, number(1), form(OTHER)),
+        condition(601, number(1), form(OTHER)),
+        condition(631, none(), none()),
+        condition(640, number(24), none()),
+        condition(704, none(), none()),
+        condition(715, none(), none()),
         condition(181, number(1), number(0)),
         condition(182, form(RECORD), none()),
         condition(237, none(), none()),
@@ -422,7 +438,7 @@ fn a_missing_subject_or_quest_is_reported() {
     for item in &every_function() {
         let about_subject = ![
             18, 56, 58, 59, 62, 74, 75, 77, 84, 130, 131, 149, 248, 266, 543, 550, 576, 605, 606,
-            610, 629, 659,
+            610, 629, 659, 591, 592, 600, 601,
         ]
         .contains(&item.function);
         let answer = Functions(&Empty).function(Call {
@@ -440,7 +456,7 @@ fn a_missing_subject_or_quest_is_reported() {
         });
         assert_eq!(
             answer == Err(UnknownReason::NoQuest),
-            [181, 360, 566, 567, 605, 610].contains(&item.function),
+            [181, 360, 566, 567, 600, 601, 605, 610].contains(&item.function),
             "{item:?}"
         );
     }
@@ -853,6 +869,76 @@ fn the_subject_is_not_an_empty_alias() {
     let mut item = condition(136, number(1), Parameter::default());
     item.flags = Flags::USE_ALIASES;
     assert_eq!(ask_places(ACTOR, &item), Ok(0.0));
+}
+
+/// The actor is undead, stands in a camp and is under the effect [`RECORD`].
+struct Camp;
+
+impl GameState for Camp {
+    fn base_actor_value(&self, _reference: FormId, value: i32) -> Option<f32> {
+        (value == 1).then_some(4.0)
+    }
+    fn actor_value_part(&self, _reference: FormId, value: i32) -> Option<f32> {
+        (value == 24).then_some(0.5)
+    }
+    fn is_undead(&self, _reference: FormId) -> Option<bool> {
+        Some(true)
+    }
+    fn has_magic_effect(&self, _reference: FormId, effect: FormId) -> Option<bool> {
+        Some(effect == RECORD)
+    }
+    fn package(&self, _reference: FormId) -> Option<Option<FormId>> {
+        Some(Some(RECORD))
+    }
+    fn allows_world_interactions(&self, _reference: FormId) -> Option<bool> {
+        Some(true)
+    }
+    fn location_has_reference_type(&self, _subject: FormId, kind: FormId) -> Option<bool> {
+        Some(kind == RECORD)
+    }
+    fn reference_count(&self, location: FormId, kind: FormId, state: LifeState) -> Option<u32> {
+        let dead = u32::from(state == LifeState::Dead);
+        (location == TOWN && kind == RECORD).then_some(3 + dead)
+    }
+    fn alias_location(&self, _quest: FormId, alias: i32) -> Option<Option<FormId>> {
+        Some((alias == 1).then_some(TOWN))
+    }
+}
+
+#[test]
+fn functions_about_an_actor_and_its_camp() {
+    let none = Parameter::default;
+    let ask = |subject, function, first, second| {
+        let item = condition(function, first, second);
+        let scope = Scope {
+            subject: Some(subject),
+            ..SCOPE
+        };
+        Functions(&Camp).function(Call { item: &item, scope })
+    };
+    for (function, first, second, expected) in [
+        (277, number(1), none(), 4.0),
+        (640, number(24), none(), 0.5),
+        (715, none(), none(), 1.0),
+        (214, form(RECORD), none(), 1.0),
+        (214, form(OTHER), none(), 0.0),
+        (161, form(RECORD), none(), 1.0),
+        (161, form(OTHER), none(), 0.0),
+        (503, none(), none(), 1.0),
+        (563, form(RECORD), none(), 1.0),
+        (563, form(OTHER), none(), 0.0),
+        (592, form(TOWN), form(RECORD), 3.0),
+        (591, form(TOWN), form(RECORD), 4.0),
+        (601, number(1), form(RECORD), 3.0),
+        (600, number(1), form(RECORD), 4.0),
+    ] {
+        let answer = ask(ACTOR, function, first, second);
+        assert_eq!(answer, Ok(expected), "{function}");
+    }
+    // The player never counts as undead.
+    assert_eq!(ask(FormId(0x14), 715, none(), none()), Ok(0.0));
+    let empty = ask(ACTOR, 601, number(2), form(RECORD));
+    assert!(matches!(empty, Err(UnknownReason::Unsettled(_))));
 }
 
 /// The actor fights and sneaks, and it rains.

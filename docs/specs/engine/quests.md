@@ -38,11 +38,13 @@ The aliases are filled in the order of the record (Quest Alias Tab, 26283).
 | `ALFL`, a location | That location |
 | None | Empty |
 | `ALFI` of another alias | What that alias got. The last one wins |
+| `ALFA` and `ALRT`, a reference type in the location of an earlier alias | The reference that the location lists with this type, when there is exactly one |
+| `ALCO` and `ALCA`, a new object at or in an earlier alias | A created reference, when the earlier alias is filled and no leveled list picks the object. It has no id |
 | Every other fill, and every fill with match conditions | Unknown |
 
 A reference fills an alias only when it is certain that it may. These cases are unknown:
 
-- It starts disabled or has an enable parent, and the alias does not have "allow disabled".
+- It starts disabled, by its own flag or by its enable parent, and the alias does not have "allow disabled".
 - It starts dead, and the alias does not have "allow dead".
 - Another alias of the quest holds it already, and this one does not have "allow reuse". A unique
   actor does not need that flag.

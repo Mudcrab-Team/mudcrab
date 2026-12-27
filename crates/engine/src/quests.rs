@@ -56,6 +56,10 @@ pub enum Candidate {
     Reference(u32),
     /// The actor record of a unique actor. Its placed reference fills the alias.
     UniqueActor(u32),
+    /// The reference of this type in a location.
+    InLocation { location: u32, kind: u32 },
+    /// A new object of this record.
+    NewObject(u32),
 }
 
 /// What an alias holds after the quest started.
@@ -64,6 +68,8 @@ pub enum Fill {
     Empty,
     Reference(u32),
     Location(u32),
+    /// A reference that the quest created.
+    Created,
     /// The engine cannot tell.
     Unknown,
 }
@@ -109,6 +115,10 @@ struct Alias {
     flags: AliasFlags,
     /// Tag and number of each fill subrecord. A tag that names no record keeps no number.
     fills: Vec<([u8; 4], Option<u32>)>,
+    /// The location reference type of `ALFA`.
+    kind: Option<u32>,
+    /// The alias where `ALCO` creates its object.
+    create_at: Option<u16>,
     forces: Option<u16>,
     gifts: Vec<Gift>,
 }
@@ -179,6 +189,11 @@ impl QuestStart {
                     }
                     // No alias is -1.
                     b"ALFI" => open.forces = alias_id(data),
+                    b"ALRT" => open.kind = number(data),
+                    // The upper half says whether the object goes into the inventory.
+                    b"ALCA" => {
+                        open.create_at = data.first_chunk().map(|id| u16::from_le_bytes(*id))
+                    }
                     b"ALSP" => open.gifts.extend(number(data).map(Gift::Spell)),
                     b"ALFC" => open.gifts.extend(number(data).map(Gift::Faction)),
                     b"KWDA" => {
@@ -228,6 +243,8 @@ impl QuestStart {
                         is_location: tag == b"ALLS",
                         flags: AliasFlags::default(),
                         fills: Vec::new(),
+                        kind: None,
+                        create_at: None,
                         forces: None,
                         gifts: Vec::new(),
                     });
@@ -250,10 +267,15 @@ impl QuestStart {
             // Nothing fills it, unless an earlier alias was forced into it.
             [] => self.aliases.get(&id).copied().unwrap_or(Fill::Empty), // silent-ok: an alias that nothing filled is empty.
             _ if self.aliases.contains_key(&id) => Fill::Unknown,
+            // This is the number of an alias, and 0 is one.
+            [(tag, Some(source))] if tag == b"ALFA" && !alias.is_location => {
+                self.in_location(*source, alias, find)
+            }
             [(tag, Some(record))] if *record != 0 => match (tag, alias.is_location) {
                 (b"ALFL", true) => Fill::Location(*record),
                 (b"ALFR", false) => self.reference(Candidate::Reference(*record), alias, find),
                 (b"ALUA", false) => self.reference(Candidate::UniqueActor(*record), alias, find),
+                (b"ALCO", false) => self.created(*record, alias, find),
                 _ => Fill::Unknown,
             },
             _ => Fill::Unknown,
@@ -263,6 +285,40 @@ impl QuestStart {
             && fill != Fill::Empty
         {
             self.aliases.insert(target, fill);
+        }
+    }
+
+    /// A new object. It needs the reference in the other alias as its place.
+    fn created(
+        &self,
+        object: u32,
+        alias: &Alias,
+        find: &impl Fn(Candidate, AliasFlags) -> Option<u32>,
+    ) -> Fill {
+        let place = alias.create_at.and_then(|place| self.aliases.get(&place));
+        let is_placed = matches!(place, Some(Fill::Reference(_) | Fill::Created));
+        if is_placed && find(Candidate::NewObject(object), alias.flags).is_some() {
+            Fill::Created
+        } else {
+            Fill::Unknown
+        }
+    }
+
+    /// The reference of a type in the location of an earlier alias.
+    fn in_location(
+        &self,
+        source: u32,
+        alias: &Alias,
+        find: &impl Fn(Candidate, AliasFlags) -> Option<u32>,
+    ) -> Fill {
+        let source = u16::try_from(source).ok(); // silent-ok: no alias has such a number, and the fill stays unknown.
+        let location = source.and_then(|source| self.aliases.get(&source));
+        match (location, alias.kind) {
+            (Some(Fill::Location(location)), Some(kind)) => {
+                let location = *location;
+                self.reference(Candidate::InLocation { location, kind }, alias, find)
+            }
+            _ => Fill::Unknown,
         }
     }
 
@@ -299,7 +355,7 @@ impl QuestStart {
                 Some(Fill::Reference(reference)) => Some(Holder::Reference(*reference)),
                 Some(Fill::Unknown) | None if forced => Some(Holder::Anyone),
                 Some(Fill::Unknown) | None => alias.possible_holder(),
-                Some(Fill::Empty | Fill::Location(_)) => None,
+                Some(Fill::Empty | Fill::Location(_) | Fill::Created) => None,
             };
             if let Some(holder) = holder {
                 let gifts = alias.gifts.iter().map(|gift| (id, *gift, holder));
@@ -380,7 +436,7 @@ impl QuestStart {
     pub fn filled_references(&self) -> impl Iterator<Item = (u16, u32)> {
         self.aliases.iter().filter_map(|(alias, fill)| match fill {
             Fill::Reference(reference) => Some((*alias, *reference)),
-            Fill::Empty | Fill::Location(_) | Fill::Unknown => None,
+            Fill::Empty | Fill::Location(_) | Fill::Created | Fill::Unknown => None,
         })
     }
 
@@ -449,6 +505,8 @@ mod tests {
             Candidate::Reference(id) => (id != 0x999 || flags.allows_disabled()).then_some(id),
             Candidate::UniqueActor(ACTOR) => Some(PLACED),
             Candidate::UniqueActor(_) => None,
+            Candidate::InLocation { location, kind } => (location == TOWN).then_some(kind),
+            Candidate::NewObject(object) => (object != 0x998).then_some(object),
         })
         .unwrap()
     }
@@ -516,6 +574,38 @@ mod tests {
         let mut fields = quest(1);
         fields.extend(alias(0, 0x80, &[(b"ALFR", 0x999)]));
         assert!(read(&fields).new_game().is_some());
+    }
+
+    #[test]
+    fn an_alias_can_depend_on_an_earlier_one() {
+        for town in [0_u32, 7] {
+            let boss = || alias(1, 0, &[(b"ALFA", town), (b"ALRT", 0x202)]);
+            // The object goes into the inventory of the boss.
+            let letter = |object| alias(2, 0, &[(b"ALCO", object), (b"ALCA", 0x8000_0001)]);
+            let mut fields = quest(1);
+            fields.push(field(b"ALLS", &town.to_le_bytes()));
+            fields.push(field(b"FNAM", &[0; 4]));
+            fields.push(field(b"ALFL", &TOWN.to_le_bytes()));
+            fields.push(field(b"ALED", &[]));
+            fields.extend(boss());
+            fields.extend(letter(5));
+            let start = read(&fields);
+            assert_eq!(start.alias(1), Some(Fill::Reference(0x202)));
+            assert_eq!(start.alias(2), Some(Fill::Created));
+            assert!(start.new_game().is_some());
+
+            // The object can come from a list that gives nothing.
+            fields.truncate(fields.len() - letter(5).len());
+            fields.extend(letter(0x998));
+            assert_eq!(read(&fields).new_game(), None);
+
+            // The earlier alias is missing.
+            for needed in [boss(), letter(5)] {
+                let mut fields = quest(1);
+                fields.extend(needed);
+                assert_eq!(read(&fields).new_game(), None);
+            }
+        }
     }
 
     #[test]

@@ -15,10 +15,11 @@ use std::rc::Rc;
 use bevy::prelude::*;
 use condition_rules::{
     Activity, Call, Comparison, ConditionFunction, ConditionItem, Crimes, Flags, FormId, Functions,
-    GameState, ItemCount, Operator, Parameter, RunOn, Scope, Sex, UnknownReason, Verdict,
-    WeatherKind, evaluate,
+    GameState, ItemCount, LifeState, Operator, Parameter, RunOn, Scope, Sex, UnknownReason,
+    Verdict, WeatherKind, evaluate,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use shared::initial_enable::{EnableDecisionInput, EnableStateResolver, InitialEnableInputs};
 
 use crate::config::EngineConfig;
 use crate::console::{AppConsoleExt, ConsoleCommand};
@@ -38,8 +39,6 @@ const GAME_HOUR: u32 = 0x38;
 const CALENDAR: [u32; 4] = [0x35, 0x36, 0x37, 0x39];
 /// Side of an exterior cell in game units.
 const CELL_SIDE: f64 = 4096.0;
-/// Header flag of a reference that starts disabled.
-const INITIALLY_DISABLED: u32 = 0x800;
 /// Header flag of a placed actor that starts dead. Other references use it for something else.
 const STARTS_DEAD: u32 = 0x200;
 /// `NPC_/ACBS` flag of a female actor.
@@ -60,6 +59,7 @@ const USE_TRAITS: u16 = 0x0001;
 const USE_STATS: u16 = 0x0002;
 const USE_FACTIONS: u16 = 0x0004;
 const USE_SPELLS_AND_PERKS: u16 = 0x0008;
+const USE_AI_DATA: u16 = 0x0010;
 const USE_BASE_DATA: u16 = 0x0080;
 const USE_INVENTORY: u16 = 0x0100;
 const USE_KEYWORDS: u16 = 0x1000;
@@ -68,6 +68,14 @@ const WEARABLE: [&str; 4] = ["AMMO", "ARMO", "LIGH", "WEAP"];
 const OTHER_ITEMS: [&str; 8] = [
     "ALCH", "APPA", "BOOK", "INGR", "KEYM", "MISC", "SCRL", "SLGM",
 ];
+
+/// The keyword `ActorTypeUndead`.
+const UNDEAD: FormId = FormId(0x13796);
+/// Offset of the type in `SPEL/SPIT`, and the type of a spell that always works on its owner.
+const SPELL_TYPE: usize = 8;
+const ABILITY: u32 = 4;
+/// Offsets of the two actor values in `MGEF/DATA` that an effect can change.
+const EFFECT_VALUES: [usize; 2] = [0x44, 0x58];
 
 /// One condition list of a record.
 #[derive(Debug, Clone, PartialEq)]
@@ -240,6 +248,7 @@ pub struct RecordCache {
     /// The items that a leveled list can give.
     leveled_items: RefCell<HashMap<u32, Rc<HashSet<u32>>>>,
     relationships: RefCell<Option<Relationships>>,
+    enable_states: RefCell<EnableStateResolver>,
 }
 
 /// The game state as far as the engine knows it.
@@ -498,6 +507,17 @@ impl<'a> EngineFacts<'a> {
                 self.fields(reference, "ACHR")?.link(b"XLCN")?;
                 reference
             }
+            // Which one the game takes when there are more is not known.
+            Candidate::InLocation { location, kind } => {
+                match self.location_references(location, kind)?.as_slice() {
+                    [reference] => *reference,
+                    _ => return None,
+                }
+            }
+            // A leveled list can give nothing.
+            Candidate::NewObject(object) => {
+                return (self.record_type(object)? != "LVLI").then_some(object);
+            }
         };
         let header = self.column(
             "SELECT header_flags FROM \"references\" WHERE id = ?1",
@@ -729,20 +749,159 @@ impl<'a> EngineFacts<'a> {
     /// Whether a reference starts disabled. `None` with an enable parent, because the state depends
     /// on that one then, and the chain is not followed here.
     fn authored_disabled(&self, reference: u32) -> Option<bool> {
-        let row = self
-            .connection
+        let inputs = self.read(self.enable_inputs(reference))?;
+        let mut states = self.cache.enable_states.borrow_mut();
+        let state = states.resolve(reference, inputs, |parent| self.enable_inputs(parent));
+        // A chain with a missing parent or a loop has no state.
+        self.read(state.map(Result::ok)).map(|enabled| !enabled)
+    }
+
+    fn enable_inputs(&self, reference: u32) -> rusqlite::Result<Option<InitialEnableInputs>> {
+        self.connection
             .prepare_cached(
-                "SELECT header_flags, enable_parent_id FROM \"references\" WHERE id = ?1",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_row([reference], |row| {
-                        Ok((row.get::<_, u32>(0)?, row.get::<_, Option<u32>>(1)?))
-                    })
-                    .optional()
-            });
-        let (flags, parent) = self.read(row)?;
-        parent.is_none().then_some(flags & INITIALLY_DISABLED != 0)
+                "SELECT header_flags, enable_parent_id, enable_parent_flags
+                 FROM \"references\" WHERE id = ?1",
+            )?
+            .query_row([reference], |row| {
+                let parent_id = row.get::<_, Option<u32>>(1)?.filter(|parent| *parent != 0);
+                Ok(InitialEnableInputs {
+                    header_flags: row.get(0)?,
+                    parent_id,
+                    // Only a reference with a parent has these flags.
+                    parent_flags: match parent_id {
+                        Some(_) => row.get(2)?,
+                        None => 0,
+                    },
+                })
+            })
+            .optional()
+    }
+
+    /// Whether a script enabled or disabled a parent that decides the state of a reference.
+    fn parent_was_changed(&self, reference: u32) -> bool {
+        let states = self.cache.enable_states.borrow();
+        // silent-ok: a reference without a known state has no answer anyway.
+        let chain = states.decision_inputs(reference).unwrap_or_default();
+        let changed = |id: &u32| {
+            self.scripts.is_some_and(|scripts| {
+                scripts.disabled.contains(id) || scripts.enabled.contains(id)
+            })
+        };
+        chain.iter().any(|input| match input {
+            EnableDecisionInput::Reference { form_id, .. } => changed(form_id),
+            EnableDecisionInput::Player => changed(&PLAYER_REFERENCE),
+            EnableDecisionInput::MissingParent(_) | EnableDecisionInput::Cycle(_) => false,
+        })
+    }
+
+    /// The references of a type that a location lists.
+    fn location_references(&self, location: u32, kind: u32) -> Option<Vec<u32>> {
+        let fields = self.fields(location, "LCTN")?;
+        // A plugin can take entries out of the list of its master.
+        if fields.find(b"RCSR").is_some() {
+            return None;
+        }
+        let mut references = Vec::new();
+        for list in fields.all(b"LCSR").chain(fields.all(b"ACSR")) {
+            // The type, the reference and its place.
+            let (entries, []) = list.as_chunks::<16>() else {
+                return None;
+            };
+            for [a, b, c, d, e, f, g, h, ..] in entries {
+                if u32::from_le_bytes([*a, *b, *c, *d]) == kind {
+                    references.push(u32::from_le_bytes([*e, *f, *g, *h]));
+                }
+            }
+        }
+        Some(references)
+    }
+
+    /// The spells of an actor and its race. It can name shouts and leveled lists as well.
+    fn known_spells(&self, reference: FormId) -> Option<Vec<u32>> {
+        let actor = self.actor_part(self.authored_base(reference)?, USE_SPELLS_AND_PERKS)?;
+        let race = self.fields(self.race(reference)??.0, "RACE")?;
+        let spells = actor.all(b"SPLO").chain(race.all(b"SPLO"));
+        Some(spells.filter_map(linked).collect())
+    }
+
+    /// The abilities that the perks of an actor give.
+    fn perk_abilities(&self, reference: FormId) -> Option<Vec<u32>> {
+        let actor = self.actor_part(self.authored_base(reference)?, USE_SPELLS_AND_PERKS)?;
+        let mut abilities = Vec::new();
+        for entry in actor.all(b"PRKR") {
+            let perk = u32::from_le_bytes(*entry.first_chunk::<4>()?);
+            let mut gives_ability = false;
+            for field in &self.fields(perk, "PERK")?.0 {
+                match &field.tag {
+                    // 0 for a quest, 1 for an ability, 2 for an entry point.
+                    b"PRKE" => gives_ability = field.data.first() == Some(&1),
+                    b"DATA" if gives_ability => abilities.extend(linked(&field.data)),
+                    _ => {}
+                }
+            }
+        }
+        Some(abilities)
+    }
+
+    /// The magic effects of a spell when it is an ability. An ability always works on its owner.
+    fn ability_effects(&self, spell: u32) -> Option<Vec<u32>> {
+        match self.record_type(spell)?.as_str() {
+            "SPEL" => {}
+            "LVSP" => return None,
+            _ => return Some(Vec::new()),
+        }
+        let fields = self.fields(spell, "SPEL")?;
+        let kind = fields
+            .find(b"SPIT")?
+            .get(SPELL_TYPE..)?
+            .first_chunk::<4>()?;
+        if u32::from_le_bytes(*kind) != ABILITY {
+            return Some(Vec::new());
+        }
+        Some(fields.links(b"EFID"))
+    }
+
+    /// Whether an ability with an effect of this kind works on an actor. `None` when a quest or a
+    /// leveled list may have given it one.
+    fn has_effect(&self, reference: FormId, wanted: impl Fn(u32) -> Option<bool>) -> Option<bool> {
+        let mut known = self.known_spells(reference)?;
+        known.extend(self.perk_abilities(reference)?);
+        let gives = |spell: u32| {
+            for effect in self.ability_effects(spell)? {
+                if wanted(effect)? {
+                    return Some(true);
+                }
+            }
+            Some(false)
+        };
+        let mut open = false;
+        for spell in known {
+            match gives(spell) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => open = true,
+            }
+        }
+        open |= self.givers().keys().any(|gift| match gift {
+            Gift::Spell(spell) => {
+                gives(*spell) != Some(false) && self.may_be_given(reference, *gift)
+            }
+            Gift::Faction(_) | Gift::Keyword(_) | Gift::Item(_) | Gift::Essential => false,
+        });
+        (!open).then_some(false)
+    }
+
+    /// Whether a magic effect changes an actor value.
+    fn changes_value(&self, effect: u32, value: i32) -> Option<bool> {
+        let fields = self.fields(effect, "MGEF")?;
+        let data = fields.find(b"DATA")?;
+        for offset in EFFECT_VALUES {
+            let changed = data.get(offset..)?.first_chunk::<4>()?;
+            if i32::from_le_bytes(*changed) == value {
+                return Some(true);
+            }
+        }
+        Some(false)
     }
 
     /// The state of a quest now. A quest that no script changed is as a new game starts it. `None`
@@ -827,11 +986,14 @@ impl GameState for EngineFacts<'_> {
         if own.links(b"KWDA").contains(&keyword.0) {
             return Some(true);
         }
+        // The Race page of the wiki (revision 24677) calls them the keywords of all actors of the
+        // race, and GetIsCreature (23364) uses this function for one that the records put on races.
         let race = self.traits(reference)?.link(b"RNAM")?;
         let of_race = self.fields(race, "RACE")?.links(b"KWDA");
-        let open =
-            of_race.contains(&keyword.0) || self.may_be_given(reference, Gift::Keyword(keyword.0));
-        (!open).then_some(false)
+        if of_race.contains(&keyword.0) {
+            return Some(true);
+        }
+        (!self.may_be_given(reference, Gift::Keyword(keyword.0))).then_some(false)
     }
 
     fn form_list(&self, record: FormId) -> Option<Vec<FormId>> {
@@ -885,7 +1047,7 @@ impl GameState for EngineFacts<'_> {
         match self.new_game_fill(quest, alias)? {
             Fill::Empty => Some(None),
             Fill::Reference(reference) => Some(Some(FormId(reference))),
-            Fill::Location(_) | Fill::Unknown => None,
+            Fill::Location(_) | Fill::Created | Fill::Unknown => None,
         }
     }
 
@@ -893,7 +1055,7 @@ impl GameState for EngineFacts<'_> {
         match self.new_game_fill(quest, alias)? {
             Fill::Empty => Some(None),
             Fill::Location(location) => Some(Some(FormId(location))),
-            Fill::Reference(_) | Fill::Unknown => None,
+            Fill::Reference(_) | Fill::Created | Fill::Unknown => None,
         }
     }
 
@@ -1100,7 +1262,92 @@ impl GameState for EngineFacts<'_> {
                 return Some(false);
             }
         }
-        self.authored_disabled(reference.0)
+        let disabled = self.authored_disabled(reference.0)?;
+        (!self.parent_was_changed(reference.0)).then_some(disabled)
+    }
+
+    fn base_actor_value(&self, reference: FormId, value: i32) -> Option<f32> {
+        let part = |flag| self.actor_part(self.authored_base(reference)?, flag);
+        let slot = usize::try_from(value).ok()?; // silent-ok: no actor value has a negative number.
+        match value {
+            // Aggression, confidence, energy, morality, mood and assistance.
+            0..=5 => Some(f32::from(*part(USE_AI_DATA)?.find(b"AIDT")?.get(slot)?)),
+            // The record of the player has the skills of its race at level 1. The class of any other
+            // actor has a say in them.
+            6..=23 if reference.0 == PLAYER_REFERENCE => {
+                Some(f32::from(*part(USE_STATS)?.find(b"DNAM")?.get(slot - 6)?))
+            }
+            // Variable01 to Variable10 and WaitingForPlayer.
+            // retail-default: Creation Kit wiki, Actor Value (revision 23158): the implicit base is
+            // "usually 0". That it is 0 for these is unverified.
+            68..=77 | 95 => self.is_actor(reference)?.then_some(0.0),
+            _ => None,
+        }
+    }
+
+    // No script can change an actor value yet, and nobody wears or drinks anything.
+    fn actor_value(&self, reference: FormId, value: i32) -> Option<f32> {
+        let base = self.base_actor_value(reference, value)?;
+        let changed = self.has_effect(reference, |effect| self.changes_value(effect, value))?;
+        (!changed).then_some(base)
+    }
+
+    fn actor_value_part(&self, reference: FormId, value: i32) -> Option<f32> {
+        // Health, magicka and stamina. Nothing damages a living actor yet.
+        let is_whole = matches!(value, 24..=26) && !self.is_dead(reference)?;
+        is_whole.then_some(1.0)
+    }
+
+    // Nothing in the engine reanimates an actor yet.
+    fn is_undead(&self, reference: FormId) -> Option<bool> {
+        if !self.is_actor(reference)? {
+            return None;
+        }
+        self.has_keyword(reference, UNDEAD)
+    }
+
+    // No spell is cast yet, so only the abilities of an actor work on it.
+    fn has_magic_effect(&self, reference: FormId, effect: FormId) -> Option<bool> {
+        if !self.is_actor(reference)? {
+            return None;
+        }
+        self.has_effect(reference, |other| Some(other == effect.0))
+    }
+
+    // The engine runs no packages yet.
+    fn package(&self, reference: FormId) -> Option<Option<FormId>> {
+        self.is_actor(reference)?.then_some(None)
+    }
+
+    fn allows_world_interactions(&self, reference: FormId) -> Option<bool> {
+        Some(!self.is_actor(reference)?)
+    }
+
+    fn location_has_reference_type(&self, subject: FormId, kind: FormId) -> Option<bool> {
+        let location = if self.record_type(subject.0).as_deref() == Some("LCTN") {
+            subject.0
+        } else {
+            match self.authored_location(subject)? {
+                Some(location) => location,
+                None => return Some(false),
+            }
+        };
+        Some(!self.location_references(location, kind.0)?.is_empty())
+    }
+
+    fn reference_count(&self, location: FormId, kind: FormId, state: LifeState) -> Option<u32> {
+        let mut count = 0;
+        for reference in self.location_references(location.0, kind.0)? {
+            let reference = FormId(reference);
+            // It is open whether a disabled one counts.
+            if self.is_disabled(reference)? {
+                return None;
+            }
+            if self.is_dead(reference)? == (state == LifeState::Dead) {
+                count += 1;
+            }
+        }
+        Some(count)
     }
 
     fn race(&self, reference: FormId) -> Option<Option<FormId>> {
@@ -1328,13 +1575,7 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn has_spell(&self, reference: FormId, spell: FormId) -> Option<bool> {
-        let actor = self.actor_part(self.authored_base(reference)?, USE_SPELLS_AND_PERKS)?;
-        let race = self.fields(self.race(reference)??.0, "RACE")?;
-        let known: Vec<_> = actor
-            .all(b"SPLO")
-            .chain(race.all(b"SPLO"))
-            .filter_map(linked)
-            .collect();
+        let known = self.known_spells(reference)?;
         if known.contains(&spell.0) {
             return Some(true);
         }
@@ -1616,7 +1857,8 @@ mod tests {
                 "CREATE TABLE records(form_id INTEGER PRIMARY KEY, record_type TEXT, data BLOB);
                  CREATE TABLE \"references\"(id INTEGER PRIMARY KEY, cell_id INTEGER,
                     worldspace_id INTEGER, base_form_id INTEGER, is_exterior INTEGER, pos_x REAL,
-                    pos_y REAL, header_flags INTEGER, enable_parent_id INTEGER);
+                    pos_y REAL, header_flags INTEGER, enable_parent_id INTEGER,
+                    enable_parent_flags INTEGER);
                  CREATE TABLE cells(id INTEGER PRIMARY KEY, worldspace_id INTEGER, grid_x INTEGER,
                     grid_y INTEGER);
                  CREATE TABLE cell_environment(cell_id INTEGER PRIMARY KEY, location_id INTEGER);
@@ -1634,9 +1876,9 @@ mod tests {
                  -- 0x200 stands in an interior that belongs to the town. 0x201 is persistent: it is
                  -- stored in cell 50, but stands in cell 51. 0x202 has an enable parent.
                  INSERT INTO \"references\" VALUES
-                    (512, 40, NULL, 273, 0, 0, 0, 0, NULL),
-                    (513, 50, 264, 272, 1, -10, 5000, 2048, NULL),
-                    (514, 40, NULL, 274, 0, 0, 0, 0, 513);
+                    (512, 40, NULL, 273, 0, 0, 0, 0, NULL, NULL),
+                    (513, 50, 264, 272, 1, -10, 5000, 2048, NULL, NULL),
+                    (514, 40, NULL, 274, 0, 0, 0, 0, 513, 0);
                  INSERT INTO cells VALUES (40, NULL, NULL, NULL), (50, 264, 0, 0), (51, 264, -1, 1);
                  INSERT INTO cell_environment VALUES (40, 262), (51, NULL);
                  INSERT INTO perks VALUES (289, 0), (290, 1);
@@ -1914,9 +2156,9 @@ mod tests {
         connection
             .execute_batch(
                 "INSERT INTO \"references\" VALUES
-                    (528, 40, NULL, 352, 0, 0, 0, 0, NULL),
-                    (529, 40, NULL, 353, 0, 0, 0, 512, NULL),
-                    (530, 40, NULL, 353, 0, 0, 0, 0, NULL);",
+                    (528, 40, NULL, 352, 0, 0, 0, 0, NULL, NULL),
+                    (529, 40, NULL, 353, 0, 0, 0, 512, NULL, NULL),
+                    (530, 40, NULL, 353, 0, 0, 0, 0, NULL, NULL);",
             )
             .unwrap();
         connection
@@ -2080,9 +2322,9 @@ mod tests {
         connection
             .execute_batch(
                 "INSERT INTO \"references\" VALUES
-                    (768, 40, NULL, 403, 0, 0, 0, 0, NULL),
-                    (769, 40, NULL, 404, 0, 0, 0, 0, NULL),
-                    (770, 40, NULL, 272, 0, 0, 0, 0, NULL);",
+                    (768, 40, NULL, 403, 0, 0, 0, 0, NULL, NULL),
+                    (769, 40, NULL, 404, 0, 0, 0, 0, NULL, NULL),
+                    (770, 40, NULL, 272, 0, 0, 0, 0, NULL, NULL);",
             )
             .unwrap();
         let facts = EngineFacts::new(&connection, None, None);
@@ -2107,6 +2349,96 @@ mod tests {
         assert_eq!(related(child, Some(0x195)), Some(true));
         assert_eq!(related(child, Some(0x196)), Some(false));
         assert_eq!(related(follower, None), Some(false));
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn actor_values_come_from_the_records_unless_an_ability_changes_them() {
+        const FIGHTER: u32 = 0x150;
+        const BRAVERY: u32 = 0x151;
+        const COURAGE: u32 = 0x152;
+        const FRIGHT: u32 = 0x153;
+        let connection = pack();
+        let effect = |value: i32| {
+            let mut data = vec![0; 152];
+            data[0x44..0x48].copy_from_slice(&value.to_le_bytes());
+            data[0x58..0x5C].copy_from_slice(&(-1_i32).to_le_bytes());
+            vec![(*b"DATA", data)]
+        };
+        let spell = |kind: u8, effect| {
+            let mut data = vec![0; 36];
+            data[SPELL_TYPE] = kind;
+            vec![(*b"SPIT", data), (*b"EFID", link(effect))]
+        };
+        insert(&connection, COURAGE, "MGEF", effect(1));
+        insert(&connection, BRAVERY, "SPEL", spell(4, COURAGE));
+        // A spell that is no ability has to be cast first.
+        insert(&connection, FRIGHT, "SPEL", spell(0, WOMAN));
+        let fighter = vec![
+            (*b"ACBS", acbs(false, 0)),
+            (*b"RNAM", link(NORD)),
+            (*b"AIDT", vec![2, 3, 50, 0, 0, 1]),
+            (*b"SPLO", link(BRAVERY)),
+            (*b"SPLO", link(FRIGHT)),
+        ];
+        insert(&connection, FIGHTER, "NPC_", fighter);
+        insert(&connection, INSIDE, "ACHR", vec![]);
+        connection
+            .execute(
+                "UPDATE \"references\" SET base_form_id = ?1 WHERE id = ?2",
+                [FIGHTER, INSIDE],
+            )
+            .unwrap();
+        let facts = EngineFacts::new(&connection, None, None);
+        let fighter = FormId(INSIDE);
+        assert_eq!(facts.actor_value(fighter, 0), Some(2.0));
+        assert_eq!(facts.base_actor_value(fighter, 1), Some(3.0));
+        assert_eq!(facts.actor_value(fighter, 1), None);
+        assert_eq!(facts.actor_value(fighter, 73), Some(0.0));
+        // The skills depend on the class.
+        assert_eq!(facts.actor_value(fighter, 17), None);
+        assert_eq!(facts.actor_value_part(fighter, 24), Some(1.0));
+        assert_eq!(facts.actor_value_part(fighter, 17), None);
+
+        assert_eq!(facts.has_magic_effect(fighter, FormId(COURAGE)), Some(true));
+        assert_eq!(facts.has_magic_effect(fighter, FormId(WOMAN)), Some(false));
+        assert_eq!(facts.is_undead(fighter), Some(false));
+        assert_eq!(facts.package(fighter), Some(None));
+        assert_eq!(facts.allows_world_interactions(fighter), Some(false));
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_location_lists_its_references_by_type() {
+        const CAMP: u32 = 0x160;
+        const BOSS: u32 = 0x161;
+        let connection = pack();
+        let entry = |reference| [link(BOSS), link(reference), vec![0; 8]].concat();
+        let both = [entry(INSIDE), entry(OUTSIDE)].concat();
+        insert(&connection, CAMP, "LCTN", vec![(*b"LCSR", entry(INSIDE))]);
+        insert(&connection, CAMP + 0x100, "LCTN", vec![(*b"LCSR", both)]);
+        insert(&connection, INSIDE, "ACHR", vec![]);
+        insert(&connection, OUTSIDE, "ACHR", vec![]);
+        let facts = EngineFacts::new(&connection, None, None);
+        let [camp, both, boss] = [CAMP, CAMP + 0x100, BOSS].map(FormId);
+        assert_eq!(facts.location_has_reference_type(camp, boss), Some(true));
+        assert_eq!(facts.location_has_reference_type(camp, camp), Some(false));
+        // The town of this reference lists nothing.
+        let inside = FormId(INSIDE);
+        assert_eq!(facts.location_has_reference_type(inside, boss), Some(false));
+        assert_eq!(facts.reference_count(camp, boss, LifeState::Alive), Some(1));
+        assert_eq!(facts.reference_count(camp, boss, LifeState::Dead), Some(0));
+        // One of the two starts disabled.
+        assert_eq!(facts.reference_count(both, boss, LifeState::Alive), None);
+        let find = |location| {
+            let one = Candidate::InLocation {
+                location,
+                kind: BOSS,
+            };
+            facts.alias_candidate(one, AliasFlags::default())
+        };
+        assert_eq!(find(CAMP), Some(INSIDE));
+        assert_eq!(find(CAMP + 0x100), None);
         assert_eq!(facts.take_faults(), Vec::<String>::new());
     }
 
@@ -2201,7 +2533,7 @@ mod tests {
         assert_eq!(facts.placed_actor(LEVELED), None);
         connection
             .execute_batch(
-                "INSERT INTO \"references\" VALUES (515, 40, NULL, 273, 0, 0, 0, 0, NULL);",
+                "INSERT INTO \"references\" VALUES (515, 40, NULL, 273, 0, 0, 0, 0, NULL, NULL);",
             )
             .unwrap();
         insert(&connection, 515, "ACHR", vec![]);
@@ -2337,10 +2669,9 @@ mod tests {
             facts.has_keyword(FormId(INSIDE), FormId(KEYWORD)),
             Some(false)
         );
-        // Whether the keyword of a race counts is open.
         assert_eq!(
             facts.has_keyword(FormId(INSIDE), FormId(RACE_KEYWORD)),
-            None
+            Some(true)
         );
         assert_eq!(facts.take_faults(), Vec::<String>::new());
     }
@@ -2450,7 +2781,8 @@ mod tests {
         let authored = EngineFacts::new(&connection, None, None);
         assert_eq!(authored.is_disabled(FormId(INSIDE)), Some(false));
         assert_eq!(authored.is_disabled(FormId(OUTSIDE)), Some(true));
-        assert_eq!(authored.is_disabled(FormId(GUARD)), None);
+        // Its enable parent starts disabled.
+        assert_eq!(authored.is_disabled(FormId(GUARD)), Some(true));
         assert_eq!(authored.quest_stage(FormId(QUEST)), None);
 
         let mut scripts = WorldState::default();
@@ -2464,6 +2796,8 @@ mod tests {
         let facts = EngineFacts::new(&connection, Some(&scripts), None);
         assert_eq!(facts.is_disabled(FormId(INSIDE)), Some(true));
         assert_eq!(facts.is_disabled(FormId(OUTSIDE)), Some(false));
+        // A script changed the parent. What the child does then is not worked out.
+        assert_eq!(facts.is_disabled(FormId(GUARD)), None);
         assert_eq!(facts.quest_stage(FormId(QUEST)), Some(20));
         assert_eq!(facts.quest_stage_done(FormId(QUEST), 15), Some(false));
         assert_eq!(facts.is_quest_running(FormId(QUEST)), Some(false));
