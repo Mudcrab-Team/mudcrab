@@ -263,3 +263,133 @@ fn absent_inputs_and_nonfinite_values_never_become_false() {
             .all(|gap| matches!(gap.reason, UnknownReason::Fact(_)))
     );
 }
+
+fn read_input(
+    sources: &FactSources,
+    moment: &Moment,
+    subject: Option<FormId>,
+    test: &ConditionItem,
+) -> Result<f32, UnknownReason> {
+    use condition_rules::Facts;
+    Functions(&sources.facts(moment)).function(Call {
+        item: test,
+        scope: Scope {
+            subject,
+            ..Scope::default()
+        },
+    })
+}
+
+#[test]
+fn graph_inputs_are_typed_and_bound_to_the_captured_reference() {
+    use crate::actor_drive::ActorDrive;
+    use crate::world::components::FormId as PlacedId;
+    let sources = sources();
+    let mut world = World::new();
+    let actor = FormId(INSIDE);
+    let mut registry = RuntimeConditions::default();
+    registry.inputs_mut().set_graph(
+        actor,
+        HashMap::from([
+            ("Injured".into(), AnimationValue::Bool(false)),
+            ("Index".into(), AnimationValue::Int(-3)),
+            ("Weight".into(), AnimationValue::Float(0.25)),
+        ]),
+    );
+    world.insert_resource(registry);
+    let entity = world.spawn((PlacedId(INSIDE), ActorDrive::new(24.0))).id();
+    let first = Moment::now(&mut world);
+    world.despawn(entity);
+    world
+        .resource_mut::<RuntimeConditions>()
+        .inputs_mut()
+        .set_graph(
+            actor,
+            HashMap::from([("Injured".into(), AnimationValue::Bool(true))]),
+        );
+    let next = Moment::now(&mut world);
+    let read = |moment, id, function, name: &str| {
+        let mut test = item(function);
+        test.parameters[0].text = Some(name.to_owned());
+        read_input(&sources, moment, id, &test)
+    };
+    assert_eq!(read(&first, Some(actor), 447, "Speed"), Ok(24.0));
+    assert!(read(&next, Some(actor), 447, "Speed").is_err());
+    assert_eq!(read(&first, Some(actor), 447, "Weight"), Ok(0.25));
+    assert_eq!(read(&first, Some(actor), 675, "Index"), Ok(-3.0));
+    assert_eq!(read(&first, Some(actor), 675, "Injured"), Ok(0.0));
+    assert_eq!(read(&first, Some(actor), 645, ""), Ok(0.0));
+    assert_eq!(read(&next, Some(actor), 645, ""), Ok(1.0));
+    assert!(read(&first, Some(actor), 447, "Index").is_err());
+    assert!(read(&first, Some(actor), 675, "Weight").is_err());
+    assert!(read(&first, Some(FormId(OUTSIDE)), 645, "").is_err());
+    assert_eq!(read(&first, None, 645, ""), Err(UnknownReason::NoSubject));
+    assert_eq!(
+        read(&first, Some(actor), 675, ""),
+        Err(UnknownReason::ParameterMissing(0))
+    );
+}
+
+#[test]
+fn keyword_counts_need_a_complete_inventory_and_preserve_zero() {
+    let sources = sources();
+    let mut registry = RuntimeConditions::default();
+    let key = FormId(KEYWORD);
+    let stack = |count| InventoryStack {
+        count,
+        keywords: HashSet::from([key]),
+    };
+    registry
+        .inputs_mut()
+        .set_inventory(FormId(INSIDE), vec![stack(2), stack(5)]);
+    registry.inputs_mut().set_inventory(FormId(OUTSIDE), vec![]);
+    registry
+        .inputs_mut()
+        .set_inventory(FormId(GUARD), vec![stack(u32::MAX), stack(1)]);
+    let mut world = World::new();
+    world.insert_resource(registry);
+    let captured = Moment::now(&mut world);
+    let mut test = item(465);
+    let read = |id, test: &ConditionItem| read_input(&sources, &captured, Some(FormId(id)), test);
+    assert_eq!(read(INSIDE, &test), Err(UnknownReason::ParameterMissing(0)));
+    test.parameters[0].form = Some(key);
+    assert_eq!(read(INSIDE, &test), Ok(7.0));
+    assert_eq!(read(OUTSIDE, &test), Ok(0.0));
+    assert!(read(GUARD, &test).is_err());
+    assert!(read(0x999, &test).is_err());
+    test.parameters[0].form = Some(FormId(0x888));
+    assert_eq!(read(INSIDE, &test), Ok(0.0));
+    test.flags = Flags::USE_ALIASES;
+    assert!(read(INSIDE, &test).is_err());
+}
+
+#[test]
+fn weekdays_require_an_anchor_and_follow_midnight_across_a_week() {
+    let sources = sources();
+    let mut world = World::new();
+    let ask = |world: &mut World| read_input(&sources, &Moment::now(world), None, &item(170));
+    world.insert_resource(GameClock {
+        hour: 23.0,
+        days: 0.0,
+        timescale: 1.0,
+    });
+    assert_eq!(ask(&mut world), Err(UnknownReason::Function));
+    let mut registry = RuntimeConditions::default();
+    registry.inputs_mut().set_calendar(Weekday::Saturday, 3.0);
+    world.insert_resource(registry);
+    assert_eq!(ask(&mut world), Ok(6.0));
+    world.resource_mut::<GameClock>().advance(3600.0);
+    assert_eq!(ask(&mut world), Ok(0.0));
+    world.remove_resource::<GameClock>();
+    assert_eq!(ask(&mut world), Ok(2.0));
+    world
+        .resource_mut::<RuntimeConditions>()
+        .inputs_mut()
+        .set_calendar(Weekday::Monday, 1.5);
+    assert!(ask(&mut world).is_err());
+    world
+        .resource_mut::<RuntimeConditions>()
+        .register(170, |_| Ok(4.0))
+        .unwrap();
+    assert_eq!(ask(&mut world), Ok(4.0));
+}

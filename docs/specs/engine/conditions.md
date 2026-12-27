@@ -187,6 +187,27 @@ The synthetic SQLite tests in `conditions/tests/runtime.rs` exercise parameter t
 extension numbers, independent of game content. They do not establish the meaning of any of
 those functions. When a built-in takes over a number, move its case to the built-in tests.
 
+## Typed provider inputs
+
+A plugin can publish snapshots through `RuntimeConditions::inputs_mut()`. A registered callback
+takes priority over a typed reader. The following numbers are Creation Kit wiki revisions.
+
+* `set_graph` replaces the named variables of one reference. Names match exactly. GetGraphVariableInt
+  (23107) accepts integers and booleans, GetGraphVariableFloat (23548) accepts floats and
+  GetIsInjured (10914) reads the boolean Injured. An unknown variable or a type mismatch stays
+  unknown. An explicit Speed wins over the live ActorDrive speed. Using that movement input for
+  Speed is a Mudcrab convention inferred from GetAnimationVariableFloat (25074) and List of
+  Animation Variables (23193). It does not measure displacement.
+* `set_inventory` takes a complete snapshot for one actor or container. GetKeywordItemCount
+  (10963) sums the sizes of matching stacks. An empty inventory gives zero. Omit incomplete
+  inventories. Use `remove_reference` when the graph and inventory are no longer current.
+* `set_calendar` anchors GetDayOfWeek (10623) to the weekday at the start of the clock. In a
+  live world the GameClock supplies elapsed midnights. Tools without a clock use the supplied
+  midnight count. No starting day is assumed.
+
+The offline pack measurement has none of these inputs. It does not seed inventories, animation
+variables or a calendar to obtain answers.
+
 ## Console commands
 
 `ConditionCoverage` counts the conditions of the pack whose function the evaluator has, and names

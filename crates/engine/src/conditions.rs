@@ -8,7 +8,10 @@
 //! the records leave open has no answer, and the evaluator reports it. The place of a reference is
 //! the one that was authored, and the player is where the caller says. See `docs/specs/engine/conditions.md`.
 
+mod inputs;
 mod providers;
+
+pub use inputs::{AnimationValue, InventoryStack, RuntimeInputs, Weekday};
 
 pub use providers::{ProviderError, RuntimeConditions};
 
@@ -2985,10 +2988,7 @@ impl Moment {
             .map(|weather| weather.form_id);
         let since_start = std::time::UNIX_EPOCH.elapsed();
         Self {
-            providers: world
-                .get_resource::<RuntimeConditions>()
-                .cloned()
-                .unwrap_or_default(), // silent-ok: no provider leaves extension functions unknown.
+            providers: RuntimeConditions::capture(world, clock.map(|clock| clock.days())),
             view: ViewState::capture(world),
             player: player_place(world),
             hour: clock.map(|clock| clock.hour()),

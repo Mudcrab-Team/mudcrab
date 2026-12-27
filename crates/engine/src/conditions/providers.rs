@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use bevy::prelude::Resource;
+use bevy::prelude::{Resource, World};
+
+use super::RuntimeInputs;
 use condition_rules::{ConditionFunction, RuntimeQuery, UnknownReason};
 
 type Provider = dyn Fn(RuntimeQuery<'_>) -> Result<f32, UnknownReason> + Send + Sync;
@@ -14,6 +16,7 @@ type Provider = dyn Fn(RuntimeQuery<'_>) -> Result<f32, UnknownReason> + Send + 
 /// each provider. Replace the provider when its data changes, so older moments keep their data.
 #[derive(Resource, Clone, Default)]
 pub struct RuntimeConditions {
+    inputs: RuntimeInputs,
     functions: Arc<BTreeMap<u16, Arc<Provider>>>,
 }
 
@@ -33,6 +36,18 @@ pub enum ProviderError {
 }
 
 impl RuntimeConditions {
+    /// Publish typed inputs. Explicit callbacks have priority over these readers.
+    pub fn inputs_mut(&mut self) -> &mut RuntimeInputs {
+        &mut self.inputs
+    }
+
+    pub(super) fn capture(world: &mut World, days: Option<f64>) -> Self {
+        // silent-ok: the world can have no plugin providers.
+        let mut snapshot = world.get_resource::<Self>().cloned().unwrap_or_default();
+        snapshot.inputs.capture(world, days);
+        snapshot
+    }
+
     /// Supply a function from a snapshot of runtime state. Return an explicit unknown reason
     /// for missing inputs. The provider cannot replace a built-in or an existing registration.
     pub fn register(
@@ -58,10 +73,9 @@ impl RuntimeConditions {
     }
 
     pub(super) fn answer(&self, query: RuntimeQuery<'_>) -> Result<f32, UnknownReason> {
-        let provider = self
-            .functions
-            .get(&query.function)
-            .ok_or(UnknownReason::Function)?;
-        provider(query)
+        match self.functions.get(&query.function) {
+            Some(provider) => provider(query),
+            None => self.inputs.answer(query),
+        }
     }
 }
