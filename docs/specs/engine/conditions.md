@@ -20,7 +20,8 @@ rules has been compared with the running game.
 | Global, form list | Their records; `GameHour` follows the game clock |
 | Hour | Game clock |
 | Disabled | Script state, then the authored flag |
-| Quest stage, quest running, quest alias, faction rank | Script state only |
+| Faction rank | Script state, then the record of the actor, through its templates |
+| Quest stage, quest running, quest alias | Script state only |
 
 These cases have no answer:
 
@@ -32,9 +33,21 @@ These cases have no answer:
 - Everything about inventories, equipment, actor values, spells, perks, relationships, dialogue,
   scenes, story events, death and distances.
 
-The place of a reference is the authored one, also after something moved it. Conditions that ask
-about an alias or a script variable of "the" quest need to know which quest that is. The lists do not
-name it, so for dialogue, packages and scenes the caller must pass it.
+The place of a reference is the authored one, also after something moved it. An actor that a script
+removed from a faction still counts as a member, because the script host has no `RemoveFromFaction`.
+
+Conditions that ask about an alias or a script variable of "the" quest need to know which quest that
+is. The lists do not name it. It is found from the record that holds the list:
+
+| Record | Quest |
+| --- | --- |
+| `QUST` | The record itself |
+| `INFO` | `DIAL/QNAM` of its topic. The topic comes from the table `info_topics` |
+| `PACK` | `QNAM` in front of `PKCU`. Later ones are inputs of the package template |
+| `SCEN` | The last `PNAM`. Earlier ones are packages of its actions |
+
+Other records have no quest. A pack from an older converter has no `info_topics`, and one from the
+legacy reader has it empty: the quest of a dialogue line is unknown then.
 
 ## Console commands
 
@@ -43,8 +56,8 @@ the most frequent other functions.
 
 `EvaluateConditions <record id> [subject id] [target id] [quest id]` answers every list of a record
 and names each condition without an answer. The ids are hexadecimal, and `-` means none. Without a
-subject the player is asked. For a quest, the quest defaults to the record itself. The conditions of
-perk effects are not included, because they need the actors of their entry point.
+subject the player is asked. The quest defaults to the one that the record belongs to. The
+conditions of perk effects are not included, because they need the actors of their entry point.
 
 ## Measuring a pack
 

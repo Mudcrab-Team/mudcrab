@@ -4,8 +4,8 @@
 //! two console commands show the result. Nothing in the game uses the answers yet.
 //!
 //! [`EngineFacts`] answers from the records of the pack, the state that scripts changed and the
-//! game clock. The engine has no inventories, factions, dialogue or AI yet, so questions about
-//! those have no answer, and the evaluator reports them. The place of a reference is the one that
+//! game clock. The engine has no inventories, dialogue or AI yet, so questions about those have no
+//! answer, and the evaluator reports them. The place of a reference is the one that
 //! was authored. See `docs/specs/engine/conditions.md`.
 
 use std::cell::RefCell;
@@ -36,9 +36,10 @@ const CELL_SIDE: f64 = 4096.0;
 const INITIALLY_DISABLED: u32 = 0x800;
 /// `NPC_/ACBS` flag of a female actor.
 const ACBS_FEMALE: u32 = 0x1;
-/// Offset of the template flags in `NPC_/ACBS`, and the flags for traits and keywords.
+/// Offset of the template flags in `NPC_/ACBS`, and the flags for the parts that are read here.
 const ACBS_TEMPLATE_FLAGS: usize = 18;
 const USE_TRAITS: u16 = 0x0001;
+const USE_FACTIONS: u16 = 0x0004;
 const USE_KEYWORDS: u16 = 0x1000;
 
 /// One condition list of a record.
@@ -149,16 +150,20 @@ fn read_item(row: &Row<'_>) -> rusqlite::Result<ConditionItem> {
 struct Fields(Vec<shared::records::ArchivedSubRecord>);
 
 impl Fields {
+    /// Every subrecord with this tag.
+    fn all(&self, tag: &[u8; 4]) -> impl DoubleEndedIterator<Item = &[u8]> {
+        let fields = self.0.iter().filter(move |field| field.tag == *tag);
+        fields.map(|field| field.data.as_slice())
+    }
+
     /// The first subrecord with this tag.
     fn find(&self, tag: &[u8; 4]) -> Option<&[u8]> {
-        let field = self.0.iter().find(|field| field.tag == *tag)?;
-        Some(&field.data)
+        self.all(tag).next()
     }
 
     /// The record that a subrecord names. A link of 0 names none.
     fn link(&self, tag: &[u8; 4]) -> Option<u32> {
-        let data = self.find(tag)?.try_into().ok()?; // silent-ok: a link of another size names nothing.
-        Some(u32::from_le_bytes(data)).filter(|id| *id != 0)
+        linked(self.find(tag)?)
     }
 
     /// The records in a subrecord that is a plain list, such as `KWDA`.
@@ -167,6 +172,12 @@ impl Fields {
         let (words, _) = self.find(tag).unwrap_or_default().as_chunks::<4>();
         words.iter().map(|word| u32::from_le_bytes(*word)).collect()
     }
+}
+
+/// The record that a plain link names. A link of 0 names none.
+fn linked(data: &[u8]) -> Option<u32> {
+    let id = data.try_into().ok()?; // silent-ok: a link of another size names nothing.
+    Some(u32::from_le_bytes(id)).filter(|id| *id != 0)
 }
 
 /// The game state as far as the engine knows it.
@@ -298,6 +309,29 @@ impl<'a> EngineFacts<'a> {
         None
     }
 
+    /// The quest that the conditions of a record belong to. `None` when the record has no quest, and
+    /// for dialogue also when an older converter or the legacy reader wrote the pack.
+    fn owning_quest(&self, owner: u32, owner_kind: &str) -> Option<FormId> {
+        let quest = match owner_kind {
+            "QUST" => return Some(FormId(owner)),
+            "INFO" => {
+                let topic =
+                    self.column("SELECT topic_id FROM info_topics WHERE info_id = ?1", owner)?;
+                self.fields(topic, "DIAL")?.link(b"QNAM")?
+            }
+            // The inputs of the package template follow after `PKCU` and use the same tag.
+            "PACK" => {
+                let fields = self.fields(owner, "PACK")?;
+                let mut own = fields.0.iter().take_while(|field| field.tag != *b"PKCU");
+                linked(&own.find(|field| field.tag == *b"QNAM")?.data)?
+            }
+            // The packages of the scene's actions use the same tag and come before the quest.
+            "SCEN" => linked(self.fields(owner, "SCEN")?.all(b"PNAM").next_back()?)?,
+            _ => return None,
+        };
+        (self.record_type(quest)? == "QUST").then_some(FormId(quest))
+    }
+
     /// The location of the place where a reference was put. `Some(None)` when that place has none.
     fn location(&self, reference: FormId) -> Option<Option<u32>> {
         let cell = self.cell(reference)?;
@@ -346,10 +380,9 @@ impl GameState for EngineFacts<'_> {
             return Some(vec![record]);
         }
         let list = self.fields(record.0, "FLST")?;
-        let entries = list.0.iter().filter(|field| field.tag == *b"LNAM");
-        entries
-            .map(|field| {
-                let id = field.data.as_slice().try_into().ok()?; // silent-ok: a damaged entry leaves the list unknown.
+        list.all(b"LNAM")
+            .map(|data| {
+                let id = data.try_into().ok()?; // silent-ok: a damaged entry leaves the list unknown.
                 Some(FormId(u32::from_le_bytes(id)))
             })
             .collect()
@@ -383,9 +416,20 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn faction_rank(&self, reference: FormId, faction: FormId) -> Option<Option<i8>> {
-        // Only ranks that a script set. The authored memberships are not loaded.
-        let rank = self.scripts?.factions.get(&(reference.0, faction.0))?;
-        Some(Some(i8::try_from(*rank).ok()?)) // silent-ok: a rank outside the format is no answer.
+        let key = (reference.0, faction.0);
+        if let Some(rank) = self.scripts.and_then(|scripts| scripts.factions.get(&key)) {
+            return Some(Some(i8::try_from(*rank).ok()?)); // silent-ok: a rank outside the format is no answer.
+        }
+        let actor = self.actor_part(self.authored_base(reference)?, USE_FACTIONS)?;
+        for entry in actor.all(b"SNAM") {
+            // The faction, its rank and three unused bytes.
+            let entry: &[u8; 8] = entry.try_into().ok()?; // silent-ok: a damaged entry leaves the memberships unknown.
+            let [a, b, c, d, rank, ..] = *entry;
+            if u32::from_le_bytes([a, b, c, d]) == faction.0 {
+                return Some(Some(i8::from_le_bytes([rank])));
+            }
+        }
+        Some(None)
     }
 
     fn global_value(&self, global: FormId) -> Option<f32> {
@@ -604,13 +648,13 @@ fn evaluate_command() -> ConsoleCommand {
             if lists.is_empty() {
                 return Err(format!("{owner:08X} has no condition lists"));
             }
-            // The aliases in the conditions of a quest are its own.
-            if scope.quest.is_none() && lists[0].owner_kind == "QUST" {
-                scope.quest = Some(FormId(owner));
-            }
             let hour = world.get_resource::<GameClock>().map(|clock| clock.hour);
             let scripts = crate::papyrus_plugin::script_state(world);
             let facts = EngineFacts::new(&connection, scripts.as_deref(), hour);
+            // Aliases and script variables in the conditions are the ones of this quest.
+            if scope.quest.is_none() {
+                scope.quest = facts.owning_quest(owner, &lists[0].owner_kind);
+            }
             let mut lines: Vec<_> = lists
                 .iter()
                 .flat_map(|list| describe(owner, list, scope, &facts))
@@ -711,6 +755,12 @@ mod tests {
     const LEVELED_LIST: u32 = 0x113;
     const QUEST: u32 = 0x120;
     const PERK: u32 = 0x121;
+    const TOPIC: u32 = 0x122;
+    const LINE: u32 = 0x123;
+    const PACKAGE: u32 = 0x124;
+    const SCENE: u32 = 0x125;
+    const GUARDS: u32 = 0x130;
+    const TRADERS: u32 = 0x131;
     /// References.
     const INSIDE: u32 = 0x200;
     const OUTSIDE: u32 = 0x201;
@@ -730,6 +780,12 @@ mod tests {
         id.to_le_bytes().to_vec()
     }
 
+    fn membership(faction: u32, rank: i8) -> Vec<u8> {
+        let mut data = link(faction);
+        data.extend([rank.to_le_bytes()[0], 0, 0, 0]);
+        data
+    }
+
     fn pack() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
         connection
@@ -742,6 +798,8 @@ mod tests {
                     grid_y INTEGER);
                  CREATE TABLE cell_environment(cell_id INTEGER PRIMARY KEY, location_id INTEGER);
                  CREATE TABLE perks(id INTEGER PRIMARY KEY, conditions_complete INTEGER);
+                 CREATE TABLE info_topics(info_id INTEGER PRIMARY KEY, topic_id INTEGER);
+                 INSERT INTO info_topics VALUES (291, 290);
                  CREATE TABLE condition_lists(owner_id INTEGER, owner_kind TEXT,
                     parent_index INTEGER, after_tag TEXT, after_index INTEGER, complete INTEGER);
                  CREATE TABLE record_conditions(owner_id INTEGER, owner_kind TEXT,
@@ -769,7 +827,7 @@ mod tests {
                     (288, 'QUST', 0, 3, 0, 4, NULL, NULL, 9999, NULL, NULL, 'text', 0, NULL, NULL, 2, 513, 7);",
             )
             .unwrap();
-        let records: [(u32, &str, Vec<Field>); 11] = [
+        let records: [(u32, &str, Vec<Field>); 16] = [
             (NORD, "RACE", vec![(*b"KWDA", link(RACE_KEYWORD))]),
             (VOICE, "VTYP", vec![]),
             (
@@ -797,22 +855,50 @@ mod tests {
                     (*b"RNAM", link(NORD)),
                     (*b"VTCK", link(VOICE)),
                     (*b"KWDA", link(KEYWORD)),
+                    (*b"SNAM", membership(GUARDS, 2)),
+                    (*b"SNAM", membership(TRADERS, -1)),
                 ],
             ),
             (
                 COPY,
                 "NPC_",
-                vec![(*b"ACBS", acbs(false, USE_TRAITS)), (*b"TPLT", link(WOMAN))],
+                vec![
+                    (*b"ACBS", acbs(false, USE_TRAITS | USE_FACTIONS)),
+                    (*b"TPLT", link(WOMAN)),
+                    // Not used, because the factions come from the template.
+                    (*b"SNAM", membership(GUARDS, 5)),
+                ],
             ),
             (
                 LEVELED,
                 "NPC_",
                 vec![
-                    (*b"ACBS", acbs(false, USE_TRAITS)),
+                    (*b"ACBS", acbs(false, USE_TRAITS | USE_FACTIONS)),
                     (*b"TPLT", link(LEVELED_LIST)),
                 ],
             ),
             (LEVELED_LIST, "LVLN", vec![]),
+            (QUEST, "QUST", vec![]),
+            (TOPIC, "DIAL", vec![(*b"QNAM", link(QUEST))]),
+            (
+                PACKAGE,
+                "PACK",
+                vec![
+                    (*b"QNAM", link(QUEST)),
+                    (*b"PKCU", vec![0; 12]),
+                    (*b"QNAM", link(TOPIC)),
+                ],
+            ),
+            (
+                PACKAGE + 0x100,
+                "PACK",
+                vec![(*b"PKCU", vec![0; 12]), (*b"QNAM", link(QUEST))],
+            ),
+            (
+                SCENE,
+                "SCEN",
+                vec![(*b"PNAM", link(PACKAGE)), (*b"PNAM", link(QUEST))],
+            ),
         ];
         for (id, record_type, fields) in records {
             let record = ArchivedRecordData {
@@ -905,6 +991,52 @@ mod tests {
         assert_eq!(facts.base_record(FormId(GUARD)), None);
         assert_eq!(facts.sex(FormId(GUARD)), None);
         assert_eq!(facts.race(FormId(GUARD)), None);
+    }
+
+    #[test]
+    fn factions_come_from_the_actor_record_unless_a_script_set_a_rank() {
+        let connection = pack();
+        let mut scripts = WorldState::default();
+        scripts.factions.insert((OUTSIDE, GUARDS), 4);
+        scripts.factions.insert((OUTSIDE, NORD), 1000);
+        let rank = |facts: &EngineFacts<'_>, reference, faction| {
+            facts.faction_rank(FormId(reference), FormId(faction))
+        };
+        let authored = EngineFacts::new(&connection, None, None);
+        assert_eq!(rank(&authored, OUTSIDE, GUARDS), Some(Some(2)));
+        assert_eq!(rank(&authored, OUTSIDE, TRADERS), Some(Some(-1)));
+        assert_eq!(rank(&authored, OUTSIDE, NORD), Some(None));
+        // The template provides the factions.
+        assert_eq!(rank(&authored, INSIDE, GUARDS), Some(Some(2)));
+        // A leveled list picks the actor.
+        assert_eq!(rank(&authored, GUARD, GUARDS), None);
+
+        let changed = EngineFacts::new(&connection, Some(&scripts), None);
+        assert_eq!(rank(&changed, OUTSIDE, GUARDS), Some(Some(4)));
+        assert_eq!(rank(&changed, OUTSIDE, TRADERS), Some(Some(-1)));
+        assert_eq!(rank(&changed, OUTSIDE, NORD), None);
+        assert_eq!(rank(&changed, INSIDE, GUARDS), Some(Some(2)));
+        assert_eq!(changed.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_record_finds_the_quest_that_its_conditions_belong_to() {
+        let connection = pack();
+        let facts = EngineFacts::new(&connection, None, None);
+        for (owner, kind) in [
+            (QUEST, "QUST"),
+            (LINE, "INFO"),
+            (PACKAGE, "PACK"),
+            (SCENE, "SCEN"),
+        ] {
+            let quest = facts.owning_quest(owner, kind);
+            assert_eq!(quest, Some(FormId(QUEST)), "{kind}");
+        }
+        // This package has a quest only as an input of its template.
+        assert_eq!(facts.owning_quest(PACKAGE + 0x100, "PACK"), None);
+        assert_eq!(facts.owning_quest(LINE + 1, "INFO"), None);
+        assert_eq!(facts.owning_quest(NORD, "RACE"), None);
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
     }
 
     #[test]
@@ -1106,7 +1238,7 @@ mod tests {
                 let scope = Scope {
                     subject: Some(FormId(u32::from_str_radix(&subject, 16).unwrap())),
                     target: Some(FormId(PLAYER_REFERENCE)),
-                    quest: (list.owner_kind == "QUST").then_some(FormId(owner)),
+                    quest: facts.owning_quest(owner, &list.owner_kind),
                 };
                 let evaluation = evaluate(&items, scope, &Functions(&facts));
                 match evaluation.verdict {
