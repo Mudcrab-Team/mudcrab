@@ -296,18 +296,16 @@ impl<'a> Dialogue<'a> {
         if self.facts.is_dead(self.speaker) == Some(true) {
             return Err(format!("{:08X} is dead", self.speaker.0));
         }
-        let mut menu = self.menu()?;
-        let mut step = match &menu.blocking {
-            Some(topic) => self.tell(&topic.lines)?,
-            None => self.tell_answer(self.greeting(&menu)?)?,
-        };
-        // A topic whose line cannot be said again is no choice.
-        if let Some(topic) = &menu.blocking
-            && self.answer(topic.id)? == Answer::Nothing
-        {
-            menu = self.menu()?;
+        let menu = self.menu()?;
+        let mut step = self.tell_answer(self.greeting(&menu)?)?;
+        if !step.ends && step.choices.is_empty() {
+            let menu = if step.said.is_empty() {
+                menu
+            } else {
+                self.menu()?
+            };
+            self.offer(&menu, &mut step);
         }
-        self.offer(&menu, &mut step);
         Ok(self.finished(step))
     }
 

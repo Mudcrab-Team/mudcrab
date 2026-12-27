@@ -67,30 +67,119 @@ pub(crate) fn places(decoded: &ReadResult) -> HashMap<u32, (u32, usize)> {
     places
 }
 
-/// Order the lines of a topic. They come in the order of the plugins with the line that each one
-/// says it follows: `None` when it does not say, 0 for the first line of the topic.
-fn in_order(mut waiting: Vec<(u32, Option<u32>)>) -> Vec<u32> {
-    let mut ordered = Vec::with_capacity(waiting.len());
-    while !waiting.is_empty() {
-        let before = waiting.len();
-        waiting.retain(|&(line, previous)| {
-            let place = match previous {
-                None => Some(ordered.len()),
-                Some(0) => Some(0),
-                Some(previous) => ordered
-                    .iter()
-                    .position(|earlier| *earlier == previous)
-                    .map(|place| place + 1),
-            };
-            if let Some(place) = place {
-                ordered.insert(place, line);
-            }
-            place.is_none()
-        });
-        // The line before is not in this topic, or the lines follow each other in a circle.
-        if waiting.len() == before {
-            ordered.push(waiting.remove(0).0);
+/// Order the lines of a topic in linear time. They come in the order of the plugins with the line
+/// that each one says it follows: `None` when it does not say, 0 for the first line of the topic.
+fn in_order(lines: Vec<(u32, Option<u32>)>) -> Vec<u32> {
+    let n = lines.len();
+    let mut next: Vec<Option<usize>> = vec![None; n];
+    let mut head: Option<usize> = None;
+    let mut tail: Option<usize> = None;
+    let mut placed_idx: HashMap<u32, usize> = HashMap::with_capacity(n);
+    let mut is_placed = vec![false; n];
+    let mut waiting_on: HashMap<u32, Vec<usize>> = HashMap::new();
+    let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
+
+    let place_at_tail = |node: usize,
+                         head: &mut Option<usize>,
+                         tail: &mut Option<usize>,
+                         next: &mut [Option<usize>]| {
+        if let Some(t) = *tail {
+            next[t] = Some(node);
+        } else {
+            *head = Some(node);
         }
+        *tail = Some(node);
+    };
+    let place_at_head = |node: usize,
+                         head: &mut Option<usize>,
+                         tail: &mut Option<usize>,
+                         next: &mut [Option<usize>]| {
+        next[node] = *head;
+        *head = Some(node);
+        if tail.is_none() {
+            *tail = Some(node);
+        }
+    };
+    let splice_after = |prev: usize,
+                        node: usize,
+                        tail: &mut Option<usize>,
+                        next: &mut [Option<usize>]| {
+        next[node] = next[prev];
+        next[prev] = Some(node);
+        if *tail == Some(prev) {
+            *tail = Some(node);
+        }
+    };
+
+    for (i, &(line, previous)) in lines.iter().enumerate() {
+        match previous {
+            None => {
+                place_at_tail(i, &mut head, &mut tail, &mut next);
+                placed_idx.insert(line, i);
+                is_placed[i] = true;
+                queue.push_back(i);
+            }
+            Some(0) => {
+                place_at_head(i, &mut head, &mut tail, &mut next);
+                placed_idx.insert(line, i);
+                is_placed[i] = true;
+                queue.push_back(i);
+            }
+            Some(prev_id) => {
+                if let Some(&prev_node) = placed_idx.get(&prev_id) {
+                    splice_after(prev_node, i, &mut tail, &mut next);
+                    placed_idx.insert(line, i);
+                    is_placed[i] = true;
+                    queue.push_back(i);
+                } else {
+                    waiting_on.entry(prev_id).or_default().push(i);
+                }
+            }
+        }
+        while let Some(ready) = queue.pop_front() {
+            let ready_line = lines[ready].0;
+            if let Some(children) = waiting_on.remove(&ready_line) {
+                for child in children {
+                    if !is_placed[child] {
+                        splice_after(ready, child, &mut tail, &mut next);
+                        placed_idx.insert(lines[child].0, child);
+                        is_placed[child] = true;
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+
+    // Any remaining lines name a line not in this topic, or form a cycle.
+    for i in 0..n {
+        if is_placed[i] {
+            continue;
+        }
+        place_at_tail(i, &mut head, &mut tail, &mut next);
+        placed_idx.insert(lines[i].0, i);
+        is_placed[i] = true;
+        queue.push_back(i);
+        while let Some(ready) = queue.pop_front() {
+            let ready_line = lines[ready].0;
+            if let Some(children) = waiting_on.remove(&ready_line) {
+                for child in children {
+                    if !is_placed[child] {
+                        splice_after(ready, child, &mut tail, &mut next);
+                        placed_idx.insert(lines[child].0, child);
+                        is_placed[child] = true;
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(n);
+    let mut cursor = head;
+    while let Some(node) = cursor {
+        ordered.push(lines[node].0);
+        cursor = next[node];
     }
     ordered
 }
@@ -104,6 +193,18 @@ pub(crate) fn insert(
         "INSERT OR REPLACE INTO info_topics(info_id, topic_id, position) VALUES (?1, ?2, ?3)",
     )?
     .execute(rusqlite::params![line, topic, position])?;
+    Ok(())
+}
+
+pub(crate) fn delete_info(tx: &Transaction<'_>, info_id: u32) -> Result<()> {
+    tx.prepare_cached("DELETE FROM info_topics WHERE info_id=?1")?
+        .execute([info_id])?;
+    Ok(())
+}
+
+pub(crate) fn delete_topic(tx: &Transaction<'_>, topic_id: u32) -> Result<()> {
+    tx.prepare_cached("DELETE FROM info_topics WHERE topic_id=?1")?
+        .execute([topic_id])?;
     Ok(())
 }
 

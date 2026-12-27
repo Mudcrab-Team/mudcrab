@@ -1022,7 +1022,7 @@ fn truncated_trailing_prke_records_omission_without_surviving_effect_block() {
     let mut omissions = ProjectionOmissions::default();
     super::perks::insert_record(
         &tx,
-        &super::gameplay_common::Links { master: &master },
+        &super::gameplay_common::Links::new(&master),
         &canonical,
         &canonical,
         Some(&sections),

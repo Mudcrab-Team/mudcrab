@@ -163,6 +163,8 @@ struct Talk {
     said: Vec<String>,
     /// `None` while the answer is worked out.
     choices: Option<Vec<(u32, String)>>,
+    /// Whether the actor has already spoken in this conversation.
+    spoke: bool,
     walk_away: Option<u32>,
     /// The place of the marked choice.
     marked: usize,
@@ -206,6 +208,7 @@ impl Conversation {
             name: None,
             said: Vec::new(),
             choices: None,
+            spoke: false,
             walk_away: None,
             marked: 0,
             first: 0,
@@ -238,8 +241,8 @@ impl Conversation {
         if let Some(talk) = self.talk.take() {
             // Who leaves before the first words gets no farewell.
             self.question = talk
-                .choices
-                .map(|_| (talk.speaker, Ask::Leave(talk.walk_away)));
+                .spoke
+                .then_some((talk.speaker, Ask::Leave(talk.walk_away)));
             self.asked += 1;
             self.closing = true;
         }
@@ -262,6 +265,7 @@ impl Conversation {
             talk.name = name;
             talk.said = step.said;
             talk.choices = Some(step.choices);
+            talk.spoke = true;
             talk.walk_away = step.walk_away;
             talk.marked = 0;
             talk.first = 0;

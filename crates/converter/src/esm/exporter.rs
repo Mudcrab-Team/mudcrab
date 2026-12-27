@@ -933,6 +933,9 @@ fn export_records(
     let has_perk_tables = order.is_some() || has_tables(&crate::esm::perks::PERK_TABLES)?;
     let has_condition_tables =
         order.is_some() || has_tables(&crate::esm::condition_lists::CONDITION_LIST_TABLES)?;
+    let has_info_topics_table =
+        order.is_some() || has_tables(&crate::esm::info_topics::INFO_TOPIC_TABLES)?;
+    let mut changed_condition_targets: Vec<u32> = Vec::new();
     if runtime_views && (order.is_some() || subset_sources.is_none()) {
         tx.prepare_cached("DELETE FROM movement_types")?
             .execute([])?;
@@ -1069,6 +1072,9 @@ fn export_records(
             if record.is_deleted() {
                 delete_reference_scripts(&tx, form_id, scalar_script_storage)?;
                 clear_reference_placement(&tx, form_id)?;
+                if has_condition_tables {
+                    crate::esm::condition_lists::delete_record(&tx, form_id)?;
+                }
                 super::reference_links::forget_subset_source(&tx, form_id)?;
                 tx.prepare_cached("DELETE FROM records WHERE form_id=?1")?
                     .execute([form_id])?;
@@ -1080,6 +1086,9 @@ fn export_records(
                     .execute([form_id])?;
                 }
                 unavailable_link_targets.push(form_id);
+                if has_condition_tables {
+                    changed_condition_targets.push(form_id);
+                }
                 continue;
             }
         }
@@ -1090,6 +1099,19 @@ fn export_records(
             && form_id != 0
             && !record.is_deleted()
             && super::reference_links::target_kind_changed(&tx, form_id, &record.record_type)?;
+        let condition_target_changed = order.is_none()
+            && runtime_views
+            && has_condition_tables
+            && form_id != 0
+            && (record.is_deleted()
+                || tx
+                    .prepare_cached("SELECT record_type FROM records WHERE form_id=?1")?
+                    .query_row([form_id], |row| row.get::<_, String>(0))
+                    .optional()?
+                    .is_some_and(|stored_type| stored_type != type_str));
+        if condition_target_changed {
+            changed_condition_targets.push(form_id);
+        }
         let blob = serialize_subrecords(&record.subrecords);
         let insert = records_insert.as_mut().expect("nonempty record loop");
         insert_canonical_record(
@@ -1174,11 +1196,21 @@ fn export_records(
             }
             crate::esm::condition_lists::insert_record(
                 &tx,
-                &crate::esm::gameplay_common::Links { master },
+                &crate::esm::gameplay_common::Links::with_stored(
+                    master,
+                    order.is_none().then_some(&tx),
+                ),
                 record,
                 perk_rejections.and_then(|map| map.get(&form_id)),
                 &mut omissions,
             )?;
+        }
+        if order.is_none() && has_info_topics_table && record.is_deleted() {
+            if record.record_type == *b"INFO" {
+                crate::esm::info_topics::delete_info(&tx, form_id)?;
+            } else if record.record_type == *b"DIAL" {
+                crate::esm::info_topics::delete_topic(&tx, form_id)?;
+            }
         }
         if let Some(place) = line_places.get(&form_id) {
             crate::esm::info_topics::insert(&tx, form_id, *place)?;
@@ -1188,7 +1220,10 @@ fn export_records(
             "PERK" if has_perk_tables => {
                 crate::esm::perks::insert_record(
                     &tx,
-                    &crate::esm::gameplay_common::Links { master },
+                    &crate::esm::gameplay_common::Links::with_stored(
+                        master,
+                        order.is_none().then_some(&tx),
+                    ),
                     record,
                     canonical_record,
                     perk_rejections.and_then(|map| map.get(&form_id)),
@@ -1533,6 +1568,13 @@ fn export_records(
             &available_link_targets,
             &master.keys().copied().collect::<Vec<_>>(),
         )?;
+        if runtime_views && has_condition_tables && !changed_condition_targets.is_empty() {
+            crate::esm::condition_lists::refresh_incoming(
+                &tx,
+                &crate::esm::gameplay_common::Links::with_stored(master, Some(&tx)),
+                &changed_condition_targets,
+            )?;
+        }
     }
     // Derived snapshots like the actor model catalog and the grass tables: only a full load-order
     // export owns them, so the movement annotator's subset export leaves them alone, and

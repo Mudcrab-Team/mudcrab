@@ -334,9 +334,14 @@ pub struct RecordCache {
     /// The placed references of each actor record, read when a unique actor is first needed.
     placed_actors: RefCell<Option<HashMap<u32, Vec<u32>>>>,
     /// The quest aliases that give a faction, keyword or item, read when one is first needed.
-    givers: RefCell<Option<Rc<Givers>>>,
+    /// The inner `Option` is `None` when the scan failed or any quest could not be read.
+    givers: RefCell<Option<Option<Rc<Givers>>>>,
     /// The items that a leveled list can give.
     leveled_items: RefCell<HashMap<u32, Rc<HashSet<u32>>>>,
+    /// Memoized authored `start_items` results when `scripts` is `None`.
+    start_items: RefCell<HashMap<(u32, u32), Option<u32>>>,
+    /// Memoized authored `faction_rank` results when `scripts` is `None`.
+    faction_ranks: RefCell<HashMap<(u32, u32), Option<Option<i8>>>>,
     relationships: RefCell<Option<Relationships>>,
     /// The types of the records and the authored base records of the references that were asked.
     types: RefCell<HashMap<u32, String>>,
@@ -731,16 +736,41 @@ impl<'a> EngineFacts<'a> {
         (self.record_type(quest)? == "QUST").then_some(FormId(quest))
     }
 
-    /// How a quest starts. `None` when the record is no quest.
+    /// How a quest starts. `None` when the record is no quest or lost condition fields in conversion.
     pub(crate) fn quest_start(&self, quest: u32) -> Option<Rc<QuestStart>> {
         if let Some(known) = self.cache.quest_starts.borrow().get(&quest) {
             return known.clone();
         }
-        let start = self.fields(quest, "QUST").and_then(|fields| {
-            QuestStart::read(&fields.0, |candidate, flags| {
-                self.alias_candidate(candidate, flags)
+        let incomplete_conditions = self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM condition_lists
+                    WHERE owner_id = ?1 AND owner_kind = 'QUST' AND complete = 0
+                )",
+            )
+            .and_then(|mut statement| statement.query_row([quest], |row| row.get::<_, bool>(0)));
+        let lost_conditions = match incomplete_conditions {
+            Ok(lost) => lost,
+            Err(error) => {
+                // Minimal test databases without `condition_lists` have no lost condition lists.
+                if error.to_string().contains("no such table: condition_lists") {
+                    false
+                } else {
+                    self.faults.borrow_mut().push(error.to_string());
+                    return None;
+                }
+            }
+        };
+        let start = if lost_conditions {
+            None
+        } else {
+            self.fields(quest, "QUST").and_then(|fields| {
+                QuestStart::read(&fields.0, |candidate, flags| {
+                    self.alias_candidate(candidate, flags)
+                })
             })
-        });
+        };
         let start = start.map(Rc::new);
         self.cache
             .quest_starts
@@ -899,7 +929,7 @@ impl<'a> EngineFacts<'a> {
         Some(u32::from_le_bytes(*flags))
     }
 
-    fn givers(&self) -> Rc<Givers> {
+    fn givers(&self) -> Option<Rc<Givers>> {
         if let Some(known) = &*self.cache.givers.borrow() {
             return known.clone();
         }
@@ -911,28 +941,48 @@ impl<'a> EngineFacts<'a> {
                     .query_map([], |row| row.get(0))?
                     .collect::<rusqlite::Result<Vec<u32>>>()
             });
+        let Some(quests) = self.read(quests.map(Some)) else {
+            *self.cache.givers.borrow_mut() = Some(None);
+            return None;
+        };
         let mut givers = HashMap::<_, Vec<_>>::new();
-        for quest in self.read(quests.map(Some)).into_iter().flatten() {
-            let Some(start) = self.quest_start(quest) else {
+        for quest in quests {
+            if let Some(start) = self.quest_start(quest) {
+                for (alias, gift, holder) in start.gifts() {
+                    givers.entry(*gift).or_default().push(Giver {
+                        quest,
+                        alias: *alias,
+                        with_game: start.starts_with_game(),
+                        holder: *holder,
+                    });
+                }
                 continue;
+            }
+            // A quest whose start could not be read may still hold alias gifts, unless its fields
+            // decoded cleanly with no aliases at all.
+            let Some(fields) = self.fields(quest, "QUST") else {
+                *self.cache.givers.borrow_mut() = Some(None);
+                return None;
             };
-            for (alias, gift, holder) in start.gifts() {
-                givers.entry(*gift).or_default().push(Giver {
-                    quest,
-                    alias: *alias,
-                    with_game: start.starts_with_game(),
-                    holder: *holder,
-                });
+            if fields
+                .0
+                .iter()
+                .any(|field| matches!(&field.tag, b"ALST" | b"ALLS"))
+            {
+                *self.cache.givers.borrow_mut() = Some(None);
+                return None;
             }
         }
-        let givers = Rc::new(givers);
+        let givers = Some(Rc::new(givers));
         *self.cache.givers.borrow_mut() = Some(givers.clone());
         givers
     }
 
     /// Whether a quest that runs, or that may run, can have given something to a reference.
     fn may_be_given(&self, reference: FormId, gift: Gift) -> bool {
-        let givers = self.givers();
+        let Some(givers) = self.givers() else {
+            return true;
+        };
         // silent-ok: no alias gives it.
         givers.get(&gift).into_iter().flatten().any(|giver| {
             let changed = self
@@ -989,6 +1039,26 @@ impl<'a> EngineFacts<'a> {
     /// How many items of a kind a reference has before a script gives it some. `None` when a
     /// leveled list, an outfit or a quest can add one.
     pub(crate) fn start_items(&self, reference: FormId, item: FormId) -> Option<u32> {
+        if self.scripts.is_none()
+            && let Some(&cached) = self
+                .cache
+                .start_items
+                .borrow()
+                .get(&(reference.0, item.0))
+        {
+            return cached;
+        }
+        let result = self.compute_start_items(reference, item);
+        if self.scripts.is_none() {
+            self.cache
+                .start_items
+                .borrow_mut()
+                .insert((reference.0, item.0), result);
+        }
+        result
+    }
+
+    fn compute_start_items(&self, reference: FormId, item: FormId) -> Option<u32> {
         let kind = self.record_type(item.0)?;
         if !WEARABLE.contains(&kind.as_str()) && !OTHER_ITEMS.contains(&kind.as_str()) {
             return None;
@@ -1138,7 +1208,7 @@ impl<'a> EngineFacts<'a> {
         if u32::from_le_bytes(*kind) != ABILITY {
             return Some(Vec::new());
         }
-        Some(fields.links(b"EFID"))
+        Some(fields.all(b"EFID").filter_map(linked).collect())
     }
 
     /// Whether an ability with an effect of this kind works on an actor. `None` when a quest or a
@@ -1162,12 +1232,17 @@ impl<'a> EngineFacts<'a> {
                 None => open = true,
             }
         }
-        open |= self.givers().keys().any(|gift| match gift {
-            Gift::Spell(spell) => {
-                gives(*spell) != Some(false) && self.may_be_given(reference, *gift)
+        match self.givers() {
+            Some(givers) => {
+                open |= givers.keys().any(|gift| match gift {
+                    Gift::Spell(spell) => {
+                        gives(*spell) != Some(false) && self.may_be_given(reference, *gift)
+                    }
+                    Gift::Faction(_) | Gift::Keyword(_) | Gift::Item(_) | Gift::Essential => false,
+                });
             }
-            Gift::Faction(_) | Gift::Keyword(_) | Gift::Item(_) | Gift::Essential => false,
-        });
+            None => open = true,
+        }
         (!open).then_some(false)
     }
 
@@ -1190,7 +1265,10 @@ impl<'a> EngineFacts<'a> {
     /// Everything that an actor may have on: what it carries, its outfit and its skin.
     fn possible_clothes(&self, reference: FormId) -> Option<HashSet<u32>> {
         let owner = self.actor_part(self.authored_base(reference)?, USE_INVENTORY)?;
-        let mut entries: Vec<u32> = owner.all(b"CNTO").filter_map(linked).collect();
+        let mut entries: Vec<u32> = owner
+            .all(b"CNTO")
+            .filter_map(|entry| (entry.len() == 8).then(|| linked(&entry[..4])).flatten())
+            .collect();
         if let Some(outfit) = owner.link(b"DOFT") {
             entries.extend(self.fields(outfit, "OTFT")?.links(b"INAM"));
         }
@@ -1208,7 +1286,8 @@ impl<'a> EngineFacts<'a> {
                 .filter(|(owner, _)| *owner == reference.0);
             clothes.extend(added.map(|(_, item)| *item));
         }
-        for gift in self.givers().keys() {
+        let givers = self.givers()?;
+        for gift in givers.keys() {
             if let Gift::Item(item) = gift
                 && self.may_be_given(reference, *gift)
             {
@@ -1393,14 +1472,24 @@ impl<'a> EngineFacts<'a> {
                 continue;
             }
             // A property named `Name` keeps its value in the variable `::Name_var`.
-            let property = owners
-                .iter()
-                .rev()
-                .flat_map(|(owner, script)| authored_properties(self.connection, *owner, script))
-                .find(|property| {
-                    format!("::{}_var", property.name).eq_ignore_ascii_case(name)
-                        && !matches!(property.status, PropertyStatus::Removed { .. })
-                });
+            let mut property = None;
+            for (owner, script) in owners.iter().rev() {
+                for candidate in authored_properties(self.connection, *owner, script) {
+                    if let PropertyStatus::Unreadable(reason) = &candidate.status {
+                        self.faults.borrow_mut().push(format!(
+                            "script {script} property {}: {reason}",
+                            candidate.name
+                        ));
+                        return None;
+                    }
+                    if property.is_none()
+                        && format!("::{}_var", candidate.name).eq_ignore_ascii_case(name)
+                        && !matches!(candidate.status, PropertyStatus::Removed { .. })
+                    {
+                        property = Some(candidate);
+                    }
+                }
+            }
             let value = match (property, declared) {
                 (Some(property), _) => match (property.status, property.value) {
                     (PropertyStatus::Edited, PropertyValue::Int(value)) => value as f32,
@@ -1467,16 +1556,30 @@ impl<'a> EngineFacts<'a> {
     /// The location of the place where a reference is. `Some(None)` when that place has none.
     fn current_location(&self, reference: FormId) -> Option<Option<u32>> {
         let cell = self.cell(reference)?;
-        let of_cell = self.column(
-            "SELECT location_id FROM cell_environment WHERE cell_id = ?1",
-            cell.0,
-        );
+        let of_cell = self
+            .connection
+            .prepare_cached("SELECT location_id FROM cell_environment WHERE cell_id = ?1")
+            .and_then(|mut statement| {
+                statement
+                    .query_row([cell.0], |row| row.get::<_, Option<u32>>(0))
+                    .optional()
+            });
+        let of_cell = match of_cell {
+            Ok(row) => row.flatten(),
+            Err(error) => {
+                self.faults.borrow_mut().push(error.to_string());
+                return None;
+            }
+        };
         if of_cell.is_some() {
             return Some(of_cell);
         }
         // An exterior cell without its own location belongs to the one of its worldspace.
         let world = self.worldspace(reference)?;
-        Some(world.and_then(|world| self.fields(world.0, "WRLD")?.link(b"XLCN")))
+        match world {
+            Some(world) => Some(self.fields(world.0, "WRLD")?.link(b"XLCN")),
+            None => Some(None),
+        }
     }
 }
 
@@ -1835,17 +1938,28 @@ impl GameState for EngineFacts<'_> {
             };
             return Some(Some(i8::try_from(*rank).ok()?)); // silent-ok: a rank outside the format is no answer.
         }
-        let actor = self.actor_part(self.authored_base(reference)?, USE_FACTIONS)?;
-        for entry in actor.all(b"SNAM") {
-            // The faction, its rank and three unused bytes.
-            let entry: &[u8; 8] = entry.try_into().ok()?; // silent-ok: a damaged entry leaves the memberships unknown.
-            let [a, b, c, d, rank, ..] = *entry;
-            if u32::from_le_bytes([a, b, c, d]) == faction.0 {
-                return Some(Some(i8::from_le_bytes([rank])));
-            }
+        if self.scripts.is_none()
+            && let Some(&cached) = self.cache.faction_ranks.borrow().get(&key)
+        {
+            return cached;
         }
-        // The rank that an alias gives is not known.
-        (!self.may_be_given(reference, Gift::Faction(faction.0))).then_some(None)
+        let result = (|| {
+            let actor = self.actor_part(self.authored_base(reference)?, USE_FACTIONS)?;
+            for entry in actor.all(b"SNAM") {
+                // The faction, its rank and three unused bytes.
+                let entry: &[u8; 8] = entry.try_into().ok()?; // silent-ok: a damaged entry leaves the memberships unknown.
+                let [a, b, c, d, rank, ..] = *entry;
+                if u32::from_le_bytes([a, b, c, d]) == faction.0 {
+                    return Some(Some(i8::from_le_bytes([rank])));
+                }
+            }
+            // The rank that an alias gives is not known.
+            (!self.may_be_given(reference, Gift::Faction(faction.0))).then_some(None)
+        })();
+        if self.scripts.is_none() {
+            self.cache.faction_ranks.borrow_mut().insert(key, result);
+        }
+        result
     }
 
     fn item_count(&self, reference: FormId, item: FormId) -> Option<ItemCount> {
@@ -2432,14 +2546,14 @@ fn evaluate_command() -> ConsoleCommand {
         EVALUATE_USAGE,
         "answer the condition lists of a record; the subject is the player unless named",
         |world, args| {
-            let (owner, mut scope) = parse_evaluate_args(args)?;
+            let (owner, mut scope, quest_given) = parse_evaluate_args(args)?;
             with_facts(world, |facts| {
                 let lists = load_lists(facts.connection(), owner)?;
                 if lists.is_empty() {
                     return Err(format!("{owner:08X} has no condition lists"));
                 }
                 // Aliases and script variables in the conditions are the ones of this quest.
-                if scope.quest.is_none() {
+                if !quest_given && scope.quest.is_none() {
                     scope.quest = facts.owning_quest(owner, &lists[0].owner_kind);
                 }
                 scope.package = (lists[0].owner_kind == "PACK").then_some(FormId(owner));
@@ -2551,7 +2665,7 @@ impl FactSources {
 }
 
 /// Read the record and the references of `EvaluateConditions`.
-fn parse_evaluate_args(args: &[&str]) -> Result<(u32, Scope), String> {
+fn parse_evaluate_args(args: &[&str]) -> Result<(u32, Scope, bool), String> {
     let usage = || format!("usage: {EVALUATE_USAGE}");
     let [owner, references @ ..] = args else {
         return Err(usage());
@@ -2559,6 +2673,7 @@ fn parse_evaluate_args(args: &[&str]) -> Result<(u32, Scope), String> {
     if references.len() > 3 {
         return Err(usage());
     }
+    let quest_given = references.len() >= 3;
     let id = |text: &str| u32::from_str_radix(text, 16).map_err(|_| usage());
     let reference = |position: usize, default: Option<u32>| match references.get(position) {
         None => Ok(default.map(FormId)),
@@ -2571,7 +2686,7 @@ fn parse_evaluate_args(args: &[&str]) -> Result<(u32, Scope), String> {
         quest: reference(2, None)?,
         package: None,
     };
-    Ok((id(owner)?, scope))
+    Ok((id(owner)?, scope, quest_given))
 }
 
 /// One line for the answer of a list, and one for each condition without an answer.
@@ -2858,8 +2973,9 @@ mod tests {
         running.extend(alias(0, 0, Some((*b"ALUA", COPY))));
         // The reference starts disabled, which this alias does not allow.
         running.extend(alias(1, 2, Some((*b"ALUA", WOMAN))));
-        // An alias that names the reference takes it anyway.
-        running.extend(alias(2, 2, Some((*b"ALFR", OUTSIDE))));
+        // An alias that names the reference takes it anyway (ALLOW_REUSE so the preceding
+        // uncertain alias does not block it).
+        running.extend(alias(2, 0x2 | 0x8, Some((*b"ALFR", OUTSIDE))));
         running.extend(alias(3, 2, None));
         running.extend([
             (*b"ALLS", link(4)),
@@ -4054,7 +4170,7 @@ mod tests {
         quest.stages_done.insert(10);
         let facts = EngineFacts::new(&connection, Some(&scripts), None);
         let lists = load_lists(&connection, QUEST).unwrap();
-        let (_, scope) = parse_evaluate_args(&["120", "200"]).unwrap();
+        let (_, scope, _) = parse_evaluate_args(&["120", "200"]).unwrap();
         let lines = describe(QUEST, &lists[0], scope, &facts);
         assert_eq!(
             lines,
@@ -4087,11 +4203,13 @@ mod tests {
 
     #[test]
     fn evaluate_arguments_are_hexadecimal_and_a_dash_means_none() {
-        let (owner, scope) = parse_evaluate_args(&["0001A2B3"]).unwrap();
+        let (owner, scope, quest_given) = parse_evaluate_args(&["0001A2B3"]).unwrap();
+        assert!(!quest_given);
         assert_eq!(owner, 0x1_A2B3);
         assert_eq!(scope.subject, Some(FormId(PLAYER_REFERENCE)));
         assert_eq!((scope.target, scope.quest), (None, None));
-        let (_, scope) = parse_evaluate_args(&["1", "-", "2", "3"]).unwrap();
+        let (_, scope, quest_given) = parse_evaluate_args(&["1", "-", "2", "3"]).unwrap();
+        assert!(quest_given);
         assert_eq!(scope.subject, None);
         assert_eq!(scope.target, Some(FormId(2)));
         assert_eq!(scope.quest, Some(FormId(3)));
@@ -4176,7 +4294,10 @@ mod tests {
         let mut report = UnknownReport::default();
         for owner in owners {
             for list in load_lists(&connection, owner).unwrap() {
-                let items = list.items.unwrap();
+                let Some(items) = list.items else {
+                    unknown += 1;
+                    continue;
+                };
                 conditions += items.len();
                 let scope = Scope {
                     subject: Some(FormId(u32::from_str_radix(&subject, 16).unwrap())),

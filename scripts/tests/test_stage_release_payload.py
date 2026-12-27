@@ -14,7 +14,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from host_support import bash
+try:
+    from .host_support import bash
+except ImportError:
+    from host_support import bash
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "stage-release.sh"

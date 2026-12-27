@@ -300,6 +300,30 @@ fn a_missing_target_stops_a_swap_but_not_a_plain_call() {
 }
 
 #[test]
+fn swap_with_a_subject_replacing_run_on_is_unsettled() {
+    for run_on in [
+        RunOn::Reference,
+        RunOn::CombatTarget,
+        RunOn::LinkedReference,
+        RunOn::QuestAlias,
+        RunOn::PackageData,
+        RunOn::EventData,
+    ] {
+        let mut item = condition(KNOWN);
+        item.run_on = run_on;
+        item.reference = Some(OTHER);
+        item.flags = Flags::SWAP_SUBJECT_TARGET;
+        let facts = answering(1.0);
+        assert_eq!(
+            reason(item, BOTH, &facts),
+            UnknownReason::Unsettled("whether the swap applies before or after run-on"),
+            "run-on {run_on:?}"
+        );
+        assert!(facts.asked.borrow().is_empty());
+    }
+}
+
+#[test]
 fn an_empty_list_passes_without_asking() {
     let facts = answering(0.0);
     assert_eq!(evaluate(&[], Scope::default(), &facts).strict(), Ok(true));
