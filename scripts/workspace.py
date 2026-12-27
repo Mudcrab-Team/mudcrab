@@ -427,6 +427,9 @@ class Workspace:
         env.pop("CARGO_BUILD_TARGET_DIR", None)
         env.pop("CARGO_BUILD_BUILD_DIR", None)
         env.setdefault("CARGO_PROFILE_DEV_DEBUG", "1")
+        # The engine build script watches .git/index and runs `git status`, which rewrites a stale
+        # index mid-build. The next command then sees a changed input and recompiles (#1146).
+        env["GIT_OPTIONAL_LOCKS"] = "0"
         if label:
             env["CARGO_INCREMENTAL"] = "0"
         key = self.build_key(env)
