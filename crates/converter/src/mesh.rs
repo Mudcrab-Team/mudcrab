@@ -4892,8 +4892,9 @@ mod tests {
             }
             let mut glb = b"glTF".to_vec();
             glb.extend_from_slice(&2u32.to_le_bytes());
-            glb.extend_from_slice(&(20 + json.len() as u32).to_le_bytes());
-            glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+            let json_len = u32::try_from(json.len()).unwrap();
+            glb.extend_from_slice(&(20 + json_len).to_le_bytes());
+            glb.extend_from_slice(&json_len.to_le_bytes());
             glb.extend_from_slice(b"JSON");
             glb.extend_from_slice(&json);
 
