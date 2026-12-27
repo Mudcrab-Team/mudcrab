@@ -2336,6 +2336,8 @@ CREATE TABLE IF NOT EXISTS projection_omission_samples ( -- the lowest FormIDs, 
 | `perk_unusable_data` | `PERK` whose top-level `DATA` is present with a length other than 5 bytes: no `perks` row | data loss |
 | `perk_effect_undecoded` | `PERK` top-level `CTDA` or `PRKE`..`PRKF` effect with unreadable/missing required fields: section omitted (`perks.conditions_complete = 0` for top-level conditions) | data loss |
 | `perk_cleared_link` | Authored non-zero FormID link in `PERK` (`NNAM`, quest/ability `DATA`, or `CTDA` comparison global/`param1`/`param2`/reference) cleared to `NULL` because target is absent, deleted, or wrong type | data loss |
+| `condition_cleared_link` | Authored non-zero FormID link in a condition of a record other than `PERK` cleared to `NULL` because target is absent, deleted, or wrong type | data loss |
+| `condition_list_undecoded` | Condition list of a record other than `PERK` with an unreadable condition: `condition_lists.complete = 0`, no conditions published | data loss |
 | `emittance_target_absent` | `XEMI` target not in the load order, or deleted: no `emittance` row | fallback |
 | `emittance_light_unusable_data` | `XEMI` target `LIGH` without a usable `DATA`: no `emittance` row | fallback |
 | `emittance_region_no_weather` | `XEMI` target `REGN` whose `RDWT` names no weather: no `emittance` row | fallback |
@@ -2433,9 +2435,9 @@ required for new columns; registered packs remain immutable.
 
 ---
 
-### 22. Perks, Entry Points, and Decoded Conditions (`perks`, `perk_effects`, `perk_entry_points`, `record_conditions`)
+### 22. Perks, Entry Points, and Decoded Conditions (`perks`, `perk_effects`, `perk_entry_points`, `record_conditions`, `condition_lists`)
 
-Optional perk and condition projections (`#599`), projected from canonical winning `PERK`
+Optional perk and condition projections (`#599`, `#580`), projected from canonical winning
 records without changing `records/schema.json` or `shared::WORLD_DATABASE_SCHEMA_VERSION` (`9`).
 
 ```sql
@@ -2489,8 +2491,8 @@ CREATE INDEX IF NOT EXISTS idx_perk_entry_points_entry_point ON perk_entry_point
 
 CREATE TABLE IF NOT EXISTS record_conditions (
     owner_id INTEGER NOT NULL,
-    owner_kind TEXT NOT NULL,      -- 'PERK' | 'PERK_EFFECT'
-    parent_index INTEGER NOT NULL, -- 0 for 'PERK', effect_index for 'PERK_EFFECT'
+    owner_kind TEXT NOT NULL,      -- 'PERK' | 'PERK_EFFECT' | the type of any other record
+    parent_index INTEGER NOT NULL, -- 0 for 'PERK', effect_index for 'PERK_EFFECT', else the list
     condition_tab INTEGER,         -- PRKC byte when present; NULL when no PRKC precedes the condition
     position INTEGER NOT NULL,
     operator INTEGER NOT NULL,
@@ -2510,7 +2512,29 @@ CREATE TABLE IF NOT EXISTS record_conditions (
     PRIMARY KEY (owner_id, owner_kind, parent_index, position)
 );
 CREATE INDEX IF NOT EXISTS idx_record_conditions_owner ON record_conditions(owner_id, owner_kind);
+
+CREATE TABLE IF NOT EXISTS condition_lists (
+    owner_id INTEGER NOT NULL,
+    owner_kind TEXT NOT NULL,      -- record type, never 'PERK' or 'PERK_EFFECT'
+    parent_index INTEGER NOT NULL, -- same as in record_conditions
+    after_tag TEXT,                -- subrecord in front of the list; NULL when the list comes first
+    after_index INTEGER,           -- how many subrecords with that tag come before that one
+    complete INTEGER NOT NULL,     -- 0 when a condition could not be decoded
+    PRIMARY KEY (owner_id, owner_kind, parent_index)
+);
 ```
+
+A record other than `PERK` can hold several condition lists, for example one per quest stage. Each
+run of consecutive `CTDA`, `CIS1` and `CIS2` subrecords is one list. Lists are numbered in record
+order by `parent_index`, and `condition_lists` names the subrecord in front of each one, so that a
+reader can find the part of the record that the list belongs to. The projection itself does not
+interpret that part. `condition_tab` is `NULL` in these lists.
+
+When a condition of a list cannot be decoded, the list has `complete = 0` and no rows in
+`record_conditions`: a shortened list would answer something else than the authored one. When the
+reader dropped a condition field and its position is unknown, this applies to every list of the
+record. A link without a live target of an allowed type is `NULL`, as for perks, and counts under
+`condition_cleared_link`; its list stays complete, and only that condition cannot be answered.
 
 Top-level `PERK` `CTDA` conditions (even on perks with zero effects) and effects (`PRKE`..`PRKF`)
 whose `PRKE`, effect `DATA`, `EPFT`, `EPF2`, `EPF3`, `EPFD`, `PRKF`, or `CTDA` payload cannot be

@@ -48,6 +48,7 @@ const MAIN_CORE_TABLES: &[&str] = &[
     "cells",
     "climate_weathers",
     "climates",
+    "condition_lists",
     "conversion_cache",
     "default_objects",
     "door_links",

@@ -152,6 +152,7 @@ const DEFERRED_RUNTIME_TABLES: &[&str] = &[
     "perk_effects",
     "perk_entry_points",
     "record_conditions",
+    "condition_lists",
 ];
 
 /// Diagnostic timings do not participate in producer identity or asset reuse.
@@ -1219,6 +1220,16 @@ fn convert_plugins_with_text_sources_report_impl(
                 sections.effect_indices.insert(effect_index);
             }
             sections
+        })
+        .or_else(|| {
+            (raw.record_type != *b"PERK").then(|| {
+                super::perks::inhouse_rejected_conditions(
+                    &record.raw_payload,
+                    &raw,
+                    &record.rejected_fields,
+                    record.payload_complete,
+                )
+            })
         })
         .filter(|rejected| !rejected.is_empty());
         if let Some(mut source) = land_sources.remove(&raw.form_id) {
