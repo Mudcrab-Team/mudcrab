@@ -85,6 +85,8 @@ pub enum Holder {
     Reference(u32),
     /// A placed reference of this actor record.
     Actor(u32),
+    /// A reference that passes the match conditions of the alias.
+    Matching,
     /// The engine cannot tell.
     Anyone,
 }
@@ -140,6 +142,7 @@ impl Alias {
             (Some((b"ALFR", Some(reference))), None) => Some(Holder::Reference(*reference)),
             (Some((b"ALUA", Some(actor))), None) => Some(Holder::Actor(*actor)),
             (Some((b"ALCO", _)), None) => None,
+            (None, None) if !self.fills.is_empty() => Some(Holder::Matching),
             _ => Some(Holder::Anyone),
         }
     }
@@ -152,6 +155,26 @@ fn number(data: &[u8]) -> Option<u32> {
 
 fn alias_id(data: &[u8]) -> Option<u16> {
     u16::try_from(number(data)?).ok() // silent-ok: no alias has such a number.
+}
+
+/// The subrecord in front of the match conditions of an alias, and how many of the same tag come
+/// before it. `None` for an alias without match conditions.
+pub fn matches_follow(fields: &[ArchivedSubRecord], alias: u16) -> Option<(String, u32)> {
+    let mut seen = BTreeMap::<[u8; 4], u32>::new();
+    let mut before = None;
+    let mut is_inside = false;
+    for field in fields {
+        match &field.tag {
+            b"ALST" | b"ALLS" => is_inside = alias_id(&field.data) == Some(alias),
+            b"ALED" => is_inside = false,
+            b"CTDA" if is_inside => return before,
+            _ => {}
+        }
+        let count = seen.entry(field.tag).or_default();
+        before = Some((String::from_utf8_lossy(&field.tag).into_owned(), *count));
+        *count += 1;
+    }
+    None
 }
 
 impl QuestStart {
@@ -726,7 +749,7 @@ mod tests {
                 (1, Gift::Item(3), Holder::Actor(0x301)),
                 (1, Gift::Spell(8), Holder::Actor(0x301)),
                 (1, Gift::Essential, Holder::Actor(0x301)),
-                (2, Gift::Faction(4), Holder::Anyone),
+                (2, Gift::Faction(4), Holder::Matching),
                 (3, Gift::Item(5), Holder::Anyone),
             ]
         );

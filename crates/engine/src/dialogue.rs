@@ -12,7 +12,7 @@ use condition_rules::{
     Choice, FormId, Functions, GameState, LineFlags, Scope, Verdict, choose_line, evaluate,
 };
 
-use crate::conditions::{EngineFacts, Fields, load_lists, with_facts};
+use crate::conditions::{EngineFacts, Fields, load_lists, load_topic, with_facts};
 use crate::console::{AppConsoleExt, ConsoleCommand};
 
 const PLAYER: FormId = FormId(0x14);
@@ -163,21 +163,18 @@ impl<'a> Dialogue<'a> {
         if usable == Verdict::False {
             return Ok(Answer::Nothing);
         }
-        let lines = self.ids(
-            "SELECT info_id FROM info_topics WHERE topic_id = ?1 ORDER BY position",
-            Some(topic),
-        )?;
+        let lines = load_topic(self.facts.connection(), topic)?;
         let mut fault = None;
         let mut reason = missing.clone();
         let choice = choose_line(lines.iter().map_while(|line| {
-            let found = self.passes_all(*line, quest).and_then(|(verdict, open)| {
-                // Most lines fail, and what they are does not matter then.
-                if verdict == Verdict::False {
-                    return Ok((verdict, LineFlags::default()));
-                }
-                reason = join(&missing, &open);
-                Ok((verdict.and(usable), self.flags(*line)?))
-            });
+            let (verdict, open) = self.passes(line.conditions.as_deref(), quest);
+            // Most lines fail, and what they are does not matter then.
+            if verdict == Verdict::False {
+                return Some((verdict, LineFlags::default()));
+            }
+            reason = join(&missing, &open);
+            let flags = self.flags(line.id);
+            let found = flags.map(|flags| (verdict.and(usable), flags));
             found.map_err(|error| fault = Some(error)).ok() // silent-ok: the error is returned below.
         }));
         if let Some(fault) = fault {
@@ -186,10 +183,10 @@ impl<'a> Dialogue<'a> {
         Ok(match choice {
             Choice::Nothing => Answer::Nothing,
             Choice::OneOf(picked) => {
-                Answer::Lines(picked.into_iter().map(|at| lines[at]).collect())
+                Answer::Lines(picked.into_iter().map(|at| lines[at].id).collect())
             }
             Choice::Unknown(at) => Answer::Unknown(Open {
-                line: lines[at],
+                line: lines[at].id,
                 reason,
             }),
         })
@@ -240,16 +237,6 @@ impl<'a> Dialogue<'a> {
         })
     }
 
-    /// Whether the conditions of a line pass. The text says what is missing.
-    fn passes_all(&self, line: u32, quest: u32) -> Result<(Verdict, String), String> {
-        let mut answer = (Verdict::True, String::new());
-        for list in load_lists(self.facts.connection(), line)? {
-            let (verdict, missing) = self.passes(list.items.as_deref(), quest);
-            answer = (answer.0.and(verdict), join(&answer.1, &missing));
-        }
-        Ok(answer)
-    }
-
     /// Answer a condition list for the speaker, with the player as the target.
     fn passes(
         &self,
@@ -266,6 +253,9 @@ impl<'a> Dialogue<'a> {
             package: None,
         };
         let evaluation = evaluate(items, scope, &Functions(&self.facts));
+        if evaluation.verdict != Verdict::Unknown {
+            return (evaluation.verdict, String::new());
+        }
         let missing = evaluation
             .unknowns
             .iter()

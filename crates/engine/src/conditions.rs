@@ -29,7 +29,7 @@ use crate::papyrus_host::{
     authored_properties,
 };
 use crate::physics::{MoveMode, MovementTuning, PlayerBody, body_height_above_feet};
-use crate::quests::{AliasFlags, Candidate, Fill, Gift, Holder, QuestStart};
+use crate::quests::{AliasFlags, Candidate, Fill, Gift, Holder, QuestStart, matches_follow};
 use crate::shots::shot_camera_translation;
 use crate::streaming::{ActiveSpace, RenderOrigin};
 use crate::sun::GameClock;
@@ -152,6 +152,60 @@ fn read_lists(connection: &Connection, owner: u32) -> rusqlite::Result<Vec<Condi
         lists.push(list);
     }
     Ok(lists)
+}
+
+/// A line of a topic.
+pub struct TopicLine {
+    pub id: u32,
+    /// The conditions. `None` when the converter could not decode all of them.
+    pub conditions: Option<Vec<ConditionItem>>,
+}
+
+/// Read the lines of a topic in their order. A topic can have hundreds, so this is one query.
+pub fn load_topic(connection: &Connection, topic: u32) -> Result<Vec<TopicLine>, String> {
+    read_topic(connection, topic).map_err(|error| {
+        format!(
+            "cannot read the lines of {topic:08X} (a pack from an older converter has none): {error}"
+        )
+    })
+}
+
+fn read_topic(connection: &Connection, topic: u32) -> rusqlite::Result<Vec<TopicLine>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT operator, flags, comparison_value, comparison_global_id, function_index,
+                param1_raw, param1_form_id, param1_string,
+                param2_raw, param2_form_id, param2_string,
+                run_on, reference_id, param3, line.info_id, list.complete
+         FROM info_topics AS line
+         LEFT JOIN condition_lists AS list
+            ON list.owner_id = line.info_id AND list.owner_kind = 'INFO'
+         LEFT JOIN record_conditions AS condition
+            ON condition.owner_id = line.info_id AND condition.owner_kind = 'INFO'
+            AND condition.parent_index = list.parent_index
+         WHERE line.topic_id = ?1
+         ORDER BY line.position, list.parent_index, condition.position",
+    )?;
+    let mut rows = statement.query([topic])?;
+    let mut lines = Vec::<TopicLine>::new();
+    while let Some(row) = rows.next()? {
+        let id = row.get(14)?;
+        if lines.last().is_none_or(|line| line.id != id) {
+            let conditions = Some(Vec::new());
+            lines.push(TopicLine { id, conditions });
+        }
+        let Some(line) = lines.last_mut() else {
+            continue;
+        };
+        if row.get::<_, Option<bool>>(15)? == Some(false) {
+            line.conditions = None;
+        }
+        if let Some(conditions) = &mut line.conditions
+            && row.get::<_, Option<u16>>(4)?.is_some()
+        {
+            conditions.push(read_item(row)?);
+        }
+    }
+    Ok(lines)
 }
 
 fn read_items(
@@ -279,6 +333,8 @@ pub struct RecordCache {
     /// The items that a leveled list can give.
     leveled_items: RefCell<HashMap<u32, Rc<HashSet<u32>>>>,
     relationships: RefCell<Option<Relationships>>,
+    /// The match conditions of quest aliases.
+    matches: RefCell<HashMap<(u32, u16), Option<Rc<Vec<ConditionItem>>>>>,
     /// The last records that were read, with their types. Most conditions ask about the same few.
     records: RefCell<HashMap<u32, (String, Fields)>>,
     enable_states: RefCell<EnableStateResolver>,
@@ -345,6 +401,8 @@ pub struct EngineFacts<'a> {
     weather: Option<u32>,
     /// The actor that the player talks to.
     speaker: Option<FormId>,
+    /// The facts are the ones at the start of the game.
+    is_start: bool,
     /// State of the random numbers. `None` without a source of them.
     random: Cell<Option<u64>>,
     script_defaults: Option<&'a ScriptDefaults>,
@@ -368,6 +426,7 @@ impl<'a> EngineFacts<'a> {
             player: None,
             weather: None,
             speaker: None,
+            is_start: false,
             random: Cell::default(),
             script_defaults: None,
             cache: Rc::default(),
@@ -827,7 +886,7 @@ impl<'a> EngineFacts<'a> {
             match giver.holder {
                 Holder::Reference(holder) => holder == reference.0,
                 Holder::Actor(actor) => self.authored_base(reference) == Some(actor),
-                Holder::Anyone => true,
+                Holder::Matching | Holder::Anyone => true,
             }
         })
     }
@@ -1168,6 +1227,54 @@ impl<'a> EngineFacts<'a> {
         (!started).then_some(Fill::Empty)
     }
 
+    /// Whether a reference certainly failed the match conditions of an alias when the game started.
+    fn never_matched(&self, quest: FormId, alias: u16, reference: FormId) -> bool {
+        let started_later = self
+            .scripts
+            .is_some_and(|scripts| scripts.quests.contains_key(&quest.0));
+        // The conditions of one alias can ask about another one, and so on in a circle.
+        if self.is_start || started_later {
+            return false;
+        }
+        let Some(items) = self.match_conditions(quest.0, alias) else {
+            return false;
+        };
+        // What scripts and time changed came after the start.
+        let mut facts = EngineFacts::new(self.connection, None, None);
+        facts.cache = Rc::clone(&self.cache);
+        facts.is_start = true;
+        let scope = Scope {
+            quest: Some(quest),
+            subject: Some(reference),
+            target: None,
+            package: None,
+        };
+        let verdict = evaluate(&items, scope, &Functions(&facts)).verdict;
+        self.faults.borrow_mut().extend(facts.take_faults());
+        verdict == Verdict::False
+    }
+
+    /// The match conditions of an alias. `None` when it has none that can be read.
+    fn match_conditions(&self, quest: u32, alias: u16) -> Option<Rc<Vec<ConditionItem>>> {
+        let known = self.cache.matches.borrow().get(&(quest, alias)).cloned();
+        known.unwrap_or_else(|| {
+            let items = self.read_match_conditions(quest, alias).map(Rc::new);
+            let mut matches = self.cache.matches.borrow_mut();
+            matches.insert((quest, alias), items.clone());
+            items
+        })
+    }
+
+    fn read_match_conditions(&self, quest: u32, alias: u16) -> Option<Vec<ConditionItem>> {
+        let before = matches_follow(&self.fields(quest, "QUST")?.0, alias)?;
+        let lists = load_lists(self.connection, quest);
+        let lists = lists.map_err(|error| self.faults.borrow_mut().push(error));
+        let mut lists = lists.ok()?.into_iter(); // silent-ok: the error is kept with the faults.
+        lists
+            .find(|list| list.after.as_ref() == Some(&before))?
+            .items
+    }
+
     /// The scripts of a record.
     fn script_names(&self, record: u32) -> Option<Vec<String>> {
         let names = self
@@ -1384,10 +1491,15 @@ impl GameState for EngineFacts<'_> {
         }
         // The quest can be in doubt, but not who it wants.
         let alias = u16::try_from(alias).ok()?; // silent-ok: no alias has such a number.
-        let could_be = match self.quest_start(quest.0)?.holder(alias)? {
+        let start = self.quest_start(quest.0)?;
+        // Nobody is in an alias that the quest does not have.
+        let could_be = match start.holder(alias).flatten() {
             None => false,
             Some(Holder::Reference(holder)) => holder == reference.0,
             Some(Holder::Actor(actor)) => self.authored_base(reference)? == actor,
+            Some(Holder::Matching) => {
+                !(start.starts_with_game() && self.never_matched(quest, alias, reference))
+            }
             Some(Holder::Anyone) => true,
         };
         (!could_be).then_some(false)
@@ -2704,6 +2816,43 @@ mod tests {
         connection.execute(sql, [PERSISTENT, INSIDE]).unwrap();
         assert_eq!(filled(1), Some(Some(FormId(INSIDE))));
         assert_eq!(filled(0), Some(Some(FormId(PLAYER_REFERENCE))));
+    }
+
+    #[test]
+    fn who_fails_the_match_conditions_was_never_in_the_alias() {
+        const MATCHING: u32 = 0x143;
+        let connection = pack_with_quests();
+        let mut fields = vec![(*b"DNAM", vec![1; 12])];
+        fields.extend(alias(0, 0, None));
+        let mut matching = alias(1, 0, None);
+        // The conditions stand before the end of the alias.
+        matching.insert(2, (*b"CTDA", vec![0; 32]));
+        fields.extend(matching);
+        insert(&connection, MATCHING, "QUST", fields);
+        connection
+            .execute_batch(
+                "INSERT INTO condition_lists VALUES (323, 'QUST', 0, 'FNAM', 1, 1);
+                 -- The record is the one of the woman.
+                 INSERT INTO record_conditions VALUES
+                    (323, 'QUST', 0, 0, 0, 0, 1.0, NULL, 72, 272, 272, NULL, 0, NULL, NULL, 0, NULL, -1);",
+            )
+            .unwrap();
+        let is_in = |scripts, reference| {
+            let facts = EngineFacts::new(&connection, scripts, None);
+            let answer = facts.is_in_alias(FormId(MATCHING), 1, FormId(reference));
+            assert_eq!(facts.take_faults(), Vec::<String>::new());
+            answer
+        };
+        assert_eq!(is_in(None, INSIDE), Some(false));
+        let facts = EngineFacts::new(&connection, None, None);
+        let missing = facts.is_in_alias(FormId(MATCHING), 9, FormId(OUTSIDE));
+        assert_eq!(missing, Some(false));
+        // She passes, but somebody else can pass too.
+        assert_eq!(is_in(None, OUTSIDE), None);
+        // Nobody knows what held when a script started the quest.
+        let mut scripts = WorldState::default();
+        scripts.quests.insert(MATCHING, QuestState::default());
+        assert_eq!(is_in(Some(&scripts), INSIDE), None);
     }
 
     #[test]
