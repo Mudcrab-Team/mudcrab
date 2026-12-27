@@ -1232,7 +1232,8 @@ impl<'a> EngineFacts<'a> {
                 }
             }
         }
-        for gift in self.givers().keys() {
+        let givers = self.givers()?;
+        for gift in givers.keys() {
             if let Gift::Item(item) = gift
                 && self.may_be_given(reference, *gift)
             {
