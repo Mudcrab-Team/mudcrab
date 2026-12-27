@@ -94,7 +94,24 @@ The limits:
 - `SetCurrentStageID` does not wait for a function that waits, for example with `Utility.Wait`. In
   the game it does (SetCurrentStageID, 25862).
 - At most 16 stages run inside each other. The log reports the one that is left out.
-- The host keeps the state of the objectives, but nothing shows it.
+- There is no journal and no marker for an objective, only the notice below.
+
+## Objectives
+
+A quest has objectives with a number (`QOBJ`) and a text (`NNAM`). Scripts show, complete and fail
+them, and the host keeps that. Nothing happens to an objective that the quest does not have
+(SetObjectiveDisplayed, 15637). An objective that is shown before is not shown again, unless the
+script asks for it (SetObjectiveDisplayed - Quest, 25942).
+
+`crates/engine/src/objectives.rs` shows a notice with the name of the quest and the text when an
+objective appears, and when one that is on display is completed or fails. The place, the look and the
+six seconds are choices of this engine. At most four notices are on the screen, and the others wait.
+
+A text can have tags (Text Replacement, 24702). `<Alias=Name>` becomes the name of what fills the
+alias, or the title of the message that the alias has as a display name (Quest Alias Tab, 26283).
+`<Global=Name>` becomes the value of a global in the list of the quest (`QTGL`). It is the value at
+that moment, while the game keeps the one of the last `UpdateCurrentInstanceGlobal` (26122). Every
+other tag, and a name that is not known, becomes `[...]`.
 
 ## Script variables of a quest
 

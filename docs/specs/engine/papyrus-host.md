@@ -62,6 +62,10 @@ The class change from `Alias` to a subtype assumes that no alias class sets inst
 converted alias class that sets one gives `None` and an `error` line. A script that freezes a shared
 alias object (`table.freeze`) blocks the change in the same way.
 
+A new script object holds the variables of its class and of all parent classes. One without an initial
+value starts at 0, false or an empty text by its type, and any other type at `None` (Default Value
+Reference, 9273).
+
 **Arrays.** Each Papyrus array is a Luau table with a fixed length in `__papyrus_length`.
 Numeric keys hold elements at the Papyrus index plus one. A `None` element leaves a nil slot.
 VMAD property seeding sets the length from the decoded element count, including unbound alias slots.
@@ -117,14 +121,16 @@ entry into script code is a coroutine, so a wait suspends one script and nothing
 | Faction | `SetAlly`, `SetEnemy`, `GetReaction` | what scripts set, then the record. Nobody fights because of it |
 | GlobalVariable | `GetValue`, `SetValue` | what scripts set, then the record. The clock gives the time of the game and cannot be set, and a constant global is not refused |
 | ReferenceAlias | `ForceRefTo` | the reference fills the alias. Nobody evaluates packages |
+| Location | `SetKeywordData`, `GetKeywordData` | the number that a script stored on a keyword, or 0. [Conditions](conditions.md) use it too |
 | LocationAlias | `GetLocation`, `ForceLocationTo` | the location in the alias, or `None`, also when the fill is unknown |
 | ReferenceAlias, LocationAlias | `Clear` | empties an optional alias. For another one it stops the calling function |
 | ReferenceAlias | `GetReference` | the current alias fill, or `None`, also when the fill is unknown. A placed actor is an `Actor` |
 | TopicInfo | `GetOwningQuest` | the quest of the topic that the line belongs to |
 | Quest | `Start`, `Stop`, `IsRunning`, `IsStageDone`, `GetCurrentStageID`, `SetCurrentStageID`, `CompleteQuest` | in-memory quest state on top of the start of a new game ([quests](quests.md)). `GetCurrentStageID` gives the highest stage that is done. A quest whose start is unknown counts as not running |
-| Quest | `SetObjectiveDisplayed`, `SetObjectiveCompleted`, `SetObjectiveFailed`, the questions for them, `CompleteAllObjectives` | the state of each objective. Nothing shows it yet |
+| Quest | `SetObjectiveDisplayed`, `SetObjectiveCompleted`, `SetObjectiveFailed`, the questions for them, `CompleteAllObjectives` | the state of each objective, and a notice on the screen ([quests](quests.md)) |
 | Form, Alias, ActiveMagicEffect | `RegisterForUpdate`, `RegisterForSingleUpdate`, `UnregisterForUpdate` | the scheduler |
 | Utility | `Wait`, `WaitMenuMode` | suspend the calling script |
+| Form, Alias, ActiveMagicEffect | `RegisterForUpdateGameTime`, `RegisterForSingleUpdateGameTime`, `UnregisterForUpdateGameTime` | timers in hours of the game. After a long time comes one update. A quest that stops ends its timers and those of its aliases |
 | Utility | `RandomInt`, `RandomFloat`, `GetCurrentGameTime` | random numbers, and the days since the start of the game |
 | Debug | `Trace`, `Notification`, `OpenUserLog`, `TraceUser`, `CloseUserLog` | log lines. A user log has no file of its own |
 

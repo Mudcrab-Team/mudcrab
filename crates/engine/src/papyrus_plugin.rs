@@ -21,6 +21,7 @@ use crate::{
         DOOR_BLOCKER_SLACK, DOOR_REACH, DoorCrossing, no_door_crossing, ray_hits_door,
     },
     line_scripts::LineSaid,
+    objectives::ObjectiveNotice,
     papyrus_host::{
         Effect, HostConfig, PLAYER_REFERENCE, PapyrusHost, SLICE_SCRIPTS, SqliteForms, WorldState,
     },
@@ -109,6 +110,7 @@ pub fn install(app: &mut App, host: PapyrusHost) {
     app.insert_non_send(PapyrusHostResource(host))
         .init_resource::<ReferenceEntities>()
         .add_message::<LineSaid>()
+        .add_message::<ObjectiveNotice>()
         .add_systems(
             Update,
             run_line_scripts
@@ -135,7 +137,7 @@ pub fn install(app: &mut App, host: PapyrusHost) {
 fn begin_script_frame(host: NonSend<PapyrusHostResource>, clock: Option<Res<GameClock>>) {
     host.0.begin_frame();
     if let Some(clock) = clock {
-        host.0.world().set_clock(clock.days(), clock.hour());
+        host.0.set_game_time(clock.days(), clock.hour());
     }
 }
 
@@ -342,6 +344,19 @@ fn apply_effects(
                 target: "papyrus",
                 "animation {event} on {reference:08X} not played: no animation graph yet"
             ),
+            Effect::Objective {
+                quest,
+                number,
+                change,
+            } => match host.0.objective_text(quest, number) {
+                Some(text) => {
+                    commands.write_message(ObjectiveNotice::new(change, text));
+                }
+                None => debug!(
+                    target: "papyrus",
+                    "objective {number} of {quest:08X} is {change:?}, but it has no text"
+                ),
+            },
             Effect::AddToMap { reference } => debug!(
                 target: "papyrus",
                 "map marker {reference:08X} discovered; there is no map to show it on yet"

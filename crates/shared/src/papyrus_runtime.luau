@@ -23,6 +23,9 @@ function Runtime.new()
         updates = {},
         sequence = 0,
         clock = 0,
+        -- Timers in the time of the game, which is not known before the first frame.
+        game_updates = {},
+        hours = nil,
         strict_natives = false,
     }, Runtime)
     self:register_builtin_natives()
@@ -421,6 +424,33 @@ end
 
 -- Script objects ---------------------------------------------------------------------
 
+-- What a variable without an initial value starts with (Creation Kit wiki, Default Value
+-- Reference, revision 9273). Every other type starts at None.
+local FIRST_VALUES = { int = 0, float = 0, bool = false, string = "" }
+
+-- Give an object the variables of its class and of the parents of the class. `new` of a
+-- converted class sets only its own, and leaves out the ones without an initial value.
+function Runtime:fill_variables(object, class)
+    local seen, first = {}, true
+    while class ~= nil and not seen[class] do
+        seen[class] = true
+        local types = rawget(class, "__types")
+        if types ~= nil then
+            -- The first class is the one that made the object.
+            local source = first and object or class.new(self)
+            for name, declared in pairs(types) do
+                if rawget(object, name) == nil then
+                    local value = rawget(source, name)
+                    if value == nil then value = FIRST_VALUES[string.lower(declared)] end
+                    rawset(object, name, value)
+                end
+            end
+        end
+        first = false
+        class = self:class_named(class.__parent)
+    end
+end
+
 -- Create one script object for a form. The object keeps its form id in `__form_id`,
 -- which natives read to find the form in the host's world.
 function Runtime:instantiate(class_name, form_id)
@@ -431,6 +461,7 @@ function Runtime:instantiate(class_name, form_id)
     local object
     if type(class.new) == "function" then
         object = class.new(self)
+        self:fill_variables(object, class)
     else
         object = setmetatable({ __runtime = self }, { __index = class })
     end
@@ -532,23 +563,49 @@ function Runtime:advance(seconds)
     for _, entry in ipairs(due) do
         self:resume(entry.thread, entry.label)
     end
+    self:fire_updates(self.updates, self.clock, "OnUpdate")
+end
+
+-- Tell the scripts the time of the game in hours. However much time passed, an update comes
+-- once (Creation Kit wiki, OnUpdateGameTime - Form, revision 25692).
+function Runtime:set_game_time(hours)
+    self.hours = hours
+    self:fire_updates(self.game_updates, hours, "OnUpdateGameTime")
+end
+
+-- Send the event of every timer that is due.
+function Runtime:fire_updates(updates, now, event)
     local fired = {}
-    for _, registration in pairs(self.updates) do
-        if registration.next <= self.clock then fired[#fired + 1] = registration end
+    for key, registration in pairs(updates) do
+        if registration.next <= now then
+            registration.key = key
+            fired[#fired + 1] = registration
+        end
     end
     table.sort(fired, by_time_then_order)
     for _, registration in ipairs(fired) do
-        if registration.single then
-            self.updates[registration.target] = nil
-        else
-            -- Keep the cadence (no drift), but never queue more than one missed tick.
-            registration.next = registration.next + registration.interval
-            if registration.next <= self.clock then
-                registration.next = self.clock + registration.interval
+        -- A handler that ran before this one can have ended the timer or set it anew.
+        if updates[registration.key] == registration then
+            if registration.single then
+                updates[registration.key] = nil
+            else
+                -- Keep the cadence (no drift), but never queue more than one missed tick.
+                registration.next = registration.next + registration.interval
+                if registration.next <= now then
+                    registration.next = now + registration.interval
+                end
             end
+            self:send_update(registration.target, event)
         end
-        self:send_event(registration.target, "OnUpdate")
     end
+end
+
+-- All scripts of a form get the update that one of them asked for, but its aliases do not
+-- (Creation Kit wiki, OnUpdate - Form, revision 25691).
+function Runtime:send_update(target, event)
+    local scripts = table.clone(self:scripts_of(target))
+    if #scripts == 0 then scripts = { target } end
+    for _, script in ipairs(scripts) do self:send_event(script, event) end
 end
 
 -- Dispatch an event to one script object. A missing handler is normal Papyrus and is
@@ -576,17 +633,35 @@ function Runtime:wait(seconds)
     return nil
 end
 
-function Runtime:register_update(target, interval, single)
+-- A form has one timer for all its scripts. An alias has its own.
+function Runtime:timer_key(target)
+    if rawget(target, "__alias_id") ~= nil then return target end
+    return rawget(target, "__form_id") or target
+end
+
+-- A quest that stops ends its timers and those of its aliases (same page).
+function Runtime:forget_updates(form_id)
+    for _, updates in ipairs({ self.updates, self.game_updates }) do
+        for key, registration in pairs(updates) do
+            if rawget(registration.target, "__form_id") == form_id then updates[key] = nil end
+        end
+    end
+end
+
+function Runtime:register_update(target, interval, single, in_game_time)
     if target == nil then return self:fault("RegisterForUpdate on None") end
+    local updates, now = self.updates, self.clock
+    if in_game_time then updates, now = self.game_updates, self.hours end
+    if now == nil then return self:fault("the time of the game is not known yet") end
     interval = tonumber(interval) or 0
     if interval <= 0 then
         return self:fault("RegisterForUpdate needs a positive interval, got " .. tostring(interval))
     end
     self.sequence = self.sequence + 1
-    self.updates[target] = {
+    updates[self:timer_key(target)] = {
         target = target,
         interval = interval,
-        next = self.clock + interval,
+        next = now + interval,
         single = single,
         sequence = self.sequence,
     }
@@ -611,7 +686,17 @@ function Runtime:register_builtin_natives()
             return runtime:register_update(target, interval, true)
         end)
         self:register_native(class_name, "UnregisterForUpdate", function(target)
-            runtime.updates[target] = nil
+            runtime.updates[runtime:timer_key(target)] = nil
+            return nil
+        end)
+        self:register_native(class_name, "RegisterForUpdateGameTime", function(target, interval)
+            return runtime:register_update(target, interval, false, true)
+        end)
+        self:register_native(class_name, "RegisterForSingleUpdateGameTime", function(target, interval)
+            return runtime:register_update(target, interval, true, true)
+        end)
+        self:register_native(class_name, "UnregisterForUpdateGameTime", function(target)
+            runtime.game_updates[runtime:timer_key(target)] = nil
             return nil
         end)
     end

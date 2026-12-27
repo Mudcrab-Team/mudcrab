@@ -49,6 +49,7 @@ pub mod movement_speeds;
 pub mod nif_depth;
 pub mod nif_material;
 pub mod object_materials;
+pub mod objectives;
 pub mod open_file_limit;
 pub mod output_scale;
 pub mod pacing;

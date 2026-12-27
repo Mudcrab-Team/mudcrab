@@ -282,8 +282,8 @@
     "quests": {
       "layer": 2,
       "owner": "quests",
-      "modules": ["quests"],
-      "paths": ["crates/engine/src/quests.rs"],
+      "modules": ["objectives", "quests"],
+      "paths": ["crates/engine/src/objectives.rs", "crates/engine/src/quests.rs"],
       "api": [],
       "enforce_api": false,
       "allowed_deps": ["*"]

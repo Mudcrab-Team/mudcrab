@@ -279,6 +279,12 @@ fn read_item(row: &Row<'_>) -> rusqlite::Result<ConditionItem> {
 pub struct Fields(Rc<Vec<shared::records::ArchivedSubRecord>>);
 
 impl Fields {
+    /// Every subrecord with its tag, in the order of the record.
+    pub fn tagged(&self) -> impl Iterator<Item = (&[u8; 4], &[u8])> {
+        let fields = self.0.iter();
+        fields.map(|field| (&field.tag, field.data.as_slice()))
+    }
+
     /// Every subrecord with this tag.
     pub fn all(&self, tag: &[u8; 4]) -> impl DoubleEndedIterator<Item = &[u8]> {
         let fields = self.0.iter().filter(move |field| field.tag == *tag);
@@ -696,6 +702,15 @@ impl<'a> EngineFacts<'a> {
     /// The actor record that provides the name of an actor. `None` when a leveled list picks it.
     pub fn naming_record(&self, reference: FormId) -> Option<Fields> {
         self.actor_part(self.authored_base(reference)?, USE_BASE_DATA)
+    }
+
+    /// The record that provides the name of a reference of any kind.
+    pub fn name_fields(&self, reference: FormId) -> Option<Fields> {
+        let base = self.authored_base(reference)?;
+        match self.record_type(base)?.as_str() {
+            "NPC_" => self.naming_record(reference),
+            kind => self.fields(base, kind),
+        }
     }
 
     /// The next random number. `None` without a source of them.
@@ -1707,7 +1722,7 @@ pub fn is_clock(global: u32) -> bool {
 }
 
 /// The number in the precision that conditions compare with.
-fn single(number: f64) -> f32 {
+pub fn single(number: f64) -> f32 {
     number as f32
 }
 
@@ -2453,9 +2468,15 @@ impl GameState for EngineFacts<'_> {
 
     fn location_keyword_data(&self, location: FormId, keyword: FormId) -> Option<f32> {
         let is = |record: FormId, kind| self.record_type(record.0).as_deref() == Some(kind);
-        // No script can store a number yet.
-        // retail-default: Creation Kit wiki, GetKeywordDataForLocation: 0 when none was stored.
-        (is(location, "LCTN") && is(keyword, "KYWD")).then_some(0.0)
+        if !is(location, "LCTN") || !is(keyword, "KYWD") {
+            return None;
+        }
+        let scripts = self.scripts;
+        match scripts.and_then(|scripts| scripts.keyword_data(location.0, keyword.0)) {
+            Some(stored) => Some(stored),
+            // Creation Kit wiki, GetKeywordDataForLocation: 0 when none was stored.
+            None => Some(0.0),
+        }
     }
 
     fn is_in_interior(&self, reference: FormId) -> Option<bool> {

@@ -4,7 +4,8 @@
 //!
 //! The actor stands in front of the camera as a box, and E speaks to it. With
 //! `MUDCRAB_UI_PREVIEW_DIR` set, the example presses the keys itself, saves a picture of the
-//! greeting, of the answer to the first topic and of the farewell, and exits.
+//! greeting, of the answer to the first topic and of the farewell, and exits. A made-up objective shows
+//! the notices of quests.
 
 use bevy::{
     input::{
@@ -19,6 +20,7 @@ use engine::{
     actors::{Actor, ActorResolution, ActorSex},
     config::EngineConfig,
     conversation::ConversationPlugin,
+    objectives::{ObjectiveChange, ObjectiveNotice, ObjectiveText, ObjectivesPlugin},
     physics::CursorCapture,
     world::components::{FormId, StreamingCamera},
 };
@@ -56,7 +58,8 @@ fn main() {
         })
         .insert_resource(CursorCapture::Captured)
         .insert_resource(Preview { folder, done: 0 })
-        .add_plugins(ConversationPlugin)
+        .add_plugins((ConversationPlugin, ObjectivesPlugin))
+        .add_systems(Startup, show_objectives)
         .add_systems(
             Startup,
             move |mut commands: Commands,
@@ -84,6 +87,19 @@ fn main() {
         )
         .add_systems(Update, press_keys)
         .run();
+}
+
+fn show_objectives(mut notices: MessageWriter<ObjectiveNotice>) {
+    for (change, objective) in [
+        (ObjectiveChange::Shown, "Speak to the person in the box"),
+        (ObjectiveChange::Completed, "Start the example"),
+    ] {
+        let text = ObjectiveText {
+            quest: Some("An Example Quest".into()),
+            objective: objective.into(),
+        };
+        notices.write(ObjectiveNotice::new(change, text));
+    }
 }
 
 fn press_keys(

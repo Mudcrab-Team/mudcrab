@@ -14,9 +14,10 @@
 
 use crate::conditions::{
     ConditionList, EngineFacts, GAME_DAYS_PASSED, RecordCache, actor_value_number, is_clock,
-    load_lists,
+    load_lists, single,
 };
 use crate::line_scripts::{LineScript, StageFunction, stage_functions};
+use crate::objectives::{ObjectiveChange, ObjectiveText};
 use crate::papyrus_runtime::{
     self as runtime, DEFAULT_CALL_BUDGET, DEFAULT_FRAME_BUDGET, DEFAULT_MEMORY_LIMIT,
     ExecutionBudget,
@@ -73,11 +74,29 @@ pub const SLICE_SCRIPTS: &[&str] = &[
 /// Something a script asked the engine to do that the engine must apply to the scene.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
-    Disable { reference: u32 },
-    Enable { reference: u32 },
-    Lock { reference: u32, locked: bool },
-    PlayAnimation { reference: u32, event: String },
-    AddToMap { reference: u32 },
+    Disable {
+        reference: u32,
+    },
+    Enable {
+        reference: u32,
+    },
+    Lock {
+        reference: u32,
+        locked: bool,
+    },
+    PlayAnimation {
+        reference: u32,
+        event: String,
+    },
+    AddToMap {
+        reference: u32,
+    },
+    /// An objective that is on the screen, or comes there, changed.
+    Objective {
+        quest: u32,
+        number: i64,
+        change: ObjectiveChange,
+    },
 }
 
 /// Per-quest state the stage natives read and write.
@@ -144,6 +163,8 @@ pub struct WorldState {
     /// The time of the game: days since the start and hour of the day.
     clock: Option<(f64, f64)>,
     pub effects: Vec<Effect>,
+    /// The numbers that scripts stored on a keyword of a location.
+    keyword_data: HashMap<(u32, u32), f32>,
 }
 
 /// What scripts did to one actor value (Creation Kit wiki, Actor Value, revision 23158).
@@ -175,6 +196,11 @@ impl WorldState {
             // No script touched the value, so nothing was added.
             None => 0.0,
         }
+    }
+
+    /// The number that a script stored on a keyword of a location.
+    pub fn keyword_data(&self, location: u32, keyword: u32) -> Option<f32> {
+        self.keyword_data.get(&(location, keyword)).copied()
     }
 
     /// Set the base of an actor value, or add to it, or both.
@@ -346,6 +372,15 @@ pub trait FormSource {
     }
     /// The level of an actor. `None` when the source cannot tell.
     fn level(&self, _reference: u32) -> Option<u16> {
+        None
+    }
+    /// The words for an objective of a quest.
+    fn objective_text(
+        &self,
+        _world: &WorldState,
+        _quest: u32,
+        _number: i64,
+    ) -> Option<ObjectiveText> {
         None
     }
     /// Whether an actor reference is dead, and whether an actor record is unique. `None` when the
@@ -707,6 +742,14 @@ impl PapyrusHost {
         state.running = false;
         state.stages_done.extend(&stages);
         self.world().quests.insert(quest, state);
+        if let Ok(forget) = self.runtime.get::<Function>("forget_updates")
+            && let Err(error) = forget.call::<()>((self.runtime.clone(), quest))
+        {
+            self.note(
+                "error",
+                format!("cannot end the timers of a quest: {error}"),
+            );
+        }
         for stage in stages {
             self.run_stage(quest, stage);
         }
@@ -1356,6 +1399,22 @@ impl PapyrusHost {
         }
     }
 
+    /// Tell the scripts the time of the game, and send the updates that are due.
+    pub fn set_game_time(&self, days: f64, hour: f64) {
+        self.world().set_clock(days, hour);
+        self.budget.reset();
+        if let Ok(set) = self.runtime.get::<Function>("set_game_time")
+            && let Err(error) = set.call::<()>((self.runtime.clone(), days * 24.0 + hour))
+        {
+            self.note("error", format!("the timers in game time failed: {error}"));
+        }
+    }
+
+    /// The words for an objective of a quest. `None` when it has none.
+    pub fn objective_text(&self, quest: u32, number: i64) -> Option<ObjectiveText> {
+        self.forms.objective_text(&self.world(), quest, number)
+    }
+
     /// Run `chunk` as a script thread so it may `Utility.Wait`. Tests use this to drive
     /// scripts directly; the engine goes through events.
     pub fn run_thread(&self, label: &str, chunk: &str) -> mlua::Result<()> {
@@ -1848,34 +1907,99 @@ fn bind_actor_values(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Res
 }
 
 /// The objectives of quests. They are only kept; nothing shows them yet.
+/// Whether a quest has an objective. A quest that is no record of the pack can have any.
+fn has_objective(forms: &dyn FormSource, quest: u32, number: i64) -> bool {
+    let start = forms.quest_start(quest);
+    start.is_none_or(|start| start.objectives().contains(&number))
+}
+
+/// The numbers on the keywords of a location (Creation Kit wiki, SetKeywordData - Location, revision
+/// 25906, and `GetKeywordDataForLocation`, revision 23375: 0 when none was stored).
+fn bind_keyword_data(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Result<()> {
+    let key = |target: &Table, args: &[Value]| {
+        let keyword = form_arg(args.first());
+        let keyword = keyword.ok_or_else(|| mlua::Error::runtime("the keyword is missing"))?;
+        Ok::<_, mlua::Error>((form_of(target)?, keyword))
+    };
+    let state = parts.world.clone();
+    native(
+        lua,
+        runtime,
+        "Location",
+        "SetKeywordData",
+        move |_, target, args| {
+            let number = number_arg(args.get(1));
+            let number = number.ok_or_else(|| mlua::Error::runtime("the number is missing"))?;
+            let key = key(target, args)?;
+            state.borrow_mut().keyword_data.insert(key, single(number));
+            Ok(Value::Nil)
+        },
+    )?;
+    let state = parts.world.clone();
+    native(
+        lua,
+        runtime,
+        "Location",
+        "GetKeywordData",
+        move |_, target, args| {
+            let (location, keyword) = key(target, args)?;
+            Ok(Value::Number(
+                match state.borrow().keyword_data(location, keyword) {
+                    Some(stored) => f64::from(stored),
+                    None => 0.0,
+                },
+            ))
+        },
+    )
+}
+
 fn bind_objectives(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Result<()> {
+    use ObjectiveChange::{Completed, Failed, Shown};
     type Part = fn(&mut Objective) -> &mut bool;
-    let list: [(&str, &str, Part); 3] = [
+    let list: [(&str, &str, ObjectiveChange, Part); 3] = [
         (
             "SetObjectiveDisplayed",
             "IsObjectiveDisplayed",
+            Shown,
             |objective| &mut objective.displayed,
         ),
         (
             "SetObjectiveCompleted",
             "IsObjectiveCompleted",
+            Completed,
             |objective| &mut objective.completed,
         ),
-        ("SetObjectiveFailed", "IsObjectiveFailed", |objective| {
-            &mut objective.failed
-        }),
+        (
+            "SetObjectiveFailed",
+            "IsObjectiveFailed",
+            Failed,
+            |objective| &mut objective.failed,
+        ),
     ];
     let number = |args: &[Value]| {
         let number = int_arg(args.first());
         number.ok_or_else(|| mlua::Error::runtime("an objective needs its number"))
     };
-    for (set, is, part) in list {
-        let state = parts.world.clone();
+    for (set, is, change, part) in list {
+        let (state, source) = (parts.world.clone(), parts.forms.clone());
         native(lua, runtime, "Quest", set, move |_, target, args| {
-            let key = (form_of(target)?, number(args)?);
+            let (quest, number) = (form_of(target)?, number(args)?);
+            // Creation Kit wiki, SetObjectiveDisplayed (revision 15637): nothing happens to an
+            // objective that the quest does not have.
+            if !has_objective(&*source, quest, number) {
+                return Ok(Value::Nil);
+            }
             let mut world = state.borrow_mut();
-            let objective = world.objectives.entry(key).or_default();
-            *part(objective) = bool_arg(args.get(1), true);
+            let objective = world.objectives.entry((quest, number)).or_default();
+            let before = std::mem::replace(part(objective), bool_arg(args.get(1), true));
+            let is_new = *part(objective) && (!before || bool_arg(args.get(2), false));
+            if is_new && objective.displayed {
+                world.effects.push(Effect::Objective {
+                    quest,
+                    number,
+                    change,
+                });
+            }
             Ok(Value::Nil)
         })?;
         let state = parts.world.clone();
@@ -1901,11 +2025,15 @@ fn bind_objectives(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Resul
                 .iter()
                 .flat_map(|start| start.objectives())
             {
-                world
-                    .objectives
-                    .entry((quest, *number))
-                    .or_default()
-                    .completed = true;
+                let objective = world.objectives.entry((quest, *number)).or_default();
+                let before = std::mem::replace(&mut objective.completed, true);
+                if objective.displayed && !before {
+                    world.effects.push(Effect::Objective {
+                        quest,
+                        number: *number,
+                        change: Completed,
+                    });
+                }
             }
             Ok(Value::Nil)
         },
@@ -2272,6 +2400,7 @@ fn bind_natives(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Result<(
     bind_plain_values(lua, runtime, parts)?;
     bind_actor_values(lua, runtime, parts)?;
     bind_objectives(lua, runtime, parts)?;
+    bind_keyword_data(lua, runtime, parts)?;
 
     // ReferenceAlias
     let state = world.clone();
@@ -2978,6 +3107,12 @@ impl FormSource for SqliteForms {
         })
     }
 
+    fn objective_text(&self, world: &WorldState, quest: u32, number: i64) -> Option<ObjectiveText> {
+        self.ask_now(Some(world), |facts| {
+            crate::objectives::objective_text(facts, quest, number)
+        })
+    }
+
     fn is_dead(&self, reference: u32) -> Option<bool> {
         self.ask(|facts| GameState::is_dead(facts, FormId(reference)))
     }
@@ -3358,7 +3493,7 @@ mod tests {
         for run in pieces {
             host.begin_frame();
             *host.world() = WorldState::default();
-            host.world().set_clock(0.0, 8.0);
+            host.set_game_time(0.0, 8.0);
             for table in [
                 "unbound",
                 "fault_counts",
@@ -5317,7 +5452,122 @@ return Script
         ask("SetObjectiveCompleted", &[ten(), Value::Boolean(false)]);
         assert_eq!(ask("IsObjectiveCompleted", &[ten()]), Value::Boolean(false));
         assert_eq!(ask("IsObjectiveFailed", &[ten()]), Value::Boolean(false));
+        // Only an objective on the screen tells the player something, and only once.
+        let told = |number, change| Effect::Objective {
+            quest: QUEST,
+            number,
+            change,
+        };
+        let effects = host.drain_effects();
+        let expected = [ObjectiveChange::Shown, ObjectiveChange::Completed];
+        assert_eq!(effects, expected.map(|change| told(10, change)));
+        ask("SetObjectiveDisplayed", &[ten()]);
+        assert_eq!(host.drain_effects(), []);
+        let forced = [ten(), Value::Boolean(true), Value::Boolean(true)];
+        ask("SetObjectiveDisplayed", &forced);
+        assert_eq!(host.drain_effects(), [told(10, ObjectiveChange::Shown)]);
+        ask("SetObjectiveDisplayed", &[Value::Number(30.0)]);
+        assert_eq!(host.drain_effects(), []);
         assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_location_keeps_the_number_of_a_keyword() {
+        let dir = fixture_dir();
+        let functions = [("SetKeywordData", 2), ("GetKeywordData", 1)];
+        more_natives(dir.path(), &[("Location", "Form", &functions)]);
+        let host = host_with(dir.path(), base_forms(), true);
+        let keyword = proxy(host.lua(), host.runtime(), 0x5001, "Form").unwrap();
+        let ask = |name: &str, args: &[Value]| {
+            let answer = call(&host, 0x5000, "Location", name, args);
+            number_arg(Some(&answer))
+        };
+        assert_eq!(
+            ask("GetKeywordData", std::slice::from_ref(&keyword)),
+            Some(0.0)
+        );
+        ask("SetKeywordData", &[keyword.clone(), Value::Number(2.0)]);
+        assert_eq!(ask("GetKeywordData", &[keyword]), Some(2.0));
+        assert_eq!(host.world().keyword_data(0x5000, 0x5001), Some(2.0));
+        assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn variables_start_with_the_default_of_their_type_or_the_value_of_the_parent() {
+        let dir = fixture_dir();
+        let write = |name: &str, parent: &str, types: &str, new: &str| {
+            let body = format!(
+                "Script.__types = {{{types}}}\n\
+                 function Script.new(runtime) \
+                 local self = setmetatable({{ __runtime = runtime }}, Script) {new} return self end\n"
+            );
+            let path = dir.path().join(format!("{}.luau", name.to_lowercase()));
+            std::fs::write(path, class(name, parent, "", &body)).unwrap();
+        };
+        let types = "[\"::Count_var\"] = \"Int\", [\"::Size_var\"] = \"Int\"";
+        write("Older", "Quest", types, "self[\"::Size_var\"] = 7");
+        let types = "[\"::Ready_var\"] = \"Bool\", [\"::Word_var\"] = \"String\", [\"::Who_var\"] = \"actor\"";
+        write("Younger", "Older", types, "");
+        let host = host_with(dir.path(), base_forms(), true);
+        let instantiate: Function = host.runtime().get("instantiate").unwrap();
+        let object: Table = instantiate
+            .call((host.runtime().clone(), "Younger", QUEST))
+            .unwrap();
+        let value = |name: &str| object.raw_get::<Value>(format!("::{name}_var")).unwrap();
+        assert_eq!(int_arg(Some(&value("Count"))), Some(0));
+        assert_eq!(int_arg(Some(&value("Size"))), Some(7));
+        assert_eq!(value("Ready"), Value::Boolean(false));
+        assert_eq!(value("Word").to_string().unwrap(), "");
+        assert_eq!(value("Who"), Value::Nil);
+        assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn timers_count_the_hours_of_the_game() {
+        let dir = fixture_dir();
+        let functions = [
+            ("RegisterForUpdateGameTime", 1),
+            ("RegisterForSingleUpdateGameTime", 1),
+            ("UnregisterForUpdateGameTime", 0),
+        ];
+        more_natives(dir.path(), &[("Form", "", &functions)]);
+        let host = host_with(dir.path(), base_forms(), false);
+        let object = |form| {
+            let Value::Table(object) =
+                proxy(host.lua(), host.runtime(), form, "ObjectReference").unwrap()
+            else {
+                panic!("no object");
+            };
+            let count = "return function(self) self.count = (self.count or 0) + 1 end";
+            let count: Function = host.lua().load(count).eval().unwrap();
+            object.raw_set("OnUpdateGameTime", count).unwrap();
+            object
+        };
+        let (once, often) = (object(REFERENCE), object(MARKER));
+        let ask = |object: &Table, name: &str, hours: f64| {
+            let call: Function = host.runtime().get("call_method").unwrap();
+            let args = host.lua().create_sequence_from([hours]).unwrap();
+            call.call::<Value>((host.runtime().clone(), object, name, args))
+        };
+        let counts = || [&once, &often].map(|object| object.raw_get::<Option<i32>>("count"));
+        let counts = || counts().map(|count| count.unwrap().unwrap_or(0));
+        // Before the first frame the time is not known.
+        ask(&once, "RegisterForSingleUpdateGameTime", 2.0).unwrap();
+        assert_eq!(errors(&host).len(), 1);
+        host.set_game_time(0.0, 8.0);
+        ask(&once, "RegisterForSingleUpdateGameTime", 2.0).unwrap();
+        ask(&often, "RegisterForUpdateGameTime", 2.0).unwrap();
+        host.set_game_time(0.0, 9.9);
+        assert_eq!(counts(), [0, 0]);
+        host.set_game_time(0.0, 10.0);
+        assert_eq!(counts(), [1, 1]);
+        // A night of sleep is one update.
+        host.set_game_time(1.0, 8.0);
+        host.set_game_time(1.0, 8.5);
+        assert_eq!(counts(), [1, 2]);
+        ask(&often, "UnregisterForUpdateGameTime", 0.0).unwrap();
+        host.set_game_time(2.0, 8.0);
+        assert_eq!(counts(), [1, 2]);
     }
 
     #[test]
