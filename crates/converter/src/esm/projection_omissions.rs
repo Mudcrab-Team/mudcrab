@@ -31,6 +31,8 @@ pub enum OmissionCategory {
     LightMissingData,
     /// A `LIGH` whose `DATA` is too short for the row's required fields gets no `lights` row.
     LightShortData,
+    /// A `LIGH` whose `DATA` falloff is NaN or infinite gets no `lights` row.
+    LightNonFiniteFalloff,
     /// A GRAS with missing or short DATA keeps its readable scalars and identity/model.
     GrassUnusableData,
     /// A placed record without a readable DATA transform keeps only its canonical row.
@@ -80,6 +82,7 @@ impl OmissionCategory {
         match self {
             Self::LightMissingData => "light_missing_data",
             Self::LightShortData => "light_short_data",
+            Self::LightNonFiniteFalloff => "light_non_finite_falloff",
             Self::GrassUnusableData => "grass_unusable_data",
             Self::ReferenceUnusableData => "reference_unusable_data",
             Self::ReferenceMissingBase => "reference_missing_base",
@@ -117,6 +120,7 @@ impl OmissionCategory {
             | Self::CellWaterHeightMarker => Severity::Omitted,
             Self::LightMissingData
             | Self::LightShortData
+            | Self::LightNonFiniteFalloff
             | Self::GrassUnusableData
             | Self::ReferenceUnusableData
             | Self::ReferenceMissingBase

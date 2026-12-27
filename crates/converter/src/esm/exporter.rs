@@ -1932,6 +1932,15 @@ fn insert_light(
     let radius = u32::from_le_bytes(data[4..8].try_into().expect("four-byte light radius")) as f32;
     let flags = u32::from_le_bytes(data[12..16].try_into().expect("four-byte light flags"));
     let falloff = f32::from_le_bytes(data[16..20].try_into().expect("four-byte light falloff"));
+    // SQLite binds NaN as NULL, which `falloff NOT NULL` rejects and aborts the whole export.
+    if !falloff.is_finite() {
+        omissions.record(
+            OmissionCategory::LightNonFiniteFalloff,
+            form_id,
+            format!("LIGH DATA falloff is {falloff}; no lights row"),
+        );
+        return Ok(());
+    }
     // Both readers share one rule for a repeated subrecord: the first FNAM decides. The in-house
     // decoder keeps the first occurrence (a malformed one is rejected and flagged) and drops a
     // later one as out of order, so `find` returns the same subrecord in the legacy reader.
