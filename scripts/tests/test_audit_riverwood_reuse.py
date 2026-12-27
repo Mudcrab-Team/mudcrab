@@ -8,7 +8,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from host_support import symlink
+try:
+    from .host_support import symlink
+except ImportError:
+    from host_support import symlink
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "audit-riverwood-reuse.py"

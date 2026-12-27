@@ -17,7 +17,10 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
-from host_support import symlink
+try:
+    from .host_support import symlink
+except ImportError:
+    from host_support import symlink
 
 REPO = Path(__file__).resolve().parents[2]
 PERF_PATH = REPO / "scripts" / "perf" / "perf.py"
