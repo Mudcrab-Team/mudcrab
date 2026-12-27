@@ -15,6 +15,7 @@ pub mod bug_report;
 mod capture_frame;
 pub mod cell_commands;
 pub mod color_pipeline;
+pub mod conditions;
 pub mod config;
 pub mod console;
 mod console_selection;

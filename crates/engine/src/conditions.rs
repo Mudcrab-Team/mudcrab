@@ -1,0 +1,1094 @@
+//! Condition lists of the converted pack, answered from what the engine knows.
+//!
+//! [`load_lists`] reads the lists of a record, [`EngineFacts`] answers the condition functions and
+//! two console commands show the result. Nothing in the game uses the answers yet.
+//!
+//! [`EngineFacts`] answers from the records of the pack, the state that scripts changed and the
+//! game clock. The engine has no inventories, factions, dialogue or AI yet, so questions about
+//! those have no answer, and the evaluator reports them. The place of a reference is the one that
+//! was authored. See `docs/specs/engine/conditions.md`.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+use bevy::prelude::*;
+use condition_rules::{
+    Call, Comparison, ConditionFunction, ConditionItem, Flags, FormId, Functions, GameState,
+    Operator, Parameter, RunOn, Scope, Sex, UnknownReason, UnknownReport, Verdict, evaluate,
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+
+use crate::config::EngineConfig;
+use crate::console::{AppConsoleExt, ConsoleCommand};
+use crate::papyrus_host::WorldState;
+use crate::sun::GameClock;
+
+const PLAYER_REFERENCE: u32 = 0x14;
+const PLAYER_BASE: u32 = 0x7;
+/// The `GameHour` global, which follows the game clock.
+const GAME_HOUR: u32 = 0x38;
+/// `GameYear`, `GameMonth`, `GameDay` and `GameDaysPassed`. The game changes them, but the engine
+/// keeps no calendar, so their authored values say nothing about now.
+const CALENDAR: [u32; 4] = [0x35, 0x36, 0x37, 0x39];
+/// Side of an exterior cell in game units.
+const CELL_SIDE: f64 = 4096.0;
+/// Header flag of a reference that starts disabled.
+const INITIALLY_DISABLED: u32 = 0x800;
+/// `NPC_/ACBS` flag of a female actor.
+const ACBS_FEMALE: u32 = 0x1;
+/// Offset of the template flags in `NPC_/ACBS`, and the flags for traits and keywords.
+const ACBS_TEMPLATE_FLAGS: usize = 18;
+const USE_TRAITS: u16 = 0x0001;
+const USE_KEYWORDS: u16 = 0x1000;
+
+/// One condition list of a record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConditionList {
+    /// Type of the record, for example `QUST`.
+    pub owner_kind: String,
+    /// Number of the list in its record.
+    pub index: u32,
+    /// The subrecord in front of the list, and how many of the same tag come before that one.
+    pub after: Option<(String, u32)>,
+    /// The conditions. `None` when the converter could not decode all of them.
+    pub items: Option<Vec<ConditionItem>>,
+}
+
+/// Read the condition lists of a record. The conditions of perk effects are not included, because
+/// a perk effect needs the actors of its entry point.
+pub fn load_lists(connection: &Connection, owner: u32) -> Result<Vec<ConditionList>, String> {
+    read_lists(connection, owner).map_err(|error| {
+        format!(
+            "cannot read the conditions of {owner:08X} (a pack from an older converter has no \
+             condition lists): {error}"
+        )
+    })
+}
+
+fn read_lists(connection: &Connection, owner: u32) -> rusqlite::Result<Vec<ConditionList>> {
+    let mut lists = Vec::new();
+    let mut statement = connection.prepare_cached(
+        "SELECT owner_kind, parent_index, after_tag, after_index, complete FROM condition_lists
+         WHERE owner_id = ?1
+         UNION ALL
+         SELECT 'PERK', 0, NULL, NULL, conditions_complete FROM perks WHERE id = ?1
+         ORDER BY 1, 2",
+    )?;
+    let mut rows = statement.query([owner])?;
+    while let Some(row) = rows.next()? {
+        let tag: Option<String> = row.get(2)?;
+        let position: Option<u32> = row.get(3)?;
+        let mut list = ConditionList {
+            owner_kind: row.get(0)?,
+            index: row.get(1)?,
+            after: tag.zip(position),
+            items: None,
+        };
+        if row.get(4)? {
+            let items = read_items(connection, owner, &list.owner_kind, list.index)?;
+            // A perk has a row also when it has no conditions.
+            if items.is_empty() && list.owner_kind == "PERK" {
+                continue;
+            }
+            list.items = Some(items);
+        }
+        lists.push(list);
+    }
+    Ok(lists)
+}
+
+fn read_items(
+    connection: &Connection,
+    owner: u32,
+    owner_kind: &str,
+    index: u32,
+) -> rusqlite::Result<Vec<ConditionItem>> {
+    connection
+        .prepare_cached(
+            "SELECT operator, flags, comparison_value, comparison_global_id, function_index,
+                    param1_raw, param1_form_id, param1_string,
+                    param2_raw, param2_form_id, param2_string,
+                    run_on, reference_id, param3
+             FROM record_conditions
+             WHERE owner_id = ?1 AND owner_kind = ?2 AND parent_index = ?3 ORDER BY position",
+        )?
+        .query_map(params![owner, owner_kind, index], read_item)?
+        .collect()
+}
+
+fn read_item(row: &Row<'_>) -> rusqlite::Result<ConditionItem> {
+    let form = |column| -> rusqlite::Result<Option<FormId>> {
+        Ok(row.get::<_, Option<u32>>(column)?.map(FormId))
+    };
+    let parameter = |column| -> rusqlite::Result<Parameter> {
+        Ok(Parameter {
+            raw: row.get(column)?,
+            form: form(column + 1)?,
+            text: row.get(column + 2)?,
+        })
+    };
+    let flags = Flags(row.get(1)?);
+    let comparison = if flags.contains(Flags::USE_GLOBAL) {
+        form(3)?.map(Comparison::Global)
+    } else {
+        row.get::<_, Option<f32>>(2)?.map(Comparison::Value)
+    };
+    Ok(ConditionItem {
+        function: row.get(4)?,
+        parameters: [parameter(5)?, parameter(8)?],
+        operator: Operator::from_number(row.get(0)?),
+        comparison: comparison.unwrap_or(Comparison::Missing),
+        flags,
+        run_on: RunOn::from_number(row.get(11)?),
+        reference: form(12)?,
+        run_on_argument: row.get(13)?,
+    })
+}
+
+/// The subrecords of one record.
+struct Fields(Vec<shared::records::ArchivedSubRecord>);
+
+impl Fields {
+    /// The first subrecord with this tag.
+    fn find(&self, tag: &[u8; 4]) -> Option<&[u8]> {
+        let field = self.0.iter().find(|field| field.tag == *tag)?;
+        Some(&field.data)
+    }
+
+    /// The record that a subrecord names. A link of 0 names none.
+    fn link(&self, tag: &[u8; 4]) -> Option<u32> {
+        let data = self.find(tag)?.try_into().ok()?; // silent-ok: a link of another size names nothing.
+        Some(u32::from_le_bytes(data)).filter(|id| *id != 0)
+    }
+
+    /// The records in a subrecord that is a plain list, such as `KWDA`.
+    fn links(&self, tag: &[u8; 4]) -> Vec<u32> {
+        // silent-ok: a record without the subrecord has an empty list.
+        let (words, _) = self.find(tag).unwrap_or_default().as_chunks::<4>();
+        words.iter().map(|word| u32::from_le_bytes(*word)).collect()
+    }
+}
+
+/// The game state as far as the engine knows it.
+pub struct EngineFacts<'a> {
+    connection: &'a Connection,
+    /// What scripts changed. `None` when scripts are off, and then nothing was changed.
+    scripts: Option<&'a WorldState>,
+    hour: Option<f64>,
+    /// Database errors. The question has no answer then, and the caller must show them.
+    faults: RefCell<Vec<String>>,
+}
+
+impl<'a> EngineFacts<'a> {
+    pub fn new(
+        connection: &'a Connection,
+        scripts: Option<&'a WorldState>,
+        hour: Option<f64>,
+    ) -> Self {
+        Self {
+            connection,
+            scripts,
+            hour,
+            faults: RefCell::default(),
+        }
+    }
+
+    /// The database errors since the last call.
+    pub fn take_faults(&self) -> Vec<String> {
+        self.faults.take()
+    }
+
+    /// Keep a database error. An absent row is `None` as well.
+    fn read<T>(&self, answer: rusqlite::Result<Option<T>>) -> Option<T> {
+        answer.unwrap_or_else(|error| {
+            self.faults.borrow_mut().push(error.to_string());
+            None
+        })
+    }
+
+    /// The first column of the first row for an id. `None` also when it is NULL.
+    fn column(&self, sql: &str, id: u32) -> Option<u32> {
+        let row = self
+            .connection
+            .prepare_cached(sql)
+            .and_then(|mut statement| statement.query_row([id], |row| row.get(0)).optional());
+        self.read(row).flatten()
+    }
+
+    fn record_type(&self, record: u32) -> Option<String> {
+        let row = self
+            .connection
+            .prepare_cached("SELECT record_type FROM records WHERE form_id = ?1")
+            .and_then(|mut statement| statement.query_row([record], |row| row.get(0)).optional());
+        self.read(row)
+    }
+
+    /// The subrecords of a record of this type.
+    fn fields(&self, record: u32, record_type: &str) -> Option<Fields> {
+        let row = self
+            .connection
+            .prepare_cached("SELECT data FROM records WHERE form_id = ?1 AND record_type = ?2")
+            .and_then(|mut statement| {
+                statement
+                    .query_row(params![record, record_type], |row| row.get::<_, Vec<u8>>(0))
+                    .optional()
+            });
+        let data = self.read(row)?;
+        let mut aligned = rkyv::util::AlignedVec::<16>::new();
+        aligned.extend_from_slice(&data);
+        match rkyv::from_bytes::<shared::records::ArchivedRecordData, rkyv::rancor::Error>(&aligned)
+        {
+            Ok(record) => Some(Fields(record.subrecords)),
+            Err(error) => {
+                let fault = format!("{record_type} {record:08X} cannot be decoded: {error}");
+                self.faults.borrow_mut().push(fault);
+                None
+            }
+        }
+    }
+
+    /// The base record as authored. It can stand for a leveled actor.
+    fn authored_base(&self, reference: FormId) -> Option<u32> {
+        if reference.0 == PLAYER_REFERENCE {
+            return Some(PLAYER_BASE);
+        }
+        self.column(
+            "SELECT base_form_id FROM \"references\" WHERE id = ?1",
+            reference.0,
+        )
+    }
+
+    /// The actor record that provides a part of an actor, named by a template flag. `None` when a
+    /// leveled list picks it.
+    fn actor_part(&self, base: u32, part: u16) -> Option<Fields> {
+        let mut seen = HashSet::new();
+        let mut current = base;
+        while seen.insert(current) {
+            let fields = self.fields(current, "NPC_")?;
+            let flags = fields
+                .find(b"ACBS")?
+                .get(ACBS_TEMPLATE_FLAGS..ACBS_TEMPLATE_FLAGS + 2)?;
+            if u16::from_le_bytes([flags[0], flags[1]]) & part == 0 {
+                return Some(fields);
+            }
+            current = fields.link(b"TPLT")?;
+        }
+        None
+    }
+
+    /// The actor record that provides race, sex and voice.
+    fn traits(&self, reference: FormId) -> Option<Fields> {
+        self.actor_part(self.authored_base(reference)?, USE_TRAITS)
+    }
+
+    /// Whether a leveled list picks the actor for this actor record.
+    fn is_leveled(&self, base: u32) -> Option<bool> {
+        let mut seen = HashSet::new();
+        let mut current = base;
+        while seen.insert(current) {
+            match self.record_type(current)?.as_str() {
+                "LVLN" => return Some(true),
+                "NPC_" => match self.fields(current, "NPC_")?.link(b"TPLT") {
+                    Some(template) => current = template,
+                    None => return Some(false),
+                },
+                _ => return Some(false),
+            }
+        }
+        None
+    }
+
+    /// The location of the place where a reference was put. `Some(None)` when that place has none.
+    fn location(&self, reference: FormId) -> Option<Option<u32>> {
+        let cell = self.cell(reference)?;
+        let of_cell = self.column(
+            "SELECT location_id FROM cell_environment WHERE cell_id = ?1",
+            cell.0,
+        );
+        if of_cell.is_some() {
+            return Some(of_cell);
+        }
+        // An exterior cell without its own location belongs to the one of its worldspace.
+        let world = self.worldspace(reference)?;
+        Some(world.and_then(|world| self.fields(world.0, "WRLD")?.link(b"XLCN")))
+    }
+}
+
+impl GameState for EngineFacts<'_> {
+    fn base_record(&self, reference: FormId) -> Option<FormId> {
+        let base = self.authored_base(reference)?;
+        // The function asks for the actor that the leveled list picked, and none was picked yet.
+        (!self.is_leveled(base)?).then_some(FormId(base))
+    }
+
+    fn voice_type(&self, reference: FormId) -> Option<Option<FormId>> {
+        Some(self.traits(reference)?.link(b"VTCK").map(FormId))
+    }
+
+    fn has_keyword(&self, reference: FormId, keyword: FormId) -> Option<bool> {
+        let base = self.authored_base(reference)?;
+        let kind = self.record_type(base)?;
+        if kind != "NPC_" {
+            let fields = self.fields(base, &kind)?;
+            return Some(fields.links(b"KWDA").contains(&keyword.0));
+        }
+        let own = self.actor_part(base, USE_KEYWORDS)?;
+        if own.links(b"KWDA").contains(&keyword.0) {
+            return Some(true);
+        }
+        let race = self.traits(reference)?.link(b"RNAM")?;
+        let of_race = self.fields(race, "RACE")?.links(b"KWDA");
+        (!of_race.contains(&keyword.0)).then_some(false)
+    }
+
+    fn form_list(&self, record: FormId) -> Option<Vec<FormId>> {
+        if self.record_type(record.0)? != "FLST" {
+            return Some(vec![record]);
+        }
+        let list = self.fields(record.0, "FLST")?;
+        let entries = list.0.iter().filter(|field| field.tag == *b"LNAM");
+        entries
+            .map(|field| {
+                let id = field.data.as_slice().try_into().ok()?; // silent-ok: a damaged entry leaves the list unknown.
+                Some(FormId(u32::from_le_bytes(id)))
+            })
+            .collect()
+    }
+
+    // A quest is known only once a script has started it or set a stage. The engine does not start
+    // the quests of a new game, so silence about a quest says nothing.
+    fn quest_stage(&self, quest: FormId) -> Option<u16> {
+        let state = self.scripts?.quests.get(&quest.0)?;
+        // Without a stage that was set, the quest stands at 0.
+        let highest = state.stages_done.last().copied().unwrap_or(state.stage);
+        u16::try_from(highest).ok() // silent-ok: a stage outside the format is no answer.
+    }
+
+    fn quest_stage_done(&self, quest: FormId, stage: i32) -> Option<bool> {
+        let state = self.scripts?.quests.get(&quest.0)?;
+        Some(state.stages_done.contains(&i64::from(stage)))
+    }
+
+    fn is_quest_running(&self, quest: FormId) -> Option<bool> {
+        let running = self.scripts?.quests.get(&quest.0)?.running;
+        // Setting a stage starts a quest in the game, but the script host does not record it.
+        running.then_some(true)
+    }
+
+    fn alias_reference(&self, quest: FormId, alias: i32) -> Option<Option<FormId>> {
+        let alias = u16::try_from(alias).ok()?; // silent-ok: no alias has such a number.
+        // An absent entry means that nothing filled the alias yet, not that it stays empty.
+        let filled = self.scripts?.aliases.get(&(quest.0, alias))?;
+        Some(Some(FormId(*filled)))
+    }
+
+    fn faction_rank(&self, reference: FormId, faction: FormId) -> Option<Option<i8>> {
+        // Only ranks that a script set. The authored memberships are not loaded.
+        let rank = self.scripts?.factions.get(&(reference.0, faction.0))?;
+        Some(Some(i8::try_from(*rank).ok()?)) // silent-ok: a rank outside the format is no answer.
+    }
+
+    fn global_value(&self, global: FormId) -> Option<f32> {
+        if global.0 == GAME_HOUR {
+            return self.hour();
+        }
+        if CALENDAR.contains(&global.0) {
+            return None;
+        }
+        // No script can change a global yet, so the authored value is the current one.
+        let value = self.fields(global.0, "GLOB")?;
+        let bytes = value.find(b"FLTV")?.try_into().ok()?; // silent-ok: a value of another size cannot be read.
+        Some(f32::from_le_bytes(bytes))
+    }
+
+    fn hour(&self) -> Option<f32> {
+        self.hour.map(|hour| hour as f32)
+    }
+
+    fn is_disabled(&self, reference: FormId) -> Option<bool> {
+        if let Some(scripts) = self.scripts {
+            if scripts.disabled.contains(&reference.0) {
+                return Some(true);
+            }
+            if scripts.enabled.contains(&reference.0) {
+                return Some(false);
+            }
+        }
+        let row = self
+            .connection
+            .prepare_cached(
+                "SELECT header_flags, enable_parent_id FROM \"references\" WHERE id = ?1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row([reference.0], |row| {
+                        Ok((row.get::<_, u32>(0)?, row.get::<_, Option<u32>>(1)?))
+                    })
+                    .optional()
+            });
+        let (flags, parent) = self.read(row)?;
+        // With an enable parent the state depends on that one, and the chain is not followed here.
+        parent.is_none().then_some(flags & INITIALLY_DISABLED != 0)
+    }
+
+    fn race(&self, reference: FormId) -> Option<Option<FormId>> {
+        Some(self.traits(reference)?.link(b"RNAM").map(FormId))
+    }
+
+    fn sex(&self, reference: FormId) -> Option<Sex> {
+        let traits = self.traits(reference)?;
+        let flags = traits.find(b"ACBS")?.first_chunk::<4>()?;
+        Some(if u32::from_le_bytes(*flags) & ACBS_FEMALE == 0 {
+            Sex::Male
+        } else {
+            Sex::Female
+        })
+    }
+
+    fn cell(&self, reference: FormId) -> Option<FormId> {
+        let row = self
+            .connection
+            .prepare_cached(
+                "SELECT cell_id, worldspace_id, is_exterior, pos_x, pos_y FROM \"references\"
+                 WHERE id = ?1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row([reference.0], |row| {
+                        let cell: u32 = row.get(0)?;
+                        let world: Option<u32> = row.get(1)?;
+                        let exterior: bool = row.get(2)?;
+                        let place: (f64, f64) = (row.get(3)?, row.get(4)?);
+                        Ok((cell, world, exterior.then_some(place)))
+                    })
+                    .optional()
+            });
+        let (cell, world, exterior) = self.read(row)?;
+        let Some((x, y)) = exterior else {
+            return Some(FormId(cell));
+        };
+        // A persistent reference is stored in one cell for the whole worldspace, so the position
+        // decides.
+        let row = self
+            .connection
+            .prepare_cached(
+                "SELECT id FROM cells WHERE worldspace_id = ?1 AND grid_x = ?2 AND grid_y = ?3
+                 ORDER BY id = ?4 DESC, id LIMIT 1",
+            )
+            .and_then(|mut statement| {
+                let (grid_x, grid_y) = ((x / CELL_SIDE).floor(), (y / CELL_SIDE).floor());
+                statement
+                    .query_row(params![world, grid_x, grid_y, cell], |row| row.get(0))
+                    .optional()
+            });
+        self.read(row).map(FormId)
+    }
+
+    fn worldspace(&self, reference: FormId) -> Option<Option<FormId>> {
+        let row = self
+            .connection
+            .prepare_cached("SELECT worldspace_id FROM \"references\" WHERE id = ?1")
+            .and_then(|mut statement| {
+                statement
+                    .query_row([reference.0], |row| row.get::<_, Option<u32>>(0))
+                    .optional()
+            });
+        Some(self.read(row)?.map(FormId))
+    }
+
+    fn is_in_location(&self, reference: FormId, location: FormId) -> Option<bool> {
+        let mut seen = HashSet::new();
+        let mut current = self.location(reference)?;
+        while let Some(id) = current {
+            if id == location.0 {
+                return Some(true);
+            }
+            if !seen.insert(id) {
+                return None;
+            }
+            current = self.fields(id, "LCTN")?.link(b"PNAM");
+        }
+        Some(false)
+    }
+
+    fn location_has_keyword(&self, reference: FormId, keyword: FormId) -> Option<bool> {
+        let Some(location) = self.location(reference)? else {
+            return Some(false);
+        };
+        let keywords = self.fields(location, "LCTN")?.links(b"KWDA");
+        Some(keywords.contains(&keyword.0))
+    }
+
+    fn run_on(&self, call: Call<'_>) -> Result<Option<FormId>, UnknownReason> {
+        let unknown = Err(UnknownReason::RunOn(call.item.run_on));
+        if call.item.run_on != RunOn::QuestAlias {
+            return unknown;
+        }
+        let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;
+        self.alias_reference(quest, call.item.run_on_argument)
+            .map_or(unknown, Ok)
+    }
+}
+
+/// How many conditions of a pack call a function that the evaluator has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Coverage {
+    pub conditions: u64,
+    pub covered: u64,
+    /// Numbers of the other functions with their counts, most frequent first.
+    pub missing: Vec<(u16, u64)>,
+}
+
+/// Count the conditions of the whole pack, perks included.
+pub fn coverage(connection: &Connection) -> rusqlite::Result<Coverage> {
+    let mut statement = connection.prepare(
+        "SELECT function_index, COUNT(*) FROM record_conditions
+         GROUP BY function_index ORDER BY COUNT(*) DESC, function_index",
+    )?;
+    let counts = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<(u16, u64)>>>()?;
+    let (covered, missing): (Vec<_>, Vec<_>) = counts
+        .into_iter()
+        .partition(|(number, _)| ConditionFunction::from_number(*number).is_some());
+    let sum = |counts: &[(u16, u64)]| counts.iter().map(|(_, count)| count).sum::<u64>();
+    Ok(Coverage {
+        conditions: sum(&covered) + sum(&missing),
+        covered: sum(&covered),
+        missing,
+    })
+}
+
+/// Add `ConditionCoverage` and `EvaluateConditions` to the console registry.
+pub fn register_condition_commands(app: &mut App) {
+    app.add_console_command(coverage_command())
+        .add_console_command(evaluate_command());
+}
+
+fn coverage_command() -> ConsoleCommand {
+    ConsoleCommand {
+        name: "ConditionCoverage",
+        short: None,
+        usage: "ConditionCoverage",
+        help: "count the conditions of the pack whose function the evaluator has",
+        handler: Box::new(|world, _| {
+            let coverage = coverage(&open_database(world)?).map_err(|error| error.to_string())?;
+            let missing: Vec<_> = coverage
+                .missing
+                .iter()
+                .take(10)
+                .map(|(number, count)| format!("{number} ({count})"))
+                .collect();
+            Ok(format!(
+                "{} of {} conditions call a function that the evaluator has\n\
+                 most frequent other functions: {}",
+                coverage.covered,
+                coverage.conditions,
+                missing.join(", ")
+            ))
+        }),
+    }
+}
+
+const EVALUATE_USAGE: &str =
+    "EvaluateConditions <record id> [subject id] [target id] [quest id] (hex, - for none)";
+
+fn evaluate_command() -> ConsoleCommand {
+    ConsoleCommand {
+        name: "EvaluateConditions",
+        short: None,
+        usage: EVALUATE_USAGE,
+        help: "answer the condition lists of a record; the subject is the player unless named",
+        handler: Box::new(|world, args| {
+            let (owner, mut scope) = parse_evaluate_args(args)?;
+            let connection = open_database(world)?;
+            let lists = load_lists(&connection, owner)?;
+            if lists.is_empty() {
+                return Err(format!("{owner:08X} has no condition lists"));
+            }
+            // The aliases in the conditions of a quest are its own.
+            if scope.quest.is_none() && lists[0].owner_kind == "QUST" {
+                scope.quest = Some(FormId(owner));
+            }
+            let hour = world.get_resource::<GameClock>().map(|clock| clock.hour);
+            let scripts = crate::papyrus_plugin::script_state(world);
+            let facts = EngineFacts::new(&connection, scripts.as_deref(), hour);
+            let mut lines: Vec<_> = lists
+                .iter()
+                .flat_map(|list| describe(owner, list, scope, &facts))
+                .collect();
+            lines.extend(
+                facts
+                    .take_faults()
+                    .into_iter()
+                    .map(|fault| format!("database error: {fault}")),
+            );
+            Ok(lines.join("\n"))
+        }),
+    }
+}
+
+/// Read the record and the references of `EvaluateConditions`.
+fn parse_evaluate_args(args: &[&str]) -> Result<(u32, Scope), String> {
+    let usage = || format!("usage: {EVALUATE_USAGE}");
+    let [owner, references @ ..] = args else {
+        return Err(usage());
+    };
+    if references.len() > 3 {
+        return Err(usage());
+    }
+    let id = |text: &str| u32::from_str_radix(text, 16).map_err(|_| usage());
+    let reference = |position: usize, default: Option<u32>| match references.get(position) {
+        None => Ok(default.map(FormId)),
+        Some(&"-") => Ok(None),
+        Some(text) => id(text).map(|id| Some(FormId(id))),
+    };
+    let scope = Scope {
+        subject: reference(0, Some(PLAYER_REFERENCE))?,
+        target: reference(1, None)?,
+        quest: reference(2, None)?,
+    };
+    Ok((id(owner)?, scope))
+}
+
+/// One line for the answer of a list, and one for each condition without an answer.
+fn describe(
+    owner: u32,
+    list: &ConditionList,
+    scope: Scope,
+    facts: &EngineFacts<'_>,
+) -> Vec<String> {
+    let place = list
+        .after
+        .as_ref()
+        .map_or_else(String::new, |(tag, index)| format!(" after {tag} {index}"));
+    let name = format!("{} {owner:08X} list {}{place}", list.owner_kind, list.index);
+    let Some(items) = &list.items else {
+        return vec![format!("{name}: unknown, a condition could not be decoded")];
+    };
+    let evaluation = evaluate(items, scope, &Functions(facts));
+    let verdict = match evaluation.verdict {
+        Verdict::True => "true",
+        Verdict::False => "false",
+        Verdict::Unknown => "unknown",
+    };
+    let mut lines = vec![format!("{name}: {verdict}")];
+    lines.extend(evaluation.unknowns.iter().map(|unknown| {
+        format!(
+            "  condition {}, function {}: {}",
+            unknown.position, unknown.function, unknown.reason
+        )
+    }));
+    lines
+}
+
+fn open_database(world: &World) -> Result<Connection, String> {
+    let config = world
+        .get_resource::<EngineConfig>()
+        .ok_or("no world is loaded in this run")?;
+    let path = config.assets_dir.join("skyrim_world.db");
+    Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|error| format!("cannot open {}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared::records::{ArchivedRecordData, ArchivedSubRecord};
+
+    const NORD: u32 = 0x100;
+    const VOICE: u32 = 0x101;
+    const VOICES: u32 = 0x102;
+    const KEYWORD: u32 = 0x103;
+    const RACE_KEYWORD: u32 = 0x104;
+    const GLOBAL: u32 = 0x105;
+    const TOWN: u32 = 0x106;
+    const HOLD: u32 = 0x107;
+    const WORLD: u32 = 0x108;
+    const WOMAN: u32 = 0x110;
+    /// Takes her traits from [`WOMAN`].
+    const COPY: u32 = 0x111;
+    const LEVELED: u32 = 0x112;
+    const LEVELED_LIST: u32 = 0x113;
+    const QUEST: u32 = 0x120;
+    const PERK: u32 = 0x121;
+    /// References.
+    const INSIDE: u32 = 0x200;
+    const OUTSIDE: u32 = 0x201;
+    const GUARD: u32 = 0x202;
+
+    fn acbs(female: bool, templates: u16) -> Vec<u8> {
+        let mut data = vec![0; 24];
+        data[0] = u8::from(female);
+        data[ACBS_TEMPLATE_FLAGS..ACBS_TEMPLATE_FLAGS + 2]
+            .copy_from_slice(&templates.to_le_bytes());
+        data
+    }
+
+    fn link(id: u32) -> Vec<u8> {
+        id.to_le_bytes().to_vec()
+    }
+
+    fn pack() -> Connection {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE records(form_id INTEGER PRIMARY KEY, record_type TEXT, data BLOB);
+                 CREATE TABLE \"references\"(id INTEGER PRIMARY KEY, cell_id INTEGER,
+                    worldspace_id INTEGER, base_form_id INTEGER, is_exterior INTEGER, pos_x REAL,
+                    pos_y REAL, header_flags INTEGER, enable_parent_id INTEGER);
+                 CREATE TABLE cells(id INTEGER PRIMARY KEY, worldspace_id INTEGER, grid_x INTEGER,
+                    grid_y INTEGER);
+                 CREATE TABLE cell_environment(cell_id INTEGER PRIMARY KEY, location_id INTEGER);
+                 CREATE TABLE perks(id INTEGER PRIMARY KEY, conditions_complete INTEGER);
+                 CREATE TABLE condition_lists(owner_id INTEGER, owner_kind TEXT,
+                    parent_index INTEGER, after_tag TEXT, after_index INTEGER, complete INTEGER);
+                 CREATE TABLE record_conditions(owner_id INTEGER, owner_kind TEXT,
+                    parent_index INTEGER, position INTEGER, operator INTEGER, flags INTEGER,
+                    comparison_value REAL, comparison_global_id INTEGER, function_index INTEGER,
+                    param1_raw INTEGER, param1_form_id INTEGER, param1_string TEXT,
+                    param2_raw INTEGER, param2_form_id INTEGER, param2_string TEXT,
+                    run_on INTEGER, reference_id INTEGER, param3 INTEGER);
+                 -- 0x200 stands in an interior that belongs to the town. 0x201 is persistent: it is
+                 -- stored in cell 50, but stands in cell 51. 0x202 has an enable parent.
+                 INSERT INTO \"references\" VALUES
+                    (512, 40, NULL, 273, 0, 0, 0, 0, NULL),
+                    (513, 50, 264, 272, 1, -10, 5000, 2048, NULL),
+                    (514, 40, NULL, 274, 0, 0, 0, 0, 513);
+                 INSERT INTO cells VALUES (40, NULL, NULL, NULL), (50, 264, 0, 0), (51, 264, -1, 1);
+                 INSERT INTO cell_environment VALUES (40, 262), (51, NULL);
+                 INSERT INTO perks VALUES (289, 0), (290, 1);
+                 INSERT INTO condition_lists VALUES
+                    (288, 'QUST', 1, 'QSDT', 3, 0), (288, 'QUST', 0, NULL, NULL, 1);
+                 -- Is a woman or has the global at 1, and stage 10 of the quest is done.
+                 INSERT INTO record_conditions VALUES
+                    (288, 'QUST', 0, 0, 0, 1, 1.0, NULL, 70, 1, NULL, NULL, 0, NULL, NULL, 0, NULL, -1),
+                    (288, 'QUST', 0, 1, 0, 4, NULL, 261, 74, 261, 261, NULL, 0, NULL, NULL, 0, NULL, -1),
+                    (288, 'QUST', 0, 2, 0, 0, 1.0, NULL, 59, 288, 288, NULL, 10, NULL, NULL, 0, NULL, -1),
+                    (288, 'QUST', 0, 3, 0, 4, NULL, NULL, 9999, NULL, NULL, 'text', 0, NULL, NULL, 2, 513, 7);",
+            )
+            .unwrap();
+        let records: [(u32, &str, Vec<([u8; 4], Vec<u8>)>); 11] = [
+            (NORD, "RACE", vec![(*b"KWDA", link(RACE_KEYWORD))]),
+            (VOICE, "VTYP", vec![]),
+            (
+                VOICES,
+                "FLST",
+                vec![(*b"LNAM", link(VOICE)), (*b"LNAM", link(NORD))],
+            ),
+            (
+                GLOBAL,
+                "GLOB",
+                vec![(*b"FLTV", 2.5_f32.to_le_bytes().to_vec())],
+            ),
+            (
+                TOWN,
+                "LCTN",
+                vec![(*b"KWDA", link(KEYWORD)), (*b"PNAM", link(HOLD))],
+            ),
+            (HOLD, "LCTN", vec![]),
+            (WORLD, "WRLD", vec![(*b"XLCN", link(HOLD))]),
+            (
+                WOMAN,
+                "NPC_",
+                vec![
+                    (*b"ACBS", acbs(true, 0)),
+                    (*b"RNAM", link(NORD)),
+                    (*b"VTCK", link(VOICE)),
+                    (*b"KWDA", link(KEYWORD)),
+                ],
+            ),
+            (
+                COPY,
+                "NPC_",
+                vec![(*b"ACBS", acbs(false, USE_TRAITS)), (*b"TPLT", link(WOMAN))],
+            ),
+            (
+                LEVELED,
+                "NPC_",
+                vec![
+                    (*b"ACBS", acbs(false, USE_TRAITS)),
+                    (*b"TPLT", link(LEVELED_LIST)),
+                ],
+            ),
+            (LEVELED_LIST, "LVLN", vec![]),
+        ];
+        for (id, record_type, fields) in records {
+            let record = ArchivedRecordData {
+                subrecords: fields
+                    .into_iter()
+                    .map(|(tag, data)| ArchivedSubRecord { tag, data })
+                    .collect(),
+            };
+            let data = rkyv::to_bytes::<rkyv::rancor::Error>(&record).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO records VALUES (?1, ?2, ?3)",
+                    params![id, record_type, data.as_slice()],
+                )
+                .unwrap();
+        }
+        connection
+    }
+
+    #[test]
+    fn lists_come_in_order_and_an_undecoded_one_has_no_conditions() {
+        let connection = pack();
+        let lists = load_lists(&connection, QUEST).unwrap();
+        assert_eq!(lists.len(), 2);
+        assert_eq!((lists[0].index, &lists[0].after), (0, &None));
+        assert_eq!(lists[1].after, Some(("QSDT".to_owned(), 3)));
+        assert_eq!(lists[1].items, None);
+        let items = lists[0].items.as_ref().unwrap();
+        assert_eq!(items[0].comparison, Comparison::Value(1.0));
+        assert_eq!(items[0].flags, Flags::OR);
+        assert_eq!(items[1].comparison, Comparison::Global(FormId(GLOBAL)));
+        // The global of the last condition is gone, and its first parameter too.
+        assert_eq!(items[3].comparison, Comparison::Missing);
+        assert_eq!(
+            items[3].parameters[0],
+            Parameter {
+                raw: None,
+                form: None,
+                text: Some("text".to_owned())
+            }
+        );
+        assert_eq!(items[3].run_on, RunOn::Reference);
+        assert_eq!(items[3].reference, Some(FormId(OUTSIDE)));
+        assert_eq!(items[3].run_on_argument, 7);
+
+        let perk = load_lists(&connection, PERK).unwrap();
+        assert_eq!((perk.len(), &perk[0].items), (1, &None));
+        // The other perk is complete and has no conditions.
+        assert_eq!(load_lists(&connection, PERK + 1).unwrap(), []);
+    }
+
+    #[test]
+    fn a_pack_without_condition_lists_is_an_error() {
+        let connection = Connection::open_in_memory().unwrap();
+        let error = load_lists(&connection, QUEST).unwrap_err();
+        assert!(error.contains("older converter"), "{error}");
+    }
+
+    #[test]
+    fn records_answer_for_an_actor_and_its_templates() {
+        let connection = pack();
+        let facts = EngineFacts::new(&connection, None, None);
+        for reference in [INSIDE, OUTSIDE].map(FormId) {
+            assert_eq!(facts.sex(reference), Some(Sex::Female));
+            assert_eq!(facts.race(reference), Some(Some(FormId(NORD))));
+            assert_eq!(facts.voice_type(reference), Some(Some(FormId(VOICE))));
+        }
+        assert_eq!(facts.base_record(FormId(INSIDE)), Some(FormId(COPY)));
+        assert_eq!(
+            facts.has_keyword(FormId(OUTSIDE), FormId(KEYWORD)),
+            Some(true)
+        );
+        // Only the traits come from the template, not the keywords.
+        assert_eq!(
+            facts.has_keyword(FormId(INSIDE), FormId(KEYWORD)),
+            Some(false)
+        );
+        // Whether the keyword of a race counts is open.
+        assert_eq!(
+            facts.has_keyword(FormId(INSIDE), FormId(RACE_KEYWORD)),
+            None
+        );
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_actor_that_a_leveled_list_picks_is_unknown() {
+        let connection = pack();
+        let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(facts.base_record(FormId(GUARD)), None);
+        assert_eq!(facts.sex(FormId(GUARD)), None);
+        assert_eq!(facts.race(FormId(GUARD)), None);
+    }
+
+    #[test]
+    fn a_place_follows_the_position_and_the_parent_locations() {
+        let connection = pack();
+        let facts = EngineFacts::new(&connection, None, None);
+        let (inside, outside) = (FormId(INSIDE), FormId(OUTSIDE));
+        assert_eq!(facts.cell(inside), Some(FormId(40)));
+        assert_eq!(facts.cell(outside), Some(FormId(51)));
+        assert_eq!(facts.worldspace(inside), Some(None));
+        assert_eq!(facts.worldspace(outside), Some(Some(FormId(WORLD))));
+        assert_eq!(facts.is_in_location(inside, FormId(TOWN)), Some(true));
+        assert_eq!(facts.is_in_location(inside, FormId(HOLD)), Some(true));
+        // The cell outside has no location, so the one of the worldspace counts.
+        assert_eq!(facts.is_in_location(outside, FormId(HOLD)), Some(true));
+        assert_eq!(facts.is_in_location(outside, FormId(TOWN)), Some(false));
+        assert_eq!(
+            facts.location_has_keyword(inside, FormId(KEYWORD)),
+            Some(true)
+        );
+        assert_eq!(
+            facts.location_has_keyword(outside, FormId(KEYWORD)),
+            Some(false)
+        );
+        // The engine does not say here where the player is.
+        assert_eq!(facts.cell(FormId(PLAYER_REFERENCE)), None);
+    }
+
+    #[test]
+    fn globals_and_form_lists_come_from_their_records() {
+        let connection = pack();
+        let facts = EngineFacts::new(&connection, None, Some(13.5));
+        assert_eq!(facts.global_value(FormId(GLOBAL)), Some(2.5));
+        assert_eq!(facts.global_value(FormId(GAME_HOUR)), Some(13.5));
+        assert_eq!(facts.global_value(FormId(CALENDAR[0])), None);
+        assert_eq!(facts.global_value(FormId(VOICE)), None);
+        assert_eq!(
+            facts.form_list(FormId(VOICES)),
+            Some(vec![FormId(VOICE), FormId(NORD)])
+        );
+        assert_eq!(facts.form_list(FormId(VOICE)), Some(vec![FormId(VOICE)]));
+        assert_eq!(facts.form_list(FormId(0x9999)), None);
+    }
+
+    #[test]
+    fn script_state_wins_over_the_authored_state() {
+        let connection = pack();
+        let authored = EngineFacts::new(&connection, None, None);
+        assert_eq!(authored.is_disabled(FormId(INSIDE)), Some(false));
+        assert_eq!(authored.is_disabled(FormId(OUTSIDE)), Some(true));
+        assert_eq!(authored.is_disabled(FormId(GUARD)), None);
+        assert_eq!(authored.quest_stage(FormId(QUEST)), None);
+
+        let mut scripts = WorldState::default();
+        scripts.disabled.insert(INSIDE);
+        scripts.enabled.insert(OUTSIDE);
+        scripts.aliases.insert((QUEST, 3), INSIDE);
+        let quest = scripts.quests.entry(QUEST).or_default();
+        // A lower stage was set last. The highest one counts.
+        quest.stages_done.extend([20, 10]);
+        quest.stage = 10;
+        let facts = EngineFacts::new(&connection, Some(&scripts), None);
+        assert_eq!(facts.is_disabled(FormId(INSIDE)), Some(true));
+        assert_eq!(facts.is_disabled(FormId(OUTSIDE)), Some(false));
+        assert_eq!(facts.quest_stage(FormId(QUEST)), Some(20));
+        assert_eq!(facts.quest_stage_done(FormId(QUEST), 15), Some(false));
+        assert_eq!(facts.is_quest_running(FormId(QUEST)), None);
+        assert_eq!(
+            facts.alias_reference(FormId(QUEST), 3),
+            Some(Some(FormId(INSIDE)))
+        );
+        assert_eq!(facts.alias_reference(FormId(QUEST), 4), None);
+    }
+
+    #[test]
+    fn a_database_error_is_kept_and_is_no_answer() {
+        let connection = Connection::open_in_memory().unwrap();
+        let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(facts.sex(FormId(INSIDE)), None);
+        assert_eq!(facts.take_faults().len(), 1);
+    }
+
+    #[test]
+    fn a_list_is_answered_with_its_gaps_named() {
+        let connection = pack();
+        let mut scripts = WorldState::default();
+        let quest = scripts.quests.entry(QUEST).or_default();
+        quest.stages_done.insert(10);
+        let facts = EngineFacts::new(&connection, Some(&scripts), None);
+        let lists = load_lists(&connection, QUEST).unwrap();
+        let (_, scope) = parse_evaluate_args(&["120", "200"]).unwrap();
+        let lines = describe(QUEST, &lists[0], scope, &facts);
+        assert_eq!(
+            lines,
+            [
+                "QUST 00000120 list 0: unknown",
+                "  condition 3, function 9999: the function is not implemented",
+            ]
+        );
+        let mut answerable = lists[0].clone();
+        answerable.items.as_mut().unwrap().pop();
+        let lines = describe(QUEST, &answerable, scope, &facts);
+        assert_eq!(lines, ["QUST 00000120 list 0: true"]);
+        assert_eq!(
+            describe(QUEST, &lists[1], scope, &facts),
+            ["QUST 00000120 list 1 after QSDT 3: unknown, a condition could not be decoded"]
+        );
+    }
+
+    #[test]
+    fn coverage_counts_the_functions_that_the_evaluator_has() {
+        assert_eq!(
+            coverage(&pack()).unwrap(),
+            Coverage {
+                conditions: 4,
+                covered: 3,
+                missing: vec![(9999, 1)]
+            }
+        );
+    }
+
+    #[test]
+    fn evaluate_arguments_are_hexadecimal_and_a_dash_means_none() {
+        let (owner, scope) = parse_evaluate_args(&["0001A2B3"]).unwrap();
+        assert_eq!(owner, 0x1_A2B3);
+        assert_eq!(scope.subject, Some(FormId(PLAYER_REFERENCE)));
+        assert_eq!((scope.target, scope.quest), (None, None));
+        let (_, scope) = parse_evaluate_args(&["1", "-", "2", "3"]).unwrap();
+        assert_eq!(scope.subject, None);
+        assert_eq!(scope.target, Some(FormId(2)));
+        assert_eq!(scope.quest, Some(FormId(3)));
+        for bad in [&[][..], &["xyz"], &["1", "?"], &["1", "2", "3", "4", "5"]] {
+            assert!(
+                parse_evaluate_args(bad).unwrap_err().contains("usage"),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// Asks every list of a real pack about one reference and prints how many have an answer.
+    /// `MUDCRAB_CONDITION_PACK` names the `skyrim_world.db`, `MUDCRAB_CONDITION_SUBJECT` the
+    /// reference in hexadecimal.
+    #[test]
+    #[ignore = "needs a converted pack"]
+    fn measure_a_real_pack() {
+        let path = std::env::var("MUDCRAB_CONDITION_PACK").unwrap();
+        let subject = std::env::var("MUDCRAB_CONDITION_SUBJECT").unwrap();
+        let connection =
+            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let owners: Vec<u32> = connection
+            .prepare("SELECT DISTINCT owner_id FROM condition_lists")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let facts = EngineFacts::new(&connection, None, Some(8.0));
+        let (mut yes, mut no, mut unknown, mut conditions) = (0, 0, 0, 0);
+        let mut report = UnknownReport::default();
+        for owner in owners {
+            for list in load_lists(&connection, owner).unwrap() {
+                let items = list.items.unwrap();
+                conditions += items.len();
+                let scope = Scope {
+                    subject: Some(FormId(u32::from_str_radix(&subject, 16).unwrap())),
+                    target: Some(FormId(PLAYER_REFERENCE)),
+                    quest: (list.owner_kind == "QUST").then_some(FormId(owner)),
+                };
+                let evaluation = evaluate(&items, scope, &Functions(&facts));
+                match evaluation.verdict {
+                    Verdict::True => yes += 1,
+                    Verdict::False => no += 1,
+                    Verdict::Unknown => unknown += 1,
+                }
+                report.record(&evaluation);
+            }
+        }
+        let ranked = report.ranked();
+        let gaps: u64 = ranked.iter().map(|(_, count)| count).sum();
+        println!("lists: {yes} true, {no} false, {unknown} unknown");
+        println!("conditions: {conditions}, without an answer: {gaps}");
+        for (key, count) in ranked.iter().take(25) {
+            println!("{count:6} function {}: {}", key.function, key.reason);
+        }
+        println!("{} database errors", facts.take_faults().len());
+        println!("{:?}", coverage(&connection).unwrap().covered);
+    }
+}

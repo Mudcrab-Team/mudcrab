@@ -2848,6 +2848,7 @@ dependencies = [
  "bevy_rapier3d",
  "bytemuck",
  "color-eyre",
+ "condition-rules",
  "converter",
  "crossbeam-channel",
  "ddsfile",
