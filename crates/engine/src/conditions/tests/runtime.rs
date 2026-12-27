@@ -144,6 +144,8 @@ fn converted_parameter_shapes_reach_the_provider_for_each_extension_number() {
         let result = evaluate(items, scope, &Functions(&sources.facts(moment)));
         assert_eq!(result.unknowns.len(), items.len());
         assert!(result.unknowns.iter().all(|gap| match gap.function {
+            261 =>
+                gap.reason == UnknownReason::Fact("the directed relationship between the actors"),
             465 => gap.reason == UnknownReason::Fact("the inventory keyword count"),
             497 => gap.reason == UnknownReason::ParameterMissing(0),
             _ => gap.reason == UnknownReason::Function,
@@ -501,4 +503,147 @@ fn affordability_requires_a_known_actor_wallet_and_faction_argument() {
         ask(ALIVE, Parameter::default()),
         Err(UnknownReason::ParameterMissing(0))
     );
+}
+
+#[test]
+fn equipped_metadata_is_scoped_to_actor_slot_and_moment() {
+    let sources = sources();
+    let actor = FormId(INSIDE);
+    let keyword = FormId(NORD);
+    let mut world = World::new();
+    let mut registry = RuntimeConditions::default();
+    let slots = [
+        (
+            SpellSlot::Left,
+            CastingType::Constant,
+            DeliveryType::Caster,
+            0,
+            0.0,
+            0.0,
+        ),
+        (
+            SpellSlot::Right,
+            CastingType::FireAndForget,
+            DeliveryType::Aimed,
+            1,
+            1.0,
+            2.0,
+        ),
+        (
+            SpellSlot::Voice,
+            CastingType::Concentration,
+            DeliveryType::Location,
+            2,
+            2.0,
+            4.0,
+        ),
+    ];
+    for (slot, casting, delivery, raw, _, _) in slots {
+        registry.inputs_mut().set_spell(
+            actor,
+            slot,
+            Some(EquippedSpell {
+                casting,
+                delivery,
+                keywords: (raw == 1).then(|| HashSet::from([keyword])),
+            }),
+        );
+    }
+    world.insert_resource(registry);
+    let before = Moment::now(&mut world);
+    world
+        .resource_mut::<RuntimeConditions>()
+        .inputs_mut()
+        .set_spell(actor, SpellSlot::Right, None);
+    let after = Moment::now(&mut world);
+    world
+        .resource_mut::<RuntimeConditions>()
+        .inputs_mut()
+        .remove_reference(actor);
+    let gone = Moment::now(&mut world);
+    for (_, _, _, raw, casting, delivery) in slots {
+        for (id, expected) in [(571, casting), (572, delivery)] {
+            let mut test = item(id);
+            test.parameters[0].raw = Some(raw);
+            assert_eq!(
+                read_input(&sources, &before, Some(actor), &test),
+                Ok(expected)
+            );
+            assert!(read_input(&sources, &before, Some(FormId(OUTSIDE)), &test).is_err());
+            assert_eq!(
+                read_input(&sources, &after, Some(actor), &test).is_ok(),
+                raw != 1
+            );
+            assert!(read_input(&sources, &gone, Some(actor), &test).is_err());
+            test.flags = Flags::USE_PACKAGE_DATA;
+            assert!(read_input(&sources, &before, Some(actor), &test).is_err());
+        }
+    }
+    let facts = sources.facts(&before);
+    assert_eq!(facts.equipped_item_type(actor, 1), Some(9));
+    assert_eq!(facts.has_equipped_spell(actor, 2), Some(true));
+    assert_eq!(
+        facts.equipped_spell_has_keyword(actor, 1, keyword),
+        Some(true)
+    );
+    assert_eq!(facts.equipped_spell_has_keyword(actor, 0, keyword), None);
+    for raw in [None, Some(3), Some(u32::MAX)] {
+        let mut test = item(571);
+        test.parameters[0].raw = raw;
+        assert!(read_input(&sources, &before, Some(actor), &test).is_err());
+    }
+}
+
+#[test]
+fn current_load_and_procedure_require_actor_observations() {
+    let sources = sources();
+    let actor = FormId(INSIDE);
+    let mut world = World::new();
+    world.insert_resource(RuntimeConditions::default());
+    for (weight, temporary, current, expected_load, expected_code) in [
+        (11.0, Some(54), Some(6), Ok(1.0), 54.0),
+        (10.0, None, Some(0), Ok(0.0), 0.0),
+        (9.0, Some(55), Some(9), Ok(0.0), -1.0),
+        (
+            f32::NAN,
+            None,
+            None,
+            Err(UnknownReason::Fact("inventory weight and carry weight")),
+            -1.0,
+        ),
+    ] {
+        {
+            let mut registry = world.resource_mut::<RuntimeConditions>();
+            let inputs = registry.inputs_mut();
+            inputs.set_load(actor, Some((weight, 10.0)));
+            inputs.set_procedures(actor, Some(ProcedureState::Running { temporary, current }));
+        }
+        let moment = Moment::now(&mut world);
+        assert_eq!(
+            read_input(&sources, &moment, Some(actor), &item(734)),
+            expected_load
+        );
+        assert_eq!(
+            read_input(&sources, &moment, Some(actor), &item(143)),
+            Ok(expected_code)
+        );
+        for id in [143, 734] {
+            assert!(read_input(&sources, &moment, Some(FormId(OUTSIDE)), &item(id)).is_err());
+        }
+    }
+    world
+        .resource_mut::<RuntimeConditions>()
+        .inputs_mut()
+        .set_procedures(actor, Some(ProcedureState::NoProcess));
+    let before = Moment::now(&mut world);
+    world
+        .resource_mut::<RuntimeConditions>()
+        .inputs_mut()
+        .remove_reference(actor);
+    let after = Moment::now(&mut world);
+    assert_eq!(
+        read_input(&sources, &before, Some(actor), &item(143)),
+        Ok(-1.0)
+    );
+    assert!(read_input(&sources, &after, Some(actor), &item(143)).is_err());
 }

@@ -51,12 +51,91 @@ pub enum Weekday {
     Saturday,
 }
 
+/// Equipped spell sources (GetEquippedSpell - Actor, revision 25137).
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum SpellSlot {
+    /// Left hand.
+    Left,
+    /// Right hand.
+    Right,
+    /// Voice or power.
+    Voice,
+}
+
+impl SpellSlot {
+    fn decode(raw: i32) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Left),
+            1 => Some(Self::Right),
+            2 => Some(Self::Voice),
+            _ => None,
+        }
+    }
+}
+
+/// GetCurrentCastingType, revision 10590.
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+pub enum CastingType {
+    /// Continuous passive effect.
+    Constant = 0,
+    /// A single cast.
+    FireAndForget = 1,
+    /// Sustained by the caster.
+    Concentration = 2,
+}
+
+/// GetCurrentDeliveryType, revision 10592.
+#[derive(Clone, Copy, Debug)]
+#[repr(u8)]
+pub enum DeliveryType {
+    /// Delivered to the caster.
+    Caster = 0,
+    /// Delivered on contact.
+    Contact = 1,
+    /// Aimed by the caster.
+    Aimed = 2,
+    /// Directed at an actor.
+    Actor = 3,
+    /// Directed at a location.
+    Location = 4,
+}
+
+/// Metadata supplied for an occupied slot. Missing keywords differ from a known empty set.
+#[derive(Clone, Debug)]
+pub struct EquippedSpell {
+    /// How the spell is cast.
+    pub casting: CastingType,
+    /// Where the effect goes.
+    pub delivery: DeliveryType,
+    /// Complete set of keywords if known.
+    pub keywords: Option<HashSet<FormId>>,
+}
+
+/// Currently selected procedure codes supplied by an AI adapter. A missing snapshot is
+/// different from a snapshot with no process or no selected procedure.
+#[derive(Clone, Copy, Debug)]
+pub enum ProcedureState {
+    /// The actor has no AI process.
+    NoProcess,
+    /// Current condition codes, after the adapter has resolved the package procedures.
+    Running {
+        /// Temporary override, if a run-once package is active.
+        temporary: Option<i32>,
+        /// Procedure of the underlying package.
+        current: Option<i32>,
+    },
+}
+
 type Graphs = HashMap<FormId, HashMap<String, AnimationValue>>;
 
 /// Additional runtime state. Maps are shared until a caller updates them. An absent inventory
 /// differs from a complete, empty inventory. Graphs can be partial.
 #[derive(Debug, Default, Clone)]
 pub struct RuntimeInputs {
+    loads: Arc<HashMap<FormId, (f32, f32)>>,
+    procedures: Arc<HashMap<FormId, ProcedureState>>,
+    spells: Arc<HashMap<(FormId, SpellSlot), EquippedSpell>>,
     graphs: Arc<Graphs>,
     inventories: Arc<HashMap<FormId, Vec<InventoryStack>>>,
     calendar: Option<(Weekday, f64)>,
@@ -64,6 +143,40 @@ pub struct RuntimeInputs {
 }
 
 impl RuntimeInputs {
+    /// Publish current inventory weight and effective carrying capacity together.
+    pub fn set_load(&mut self, actor: FormId, load: Option<(f32, f32)>) {
+        let loads = Arc::make_mut(&mut self.loads);
+        if let Some(pair) = load {
+            loads.insert(actor, pair);
+        } else {
+            loads.remove(&actor);
+        }
+    }
+
+    /// Replace the actor's active package observations or withdraw them.
+    pub fn set_procedures(&mut self, actor: FormId, state: Option<ProcedureState>) {
+        let procedures = Arc::make_mut(&mut self.procedures);
+        if let Some(state) = state {
+            procedures.insert(actor, state);
+        } else {
+            procedures.remove(&actor);
+        }
+    }
+
+    /// Replace the metadata for a slot, or remove it when the spell is unequipped.
+    pub fn set_spell(&mut self, actor: FormId, slot: SpellSlot, spell: Option<EquippedSpell>) {
+        let spells = Arc::make_mut(&mut self.spells);
+        if let Some(spell) = spell {
+            spells.insert((actor, slot), spell);
+        } else {
+            spells.remove(&(actor, slot));
+        }
+    }
+
+    pub(super) fn spell(&self, actor: FormId, source: i32) -> Option<&EquippedSpell> {
+        self.spells.get(&(actor, SpellSlot::decode(source)?))
+    }
+
     /// Replace all known graph inputs for this reference. Names are exact.
     pub fn set_graph(&mut self, id: FormId, variables: HashMap<String, AnimationValue>) {
         Arc::make_mut(&mut self.graphs).insert(id, variables);
@@ -74,8 +187,11 @@ impl RuntimeInputs {
         Arc::make_mut(&mut self.inventories).insert(id, stacks);
     }
 
-    /// Forget the published graph and inventory when their reference leaves the runtime.
+    /// Forget all published reference data when their reference leaves the runtime.
     pub fn remove_reference(&mut self, id: FormId) {
+        Arc::make_mut(&mut self.loads).remove(&id);
+        Arc::make_mut(&mut self.procedures).remove(&id);
+        Arc::make_mut(&mut self.spells).retain(|(actor, _), _| *actor != id);
         Arc::make_mut(&mut self.graphs).remove(&id);
         Arc::make_mut(&mut self.inventories).remove(&id);
         self.speeds.remove(&id);
@@ -124,6 +240,51 @@ impl RuntimeInputs {
     pub(super) fn answer(&self, query: RuntimeQuery<'_>) -> Result<f32, UnknownReason> {
         let subject = || query.scope.subject.ok_or(UnknownReason::NoSubject);
         match query.function {
+            // IsOverEncumbered (26370), IsOverEncumbered - Actor (25487).
+            734 if !self.loads.is_empty() => {
+                let pair = self
+                    .loads
+                    .get(&subject()?)
+                    .filter(|(weight, limit)| weight.is_finite() && limit.is_finite())
+                    .ok_or(UnknownReason::Fact("inventory weight and carry weight"))?;
+                Ok(f32::from(u8::from(pair.0 > pair.1)))
+            }
+            // GetCurrentAIProcedure (26313). Never interpret an internal package ID as a code.
+            143 if !self.procedures.is_empty() => {
+                let state = self
+                    .procedures
+                    .get(&subject()?)
+                    .ok_or(UnknownReason::Fact("the actor's current AI process"))?;
+                let selected = match *state {
+                    ProcedureState::NoProcess => None,
+                    ProcedureState::Running { temporary, current } => temporary.or(current),
+                };
+                match selected {
+                    Some(code @ 0..=54) => Ok(single(f64::from(code))),
+                    _ => Ok(-1.0),
+                }
+            }
+            571 | 572 if !self.spells.is_empty() => {
+                if query.uses_package_data || query.uses_aliases {
+                    return Err(UnknownReason::Unsettled("how the casting source is bound"));
+                }
+                let actor = subject()?;
+                let raw = query.parameters[0]
+                    .raw
+                    .ok_or(UnknownReason::ParameterMissing(0))?;
+                let slot = SpellSlot::decode(raw.cast_signed())
+                    .ok_or(UnknownReason::Unsettled("the casting source"))?;
+                let spell = self
+                    .spells
+                    .get(&(actor, slot))
+                    .ok_or(UnknownReason::Fact("the spell at this casting source"))?;
+                let code = if query.function == 571 {
+                    spell.casting as u8
+                } else {
+                    spell.delivery as u8
+                };
+                Ok(f32::from(code))
+            }
             // GetGraphVariableFloat (23548), GetGraphVariableInt (23107), GetIsInjured (10914).
             447 | 675 | 645
                 if !self.graphs.is_empty()

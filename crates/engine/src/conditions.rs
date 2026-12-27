@@ -11,7 +11,10 @@
 mod inputs;
 mod providers;
 
-pub use inputs::{AnimationValue, InventoryStack, RuntimeInputs, Weekday};
+pub use inputs::{
+    AnimationValue, CastingType, DeliveryType, EquippedSpell, InventoryStack, ProcedureState,
+    RuntimeInputs, SpellSlot, Weekday,
+};
 
 pub use providers::{ProviderError, RuntimeConditions};
 
@@ -333,6 +336,8 @@ struct Giver {
 /// A `RELA` record.
 #[derive(Clone, Copy)]
 struct Relationship {
+    /// The first actor in the authored pair, before sorting the lookup key.
+    parent: u32,
     /// 0 for lover up to 8 for archnemesis.
     rank: u8,
     association: u32,
@@ -969,6 +974,42 @@ impl<'a> EngineFacts<'a> {
         Some(known.pairs.get(&(one.min(two), one.max(two))).copied())
     }
 
+    // HasParentRelationship (11853), Relationship (14849). This is a role in the record.
+    fn parent_role(&self, actor: FormId, other: FormId) -> Option<bool> {
+        let relation = self.relationship(actor, other)?;
+        if self.cache.relationships.borrow().as_ref()?.incomplete {
+            return None;
+        }
+        let base = self.authored_base(actor)?;
+        Some(relation.is_some_and(|pair| pair.parent == base))
+    }
+
+    fn parent_query(&self, query: RuntimeQuery<'_>) -> Result<f32, UnknownReason> {
+        let actor = query.scope.subject.ok_or(UnknownReason::NoSubject)?;
+        let parameter = &query.parameters[0];
+        let missing = UnknownReason::ParameterMissing(0);
+        let other = if query.uses_package_data {
+            return Err(UnknownReason::Unsettled(
+                "the owner of the package reference",
+            ));
+        } else if query.uses_aliases {
+            let quest = query.scope.quest.ok_or(UnknownReason::NoQuest)?;
+            let alias = parameter.raw.ok_or(missing)?.cast_signed();
+            self.alias_reference(quest, alias)
+                .ok_or(UnknownReason::Fact("the reference in the quest alias"))?
+                .ok_or(UnknownReason::Unsettled(
+                    "what an empty alias in a parameter gives",
+                ))?
+        } else {
+            parameter.form.ok_or(missing)?
+        };
+        self.parent_role(actor, other)
+            .map(|value| f32::from(u8::from(value)))
+            .ok_or(UnknownReason::Fact(
+                "the directed relationship between the actors",
+            ))
+    }
+
     fn read_relationships(&self) -> Relationships {
         let records = self
             .connection
@@ -999,6 +1040,7 @@ impl<'a> EngineFacts<'a> {
             let one = u32::from_le_bytes([*a, *b, *c, *d]);
             let two = u32::from_le_bytes([*e, *f, *g, *h]);
             let relationship = Relationship {
+                parent: one,
                 rank: *rank,
                 association: u32::from_le_bytes(*association),
             };
@@ -1211,6 +1253,10 @@ impl<'a> EngineFacts<'a> {
             }
         }
         Some(total)
+    }
+
+    fn slot_spell(&self, actor: FormId, source: i32) -> Option<&EquippedSpell> {
+        self.providers?.inputs.spell(actor, source)
     }
 
     /// Read from the pack and script deltas only when no explicit provider owns the call.
@@ -1905,6 +1951,9 @@ impl GameState for EngineFacts<'_> {
         if let Some(answer) = self.providers.and_then(|providers| providers.answer(query)) {
             return answer;
         }
+        if query.function == 261 {
+            return self.parent_query(query);
+        }
         self.inventory_query(query)
     }
 
@@ -2063,7 +2112,10 @@ impl GameState for EngineFacts<'_> {
         Some(false)
     }
 
-    fn equipped_item_type(&self, reference: FormId, _source: i32) -> Option<u8> {
+    fn equipped_item_type(&self, reference: FormId, source: i32) -> Option<u8> {
+        if matches!(source, 0 | 1) && self.slot_spell(reference, source).is_some() {
+            return Some(9);
+        }
         self.is_actor(reference)?.then_some(0)
     }
 
@@ -2071,11 +2123,22 @@ impl GameState for EngineFacts<'_> {
         self.is_actor(reference)?.then_some(None)
     }
 
-    fn equipped_spell_has_keyword(&self, reference: FormId, _: i32, _: FormId) -> Option<bool> {
+    fn equipped_spell_has_keyword(
+        &self,
+        reference: FormId,
+        source: i32,
+        keyword: FormId,
+    ) -> Option<bool> {
+        if let Some(spell) = self.slot_spell(reference, source) {
+            return Some(spell.keywords.as_ref()?.contains(&keyword));
+        }
         self.is_actor(reference)?.then_some(false)
     }
 
-    fn has_equipped_spell(&self, reference: FormId, _source: i32) -> Option<bool> {
+    fn has_equipped_spell(&self, reference: FormId, source: i32) -> Option<bool> {
+        if self.slot_spell(reference, source).is_some() {
+            return Some(true);
+        }
         self.is_actor(reference)?.then_some(false)
     }
 
@@ -3877,6 +3940,10 @@ mod tests {
             assert_eq!(facts.has_spell(child, FormId(spell)), Some(known));
         }
 
+        assert_eq!(facts.parent_role(woman, child), Some(true));
+        assert_eq!(facts.parent_role(child, woman), Some(false));
+        assert_eq!(facts.parent_role(woman, follower), Some(false));
+        assert_eq!(facts.parent_role(woman, FormId(0x999)), None);
         assert_eq!(facts.lowest_relationship_rank(child), Some(3));
         assert_eq!(facts.lowest_relationship_rank(woman), Some(3));
         assert_eq!(facts.lowest_relationship_rank(follower), Some(0));
@@ -4590,6 +4657,7 @@ mod tests {
         let connection = pack();
         insert(&connection, 0x196, "RELA", vec![(*b"DATA", vec![1])]);
         let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(facts.parent_role(FormId(OUTSIDE), FormId(INSIDE)), None);
         assert_eq!(facts.lowest_relationship_rank(FormId(OUTSIDE)), None);
         assert!(!facts.take_faults().is_empty());
     }

@@ -230,6 +230,36 @@ and names each condition without an answer. The ids are hexadecimal, and `-` mea
 subject the player is asked. The quest defaults to the one that the record belongs to. The
 conditions of perk effects are not included, because they need the actors of their entry point.
 
+### Actor snapshots
+
+IsOverEncumbered (734) uses the comparison in IsOverEncumbered - Actor (25487) with the
+current InventoryWeight and CarryWeight supplied together. Equality is within capacity.
+This is a compatibility rule based on the wiki's Classic example. The newer condition
+page (26370) documents the boolean result.
+
+GetCurrentAIProcedure (143, revision 26313) consumes condition codes from an adapter.
+A temporary package takes precedence. Missing observations remain unknown. A known
+absent process or invalid selected code gives -1. No procedure names or internal package
+numbers are inferred from the codes.
+
+### Relationship direction
+
+HasParentRelationship (11853) reads the parent role in a Relationship (14849). The first
+actor in the record has that role even if its ID sorts last. This checks the direction of
+the authored pair, which can also describe a hierarchy outside a family. Unresolved actors,
+empty aliases, package inputs and incomplete relationship data leave the answer open.
+
+### Equipped spells
+
+Use `set_spell` to publish the casting and delivery types of a spell in an actor's left hand,
+right hand or voice slot. Pass `None` on unequip. Only occupied slots with supplied metadata
+answer 571 and 572. The XML gives no result for an empty slot. Hand item type and spell keyword
+queries use the same snapshot. Missing keyword data stays unknown. The existing restriction on
+the ambiguous HasEquippedSpell condition still applies.
+
+The Creation Kit XML sources are GetCurrentCastingType (10590), GetCurrentDeliveryType (10592),
+GetEquippedSpell - Actor (25137) and GetEquippedItemType (10686).
+
 ## Measuring a pack
 
 ```text

@@ -16,7 +16,7 @@ type Provider = dyn Fn(RuntimeQuery<'_>) -> Result<f32, UnknownReason> + Send + 
 /// each provider. Replace the provider when its data changes, so older moments keep their data.
 #[derive(Resource, Clone, Default)]
 pub struct RuntimeConditions {
-    inputs: RuntimeInputs,
+    pub(super) inputs: RuntimeInputs,
     functions: Arc<BTreeMap<u16, Arc<Provider>>>,
 }
 
@@ -78,7 +78,7 @@ impl RuntimeConditions {
         }
         match query.function {
             465 if !self.inputs.has_inventory(query.scope.subject) => None,
-            497 => None,
+            261 | 497 => None,
             _ => Some(self.inputs.answer(query)),
         }
     }
