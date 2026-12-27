@@ -58,7 +58,7 @@ rules has been compared with the running game.
 | Random number | A generator with a seed from the caller |
 | Dead | The flag "starts dead" of the placed actor. The player is alive |
 | Quest stage, quest running, quest completed, quest alias | Script state, then the start of a new game ([quests](quests.md)) |
-| Script variable of a quest or a reference | The property in the record, then the value in the converted script. A reference comes before its base record |
+| Script variable of a quest or a reference | The property in the record, then the value in the converted script, while no scripts are attached to the owner. A reference comes before its base record |
 
 These cases have no answer:
 
@@ -79,6 +79,7 @@ These cases have no answer:
 - An actor value that an ability changes.
 - Clothes that an actor has. It is open which of them the actor wears.
 - The data of story events, and package data that asks for any object of a kind.
+- A script variable of a quest or a reference (or its base record) that already has attached scripts.
 
 The answers "nothing goes on" describe this engine and not the original game, where some actors are
 busy from the first moment. A system that makes actors act has to give its state to `EngineFacts`.

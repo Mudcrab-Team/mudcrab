@@ -108,6 +108,8 @@ pub struct QuestStart {
     needs_met: bool,
     stages: BTreeSet<i64>,
     aliases: BTreeMap<u16, Fill>,
+    /// Aliases whose fill accepts disabled references (named `ALFR` or `ALLOW_DISABLED`).
+    allows_disabled: BTreeSet<u16>,
     /// Stages with an item that completes the quest, and whether that item has conditions.
     ending: Vec<(i64, bool)>,
     gifts: Vec<(u16, Gift, Holder)>,
@@ -285,11 +287,22 @@ impl QuestStart {
             },
             _ => Fill::Unknown,
         };
+        let named_ref = matches!(
+            alias.fills.as_slice(),
+            [(tag, Some(record))] if tag == b"ALFR" && !alias.is_location && *record != 0
+        );
+        let allows_disabled = named_ref || alias.flags.allows_disabled();
         self.aliases.insert(id, fill);
+        if allows_disabled && matches!(fill, Fill::Reference(_)) {
+            self.allows_disabled.insert(id);
+        }
         if let Some(target) = alias.forces
             && fill != Fill::Empty
         {
             self.aliases.insert(target, fill);
+            if allows_disabled && matches!(fill, Fill::Reference(_)) {
+                self.allows_disabled.insert(target);
+            }
         }
     }
 
@@ -368,7 +381,11 @@ impl QuestStart {
         // The wiki names the unique actor as a fill that may use a reference twice.
         let may_repeat = matches!(candidate, Candidate::UniqueActor(_))
             || alias.flags.has(AliasFlags::ALLOW_REUSE);
-        if !may_repeat && self.aliases.values().any(|other| *other == fill) {
+        if !may_repeat
+            && self.aliases.values().any(|other| {
+                *other == fill || matches!(other, Fill::OneOfSeveral | Fill::Unknown)
+            })
+        {
             return Fill::Unknown;
         }
         fill
@@ -461,10 +478,12 @@ impl QuestStart {
         self.aliases.get(&alias).copied()
     }
 
-    /// The aliases with a known reference.
-    pub fn filled_references(&self) -> impl Iterator<Item = (u16, u32)> {
+    /// The aliases with a known reference, and whether each alias accepts a disabled reference.
+    pub fn filled_references(&self) -> impl Iterator<Item = (u16, u32, bool)> + '_ {
         self.aliases.iter().filter_map(|(alias, fill)| match fill {
-            Fill::Reference(reference) => Some((*alias, *reference)),
+            Fill::Reference(reference) => {
+                Some((*alias, *reference, self.allows_disabled.contains(alias)))
+            }
             _ => None,
         })
     }
@@ -588,7 +607,7 @@ mod tests {
         assert!(start.new_game().unwrap().running);
         assert_eq!(
             start.filled_references().collect::<Vec<_>>(),
-            [(0, PLACED), (1, PLACED)]
+            [(0, PLACED, true), (1, PLACED, false)]
         );
     }
 

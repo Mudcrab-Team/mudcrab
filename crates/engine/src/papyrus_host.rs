@@ -1503,9 +1503,8 @@ fn start_quest<'a>(
         state.running = true;
         if let Some(start) = forms.quest_start(quest) {
             start.begin(&mut state);
-            for (alias, reference) in start.filled_references() {
-                // Whether a disabled reference may fill it was checked for the authored state only.
-                if !world.disabled.contains(&reference) {
+            for (alias, reference, allows_disabled) in start.filled_references() {
+                if allows_disabled || !world.disabled.contains(&reference) {
                     world.aliases.entry((quest, alias)).or_insert(reference);
                 }
             }

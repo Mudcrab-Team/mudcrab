@@ -1844,9 +1844,11 @@ fn reference(game: &(impl GameState + ?Sized), call: Call<'_>) -> Result<FormId,
     if flags.contains(Flags::USE_PACKAGE_DATA) {
         let input = number(call, 0)?;
         package(call)?;
-        // A run-on or a swap puts someone else in the place of the actor that runs the package.
-        let is_owner =
-            call.item.run_on == RunOn::Subject && !flags.contains(Flags::SWAP_SUBJECT_TARGET);
+        // A run-on or a swap puts someone else in the place of the actor that runs the package,
+        // except when RunOn::Target and SWAP_SUBJECT_TARGET cancel each other out.
+        let is_owner = (call.item.run_on == RunOn::Subject
+            && !flags.contains(Flags::SWAP_SUBJECT_TARGET))
+            || (call.item.run_on == RunOn::Target && flags.contains(Flags::SWAP_SUBJECT_TARGET));
         let scope = Scope {
             subject: call.scope.subject.filter(|_| is_owner),
             ..call.scope
