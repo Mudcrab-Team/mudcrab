@@ -934,3 +934,85 @@ fn observed_clock_and_view_are_scoped_to_one_evaluation() {
         assert!(scenario::console_scenario(&[arg, arg]).is_err());
     }
 }
+
+#[test]
+fn observed_actor_fields_are_local_and_missing_values_can_fall_back() {
+    let sources = sources();
+    let mut runtime = RuntimeConditions::default();
+    runtime
+        .inputs_mut()
+        .set_load(FormId(OUTSIDE), Some((12.0, 5.0)));
+    let observed = scenario::console_scenario(&[
+        "injured.200=1",
+        "diseased.200=0",
+        "procedure.200=-1",
+        "clothing.200=35.5",
+        "load.200=10,10",
+        "speaking.200=0",
+    ])
+    .unwrap()
+    .unwrap();
+    let mut conflicting = observed.clone();
+    conflicting
+        .actors
+        .get_mut(&FormId(INSIDE))
+        .unwrap()
+        .disease_sources = Some(vec![true]);
+    let facts = EngineFacts::new(&sources.connection, None, None)
+        .with_providers(&runtime)
+        .with_scenario(observed);
+    let ask = |facts: &EngineFacts<'_>, id, actor| {
+        condition_rules::Facts::function(
+            &Functions(facts),
+            Call {
+                item: &item(id),
+                scope: Scope {
+                    subject: Some(FormId(actor)),
+                    ..Scope::default()
+                },
+            },
+        )
+    };
+    for (id, value) in [
+        (645, 1.0),
+        (39, 0.0),
+        (143, -1.0),
+        (41, 35.5),
+        (141, 0.0),
+        (734, 0.0),
+    ] {
+        assert_eq!(ask(&facts, id, INSIDE), Ok(value));
+        if id != 734 {
+            assert!(ask(&facts, id, OUTSIDE).is_err());
+        }
+    }
+    assert_eq!(ask(&facts, 734, OUTSIDE), Ok(1.0));
+    assert!(ask(&facts, 305, INSIDE).is_err());
+    let changed = facts.with_scenario(conflicting);
+    assert!(matches!(
+        ask(&changed, 39, INSIDE),
+        Err(UnknownReason::Unsettled(_))
+    ));
+    for arg in [
+        "injured.14=2",
+        "diseased.0=0",
+        "procedure.14=55",
+        "procedure.14=-2",
+        "load.14=4",
+        "load.14=NaN,10",
+        "load.14=3,inf",
+        "clothing.14=101",
+        "clothing.14=-1",
+    ] {
+        assert!(scenario::console_scenario(&[arg]).is_err(), "{arg}");
+    }
+    for arg in [
+        "injured.14=0",
+        "diseased.14=1",
+        "procedure.14=0",
+        "load.14=1,2",
+        "clothing.14=0",
+    ] {
+        assert!(scenario::console_scenario(&[arg, arg]).is_err());
+    }
+}

@@ -32,6 +32,14 @@ pub enum Relation {
 /// Facts observed for one actor at the time of the evaluation.
 #[derive(Clone, Debug, Default)]
 pub struct ActorObservation {
+    /// Injury flag sampled on this actor.
+    pub injured: Option<bool>,
+    /// Disease status when the underlying effects are unavailable.
+    pub diseased: Option<bool>,
+    /// Current procedure code as observed, without underlying package identifiers.
+    pub procedure: Option<i8>,
+    /// Current inventory weight and carrying capacity measured together.
+    pub load: Option<(f32, f32)>,
     /// Active effects and whether each originates from a disease spell. Supply a complete list.
     pub disease_sources: Option<Vec<bool>>,
     /// Current dialogue speech, excluding scene playback.
@@ -240,15 +248,47 @@ impl ConditionScenario {
                     .map(|n| super::single(f64::from(n)))
                     .ok_or(missing)
             }
+            // GetIsInjured (10914), GetCurrentAIProcedure (26313), IsOverEncumbered (26370).
+            // No observation for this actor leaves the existing live input reader in charge.
+            143 | 645 | 734 => {
+                let state = query
+                    .scope
+                    .subject
+                    .and_then(|id| self.actors.get(&id))
+                    .ok_or(UnknownReason::Function)?;
+                match query.function {
+                    143 => {
+                        let code = state.procedure.ok_or(UnknownReason::Function)?;
+                        (-1..=54)
+                            .contains(&code)
+                            .then_some(f32::from(code))
+                            .ok_or(missing)
+                    }
+                    645 => state.injured.map(truth).ok_or(UnknownReason::Function),
+                    _ => {
+                        let (weight, limit) = state.load.ok_or(UnknownReason::Function)?;
+                        (weight.is_finite() && limit.is_finite())
+                            .then(|| truth(weight > limit))
+                            .ok_or(missing)
+                    }
+                }
+            }
             // GetDisease (10649), GetClothingValue (10534), IsTalking (12587),
             // GetPlayerAction (23452) and GetIntimidateSuccess (23188).
             39 | 41 | 141 | 305 | 655 => {
                 let state = actor(subject()?)?;
                 match query.function {
-                    39 => state
-                        .disease_sources
-                        .as_ref()
-                        .map(|v| truth(v.contains(&true))),
+                    39 => {
+                        let derived = state.disease_sources.as_ref().map(|v| v.contains(&true));
+                        if let (Some(a), Some(b)) = (derived, state.diseased)
+                            && a != b
+                        {
+                            return Err(UnknownReason::Unsettled(
+                                "conflicting disease observations",
+                            ));
+                        }
+                        derived.or(state.diseased).map(truth)
+                    }
                     41 => state.clothing.filter(|v| (0.0..=100.0).contains(v)),
                     141 => state.speaking.map(truth),
                     305 => state.reaction.map(f32::from),
@@ -351,6 +391,61 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
                     &mut pair.hostile
                 };
                 field.replace(flag()?).is_some()
+            }
+            ["injured", who] => state
+                .actors
+                .entry(id(who)?)
+                .or_default()
+                .injured
+                .replace(flag()?)
+                .is_some(),
+            ["diseased", who] => state
+                .actors
+                .entry(id(who)?)
+                .or_default()
+                .diseased
+                .replace(flag()?)
+                .is_some(),
+            ["clothing", who] => {
+                let price: f32 = value.parse().map_err(|_| bad())?;
+                if !(0.0..=100.0).contains(&price) {
+                    return Err(bad());
+                }
+                state
+                    .actors
+                    .entry(id(who)?)
+                    .or_default()
+                    .clothing
+                    .replace(price)
+                    .is_some()
+            }
+            ["procedure", who] => {
+                let code: i8 = value.parse().map_err(|_| bad())?;
+                if !(-1..=54).contains(&code) {
+                    return Err(bad());
+                }
+                state
+                    .actors
+                    .entry(id(who)?)
+                    .or_default()
+                    .procedure
+                    .replace(code)
+                    .is_some()
+            }
+            ["load", who] => {
+                let (weight, limit) = value.split_once(',').ok_or_else(bad)?;
+                let weight: f32 = weight.parse().map_err(|_| bad())?;
+                let limit: f32 = limit.parse().map_err(|_| bad())?;
+                if !weight.is_finite() || !limit.is_finite() {
+                    return Err(bad());
+                }
+                state
+                    .actors
+                    .entry(id(who)?)
+                    .or_default()
+                    .load
+                    .replace((weight, limit))
+                    .is_some()
             }
             ["speaking", who] => state
                 .actors

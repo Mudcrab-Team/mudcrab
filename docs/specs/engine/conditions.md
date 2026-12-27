@@ -316,6 +316,20 @@ to `EvaluateConditions` or as a separate measurement scenario. A synthetic examp
 The numbers in parentheses identify Creation Kit XML revisions. Supplying these values
 does not load the rest of the save. Keep observations out of the fixed starting benchmark.
 
+### Replaying actor readings
+
+Bind every observation to the placed actor it came from. For example, a synthetic reading is
+`injured.200=1 diseased.200=0 procedure.200=-1 clothing.200=35.5 load.200=10,10`.
+The actor ID is hexadecimal. Injury and disease are boolean, procedure ranges from -1 to
+54, and clothing value ranges from 0 to 100. A load pairs inventory weight with carry
+weight in that order. Displayed weights may be rounded, so omit the pair if rounding
+makes the comparison uncertain.
+
+Omit a query with no reply. Match each reply by its label, since an unanswered query
+can precede another query in the same batch. A direct disease observation supplies no
+spell identities. If a complete list of sources disagrees with it, the result is unknown.
+Other actors retain their own live inputs.
+
 ## Measuring a pack
 
 ```text
