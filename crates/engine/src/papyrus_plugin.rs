@@ -44,7 +44,9 @@ struct PapyrusHostResource(PapyrusHost);
 
 /// What scripts changed so far. `None` when scripts are off.
 pub fn script_state(world: &World) -> Option<std::cell::RefMut<'_, WorldState>> {
-    Some(world.get_non_send::<PapyrusHostResource>()?.0.world())
+    let host = &world.get_non_send::<PapyrusHostResource>()?.0;
+    host.note_variables();
+    Some(host.world())
 }
 
 /// Spawned reference entities by form id, for applying effects. It holds every spawned

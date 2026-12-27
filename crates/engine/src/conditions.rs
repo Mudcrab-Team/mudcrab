@@ -1373,8 +1373,10 @@ impl<'a> EngineFacts<'a> {
     fn authored_variable(&self, owners: &[u32], name: &str) -> Option<f32> {
         // A script that ran can have changed the variable.
         let ran = |scripts: &WorldState| owners.iter().any(|owner| scripts.has_attached(*owner));
-        if self.scripts.is_some_and(ran) {
-            return None;
+        if let Some(scripts) = self.scripts.filter(|scripts| ran(scripts)) {
+            return owners
+                .iter()
+                .find_map(|owner| scripts.variable(*owner, name));
         }
         // Records spell the name of one script in different ways.
         let mut scripts = BTreeMap::<String, Vec<(u32, String)>>::new();
@@ -1613,7 +1615,7 @@ impl GameState for EngineFacts<'_> {
         }
     }
 
-    // The engine runs no quest scripts, so a variable still holds what it started with.
+    // A quest script that did not run yet still holds what it started with.
     fn quest_variable(&self, quest: FormId, name: &str) -> Option<f32> {
         self.authored_variable(&[quest.0], name)
     }

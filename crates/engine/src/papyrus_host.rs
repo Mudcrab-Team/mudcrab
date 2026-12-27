@@ -12,17 +12,17 @@
 //!   gives `None`. [`PapyrusHost::unbound_natives`] ranks them by call count.
 //! - Every entry into script code gets a fresh instruction budget.
 
-use crate::conditions::{EngineFacts, RecordCache, is_clock};
-use crate::line_scripts::LineScript;
+use crate::conditions::{ConditionList, EngineFacts, RecordCache, is_clock, load_lists};
+use crate::line_scripts::{LineScript, StageFunction, stage_functions};
 use crate::papyrus_runtime::{
     self as runtime, DEFAULT_CALL_BUDGET, DEFAULT_FRAME_BUDGET, DEFAULT_MEMORY_LIMIT,
     ExecutionBudget,
 };
 use crate::quests::{Fill, QuestStart};
 use crate::world::enable_state::INITIALLY_DISABLED;
-use condition_rules::{FormId, GameState};
+use condition_rules::{FormId, Functions, GameState, Scope, Verdict, evaluate_until_failed};
 use mlua::{Function, IntoLua, Lua, MultiValue, Table, Value};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -124,6 +124,9 @@ pub struct WorldState {
     pub map_markers: BTreeSet<u32>,
     /// References and quests whose scripts were attached. Their variables can have changed.
     attached: HashSet<u32>,
+    /// The numbers in the variables of attached scripts, by form and lowercase name. There is one
+    /// for each script of the form that has the variable.
+    variables: HashMap<(u32, String), Vec<f32>>,
     /// Reference bound to each (quest, alias id).
     pub aliases: HashMap<(u32, u16), u32>,
     pub effects: Vec<Effect>,
@@ -138,6 +141,19 @@ impl WorldState {
     /// Whether the scripts of a reference or a quest were attached.
     pub fn has_attached(&self, form: u32) -> bool {
         self.attached.contains(&form)
+    }
+
+    /// The value of a script variable of a form whose scripts were attached. `None` when no script
+    /// has a number there, or more than one.
+    pub fn variable(&self, form: u32, name: &str) -> Option<f32> {
+        match self
+            .variables
+            .get(&(form, name.to_ascii_lowercase()))?
+            .as_slice()
+        {
+            [value] => Some(*value),
+            _ => None,
+        }
     }
 
     /// Note that the scripts of these forms were attached.
@@ -263,6 +279,11 @@ pub trait FormSource {
     fn owning_quest(&self, _line: u32) -> Option<u32> {
         None
     }
+    /// The functions that run when a quest gets to a stage now: those of every log entry whose
+    /// conditions pass.
+    fn stage_functions(&self, _world: &WorldState, _quest: u32, _stage: i64) -> Vec<StageFunction> {
+        Vec::new()
+    }
     /// Rows this source could not read since the last call. The host logs each one.
     fn take_faults(&self) -> Vec<String> {
         Vec::new()
@@ -319,7 +340,39 @@ pub struct PapyrusHost {
     world: Rc<RefCell<WorldState>>,
     forms: Rc<dyn FormSource>,
     log: Rc<RefCell<Vec<LogLine>>>,
-    allowed: Option<HashSet<String>>,
+    allowed: Option<Rc<HashSet<String>>>,
+    /// How many stages are running their functions, one inside the other.
+    depth: Rc<Cell<u32>>,
+}
+
+/// How many stages can run inside each other. Each one nests calls between the VM and the engine.
+const MAX_STAGE_DEPTH: u32 = 16;
+
+/// What a command needs to act as the host. It leaves out the VM, which would keep itself alive.
+#[derive(Clone)]
+struct HostParts {
+    budget: ExecutionBudget,
+    world: Rc<RefCell<WorldState>>,
+    forms: Rc<dyn FormSource>,
+    log: Rc<RefCell<Vec<LogLine>>>,
+    allowed: Option<Rc<HashSet<String>>>,
+    depth: Rc<Cell<u32>>,
+}
+
+impl HostParts {
+    fn host(&self, lua: &Lua, runtime: Table) -> PapyrusHost {
+        let parts = self.clone();
+        PapyrusHost {
+            lua: lua.clone(),
+            runtime,
+            budget: parts.budget,
+            world: parts.world,
+            forms: parts.forms,
+            log: parts.log,
+            allowed: parts.allowed,
+            depth: parts.depth,
+        }
+    }
 }
 
 impl PapyrusHost {
@@ -395,16 +448,22 @@ impl PapyrusHost {
         })?;
         runtime_table.set("loader", loader)?;
 
-        bind_natives(&lua, &runtime_table, world.clone(), forms.clone())?;
-        Ok(Self {
-            lua,
-            runtime: runtime_table,
+        let parts = HostParts {
             budget,
             world,
             forms,
             log,
-            allowed: config.allowed,
-        })
+            allowed: config.allowed.map(Rc::new),
+            depth: Rc::default(),
+        };
+        let hook = parts.clone();
+        let attach = lua.create_function(move |lua, (runtime, quest): (Table, u32)| {
+            hook.host(lua, runtime).attach_wanted_quest(quest);
+            Ok(())
+        })?;
+        runtime_table.set("attach_scripts", attach)?;
+        bind_natives(&lua, &runtime_table, &parts)?;
+        Ok(parts.host(&lua, runtime_table))
     }
 
     pub fn world(&self) -> std::cell::RefMut<'_, WorldState> {
@@ -471,20 +530,180 @@ impl PapyrusHost {
             &owners,
             "ObjectReference",
             &["OnInit", "OnCellAttach", "OnLoad"],
+            &|name| self.allowed(name),
         )
     }
 
     /// Attach the scripts of a quest record and send `OnInit`.
     pub fn attach_quest(&mut self, quest: u32) -> AttachReport {
-        self.attach_form(quest, &[quest], "Quest", &["OnInit"])
+        let allowed = |name: &str| self.allowed(name);
+        self.attach_form(quest, &[quest], "Quest", &["OnInit"], &allowed)
+    }
+
+    /// Attach the scripts of a quest because another script needs them. The list of allowed scripts
+    /// is only about what the engine attaches by itself.
+    fn attach_wanted_quest(&self, quest: u32) {
+        if self.is_attached(quest) || self.forms.record_type(quest).as_deref() != Some("QUST") {
+            return;
+        }
+        let report = self.attach_form(quest, &[quest], "Quest", &["OnInit"], &|_| true);
+        for (script, reason) in report.skipped {
+            self.note_once(
+                "warn",
+                format!("script {script} of quest {quest:08X} is missing: {reason}"),
+            );
+        }
+    }
+
+    /// Copy the numbers in the variables of all attached scripts, for conditions that ask for them.
+    pub fn note_variables(&self) {
+        let mut variables: HashMap<(u32, String), Vec<f32>> = HashMap::new();
+        let forms: Vec<u32> = self.world().attached.iter().copied().collect();
+        let objects = self.runtime.get::<Table>("objects");
+        for form in forms {
+            let list = objects
+                .as_ref()
+                .map(|objects| objects.get::<Option<Table>>(form));
+            let Ok(Ok(Some(list))) = list else {
+                continue;
+            };
+            for object in list.sequence_values::<Table>().flatten() {
+                for (name, value) in object.pairs::<String, Value>().flatten() {
+                    let value = match value {
+                        Value::Boolean(value) => f32::from(u8::from(value)),
+                        Value::Integer(value) => value as f32,
+                        Value::Number(value) => value as f32,
+                        _ => continue,
+                    };
+                    let key = (form, name.to_ascii_lowercase());
+                    variables.entry(key).or_default().push(value);
+                }
+            }
+        }
+        self.world().variables = variables;
+    }
+
+    /// Start a quest that is not running: its aliases are filled and its start-up stages run.
+    fn start_quest(&self, quest: u32) {
+        if quest_now(&self.world(), &*self.forms, quest).running {
+            return;
+        }
+        start_quest(&mut self.world(), &*self.forms, quest);
+        if let Some(start) = self.forms.quest_start(quest) {
+            for stage in start.start_up_stages() {
+                self.run_stage(quest, *stage);
+            }
+        }
+    }
+
+    /// Stop a quest: its shut-down stages run.
+    fn stop_quest(&self, quest: u32) {
+        let mut state = quest_now(&self.world(), &*self.forms, quest);
+        let stages = match self.forms.quest_start(quest) {
+            Some(start) if state.running => start.shut_down_stages().clone(),
+            _ => BTreeSet::new(),
+        };
+        state.running = false;
+        state.stages_done.extend(&stages);
+        self.world().quests.insert(quest, state);
+        for stage in stages {
+            self.run_stage(quest, stage);
+        }
+    }
+
+    /// Set the stage of a quest and run its functions. Returns whether that changed anything.
+    fn set_stage(&self, quest: u32, stage: i64) -> bool {
+        let start = self.forms.quest_start(quest);
+        // Creation Kit wiki, SetCurrentStageID - Quest (revision 25862): without such a stage
+        // nothing changes.
+        if start
+            .as_ref()
+            .is_some_and(|start| start.entries(stage).is_none())
+        {
+            return false;
+        }
+        // Creation Kit wiki, Quest Data Tab (revision 14621): a stage of a running quest runs once,
+        // unless the quest allows repeated stages.
+        let repeats = start.as_ref().is_some_and(|start| start.repeats_stages());
+        let now = quest_now(&self.world(), &*self.forms, quest);
+        if now.running && now.stages_done.contains(&stage) && !repeats {
+            return false;
+        }
+        // Creation Kit wiki, Quest Stages Tab (revision 14654): setting a stage starts a quest that
+        // is not running, and its start-up stage runs too.
+        self.start_quest(quest);
+        if start.is_some_and(|start| !now.running && start.start_up_stages().contains(&stage)) {
+            return true;
+        }
+        {
+            let mut world = self.world();
+            let state = world.quests.entry(quest).or_insert(now);
+            state.stages_done.insert(stage);
+            state.stage = state.highest_stage();
+        }
+        self.run_stage(quest, stage);
+        true
+    }
+
+    /// Run the functions of a stage. A function that waits goes on later, and this does not wait for
+    /// it.
+    fn run_stage(&self, quest: u32, stage: i64) {
+        if self.depth.get() >= MAX_STAGE_DEPTH {
+            self.note_once(
+                "error",
+                format!("stage {stage} of quest {quest:08X} runs inside {MAX_STAGE_DEPTH} others; its functions are left out"),
+            );
+            return;
+        }
+        // The conditions can ask for a variable of the quest.
+        self.note_variables();
+        let functions = self.forms.stage_functions(&self.world(), quest, stage);
+        for fault in self.forms.take_faults() {
+            self.note_once("error", fault);
+        }
+        if functions.is_empty() {
+            return;
+        }
+        self.attach_wanted_quest(quest);
+        self.depth.set(self.depth.get() + 1);
+        for StageFunction {
+            script, function, ..
+        } in functions
+        {
+            match self.script_object(quest, &script) {
+                Some(object) if self.send_to_object(quest, &object, &function, &[]) => {}
+                _ => self.note_once(
+                    "error",
+                    format!("stage {stage} of quest {quest:08X} needs {function} of script {script}, which is missing"),
+                ),
+            }
+        }
+        self.depth.set(self.depth.get() - 1);
+    }
+
+    /// The attached script of a form with this name.
+    fn script_object(&self, form: u32, script: &str) -> Option<Table> {
+        // silent-ok: the caller reports a script that is not there.
+        let list = self
+            .runtime
+            .get::<Table>("objects")
+            .ok()?
+            .get::<Option<Table>>(form)
+            .ok()??;
+        let mut objects = list.sequence_values::<Table>().flatten();
+        objects.find(|object| {
+            let name = object.get::<String>("__name");
+            name.is_ok_and(|name| name.eq_ignore_ascii_case(script))
+        })
     }
 
     fn attach_form(
-        &mut self,
+        &self,
         form_id: u32,
         owners: &[u32],
         required_class: &str,
         events: &[&str],
+        allowed: &dyn Fn(&str) -> bool,
     ) -> AttachReport {
         self.budget.reset();
         let mut report = AttachReport::default();
@@ -498,7 +717,7 @@ impl PapyrusHost {
         let mut properties: HashMap<String, Vec<ScriptProperty>> = HashMap::new();
         for owner in owners {
             for name in self.forms.script_names(*owner) {
-                if !self.allowed(&name) {
+                if !allowed(&name) {
                     continue;
                 }
                 let key = name.to_lowercase();
@@ -586,6 +805,10 @@ impl PapyrusHost {
                 .count()
         });
         self.detach(id, &object);
+        // Each line has a script of its own, so keeping them would fill the memory of the VM.
+        if let Ok(classes) = self.runtime.get::<Table>("classes") {
+            let _ = classes.raw_remove(name.to_ascii_lowercase());
+        }
         for fault in self.forms.take_faults() {
             self.note("error", fault);
         }
@@ -1171,12 +1394,8 @@ fn log_once(runtime: &Table, key: &str, message: &str) {
     }
 }
 
-fn bind_natives(
-    lua: &Lua,
-    runtime: &Table,
-    world: Rc<RefCell<WorldState>>,
-    forms: Rc<dyn FormSource>,
-) -> mlua::Result<()> {
+fn bind_natives(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Result<()> {
+    let (world, forms) = (parts.world.clone(), parts.forms.clone());
     fn native(
         lua: &Lua,
         runtime: &Table,
@@ -1630,23 +1849,19 @@ fn bind_natives(
             Ok(Value::Number(stage as f64))
         },
     )?;
-    let state = world.clone();
-    let source = forms.clone();
+    let host = parts.clone();
     native(
         lua,
         runtime,
         "Quest",
         "SetCurrentStageID",
-        move |_, target, args| {
+        move |lua, target, args| {
             let quest = form_of(target)?;
-            let stage = int_arg(args.first()).unwrap_or(0);
-            let mut world = state.borrow_mut();
-            // Creation Kit wiki, Quest Stages Tab (revision 14654): setting a stage starts a quest
-            // that is not running, and its start-up stage runs too.
-            let state = start_quest(&mut world, &*source, quest);
-            state.stage = stage;
-            state.stages_done.insert(stage);
-            Ok(Value::Nil)
+            let Some(stage) = int_arg(args.first()) else {
+                return Err(mlua::Error::runtime("SetCurrentStageID needs a stage"));
+            };
+            let changed = host.host(lua, runtime_of(target)?).set_stage(quest, stage);
+            Ok(Value::Boolean(changed))
         },
     )?;
     let state = world.clone();
@@ -1664,20 +1879,16 @@ fn bind_natives(
             Ok(Value::Nil)
         },
     )?;
-    let state = world.clone();
-    let source = forms.clone();
-    native(lua, runtime, "Quest", "Start", move |_, target, _| {
+    let host = parts.clone();
+    native(lua, runtime, "Quest", "Start", move |lua, target, _| {
         let quest = form_of(target)?;
-        start_quest(&mut state.borrow_mut(), &*source, quest);
+        host.host(lua, runtime_of(target)?).start_quest(quest);
         Ok(Value::Boolean(true))
     })?;
-    let state = world.clone();
-    let source = forms.clone();
-    native(lua, runtime, "Quest", "Stop", move |_, target, _| {
+    let host = parts.clone();
+    native(lua, runtime, "Quest", "Stop", move |lua, target, _| {
         let quest = form_of(target)?;
-        let mut state = state.borrow_mut();
-        let now = quest_now(&state, &*source, quest);
-        state.quests.entry(quest).or_insert(now).running = false;
+        host.host(lua, runtime_of(target)?).stop_quest(quest);
         Ok(Value::Nil)
     })?;
     native(lua, runtime, "Quest", "IsRunning", move |_, target, _| {
@@ -1910,7 +2121,50 @@ pub struct SqliteForms {
 impl SqliteForms {
     /// Ask about the start of a new game, and keep the faults for the host's log.
     fn ask<T>(&self, question: impl FnOnce(&EngineFacts<'_>) -> T) -> T {
-        let facts = EngineFacts::new(&self.connection, None, None).with_cache(self.cache.clone());
+        self.ask_now(None, question)
+    }
+
+    /// Whether the conditions of a log entry pass. When the engine cannot tell, the function does not
+    /// run, and the log says so.
+    fn stage_entry_passes(
+        &self,
+        facts: &EngineFacts<'_>,
+        quest: u32,
+        function: &StageFunction,
+        list: Option<&ConditionList>,
+    ) -> bool {
+        let Some(list) = list else {
+            return true;
+        };
+        let scope = Scope {
+            quest: Some(FormId(quest)),
+            ..Scope::default()
+        };
+        let verdict = list.items.as_ref().map(|items| {
+            let evaluation = evaluate_until_failed(items, scope, &Functions(facts));
+            evaluation.verdict
+        });
+        match verdict {
+            Some(Verdict::True) => true,
+            Some(Verdict::False) => false,
+            Some(Verdict::Unknown) | None => {
+                self.faults.borrow_mut().push(format!(
+                    "the conditions of stage {} of quest {quest:08X} cannot be answered; {} does not run",
+                    function.stage, function.function
+                ));
+                false
+            }
+        }
+    }
+
+    /// Ask with what scripts changed.
+    fn ask_now<T>(
+        &self,
+        scripts: Option<&WorldState>,
+        question: impl FnOnce(&EngineFacts<'_>) -> T,
+    ) -> T {
+        let facts =
+            EngineFacts::new(&self.connection, scripts, None).with_cache(self.cache.clone());
         let answer = question(&facts);
         self.faults.borrow_mut().extend(facts.take_faults());
         answer
@@ -2110,6 +2364,47 @@ impl FormSource for SqliteForms {
         self.ask(|facts| facts.quest_start(quest))
     }
 
+    fn stage_functions(&self, world: &WorldState, quest: u32, stage: i64) -> Vec<StageFunction> {
+        let functions = self.ask_now(Some(world), |facts| {
+            let Some(data) = facts
+                .fields(quest, "QUST")?
+                .find(b"VMAD")
+                .map(<[u8]>::to_vec)
+            else {
+                return Some(Ok(Vec::new()));
+            };
+            let start = facts.quest_start(quest)?;
+            let entries = start.entries(stage)?;
+            let functions = stage_functions(quest, &data).and_then(|mut functions| {
+                functions.retain(|function| function.stage == stage);
+                functions.sort_by_key(|function| function.entry);
+                let lists = match functions.is_empty() {
+                    true => Vec::new(),
+                    false => load_lists(facts.connection(), quest)?,
+                };
+                let passes = |function: &StageFunction| {
+                    let entry = entries.get(function.entry);
+                    let list = lists.iter().find(|list| {
+                        let after = list.after.as_ref();
+                        after.is_some_and(|(tag, number)| tag == "QSDT" && Some(number) == entry)
+                    });
+                    self.stage_entry_passes(facts, quest, function, list)
+                };
+                functions.retain(passes);
+                Ok(functions)
+            });
+            Some(functions)
+        });
+        match functions {
+            Some(Ok(functions)) => functions,
+            Some(Err(error)) => {
+                self.faults.borrow_mut().push(error);
+                Vec::new()
+            }
+            None => Vec::new(),
+        }
+    }
+
     fn start_items(&self, reference: u32, item: u32) -> Option<u32> {
         self.ask(|facts| facts.start_items(FormId(reference), FormId(item)))
     }
@@ -2249,6 +2544,7 @@ pub struct MemoryForms {
     pub links: HashMap<(u32, Option<u32>), u32>,
     pub initially_disabled: HashSet<u32>,
     pub quest_starts: HashMap<u32, Rc<QuestStart>>,
+    pub stage_functions: HashMap<u32, Vec<StageFunction>>,
     pub factions: HashMap<(u32, u32), i8>,
     pub items: HashMap<(u32, u32), u32>,
 }
@@ -2268,6 +2564,14 @@ impl FormSource for MemoryForms {
 
     fn quest_start(&self, quest: u32) -> Option<Rc<QuestStart>> {
         self.quest_starts.get(&quest).cloned()
+    }
+
+    fn stage_functions(&self, _: &WorldState, quest: u32, stage: i64) -> Vec<StageFunction> {
+        let functions = self.stage_functions.get(&quest).into_iter().flatten();
+        functions
+            .filter(|function| function.stage == stage)
+            .cloned()
+            .collect()
     }
 
     fn start_items(&self, reference: u32, item: u32) -> Option<u32> {
@@ -2398,32 +2702,75 @@ mod tests {
         let pack = Path::new(&pack);
         let connection = rusqlite::Connection::open(pack).unwrap();
         let facts = EngineFacts::new(&connection, None, None);
-        let mut lines = connection
-            .prepare("SELECT form_id FROM records WHERE record_type = 'INFO'")
-            .unwrap();
-        let lines = lines.query_map([], |row| row.get::<_, u32>(0)).unwrap();
+        let records = |kind: &str| -> Vec<u32> {
+            let sql = "SELECT form_id FROM records WHERE record_type = ?1";
+            let mut records = connection.prepare(sql).unwrap();
+            let records = records.query_map([kind], |row| row.get(0)).unwrap();
+            records.map(Result::unwrap).collect()
+        };
         let forms = Rc::new(SqliteForms::open(pack).unwrap());
         let mut config = HostConfig::new(scripts);
         config.memory_limit = 4 << 30;
         let host = PapyrusHost::new(config, forms).unwrap();
+        let script_data = |record: u32, kind: &str| {
+            let fields = facts.fields(record, kind).unwrap();
+            fields.find(b"VMAD").map(<[u8]>::to_vec)
+        };
+        // What to run, and whether it could run at all.
+        let mut lines: Vec<Box<dyn Fn() -> bool>> = Vec::new();
+        for line in records("INFO") {
+            let data = script_data(line, "INFO");
+            let script =
+                data.and_then(|data| crate::line_scripts::line_script(line, &data).unwrap());
+            if let Some(script) = script {
+                let host = &host;
+                lines.push(Box::new(move || {
+                    host.run_line(PLAYER_REFERENCE, &script).is_ok()
+                }));
+            }
+        }
+        let mut stages: Vec<Box<dyn Fn() -> bool>> = Vec::new();
+        for quest in records("QUST") {
+            let data = script_data(quest, "QUST");
+            let functions = data.map(|data| stage_functions(quest, &data).unwrap());
+            let functions = functions.into_iter().flatten();
+            let numbers: BTreeSet<i64> = functions.map(|function| function.stage).collect();
+            for stage in numbers {
+                let host = &host;
+                stages.push(Box::new(move || {
+                    // The quest runs already, so that no other stage runs first.
+                    let state = QuestState {
+                        running: true,
+                        ..QuestState::default()
+                    };
+                    host.world().quests.insert(quest, state);
+                    host.set_stage(quest, stage)
+                }));
+            }
+        }
+        measure(&host, "lines", &lines);
+        measure(&host, "stages", &stages);
+    }
+
+    /// Run each piece on its own and print the first problem of each, the most common ones first.
+    fn measure(host: &PapyrusHost, name: &str, pieces: &[Box<dyn Fn() -> bool + '_>]) {
         let (mut whole, mut partly, mut failed) = (0, 0, 0);
         let mut missing: BTreeMap<String, u32> = BTreeMap::new();
-        for line in lines.map(Result::unwrap) {
-            let fields = facts.fields(line, "INFO").unwrap();
-            let Some(data) = fields.find(b"VMAD") else {
-                continue;
-            };
-            let Some(script) = crate::line_scripts::line_script(line, data).unwrap() else {
-                continue;
-            };
+        for run in pieces {
             host.begin_frame();
             *host.world() = WorldState::default();
-            for table in ["unbound", "fault_counts", "notes"] {
+            for table in [
+                "unbound",
+                "fault_counts",
+                "notes",
+                "objects",
+                "attach_asked",
+            ] {
                 let fresh = host.lua().create_table().unwrap();
                 host.runtime().set(table, fresh).unwrap();
             }
             host.log.borrow_mut().clear();
-            if host.run_line(PLAYER_REFERENCE, &script).is_err() {
+            if !run() {
                 failed += 1;
                 continue;
             }
@@ -2435,13 +2782,15 @@ mod tests {
                 whole += 1;
             } else {
                 partly += 1;
-                *missing.entry(problems[0].message.clone()).or_default() += 1;
+                // The place in the script is not needed to count.
+                let message = problems[0].message.lines().next();
+                *missing.entry(message.unwrap().to_string()).or_default() += 1;
             }
         }
-        println!("whole {whole}, partly {partly}, not at all {failed}");
+        println!("{name}: whole {whole}, partly {partly}, not at all {failed}");
         let mut missing: Vec<_> = missing.into_iter().collect();
         missing.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
-        for (message, count) in missing.iter().take(60) {
+        for (message, count) in missing.iter().take(45) {
             println!("{count:5} {message}");
         }
     }
@@ -2535,6 +2884,7 @@ return Script
                 "",
                 &(natives_body(&[
                     ("Start", 0),
+                    ("Stop", 0),
                     ("CompleteQuest", 0),
                     ("IsRunning", 0),
                     ("IsStageDone", 1),
@@ -4225,11 +4575,14 @@ return Script
         call.call((runtime.clone(), object, name, args)).unwrap()
     }
 
-    /// The start of a quest with a start-up stage 5 and [`MARKER`] in alias 3.
+    /// The start of a quest with a start-up stage 5, a shut-down stage 200 and [`MARKER`] in alias 3.
     fn quest_start(flags: u8) -> Rc<QuestStart> {
         let fields = [
             (*b"DNAM", vec![flags; 12]),
+            (*b"INDX", vec![2, 0, 0, 0]),
             (*b"INDX", vec![5, 0, 2, 0]),
+            (*b"INDX", vec![10, 0, 0, 0]),
+            (*b"INDX", vec![200, 0, 4, 0]),
             (*b"ALST", vec![3, 0, 0, 0]),
             (*b"FNAM", vec![0, 2, 0, 0]),
             (*b"ALFR", MARKER.to_le_bytes().to_vec()),
@@ -4329,6 +4682,224 @@ return Script
         assert_eq!(state.stages_done, BTreeSet::from([5, 10]));
         assert!(state.running && state.completed);
         assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    /// Write a quest script whose functions add their number to `Order` of the script `qHelper`.
+    fn stage_script(dir: &Path, name: &str, functions: &[(&str, u32)], more: &str) {
+        let body: String = functions
+            .iter()
+            .map(|(function, number)| {
+                format!(
+                    "Script[\"{function}\"] = function(self) local rt = self.__runtime \
+                     rt:call_method(rt:cast(self, \"qhelper\"), \"Note\", {{{number}}}) end\n"
+                )
+            })
+            .collect();
+        let text = class(name, "Quest", "", &(body + more));
+        std::fs::write(dir.join(format!("{}.luau", name.to_lowercase())), text).unwrap();
+    }
+
+    /// A quest with a helper script that counts, and with a function for each stage in `stages`.
+    fn staged_quest(dir: &Path, stages: &[(i64, &str, u32)], more: &str) -> MemoryForms {
+        let functions: Vec<_> = stages
+            .iter()
+            .map(|(_, name, number)| (*name, *number))
+            .collect();
+        stage_script(dir, "QF_Test", &functions, more);
+        let helper = "Script[\"Note\"] = function(self, number) \
+                      self.Order_var = (self.Order_var or 0) * 10 + number end\n\
+                      Script[\"get_Order\"] = function(self) return self.Order_var end\n";
+        std::fs::write(
+            dir.join("qhelper.luau"),
+            class("qHelper", "Quest", "", helper),
+        )
+        .unwrap();
+        let mut forms = base_forms();
+        forms.records.insert(CONTROL_QUEST, "QUST".into());
+        forms.quest_starts.insert(CONTROL_QUEST, quest_start(0));
+        attach(&mut forms, CONTROL_QUEST, "QF_Test", vec![]);
+        attach(&mut forms, CONTROL_QUEST, "qHelper", vec![]);
+        let function = |(stage, name, _): &(i64, &str, u32)| StageFunction {
+            stage: *stage,
+            entry: 0,
+            script: "QF_Test".into(),
+            function: (*name).into(),
+        };
+        let functions = stages.iter().map(function).collect();
+        forms.stage_functions.insert(CONTROL_QUEST, functions);
+        forms
+    }
+
+    #[test]
+    fn a_stage_runs_its_functions_once_and_never_moves_back() {
+        let dir = fixture_dir();
+        let stages = [
+            (2, "Two", 2),
+            (5, "Start", 5),
+            (10, "Ten", 1),
+            (200, "End", 9),
+        ];
+        let forms = staged_quest(dir.path(), &stages, "");
+        let host = host_with(dir.path(), forms, true);
+        let ask = |name: &str, args: &[Value]| call(&host, CONTROL_QUEST, "Quest", name, args);
+        let set = |stage: f64| ask("SetCurrentStageID", &[Value::Number(stage)]);
+        let order = || {
+            host.note_variables();
+            host.world().variable(CONTROL_QUEST, "order_VAR")
+        };
+        // There is no such stage, so the quest does not even start.
+        assert_eq!(set(7.0), Value::Boolean(false));
+        assert_eq!(ask("IsRunning", &[]), Value::Boolean(false));
+        // The start-up stage comes first.
+        assert_eq!(set(10.0), Value::Boolean(true));
+        assert_eq!(order(), Some(51.0));
+        assert_eq!(set(10.0), Value::Boolean(false));
+        assert_eq!(order(), Some(51.0));
+        // A lower stage runs too, but the quest stays where it is.
+        assert_eq!(set(2.0), Value::Boolean(true));
+        assert_eq!(order(), Some(512.0));
+        assert_eq!(ask("GetCurrentStageID", &[]), Value::Number(10.0));
+        for _ in 0..2 {
+            ask("Stop", &[]);
+        }
+        assert_eq!(order(), Some(5129.0));
+        assert_eq!(ask("IsRunning", &[]), Value::Boolean(false));
+        assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_quest_finds_the_script_that_is_meant() {
+        let dir = fixture_dir();
+        let more = "Script[\"get_Both\"] = function(self) return 1 end\n";
+        let forms = staged_quest(dir.path(), &[], more);
+        let text = class("other", "Quest", "", more);
+        std::fs::write(dir.path().join("other.luau"), text).unwrap();
+        let mut forms = forms;
+        attach(&mut forms, CONTROL_QUEST, "other", vec![]);
+        // The list of allowed scripts does not hold back what another script asks for.
+        let config = HostConfig::new(dir.path()).allow_only(SLICE_SCRIPTS);
+        let host = PapyrusHost::new(config, Rc::new(forms)).unwrap();
+        let quest = proxy(host.lua(), host.runtime(), CONTROL_QUEST, "Quest").unwrap();
+        assert!(!host.is_attached(CONTROL_QUEST));
+        let method: Function = host.runtime().get("call_method").unwrap();
+        let args = host.lua().create_sequence_from([4]).unwrap();
+        let note = (host.runtime().clone(), quest.clone(), "Note", args);
+        method.call::<()>(note).unwrap();
+        let property: Function = host.runtime().get("get_property").unwrap();
+        let read = |name: &str| -> Value {
+            let ask = (host.runtime().clone(), quest.clone(), name);
+            property.call(ask).unwrap()
+        };
+        assert_eq!(int_arg(Some(&read("Order"))), Some(4));
+        assert_eq!(errors(&host), Vec::<String>::new());
+        // Two scripts have this one, and the engine does not pick.
+        assert_eq!(read("Both"), Value::Nil);
+        assert!(errors(&host)[0].contains("two scripts of one form have get_Both"));
+        let again = proxy(host.lua(), host.runtime(), CONTROL_QUEST, "Quest").unwrap();
+        assert_eq!(again, quest, "a quest stays the same object");
+    }
+
+    #[test]
+    fn stages_that_set_each_other_come_to_an_end() {
+        let dir = fixture_dir();
+        let more = "Script[\"Loop\"] = function(self) \
+                    self.__runtime:native(self, \"SetCurrentStageID\", {10}) end\n";
+        let mut forms = staged_quest(dir.path(), &[(10, "Loop", 0)], more);
+        let fields = [(*b"DNAM", vec![8, 0]), (*b"INDX", vec![10, 0, 0, 0])]
+            .map(|(tag, data)| shared::records::ArchivedSubRecord { tag, data });
+        let start = QuestStart::read(&fields, |_, _| None).unwrap();
+        forms.quest_starts.insert(CONTROL_QUEST, Rc::new(start));
+        let host = host_with(dir.path(), forms, true);
+        let args = [Value::Number(10.0)];
+        call(&host, CONTROL_QUEST, "Quest", "SetCurrentStageID", &args);
+        let logged = errors(&host);
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains("runs inside 16 others"));
+    }
+
+    #[test]
+    fn a_log_entry_runs_its_function_only_when_its_conditions_pass() {
+        let dir = TempDir::new().unwrap();
+        let connection = property_database(dir.path());
+        connection
+            .execute_batch(
+                "CREATE TABLE records(form_id INTEGER PRIMARY KEY, record_type TEXT, data BLOB);
+                 CREATE TABLE perks(id INTEGER PRIMARY KEY, conditions_complete INTEGER);
+                 CREATE TABLE condition_lists(owner_id INTEGER, owner_kind TEXT,
+                    parent_index INTEGER, after_tag TEXT, after_index INTEGER, complete INTEGER);
+                 CREATE TABLE record_conditions(owner_id INTEGER, owner_kind TEXT,
+                    parent_index INTEGER, position INTEGER, operator INTEGER, flags INTEGER,
+                    comparison_value REAL, comparison_global_id INTEGER, function_index INTEGER,
+                    param1_raw INTEGER, param1_form_id INTEGER, param1_string TEXT,
+                    param2_raw INTEGER, param2_form_id INTEGER, param2_string TEXT,
+                    run_on INTEGER, reference_id INTEGER, param3 INTEGER);",
+            )
+            .unwrap();
+        let functions = [
+            (10, 3, "Never"),
+            (10, 1, "Done"),
+            (5, 0, "Early"),
+            (10, 0, "Plain"),
+            (10, 2, "No"),
+        ];
+        let data = crate::line_scripts::test_stage_data("QF_Test", &functions);
+        let entry = || (*b"QSDT", vec![0]);
+        let subrecords = vec![
+            (*b"VMAD", data),
+            (*b"DNAM", vec![0, 0]),
+            (*b"INDX", vec![5, 0, 0, 0]),
+            entry(),
+            (*b"INDX", vec![10, 0, 0, 0]),
+            entry(),
+            entry(),
+            entry(),
+            entry(),
+        ];
+        let subrecords = subrecords.into_iter();
+        let record = shared::records::ArchivedRecordData {
+            subrecords: subrecords
+                .map(|(tag, data)| shared::records::ArchivedSubRecord { tag, data })
+                .collect(),
+        };
+        let data = rkyv::to_bytes::<rkyv::rancor::Error>(&record).unwrap();
+        connection
+            .execute(
+                "INSERT INTO records VALUES (?1, 'QUST', ?2)",
+                rusqlite::params![QUEST, data.as_slice()],
+            )
+            .unwrap();
+        // Stage 10 is done, the stage is 99, and a function that nobody knows. The first number is
+        // the one of the log entry in the whole record.
+        for (entry, function, value) in [(2, 59, 1), (3, 58, 99), (4, 9999, 1)] {
+            connection
+                .execute_batch(&format!(
+                    "INSERT INTO condition_lists VALUES ({QUEST}, 'QUST', {entry}, 'QSDT', {entry}, 1);
+                     INSERT INTO record_conditions VALUES ({QUEST}, 'QUST', {entry}, 0, 0, 0, {value},
+                        NULL, {function}, {QUEST}, {QUEST}, NULL, 10, NULL, NULL, 0, NULL, -1);"
+                ))
+                .unwrap();
+        }
+        drop(connection);
+        let forms = SqliteForms::open(&dir.path().join("skyrim_world.db")).unwrap();
+        let mut world = WorldState::default();
+        let running = |stage| {
+            let mut state = QuestState::default();
+            state.start(&BTreeSet::from([stage]));
+            state
+        };
+        let names = |world: &WorldState, stage| -> Vec<String> {
+            let functions = forms.stage_functions(world, QUEST, stage).into_iter();
+            functions.map(|function| function.function).collect()
+        };
+        world.quests.insert(QUEST, running(10));
+        assert_eq!(names(&world, 10), ["Plain", "Done"]);
+        let faults = forms.take_faults();
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert!(faults[0].contains("Never does not run"));
+        world.quests.insert(QUEST, running(5));
+        assert_eq!(names(&world, 10), ["Plain"]);
+        assert_eq!(names(&world, 5), ["Early"]);
+        assert_eq!(names(&world, 7), Vec::<String>::new());
     }
 
     #[test]

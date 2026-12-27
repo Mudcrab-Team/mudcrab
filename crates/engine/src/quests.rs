@@ -14,6 +14,10 @@ use crate::papyrus_host::QuestState;
 const START_GAME_ENABLED: u16 = 0x1;
 /// `INDX` flag of a stage that runs each time the quest starts.
 const START_UP_STAGE: u8 = 0x2;
+/// The stage runs when the quest stops.
+const SHUT_DOWN_STAGE: u8 = 0x4;
+/// The stages of the quest can run more than once.
+const REPEATED_STAGES: u16 = 0x8;
 /// `QSDT` flags of a stage item that completes or fails the quest. A failed quest counts as
 /// completed as well (Creation Kit wiki, GetQuestCompleted, revision 24120).
 const ENDS_QUEST: u8 = 0x1 | 0x2;
@@ -109,6 +113,11 @@ pub struct QuestStart {
     /// Whether every alias that the quest needs is known to be filled.
     unmet: Vec<Option<u16>>,
     stages: BTreeSet<i64>,
+    /// The stages that run when the quest stops.
+    last_stages: BTreeSet<i64>,
+    /// The log entries of every stage, numbered through the whole record.
+    entries: BTreeMap<i64, Vec<u32>>,
+    repeats: bool,
     aliases: BTreeMap<u16, Fill>,
     /// Stages with an item that completes the quest, and whether that item has conditions.
     ending: Vec<(i64, bool)>,
@@ -195,9 +204,11 @@ impl QuestStart {
             .any(|field| field.tag == *b"ENAM" && field.data.iter().any(|byte| *byte != 0));
         let mut start = Self {
             with_game: !has_event && u16::from_le_bytes([low, high]) & START_GAME_ENABLED != 0,
+            repeats: u16::from_le_bytes([low, high]) & REPEATED_STAGES != 0,
             ..Self::default()
         };
         let mut stage = None;
+        let mut entry = 0;
         let mut in_ending = false;
         let mut alias: Option<Alias> = None;
         let mut aliases = Vec::new();
@@ -247,12 +258,20 @@ impl QuestStart {
                     if let &[low, high, flags, ..] = data {
                         let index = i64::from(u16::from_le_bytes([low, high]));
                         stage = Some(index);
+                        start.entries.entry(index).or_default();
+                        if flags & SHUT_DOWN_STAGE != 0 {
+                            start.last_stages.insert(index);
+                        }
                         if flags & START_UP_STAGE != 0 {
                             start.stages.insert(index);
                         }
                     }
                 }
                 b"QSDT" => {
+                    if let Some(entries) = stage.and_then(|stage| start.entries.get_mut(&stage)) {
+                        entries.push(entry);
+                    }
+                    entry += 1;
                     in_ending = data.first().is_some_and(|flags| flags & ENDS_QUEST != 0);
                     if let Some(stage) = stage.filter(|_| in_ending) {
                         start.ending.push((stage, false));
@@ -524,6 +543,22 @@ impl QuestStart {
             answer = None;
         }
         answer
+    }
+
+    /// The log entries of a stage, as numbers in the whole record. `None` when the quest has no such
+    /// stage.
+    pub fn entries(&self, stage: i64) -> Option<&[u32]> {
+        self.entries.get(&stage).map(Vec::as_slice)
+    }
+
+    /// Whether a stage runs again when it is set again.
+    pub fn repeats_stages(&self) -> bool {
+        self.repeats
+    }
+
+    /// The stages that run when the quest stops.
+    pub fn shut_down_stages(&self) -> &BTreeSet<i64> {
+        &self.last_stages
     }
 
     /// The stages that run when the quest starts.

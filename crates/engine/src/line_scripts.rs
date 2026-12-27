@@ -1,8 +1,9 @@
-//! The scripts of dialogue lines: which functions run when an actor says a line.
+//! The scripts of dialogue lines and quest stages: which functions run when an actor says a line or
+//! when a quest gets to a stage.
 //!
-//! They are at the end of the script data of a line, after the scripts with their properties. In the
-//! measured pack all 7,545 lines with such functions read to their exact end this way. See
-//! `docs/specs/engine/dialogue.md`.
+//! They are at the end of the script data of the record, after the scripts with their properties. In
+//! the measured pack all 7,545 lines and all 1,179 quests with such functions read to their exact end
+//! this way. See `docs/specs/engine/dialogue.md` and `docs/specs/engine/quests.md`.
 
 use bevy::prelude::*;
 
@@ -50,6 +51,28 @@ pub fn line_script(line: u32, data: &[u8]) -> Result<Option<LineScript>, String>
     }
 }
 
+/// A function that runs when a quest gets to a stage.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageFunction {
+    pub stage: i64,
+    /// Number of the log entry in the stage. Its conditions decide whether the function runs.
+    pub entry: usize,
+    pub script: String,
+    pub function: String,
+}
+
+/// Read the functions of the stages of a quest from its script data.
+pub fn stage_functions(quest: u32, data: &[u8]) -> Result<Vec<StageFunction>, String> {
+    let mut reader = Reader(data);
+    let read = reader.stage_functions();
+    match read {
+        Some(functions) if reader.0.is_empty() => Ok(functions),
+        _ => Err(format!(
+            "the script data of quest {quest:08X} cannot be read; its stages run no scripts"
+        )),
+    }
+}
+
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -92,7 +115,8 @@ impl<'a> Reader<'a> {
         Some(())
     }
 
-    fn line_script(&mut self, line: u32) -> Option<Option<LineScript>> {
+    /// Skip the versions and the scripts with their properties.
+    fn skip_scripts(&mut self) -> Option<()> {
         let version = i16::from_le_bytes(self.take(2)?.try_into().ok()?); // silent-ok: two bytes always fit.
         let status = usize::from(version >= WITH_STATUS);
         let _object_format = self.short()?;
@@ -106,6 +130,40 @@ impl<'a> Reader<'a> {
                 self.skip_value(kind)?;
             }
         }
+        Some(())
+    }
+
+    fn stage_functions(&mut self) -> Option<Vec<StageFunction>> {
+        self.skip_scripts()?;
+        let mut functions = Vec::new();
+        if self.0.is_empty() {
+            return Some(functions);
+        }
+        let _format = self.byte()?;
+        let count = self.short()?;
+        let _script = self.text()?;
+        for _ in 0..count {
+            let stage = i64::from(self.short()?);
+            let _unknown = self.short()?;
+            let entry = u32::from_le_bytes(self.take(4)?.try_into().ok()?); // silent-ok: four bytes always fit.
+            let _unknown = self.byte()?;
+            functions.push(StageFunction {
+                stage,
+                entry: usize::try_from(entry).ok()?, // silent-ok: the caller reports the record.
+                script: self.text()?,
+                function: self.text()?,
+            });
+        }
+        // The scripts of the aliases.
+        for _ in 0..self.short()? {
+            self.take(8)?;
+            self.skip_scripts()?;
+        }
+        Some(functions)
+    }
+
+    fn line_script(&mut self, line: u32) -> Option<Option<LineScript>> {
+        self.skip_scripts()?;
         if self.0.is_empty() {
             return Some(None);
         }
@@ -146,9 +204,43 @@ pub(crate) fn test_script_data(script: &str, functions: [&str; 2]) -> Vec<u8> {
     data
 }
 
+/// Script data of a quest whose stages run functions, and an alias with a script, for tests.
+#[cfg(test)]
+pub(crate) fn test_stage_data(script: &str, functions: &[(u16, u32, &str)]) -> Vec<u8> {
+    let text = |text: &str| {
+        let length = u16::try_from(text.len()).unwrap().to_le_bytes();
+        [length.as_slice(), text.as_bytes()].concat()
+    };
+    let one = [vec![5, 0, 2, 0, 1, 0], text(script), vec![0, 0, 0]].concat();
+    let mut data = [one.clone(), vec![2]].concat();
+    data.extend(u16::try_from(functions.len()).unwrap().to_le_bytes());
+    data.extend(text(script));
+    for (stage, entry, function) in functions {
+        data.extend(stage.to_le_bytes());
+        data.extend([0, 0]);
+        data.extend(entry.to_le_bytes());
+        data.extend([vec![1], text(script), text(function)].concat());
+    }
+    data.extend([vec![1, 0], vec![0; 8], one].concat());
+    data
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_functions_of_stages_come_before_the_scripts_of_aliases() {
+        let data = test_stage_data("QF_1", &[(10, 0, "Fragment_1"), (300, 2, "Fragment_4")]);
+        let functions = stage_functions(1, &data).unwrap();
+        assert_eq!((functions[0].stage, functions[0].entry), (10, 0));
+        assert_eq!((functions[1].stage, functions[1].entry), (300, 2));
+        assert_eq!(functions[1].script, "QF_1");
+        assert_eq!(functions[1].function, "Fragment_4");
+        assert!(stage_functions(1, &data[..data.len() - 1]).is_err());
+        assert!(stage_functions(1, &[data, vec![0]].concat()).is_err());
+        assert_eq!(stage_functions(1, &[5, 0, 2, 0, 0, 0]), Ok(vec![]));
+    }
 
     #[test]
     fn the_functions_come_after_the_scripts() {

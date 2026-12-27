@@ -4,7 +4,7 @@
 functions ([conditions](conditions.md)) and the script host ([scripts](papyrus-host.md)) both use it.
 
 A quest that no script has changed is as a new game starts it, before any quest script has run. The
-engine does not run quest scripts by itself yet, so nothing moves a quest on. The state is worked out
+engine does not run the scripts of these quests at the start of the game yet. The state is worked out
 when something asks for it. The first change by a script copies it, and the scripts own it from then
 on.
 
@@ -65,18 +65,42 @@ of the alias is unknown, that can be every reference.
 
 ## What a script changes
 
-`Start` and `SetCurrentStageID` start a quest that is not running: its start-up stages are done, and
-its known aliases are filled. Setting a stage starts a quest (Quest Stages Tab, 14654). A quest that
-could not fill an alias starts anyway in the script host, and the host does not say so.
-`CompleteQuest` completes a quest without a stage.
+`Start` and `SetCurrentStageID` start a quest that is not running: its known aliases are filled, and
+its start-up stages are done and run. Setting a stage starts a quest (Quest Stages Tab, 14654). A
+quest that could not fill an alias starts anyway in the script host, and the host does not say so.
+`Stop` runs the shut-down stages (`INDX` flag 4). `CompleteQuest` completes a quest without a stage.
 
-No stage fragment runs, no quest stops, and no objective is tracked.
+`SetCurrentStageID` changes nothing and returns false when the quest does not have the stage
+(SetCurrentStageID, 25862). It does the same for a stage that is done already, unless the quest allows
+repeated stages (`DNAM` flag 8; Quest Data Tab, 14621). A lower stage than the current one still runs,
+but the current stage does not go down.
+
+## The scripts of a stage
+
+A stage has log entries (`QSDT`), and each can have conditions and functions. The functions of every
+entry whose conditions pass run, in the order of the entries (Quest Stages Tab, 14654). When the
+engine cannot answer the conditions, the functions do not run, and the log says so.
+
+The functions are at the end of the script data (`VMAD`) of the quest, after its scripts: a byte, the
+number of functions, and the name of the script that has them. Each function has its stage, two
+unknown bytes, the number of its log entry in the stage, an unknown byte, the script name and the
+function name. The scripts of the aliases come last. All 1,179 quests with stage functions in the
+measured pack read to their exact end this way.
+
+The limits:
+
+- The start-up stages of the quests that start with a new game do not run their functions.
+- A quest that stops and starts again keeps its done stages, aliases and variables.
+- `SetCurrentStageID` does not wait for a function that waits, for example with `Utility.Wait`. In
+  the game it does (SetCurrentStageID, 25862).
+- At most 16 stages run inside each other. The log reports the one that is left out.
+- No objective is tracked.
 
 ## Script variables of a quest
 
 `GetVMQuestVariable` reads a variable of a quest script, and `GetVMScriptVariable` one of a script of a
-reference. There is no answer once these scripts were attached, because they can have changed the
-variable. Before that it holds what it starts with: the value of the property in the record, and without one the value that
+reference. Once these scripts were attached, the answer is what the variable holds now. There is no
+answer when no script or more than one has a number there. Before that it holds what it starts with: the value of the property in the record, and without one the value that
 the script gives it. A variable without a value starts at 0 or false (Default Value Reference, 9273).
 The second kind needs the converted scripts of the pack. The answer is unknown when two scripts of
 the quest have a variable with the same name.
