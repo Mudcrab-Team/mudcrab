@@ -43,11 +43,21 @@ const INITIALLY_DISABLED: u32 = 0x800;
 const STARTS_DEAD: u32 = 0x200;
 /// `NPC_/ACBS` flag of a female actor.
 const ACBS_FEMALE: u32 = 0x1;
+const ACBS_ESSENTIAL: u32 = 0x2;
+/// The level of the actor is a multiple of the player's level.
+const ACBS_LEVEL_OF_PLAYER: u32 = 0x80;
+const ACBS_GHOST: u32 = 0x2000_0000;
+const ACBS_LEVEL: usize = 8;
+/// Offset of the flags in `RACE/DATA`, and the flag of a race of children.
+const RACE_FLAGS: usize = 32;
+const RACE_CHILD: u32 = 0x4;
 /// Offset of the template flags in `NPC_/ACBS`, and the flags for the parts that are read here.
 const ACBS_TEMPLATE_FLAGS: usize = 18;
 const USE_TRAITS: u16 = 0x0001;
+const USE_STATS: u16 = 0x0002;
 const USE_FACTIONS: u16 = 0x0004;
 const USE_SPELLS_AND_PERKS: u16 = 0x0008;
+const USE_BASE_DATA: u16 = 0x0080;
 const USE_INVENTORY: u16 = 0x0100;
 const USE_KEYWORDS: u16 = 0x1000;
 /// Record types of items. An actor can wear or hold the first ones.
@@ -202,6 +212,17 @@ struct Giver {
     holder: Holder,
 }
 
+/// A `RELA` record.
+#[derive(Clone, Copy)]
+struct Relationship {
+    /// 0 for lover up to 8 for archnemesis.
+    rank: u8,
+    association: u32,
+}
+
+/// The relationships by their two actor records, the lower id first.
+type Relationships = HashMap<(u32, u32), Relationship>;
+
 type Givers = HashMap<Gift, Vec<Giver>>;
 
 /// What [`EngineFacts`] worked out from the records. It depends on nothing else, so it stays valid
@@ -215,6 +236,7 @@ pub struct RecordCache {
     givers: RefCell<Option<Rc<Givers>>>,
     /// The items that a leveled list can give.
     leveled_items: RefCell<HashMap<u32, Rc<HashSet<u32>>>>,
+    relationships: RefCell<Option<Relationships>>,
 }
 
 /// The game state as far as the engine knows it.
@@ -433,6 +455,14 @@ impl<'a> EngineFacts<'a> {
 
     /// The placed reference of an actor record, when there is exactly one.
     fn placed_actor(&self, actor: u32) -> Option<u32> {
+        match self.placed_references(actor).as_slice() {
+            [reference] => Some(*reference),
+            _ => None,
+        }
+    }
+
+    /// The placed references of an actor record.
+    fn placed_references(&self, actor: u32) -> Vec<u32> {
         let mut placed = self.cache.placed_actors.borrow_mut();
         let placed = placed.get_or_insert_with(|| {
             let rows = self
@@ -453,10 +483,60 @@ impl<'a> EngineFacts<'a> {
             }
             placed
         });
-        match placed.get(&actor)?.as_slice() {
-            [reference] => Some(*reference),
-            _ => None,
+        // silent-ok: an actor that is nowhere placed has no reference.
+        placed.get(&actor).cloned().unwrap_or_default()
+    }
+
+    /// The relationship between the actor records of two references. The outer `None` when one of
+    /// them is no actor. Actors get no relationships from a template.
+    fn relationship(&self, reference: FormId, other: FormId) -> Option<Option<Relationship>> {
+        let actor = |reference| {
+            let base = self.authored_base(reference)?;
+            (self.record_type(base)? == "NPC_").then_some(base)
+        };
+        let (one, two) = (actor(reference)?, actor(other)?);
+        let mut known = self.cache.relationships.borrow_mut();
+        let known = known.get_or_insert_with(|| self.read_relationships());
+        Some(known.get(&(one.min(two), one.max(two))).copied())
+    }
+
+    fn read_relationships(&self) -> Relationships {
+        let records = self
+            .connection
+            .prepare("SELECT form_id FROM records WHERE record_type = 'RELA'")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<u32>>>()
+            });
+        let mut relationships = Relationships::new();
+        for record in self.read(records.map(Some)).into_iter().flatten() {
+            let Some(fields) = self.fields(record, "RELA") else {
+                continue;
+            };
+            // Parent, child, rank, two unknown bytes and the association type.
+            let data = fields.find(b"DATA").and_then(|data| data.as_array::<16>());
+            let Some([a, b, c, d, e, f, g, h, rank, 0, _, _, association @ ..]) = data else {
+                let fault = format!("RELA {record:08X} has no usable data");
+                self.faults.borrow_mut().push(fault);
+                continue;
+            };
+            let one = u32::from_le_bytes([*a, *b, *c, *d]);
+            let two = u32::from_le_bytes([*e, *f, *g, *h]);
+            let relationship = Relationship {
+                rank: *rank,
+                association: u32::from_le_bytes(*association),
+            };
+            relationships.insert((one.min(two), one.max(two)), relationship);
         }
+        relationships
+    }
+
+    /// The flags of the actor record that provides a part of an actor.
+    fn actor_flags(&self, reference: FormId, part: u16) -> Option<u32> {
+        let actor = self.actor_part(self.authored_base(reference)?, part)?;
+        let flags = actor.find(b"ACBS")?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*flags))
     }
 
     fn givers(&self) -> Rc<Givers> {
@@ -647,7 +727,7 @@ impl<'a> EngineFacts<'a> {
     }
 
     /// The location of the place where a reference was put. `Some(None)` when that place has none.
-    fn location(&self, reference: FormId) -> Option<Option<u32>> {
+    fn authored_location(&self, reference: FormId) -> Option<Option<u32>> {
         let cell = self.cell(reference)?;
         let of_cell = self.column(
             "SELECT location_id FROM cell_environment WHERE cell_id = ?1",
@@ -897,9 +977,8 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn sex(&self, reference: FormId) -> Option<Sex> {
-        let traits = self.traits(reference)?;
-        let flags = traits.find(b"ACBS")?.first_chunk::<4>()?;
-        Some(if u32::from_le_bytes(*flags) & ACBS_FEMALE == 0 {
+        let flags = self.actor_flags(reference, USE_TRAITS)?;
+        Some(if flags & ACBS_FEMALE == 0 {
             Sex::Male
         } else {
             Sex::Female
@@ -959,7 +1038,7 @@ impl GameState for EngineFacts<'_> {
 
     fn is_in_location(&self, reference: FormId, location: FormId) -> Option<bool> {
         let mut seen = HashSet::new();
-        let mut current = self.location(reference)?;
+        let mut current = self.authored_location(reference)?;
         while let Some(id) = current {
             if id == location.0 {
                 return Some(true);
@@ -972,8 +1051,169 @@ impl GameState for EngineFacts<'_> {
         Some(false)
     }
 
+    // The engine moves nobody yet, so a reference is still where it was placed.
+    fn location(&self, reference: FormId) -> Option<Option<FormId>> {
+        self.placed_location(reference)
+    }
+
+    fn placed_location(&self, reference: FormId) -> Option<Option<FormId>> {
+        Some(self.authored_location(reference)?.map(FormId))
+    }
+
+    fn is_placed_in_location(&self, reference: FormId, location: FormId) -> Option<bool> {
+        self.is_in_location(reference, location)
+    }
+
+    fn enclosing_location(&self, location: FormId, keyword: FormId) -> Option<Option<FormId>> {
+        let mut seen = HashSet::new();
+        let mut current = Some(location.0);
+        while let Some(id) = current {
+            if !seen.insert(id) {
+                return None;
+            }
+            let fields = self.fields(id, "LCTN")?;
+            if fields.links(b"KWDA").contains(&keyword.0) {
+                return Some(Some(FormId(id)));
+            }
+            current = fields.link(b"PNAM");
+        }
+        Some(None)
+    }
+
+    fn is_location_of_kind(&self, location: FormId, keyword: FormId) -> Option<bool> {
+        let keywords = self.fields(location.0, "LCTN")?.links(b"KWDA");
+        Some(keywords.contains(&keyword.0))
+    }
+
+    fn location_keyword_data(&self, location: FormId, keyword: FormId) -> Option<f32> {
+        let is = |record: FormId, kind| self.record_type(record.0).as_deref() == Some(kind);
+        // No script can store a number yet.
+        // retail-default: Creation Kit wiki, GetKeywordDataForLocation: 0 when none was stored.
+        (is(location, "LCTN") && is(keyword, "KYWD")).then_some(0.0)
+    }
+
+    fn is_in_interior(&self, reference: FormId) -> Option<bool> {
+        let exterior = self.column(
+            "SELECT is_exterior FROM \"references\" WHERE id = ?1",
+            reference.0,
+        )?;
+        Some(exterior == 0)
+    }
+
+    fn has_reference_type(&self, reference: FormId, kind: FormId) -> Option<bool> {
+        let fields = self.fields(reference.0, &self.record_type(reference.0)?)?;
+        Some(fields.link(b"XLRT") == Some(kind.0))
+    }
+
+    fn linked_reference(
+        &self,
+        reference: FormId,
+        keyword: Option<FormId>,
+    ) -> Option<Option<FormId>> {
+        if reference.0 != PLAYER_REFERENCE {
+            self.authored_base(reference)?;
+        }
+        let row = self
+            .connection
+            .prepare_cached(
+                "SELECT linked_ref_id FROM reference_linked_refs
+                 WHERE reference_id = ?1 AND keyword_id IS ?2 ORDER BY position LIMIT 1",
+            )
+            .and_then(|mut statement| {
+                let keyword = keyword.map(|keyword| keyword.0);
+                statement
+                    .query_row(params![reference.0, keyword], |row| row.get(0))
+                    .optional()
+            });
+        match self.read(row.map(Some))? {
+            // The link names a reference that the converter could not keep.
+            Some(None) => None,
+            Some(Some(linked)) => Some(Some(FormId(linked))),
+            None => Some(None),
+        }
+    }
+
+    fn level(&self, reference: FormId) -> Option<u16> {
+        let actor = self.actor_part(self.authored_base(reference)?, USE_STATS)?;
+        let data = actor.find(b"ACBS")?;
+        // How the game rounds a multiple of the player's level is not known.
+        if u32::from_le_bytes(*data.first_chunk::<4>()?) & ACBS_LEVEL_OF_PLAYER != 0 {
+            return None;
+        }
+        let level = data.get(ACBS_LEVEL..)?.first_chunk::<2>()?;
+        Some(u16::from_le_bytes(*level))
+    }
+
+    // Nothing in the engine kills an actor yet. It is open whether a corpse counts.
+    fn dead_count(&self, base: FormId) -> Option<u32> {
+        if self.record_type(base.0)? != "NPC_" {
+            return None;
+        }
+        let placed = self.placed_references(base.0);
+        let alive = |reference: &u32| self.is_dead(FormId(*reference)) == Some(false);
+        placed.iter().all(alive).then_some(0)
+    }
+
+    fn is_child(&self, reference: FormId) -> Option<bool> {
+        let race = self.fields(self.race(reference)??.0, "RACE")?;
+        let flags = race.find(b"DATA")?.get(RACE_FLAGS..)?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*flags) & RACE_CHILD != 0)
+    }
+
+    fn is_essential(&self, reference: FormId) -> Option<bool> {
+        if self.actor_flags(reference, USE_BASE_DATA)? & ACBS_ESSENTIAL != 0 {
+            return Some(true);
+        }
+        (!self.may_be_given(reference, Gift::Essential)).then_some(false)
+    }
+
+    fn is_ghost(&self, reference: FormId) -> Option<bool> {
+        Some(self.actor_flags(reference, USE_BASE_DATA)? & ACBS_GHOST != 0)
+    }
+
+    fn has_association(
+        &self,
+        reference: FormId,
+        other: FormId,
+        kind: Option<FormId>,
+    ) -> Option<bool> {
+        let Some(relationship) = self.relationship(reference, other)? else {
+            return Some(false);
+        };
+        if let Some(kind) = kind {
+            return Some(relationship.association == kind.0);
+        }
+        if relationship.association == 0 {
+            return Some(false);
+        }
+        let association = self.fields(relationship.association, "ASTP")?;
+        Some(association.link(b"DATA").is_some())
+    }
+
+    fn relationship_rank(&self, reference: FormId, other: FormId) -> Option<i8> {
+        // The rank of two actors without a relationship is not known.
+        let rank = i8::try_from(self.relationship(reference, other)??.rank).ok()?; // silent-ok: a rank outside the format is no answer.
+        (rank <= 8).then_some(4 - rank)
+    }
+
+    fn has_spell(&self, reference: FormId, spell: FormId) -> Option<bool> {
+        let actor = self.actor_part(self.authored_base(reference)?, USE_SPELLS_AND_PERKS)?;
+        let race = self.fields(self.race(reference)??.0, "RACE")?;
+        let known: Vec<_> = actor
+            .all(b"SPLO")
+            .chain(race.all(b"SPLO"))
+            .filter_map(linked)
+            .collect();
+        if known.contains(&spell.0) {
+            return Some(true);
+        }
+        let leveled = |entry: &u32| self.record_type(*entry).as_deref() == Some("LVSP");
+        let open = known.iter().any(leveled) || self.may_be_given(reference, Gift::Spell(spell.0));
+        (!open).then_some(false)
+    }
+
     fn location_has_keyword(&self, reference: FormId, keyword: FormId) -> Option<bool> {
-        let Some(location) = self.location(reference)? else {
+        let Some(location) = self.authored_location(reference)? else {
             return Some(false);
         };
         let keywords = self.fields(location, "LCTN")?.links(b"KWDA");
@@ -982,12 +1222,19 @@ impl GameState for EngineFacts<'_> {
 
     fn run_on(&self, call: Call<'_>) -> Result<Option<FormId>, UnknownReason> {
         let unknown = Err(UnknownReason::RunOn(call.item.run_on));
-        if call.item.run_on != RunOn::QuestAlias {
-            return unknown;
+        match call.item.run_on {
+            RunOn::QuestAlias => {
+                let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;
+                self.alias_reference(quest, call.item.run_on_argument)
+                    .map_or(unknown, Ok)
+            }
+            // No vanilla condition names a keyword for the link.
+            RunOn::LinkedReference if call.item.reference.is_none() => {
+                let subject = call.scope.subject.ok_or(UnknownReason::NoSubject)?;
+                self.linked_reference(subject, None).map_or(unknown, Ok)
+            }
+            _ => unknown,
         }
-        let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;
-        self.alias_reference(quest, call.item.run_on_argument)
-            .map_or(unknown, Ok)
     }
 }
 
@@ -1628,6 +1875,111 @@ mod tests {
     }
 
     #[test]
+    fn places_and_links_come_from_the_placement() {
+        let connection = pack();
+        let marker = vec![(*b"XLRT", link(KEYWORD))];
+        insert(&connection, INSIDE, "ACHR", marker);
+        connection
+            .execute_batch(
+                "CREATE TABLE reference_linked_refs(reference_id INTEGER, position INTEGER,
+                    keyword_id INTEGER, linked_ref_id INTEGER);
+                 INSERT INTO reference_linked_refs VALUES
+                    (512, 0, 260, 514), (512, 1, NULL, 513), (513, 0, 260, NULL);",
+            )
+            .unwrap();
+        let facts = EngineFacts::new(&connection, None, None);
+        let [inside, outside, guard] = [INSIDE, OUTSIDE, GUARD].map(FormId);
+        let keyword = Some(FormId(260));
+        assert_eq!(facts.linked_reference(inside, keyword), Some(Some(guard)));
+        assert_eq!(facts.linked_reference(inside, None), Some(Some(outside)));
+        assert_eq!(facts.linked_reference(guard, None), Some(None));
+        // The link is there, but its reference is not.
+        assert_eq!(facts.linked_reference(outside, keyword), None);
+        assert_eq!(facts.linked_reference(FormId(0x999), None), None);
+
+        assert_eq!(
+            facts.has_reference_type(inside, FormId(KEYWORD)),
+            Some(true)
+        );
+        assert_eq!(facts.has_reference_type(inside, FormId(NORD)), Some(false));
+        assert_eq!(facts.has_reference_type(guard, FormId(NORD)), None);
+
+        assert_eq!(facts.is_in_interior(inside), Some(true));
+        assert_eq!(facts.is_in_interior(outside), Some(false));
+        assert_eq!(facts.is_in_interior(FormId(PLAYER_REFERENCE)), None);
+        assert_eq!(facts.placed_location(inside), Some(Some(FormId(TOWN))));
+        assert_eq!(facts.placed_location(outside), Some(Some(FormId(HOLD))));
+        let around =
+            |location, keyword| facts.enclosing_location(FormId(location), FormId(keyword));
+        assert_eq!(around(TOWN, KEYWORD), Some(Some(FormId(TOWN))));
+        assert_eq!(around(HOLD, KEYWORD), Some(None));
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn traits_of_an_actor_come_from_its_records() {
+        let connection = pack();
+        let mut race = vec![0; 164];
+        race[RACE_FLAGS] = 4;
+        let child_race = vec![(*b"DATA", race), (*b"SPLO", link(0x192))];
+        insert(&connection, 0x190, "RACE", child_race);
+        let mut data = acbs(false, 0);
+        data[..4].copy_from_slice(&(ACBS_ESSENTIAL | ACBS_GHOST).to_le_bytes());
+        data[ACBS_LEVEL] = 12;
+        let child = vec![
+            (*b"ACBS", data.clone()),
+            (*b"RNAM", link(0x190)),
+            (*b"SPLO", link(0x191)),
+        ];
+        insert(&connection, 0x193, "NPC_", child);
+        data[..4].copy_from_slice(&ACBS_LEVEL_OF_PLAYER.to_le_bytes());
+        insert(&connection, 0x194, "NPC_", vec![(*b"ACBS", data)]);
+        let relationship = [link(WOMAN), link(0x193), vec![1, 0, 0, 0], link(0x195)].concat();
+        insert(&connection, 0x196, "RELA", vec![(*b"DATA", relationship)]);
+        insert(&connection, 0x195, "ASTP", vec![(*b"DATA", link(1))]);
+        connection
+            .execute_batch(
+                "INSERT INTO \"references\" VALUES
+                    (768, 40, NULL, 403, 0, 0, 0, 0, NULL),
+                    (769, 40, NULL, 404, 0, 0, 0, 0, NULL),
+                    (770, 40, NULL, 272, 0, 0, 0, 0, NULL);",
+            )
+            .unwrap();
+        let facts = EngineFacts::new(&connection, None, None);
+        let [child, follower, woman] = [768, 769, 770].map(FormId);
+        assert_eq!(facts.level(child), Some(12));
+        assert_eq!(facts.level(follower), None);
+        assert_eq!(facts.is_child(child), Some(true));
+        assert_eq!(facts.is_essential(child), Some(true));
+        assert_eq!(facts.is_essential(follower), Some(false));
+        assert_eq!(facts.is_ghost(child), Some(true));
+        assert_eq!(facts.is_ghost(follower), Some(false));
+        for (spell, known) in [(0x191, true), (0x192, true), (0x193, false)] {
+            assert_eq!(facts.has_spell(child, FormId(spell)), Some(known));
+        }
+
+        assert_eq!(facts.relationship_rank(child, woman), Some(3));
+        assert_eq!(facts.relationship_rank(woman, child), Some(3));
+        assert_eq!(facts.relationship_rank(woman, follower), None);
+        let related =
+            |other, kind: Option<u32>| facts.has_association(woman, other, kind.map(FormId));
+        assert_eq!(related(child, None), Some(true));
+        assert_eq!(related(child, Some(0x195)), Some(true));
+        assert_eq!(related(child, Some(0x196)), Some(false));
+        assert_eq!(related(follower, None), Some(false));
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_placed_corpse_leaves_the_number_of_dead_open() {
+        let connection = pack_with_items();
+        let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(facts.dead_count(FormId(MERCHANT)), None);
+        assert_eq!(facts.dead_count(FormId(COPY)), Some(0));
+        assert_eq!(facts.dead_count(FormId(CHEST)), None);
+    }
+
+    #[test]
     fn a_unique_actor_needs_one_placed_reference() {
         let connection = pack_with_quests();
         let facts = EngineFacts::new(&connection, None, None);
@@ -2056,7 +2408,7 @@ mod tests {
         let gaps: u64 = ranked.iter().map(|(_, count)| count).sum();
         println!("lists: {yes} true, {no} false, {unknown} unknown");
         println!("conditions: {conditions}, without an answer: {gaps}");
-        for (key, count) in ranked.iter().take(25) {
+        for (key, count) in &ranked {
             println!("{count:6} function {}: {}", key.function, key.reason);
         }
         let quests: Vec<u32> = connection

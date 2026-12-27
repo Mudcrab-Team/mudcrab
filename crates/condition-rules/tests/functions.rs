@@ -149,6 +149,7 @@ fn every_function() -> Vec<ConditionItem> {
         condition(35, none(), none()),
         condition(46, none(), none()),
         condition(47, form(RECORD), none()),
+        condition(48, none(), none()),
         condition(56, form(RECORD), none()),
         condition(58, form(RECORD), none()),
         condition(59, form(QUEST), number(10)),
@@ -160,15 +161,27 @@ fn every_function() -> Vec<ConditionItem> {
         condition(73, form(RECORD), none()),
         condition(74, form(RECORD), none()),
         condition(77, none(), none()),
+        condition(80, none(), none()),
+        condition(84, form(RECORD), none()),
+        condition(130, form(RECORD), none()),
         condition(131, number(1), none()),
         condition(136, form(RECORD), none()),
         condition(159, none(), none()),
+        condition(181, number(1), number(0)),
         condition(182, form(RECORD), none()),
+        condition(237, none(), none()),
         condition(249, none(), none()),
+        condition(258, form(OTHER), form(RECORD)),
+        condition(259, form(OTHER), none()),
         condition(264, form(RECORD), none()),
+        condition(300, none(), none()),
         condition(310, form(RECORD), none()),
+        condition(354, none(), none()),
         condition(359, form(RECORD), none()),
         condition(360, number(1), none()),
+        condition(362, number(0), none()),
+        condition(365, none(), none()),
+        condition(372, form(RECORD), none()),
         condition(403, form(RECORD), none()),
         condition(426, form(RECORD), none()),
         condition(448, form(RECORD), number(0)),
@@ -177,13 +190,18 @@ fn every_function() -> Vec<ConditionItem> {
         condition(560, form(RECORD), none()),
         condition(561, form(RECORD), none()),
         condition(562, form(RECORD), none()),
+        condition(565, form(RECORD), none()),
         condition(566, number(1), none()),
         condition(567, number(1), none()),
         condition(576, number(1), none()),
         condition(579, form(RECORD), none()),
         condition(597, number(1), none()),
+        condition(605, number(1), form(RECORD)),
         condition(606, form(RECORD), form(OTHER)),
+        condition(610, number(1), form(RECORD)),
         condition(629, form(QUEST), text("::Ready_var")),
+        condition(650, form(OTHER), number(0)),
+        condition(651, form(RECORD), none()),
         condition(659, none(), none()),
     ]
 }
@@ -355,8 +373,10 @@ fn a_missing_subject_or_quest_is_reported() {
         ..SCOPE
     };
     for item in &every_function() {
-        let about_subject =
-            ![18, 56, 58, 59, 74, 77, 131, 543, 550, 576, 606, 629, 659].contains(&item.function);
+        let about_subject = ![
+            18, 56, 58, 59, 74, 77, 84, 130, 131, 543, 550, 576, 605, 606, 610, 629, 659,
+        ]
+        .contains(&item.function);
         let answer = Functions(&Empty).function(Call {
             item,
             scope: nobody,
@@ -372,7 +392,7 @@ fn a_missing_subject_or_quest_is_reported() {
         });
         assert_eq!(
             answer == Err(UnknownReason::NoQuest),
-            [360, 566, 567].contains(&item.function),
+            [181, 360, 566, 567, 605, 610].contains(&item.function),
             "{item:?}"
         );
     }
@@ -388,7 +408,7 @@ fn the_alias_and_package_data_flags_are_reported() {
                 scope: SCOPE,
             });
             // The flags change a reference parameter; for the others their effect is open.
-            if [1, 136, 403].contains(&item.function) {
+            if [1, 136, 258, 259, 403, 650].contains(&item.function) {
                 assert!(matches!(answer, Err(UnknownReason::Fact(_))), "{item:?}");
             } else {
                 assert!(
@@ -628,12 +648,10 @@ fn an_alias_can_name_the_reference_parameter() {
 #[test]
 fn open_cases_are_reported_as_unsettled() {
     let none = Parameter::default;
-    let mut empty_alias = condition(136, number(9), none());
+    let mut empty_alias = condition(1, number(9), none());
     empty_alias.flags = Flags::USE_ALIASES;
     for item in [
         empty_alias,
-        condition(360, number(9), none()),
-        condition(567, number(9), none()),
         condition(70, number(2), none()),
         condition(448, form(RECORD), number(1)),
     ] {
@@ -642,4 +660,148 @@ fn open_cases_are_reported_as_unsettled() {
             "{item:?}"
         );
     }
+}
+
+/// A town in a hold. The actor stands in the town and was placed there, the other one in the hold.
+struct Places;
+
+const TOWN: FormId = FormId(0x500);
+const HOLD: FormId = FormId(0x501);
+const OF_HOLDS: FormId = FormId(0x502);
+/// A reference outside of every location.
+const LOST: FormId = FormId(0x503);
+
+impl GameState for Places {
+    fn placed_location(&self, reference: FormId) -> Option<Option<FormId>> {
+        match reference {
+            ACTOR => Some(Some(TOWN)),
+            OTHER => Some(Some(HOLD)),
+            LOST => Some(None),
+            _ => None,
+        }
+    }
+    fn location(&self, reference: FormId) -> Option<Option<FormId>> {
+        self.placed_location(reference)
+    }
+    fn enclosing_location(&self, _location: FormId, keyword: FormId) -> Option<Option<FormId>> {
+        Some((keyword == OF_HOLDS).then_some(HOLD))
+    }
+    fn is_location_of_kind(&self, location: FormId, keyword: FormId) -> Option<bool> {
+        Some(location == HOLD && keyword == OF_HOLDS)
+    }
+    fn is_placed_in_location(&self, _reference: FormId, location: FormId) -> Option<bool> {
+        Some(location == TOWN || location == HOLD)
+    }
+    fn location_keyword_data(&self, location: FormId, _keyword: FormId) -> Option<f32> {
+        Some(if location == TOWN { 3.0 } else { 0.0 })
+    }
+    fn alias_location(&self, _quest: FormId, alias: i32) -> Option<Option<FormId>> {
+        match alias {
+            0 => Some(Some(HOLD)),
+            1 => Some(None),
+            _ => None,
+        }
+    }
+    fn alias_reference(&self, _quest: FormId, alias: i32) -> Option<Option<FormId>> {
+        match alias {
+            0 => Some(Some(OTHER)),
+            1 => Some(None),
+            2 => Some(Some(ACTOR)),
+            _ => None,
+        }
+    }
+    fn linked_reference(&self, _: FormId, keyword: Option<FormId>) -> Option<Option<FormId>> {
+        Some(keyword.is_none().then_some(OTHER))
+    }
+    fn race(&self, reference: FormId) -> Option<Option<FormId>> {
+        (reference == FormId(0x14)).then_some(Some(RECORD))
+    }
+    fn base_record(&self, _reference: FormId) -> Option<FormId> {
+        Some(RECORD)
+    }
+    fn form_list(&self, record: FormId) -> Option<Vec<FormId>> {
+        Some(if record == LIST { vec![RECORD] } else { vec![] })
+    }
+    fn item_count(&self, _reference: FormId, item: FormId) -> Option<ItemCount> {
+        (item == FormId(0xF)).then_some(ItemCount {
+            carried: 25,
+            worn: 0,
+        })
+    }
+    fn has_association(&self, _: FormId, other: FormId, kind: Option<FormId>) -> Option<bool> {
+        Some(other == OTHER && kind.is_none_or(|kind| kind == RECORD))
+    }
+}
+
+fn ask_places(subject: FormId, item: &ConditionItem) -> Result<f32, UnknownReason> {
+    let scope = Scope {
+        subject: Some(subject),
+        ..SCOPE
+    };
+    Functions(&Places).function(Call { item, scope })
+}
+
+#[test]
+fn functions_about_places_links_and_relationships() {
+    let none = Parameter::default;
+    let vectors = [
+        (181, number(0), number(0), 0.0),
+        (181, number(2), number(0), 1.0),
+        (181, number(0), form(OF_HOLDS), 1.0),
+        (181, number(1), number(0), 0.0),
+        (605, number(0), form(HOLD), 1.0),
+        (605, number(0), form(TOWN), 0.0),
+        (605, number(1), form(HOLD), 0.0),
+        (610, number(0), form(OF_HOLDS), 1.0),
+        (610, number(1), form(OF_HOLDS), 0.0),
+        (565, form(TOWN), none(), 1.0),
+        (565, form(LOST), none(), 0.0),
+        (651, form(RECORD), none(), 3.0),
+        // The alias is empty, and the actor is in a location.
+        (360, number(1), none(), 0.0),
+        (567, number(1), none(), 0.0),
+        (362, number(0), none(), 1.0),
+        (362, form(RECORD), none(), 0.0),
+        (650, form(OTHER), number(0), 1.0),
+        (650, form(LOST), number(0), 0.0),
+        (650, form(OTHER), form(RECORD), 0.0),
+        (130, form(RECORD), none(), 1.0),
+        (130, form(OTHER), none(), 0.0),
+        (372, form(LIST), none(), 1.0),
+        (372, form(OTHER), none(), 0.0),
+        (48, none(), none(), 25.0),
+        (259, form(OTHER), none(), 1.0),
+        (258, form(OTHER), form(RECORD), 1.0),
+        (258, form(OTHER), form(OTHER), 0.0),
+    ];
+    for (function, first, second, expected) in vectors {
+        let item = condition(function, first, second);
+        assert_eq!(ask_places(ACTOR, &item), Ok(expected), "{item:?}");
+    }
+    // Nowhere, there is no keyword that could have data.
+    let data = condition(651, form(RECORD), none());
+    assert_eq!(ask_places(LOST, &data), Ok(0.0));
+}
+
+#[test]
+fn two_missing_locations_are_not_compared() {
+    let none = Parameter::default;
+    for item in [
+        condition(360, number(1), none()),
+        condition(567, number(1), none()),
+        condition(181, number(1), number(0)),
+    ] {
+        let answer = ask_places(LOST, &item);
+        assert!(
+            matches!(answer, Err(UnknownReason::Unsettled(_))),
+            "{item:?}"
+        );
+    }
+}
+
+#[test]
+fn the_subject_is_not_an_empty_alias() {
+    let mut item = condition(136, number(1), Parameter::default());
+    item.flags = Flags::USE_ALIASES;
+    assert_eq!(ask_places(ACTOR, &item), Ok(0.0));
 }

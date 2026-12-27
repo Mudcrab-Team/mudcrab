@@ -1,7 +1,7 @@
-//! The 42 most frequent condition functions, over plain questions about the game state.
+//! Condition functions, over plain questions about the game state.
 //!
-//! By the counts in Mudcrab-Team/mudcrab#648 they cover 90.18% of the 118,971 conditions in the
-//! vanilla records. Every other function is reported as [`UnknownReason::Function`].
+//! By the counts in Mudcrab-Team/mudcrab#648 the first 42 of them cover 90.18% of the 118,971
+//! conditions in the vanilla records. Every other function is reported as [`UnknownReason::Function`].
 //!
 //! The rules follow the Creation Kit wiki, whose pages are listed at
 //! <https://ck.uesp.net/wiki/Condition_Functions>. The page of every function was read in full on
@@ -101,6 +101,42 @@ pub enum ConditionFunction {
     GetKeywordDataForLocation,
     /// Whether the item that is being tempered is enchanted.
     EPTemperingItemIsEnchanted,
+    /// Whether the subject is in an interior cell.
+    IsInInterior,
+    /// Level of the subject.
+    GetLevel,
+    /// Whether the player is of a race.
+    GetPCIsRace,
+    /// Whether a reference is linked to the subject.
+    HasLinkedRef,
+    /// Whether a certain reference is linked to the subject.
+    IsLinkedTo,
+    /// Whether a location fills a quest alias.
+    LocAliasIsLocation,
+    /// Whether the location that fills a quest alias has a keyword.
+    LocAliasHasKeyword,
+    /// Whether the subject was placed in a location.
+    GetIsEditorLocation,
+    /// Whether the subject was placed in the same location as the reference in a quest alias.
+    HasSameEditorLocAsRefAlias,
+    /// Number of dead actors with a base record.
+    GetDeadCount,
+    /// Gold that the subject carries.
+    GetGold,
+    /// Whether the subject is a child.
+    IsChild,
+    /// Whether the subject cannot be killed.
+    IsEssential,
+    /// Whether the subject is a ghost.
+    GetIsGhost,
+    /// Whether the base record of the subject is in a form list.
+    IsInList,
+    /// Whether the subject and an actor are of one family.
+    HasFamilyRelationship,
+    /// Whether the subject and an actor have a kind of relationship.
+    HasAssociationType,
+    /// Number that is stored for a keyword of the location that the subject is in.
+    GetKeywordDataForCurrentLocation,
 }
 
 impl ConditionFunction {
@@ -149,6 +185,24 @@ impl ConditionFunction {
             606 => Self::GetKeywordDataForLocation,
             629 => Self::GetVMQuestVariable,
             659 => Self::EPTemperingItemIsEnchanted,
+            48 => Self::GetGold,
+            80 => Self::GetLevel,
+            84 => Self::GetDeadCount,
+            130 => Self::GetPCIsRace,
+            181 => Self::HasSameEditorLocAsRefAlias,
+            237 => Self::GetIsGhost,
+            258 => Self::HasAssociationType,
+            259 => Self::HasFamilyRelationship,
+            300 => Self::IsInInterior,
+            354 => Self::IsEssential,
+            362 => Self::HasLinkedRef,
+            365 => Self::IsChild,
+            372 => Self::IsInList,
+            565 => Self::GetIsEditorLocation,
+            605 => Self::LocAliasIsLocation,
+            610 => Self::LocAliasHasKeyword,
+            650 => Self::IsLinkedTo,
+            651 => Self::GetKeywordDataForCurrentLocation,
             _ => return None,
         })
     }
@@ -157,7 +211,12 @@ impl ConditionFunction {
     fn takes_reference(self) -> bool {
         matches!(
             self,
-            Self::GetDistance | Self::GetIsReference | Self::GetRelationshipRank
+            Self::GetDistance
+                | Self::GetIsReference
+                | Self::GetRelationshipRank
+                | Self::IsLinkedTo
+                | Self::HasFamilyRelationship
+                | Self::HasAssociationType
         )
     }
 }
@@ -182,6 +241,9 @@ pub enum Sex {
 
 /// The reference of the player. Every load order has it under this id.
 const PLAYER: FormId = FormId(0x14);
+
+/// The record of a gold coin.
+const GOLD: FormId = FormId(0xF);
 
 /// Questions about the game state. The engine implements them, and tests use a fake one.
 ///
@@ -319,6 +381,78 @@ pub trait GameState {
 
     /// Whether a reference was placed in a location, also when it was placed in a part of it.
     fn is_placed_in_location(&self, _reference: FormId, _location: FormId) -> Option<bool> {
+        None
+    }
+
+    /// The innermost location that a reference is in now. `Some(None)` when it is in none.
+    fn location(&self, _reference: FormId) -> Option<Option<FormId>> {
+        None
+    }
+
+    /// The innermost location where a reference was placed. `Some(None)` when that place has none.
+    fn placed_location(&self, _reference: FormId) -> Option<Option<FormId>> {
+        None
+    }
+
+    /// The nearest location with a keyword, from a location outwards. `Some(None)` when there is
+    /// none.
+    fn enclosing_location(&self, _location: FormId, _keyword: FormId) -> Option<Option<FormId>> {
+        None
+    }
+
+    /// Whether a location itself has a keyword.
+    fn is_location_of_kind(&self, _location: FormId, _keyword: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether a reference is in an interior cell now.
+    fn is_in_interior(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// The reference that is linked to a reference with a keyword, or without one. `Some(None)` when
+    /// there is no such link.
+    fn linked_reference(
+        &self,
+        _reference: FormId,
+        _keyword: Option<FormId>,
+    ) -> Option<Option<FormId>> {
+        None
+    }
+
+    /// The current level of an actor.
+    fn level(&self, _reference: FormId) -> Option<u16> {
+        None
+    }
+
+    /// How many actors with a base record are dead.
+    fn dead_count(&self, _base: FormId) -> Option<u32> {
+        None
+    }
+
+    /// Whether an actor is a child.
+    fn is_child(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether an actor is essential.
+    fn is_essential(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether an actor is a ghost.
+    fn is_ghost(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether two actors have a relationship with an association type, or without one with any type
+    /// that is marked as family.
+    fn has_association(
+        &self,
+        _reference: FormId,
+        _other: FormId,
+        _kind: Option<FormId>,
+    ) -> Option<bool> {
         None
     }
 
@@ -542,7 +676,11 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             }
             ConditionFunction::GetIsReference => {
                 let subject = subject(call)?;
-                Ok(truth(subject == reference(game, call)?))
+                match reference(game, call) {
+                    // The subject is a reference, so it is not the one that is missing.
+                    Err(EMPTY_ALIAS) => Ok(truth(false)),
+                    other => Ok(truth(subject == other?)),
+                }
             }
             ConditionFunction::GetSitting => {
                 fact(game.sitting(subject(call)?), "the sitting state").map(f32::from)
@@ -571,7 +709,9 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             }
             ConditionFunction::GetInCurrentLocAlias => {
                 let subject = subject(call)?;
-                let location = alias_location(game, call)?;
+                let Some(location) = alias_location(game, call)? else {
+                    return not_in_empty_alias(game.location(subject), "the current location");
+                };
                 yes_no(
                     game.is_in_location(subject, location),
                     "the current location",
@@ -579,7 +719,12 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             }
             ConditionFunction::GetIsEditorLocAlias => {
                 let subject = subject(call)?;
-                let location = alias_location(game, call)?;
+                let Some(location) = alias_location(game, call)? else {
+                    return not_in_empty_alias(
+                        game.placed_location(subject),
+                        "the location where the subject was placed",
+                    );
+                };
                 yes_no(
                     game.is_placed_in_location(subject, location),
                     "the location where the subject was placed",
@@ -686,6 +831,109 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                     "the story event data",
                 )
             }
+            ConditionFunction::GetKeywordDataForCurrentLocation => {
+                let keyword = record(call, 0)?;
+                let location = fact(game.location(subject(call)?), "the current location")?;
+                let Some(location) = location else {
+                    // retail-default: Creation Kit wiki, GetKeywordDataForCurrentLocation (revision
+                    // 23373): 0 without a current location.
+                    return Ok(0.0);
+                };
+                fact(
+                    game.location_keyword_data(location, keyword),
+                    "the keyword data of the location",
+                )
+            }
+            ConditionFunction::IsInInterior => yes_no(
+                game.is_in_interior(subject(call)?),
+                "whether the subject is in an interior",
+            ),
+            ConditionFunction::GetLevel => {
+                fact(game.level(subject(call)?), "the level").map(f32::from)
+            }
+            ConditionFunction::GetPCIsRace => {
+                let expected = record(call, 0)?;
+                let race = fact(game.race(PLAYER), "the race of the player")?;
+                Ok(truth(race == Some(expected)))
+            }
+            ConditionFunction::HasLinkedRef => {
+                let keyword = optional_record(call, 0)?;
+                let linked = game.linked_reference(subject(call)?, keyword);
+                Ok(truth(fact(linked, "the linked reference")?.is_some()))
+            }
+            ConditionFunction::IsLinkedTo => {
+                let expected = reference(game, call)?;
+                let keyword = optional_record(call, 1)?;
+                let linked = game.linked_reference(subject(call)?, keyword);
+                Ok(truth(
+                    fact(linked, "the linked reference")? == Some(expected),
+                ))
+            }
+            ConditionFunction::LocAliasIsLocation => {
+                let expected = record(call, 1)?;
+                Ok(truth(alias_location(game, call)? == Some(expected)))
+            }
+            ConditionFunction::LocAliasHasKeyword => {
+                let keyword = record(call, 1)?;
+                let Some(location) = alias_location(game, call)? else {
+                    // No location has no keyword.
+                    return Ok(truth(false));
+                };
+                yes_no(
+                    game.is_location_of_kind(location, keyword),
+                    "whether the location in the quest alias has the keyword",
+                )
+            }
+            ConditionFunction::GetIsEditorLocation => {
+                let location = record(call, 0)?;
+                yes_no(
+                    game.is_placed_in_location(subject(call)?, location),
+                    "the location where the subject was placed",
+                )
+            }
+            ConditionFunction::HasSameEditorLocAsRefAlias => same_placed_location(game, call),
+            ConditionFunction::GetDeadCount => fact(
+                game.dead_count(record(call, 0)?),
+                "how many of the actors are dead",
+            )
+            .map(|count| whole_number(u64::from(count))),
+            ConditionFunction::GetGold => {
+                let gold = fact(game.item_count(subject(call)?, GOLD), "the gold")?;
+                Ok(whole_number(u64::from(gold.carried)))
+            }
+            ConditionFunction::IsChild => yes_no(
+                game.is_child(subject(call)?),
+                "whether the subject is a child",
+            ),
+            ConditionFunction::IsEssential => yes_no(
+                game.is_essential(subject(call)?),
+                "whether the subject is essential",
+            ),
+            ConditionFunction::GetIsGhost => yes_no(
+                game.is_ghost(subject(call)?),
+                "whether the subject is a ghost",
+            ),
+            ConditionFunction::IsInList => {
+                let list = record(call, 0)?;
+                let base = fact(game.base_record(subject(call)?), "the base record")?;
+                let list = expand(game, list)?;
+                Ok(truth(list.contains(&base)))
+            }
+            ConditionFunction::HasFamilyRelationship => {
+                let other = reference(game, call)?;
+                yes_no(
+                    game.has_association(subject(call)?, other, None),
+                    "the relationship",
+                )
+            }
+            ConditionFunction::HasAssociationType => {
+                let kind = record(call, 1)?;
+                let other = reference(game, call)?;
+                yes_no(
+                    game.has_association(subject(call)?, other, Some(kind)),
+                    "the relationship",
+                )
+            }
         }
     }
 
@@ -733,6 +981,17 @@ fn expand(game: &(impl GameState + ?Sized), record: FormId) -> Result<Vec<FormId
     fact(game.form_list(record), "the form list")
 }
 
+/// The record that a parameter names, or `None` for a parameter that was left empty.
+fn optional_record(call: Call<'_>, slot: usize) -> Result<Option<FormId>, UnknownReason> {
+    match number(call, slot)? {
+        0 => Ok(None),
+        _ => record(call, slot).map(Some),
+    }
+}
+
+const EMPTY_ALIAS: UnknownReason =
+    UnknownReason::Unsettled("what an empty alias in a parameter gives");
+
 /// The reference that the first parameter names: directly, or by an alias of the quest.
 fn reference(game: &(impl GameState + ?Sized), call: Call<'_>) -> Result<FormId, UnknownReason> {
     let flags = call.item.flags;
@@ -743,9 +1002,7 @@ fn reference(game: &(impl GameState + ?Sized), call: Call<'_>) -> Result<FormId,
             game.alias_reference(quest, alias),
             "the reference in the quest alias",
         )?
-        .ok_or(UnknownReason::Unsettled(
-            "what an empty alias in a parameter gives",
-        ));
+        .ok_or(EMPTY_ALIAS);
     }
     if flags.contains(Flags::USE_PACKAGE_DATA) {
         return Err(UnknownReason::Fact("the package data"));
@@ -753,20 +1010,65 @@ fn reference(game: &(impl GameState + ?Sized), call: Call<'_>) -> Result<FormId,
     record(call, 0)
 }
 
-/// The location in the quest alias that the first parameter names.
+/// The location in the quest alias that the first parameter names. `None` when the alias is empty.
 fn alias_location(
     game: &(impl GameState + ?Sized),
     call: Call<'_>,
-) -> Result<FormId, UnknownReason> {
+) -> Result<Option<FormId>, UnknownReason> {
     let alias = number(call, 0)?;
     let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;
     fact(
         game.alias_location(quest, alias),
         "the location in the quest alias",
-    )?
-    .ok_or(UnknownReason::Unsettled(
-        "what an empty location alias gives",
-    ))
+    )
+}
+
+/// Whether a reference in this location is in the location of an empty alias. A location is not a
+/// missing one, but it is open how two missing ones compare.
+fn not_in_empty_alias(
+    location: Option<Option<FormId>>,
+    name: &'static str,
+) -> Result<f32, UnknownReason> {
+    match fact(location, name)? {
+        Some(_) => Ok(truth(false)),
+        None => Err(UnknownReason::Unsettled(
+            "what an empty location alias gives",
+        )),
+    }
+}
+
+/// Creation Kit wiki, `HasSameEditorLocAsRef` (revision 11862): the locations are the same, or with a
+/// keyword both are in the same location that has the keyword.
+fn same_placed_location(
+    game: &(impl GameState + ?Sized),
+    call: Call<'_>,
+) -> Result<f32, UnknownReason> {
+    let alias = number(call, 0)?;
+    let keyword = optional_record(call, 1)?;
+    let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;
+    let subject = subject(call)?;
+    let filled = fact(
+        game.alias_reference(quest, alias),
+        "the reference in the quest alias",
+    )?;
+    let place = |reference| {
+        let name = "the location where a reference was placed";
+        let Some(location) = fact(game.placed_location(reference), name)? else {
+            return Ok(None);
+        };
+        match keyword {
+            None => Ok(Some(location)),
+            Some(keyword) => fact(game.enclosing_location(location, keyword), name),
+        }
+    };
+    let own = place(subject)?;
+    let other = filled.map_or(Ok(None), place)?;
+    match (own, other) {
+        (None, None) => Err(UnknownReason::Unsettled(
+            "whether two missing locations are the same",
+        )),
+        (own, other) => Ok(truth(own == other)),
+    }
 }
 
 /// The sex that the first parameter names.

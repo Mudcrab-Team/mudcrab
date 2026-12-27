@@ -32,6 +32,7 @@ impl AliasFlags {
     const OPTIONAL: u16 = 0x2;
     const ALLOW_REUSE: u16 = 0x8;
     const ALLOW_DEAD: u16 = 0x10;
+    const ESSENTIAL: u16 = 0x40;
     const ALLOW_DISABLED: u16 = 0x80;
     const ALLOW_RESERVED: u16 = 0x200;
 
@@ -83,6 +84,9 @@ pub enum Gift {
     Faction(u32),
     Keyword(u32),
     Item(u32),
+    Spell(u32),
+    /// The actor cannot be killed.
+    Essential,
 }
 
 /// The start of one quest.
@@ -175,6 +179,7 @@ impl QuestStart {
                     }
                     // No alias is -1.
                     b"ALFI" => open.forces = alias_id(data),
+                    b"ALSP" => open.gifts.extend(number(data).map(Gift::Spell)),
                     b"ALFC" => open.gifts.extend(number(data).map(Gift::Faction)),
                     b"KWDA" => {
                         let (keywords, _) = data.as_chunks::<4>();
@@ -299,6 +304,9 @@ impl QuestStart {
             if let Some(holder) = holder {
                 let gifts = alias.gifts.iter().map(|gift| (id, *gift, holder));
                 self.gifts.extend(gifts);
+                if alias.flags.has(AliasFlags::ESSENTIAL) {
+                    self.gifts.push((id, Gift::Essential, holder));
+                }
             }
             // The quest can create the object in the inventory of another alias.
             let created = alias.fills.iter().filter(|(tag, _)| tag == b"ALCO");
@@ -542,7 +550,11 @@ mod tests {
             0,
             &[(b"ALFR", PLACED), (b"ALFC", 1), (b"KWDA", 2)],
         ));
-        fields.extend(alias(1, 0x2, &[(b"ALUA", 0x301), (b"CNTO", 3)]));
+        fields.extend(alias(
+            1,
+            0x42,
+            &[(b"ALUA", 0x301), (b"CNTO", 3), (b"ALSP", 8)],
+        ));
         fields.extend(alias(2, 0x2, &[(b"CTDA", 0), (b"ALFC", 4)]));
         fields.extend(alias(3, 0x2, &[(b"ALCO", 5), (b"ALFC", 6)]));
         fields.extend(alias(4, 0x2, &[(b"ALFC", 7)]));
@@ -552,6 +564,8 @@ mod tests {
                 (0, Gift::Faction(1), Holder::Reference(PLACED)),
                 (0, Gift::Keyword(2), Holder::Reference(PLACED)),
                 (1, Gift::Item(3), Holder::Actor(0x301)),
+                (1, Gift::Spell(8), Holder::Actor(0x301)),
+                (1, Gift::Essential, Holder::Actor(0x301)),
                 (2, Gift::Faction(4), Holder::Anyone),
                 (3, Gift::Item(5), Holder::Anyone),
             ]

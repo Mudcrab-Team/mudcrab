@@ -2,7 +2,7 @@
 
 Issues: Mudcrab-Team/mudcrab#580 and Mudcrab-Team/mudcrab#648.
 
-`crates/condition-rules` evaluates a condition list and holds the rules of 42 condition functions.
+`crates/condition-rules` evaluates a condition list and holds the rules of the condition functions.
 `crates/engine/src/conditions.rs` reads the lists from the pack
 ([database schema, section 22](../converters/db-schema.md)) and answers the functions from what the
 engine knows. Nothing in the game uses the answers yet: this is the port that quests, dialogue and
@@ -22,7 +22,12 @@ rules has been compared with the running game.
 | Disabled | Script state, then the authored flag |
 | Faction rank | Script state, then the record of the actor, through its templates |
 | Item count | The inventory of the actor or container, plus what scripts added |
-| Perk | Record of the actor, through its templates |
+| Perk, spell | Record of the actor, through its templates; for a spell also its race |
+| Level, child, essential, ghost | Records of the actor and its race, through its templates |
+| Number of dead actors of a record | 0, as long as nothing in the engine kills |
+| Relationship and association | `RELA` record of the two actors |
+| Linked reference, location reference type | The placed reference (`XLKR`, `XLRT`) |
+| Number stored for a keyword of a location | 0, as long as no script can store one |
 | Dead | The flag "starts dead" of the placed actor. The player is alive |
 | Quest stage, quest running, quest completed, quest alias | Script state, then the start of a new game ([quests](quests.md)) |
 | Script variable of a quest | The property in the record, then the value in the converted script |
@@ -39,8 +44,13 @@ These cases have no answer:
 - An item that an actor carries and could wear or hold. It is open whether worn items count.
 - A faction, a keyword or an item that an alias of a running quest can give, unless the record of the
   actor has the faction or the keyword already ([quests](quests.md)).
-- Everything about equipment, actor values, spells, relationships, dialogue, scenes, story events and
-  distances.
+- The level of an actor that follows the level of the player. It is open how the game rounds it.
+- The rank of two actors without a relationship.
+- The number of dead actors when a corpse of the record is placed. It is open whether it counts.
+- Everything about equipment, actor values, dialogue, scenes, story events and distances.
+
+An empty alias is not the location of a reference that has one, and not the subject itself. It is
+open how the game compares it with a reference that has no location either.
 
 The answers about quests describe the start of a new game, until a script changes the quest. The
 engine does not run quest scripts by itself. The place of a reference is the authored one, also after
