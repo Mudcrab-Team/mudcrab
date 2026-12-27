@@ -435,6 +435,12 @@ pub enum ConditionFunction {
     IsOwner,
     /// Whether a nullable package input is empty.
     IsNullPackageData,
+    /// Whether a placed reference has a loaded model.
+    HasLoaded3D,
+    /// Whether the active player view is first person.
+    IsPC1stPerson,
+    /// Lowest rank among an actor's defined relationships.
+    GetLowestRelationshipRank,
     /// Class of the base object.
     GetIsObjectType,
     /// Whether the class of the object allows carrying it.
@@ -573,6 +579,9 @@ impl ConditionFunction {
             639 => Self::GetWithinDistance,
             278 => Self::IsOwner,
             611 => Self::IsNullPackageData,
+            555 => Self::HasLoaded3D,
+            391 => Self::IsPC1stPerson,
+            616 => Self::GetLowestRelationshipRank,
             432 => Self::GetIsObjectType,
             487 => Self::IsCarryable,
             180 => Self::HasSameEditorLocAsRef,
@@ -620,6 +629,9 @@ impl ConditionFunction {
         matches!(
             self,
             Self::GetDead
+                | Self::HasLoaded3D
+                | Self::IsPC1stPerson
+                | Self::GetLowestRelationshipRank
                 | Self::IsCarryable
                 | Self::Activity(Activity::OffersServices)
                 | Self::GetIsAliasRef
@@ -733,6 +745,21 @@ pub trait GameState {
 
     /// Whether a package input is known to be null.
     fn null_package_data(&self, _scope: Scope, _input: i32) -> Option<bool> {
+        None
+    }
+
+    /// Loaded models include those currently culled from the view.
+    fn loaded_3d(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// The player's current camera mode.
+    fn first_person(&self) -> Option<bool> {
+        None
+    }
+
+    /// Minimum defined rank, or zero for a known empty set.
+    fn lowest_relationship_rank(&self, _reference: FormId) -> Option<i8> {
         None
     }
 
@@ -1287,6 +1314,21 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                     "whether the package input is null",
                 )
             }
+            // Creation Kit wiki, HasLoaded3D (11833), Is3DLoaded - ObjectReference (25388).
+            ConditionFunction::HasLoaded3D => yes_no(
+                game.loaded_3d(subject(call)?),
+                "whether the model is loaded",
+            ),
+            // IsPC1stPerson (12480) asks about the player regardless of the subject.
+            ConditionFunction::IsPC1stPerson => {
+                yes_no(game.first_person(), "the player camera mode")
+            }
+            // GetLowestRelationshipRank (11023).
+            ConditionFunction::GetLowestRelationshipRank => fact(
+                game.lowest_relationship_rank(subject(call)?),
+                "the lowest relationship rank",
+            )
+            .map(f32::from),
             // Creation Kit wiki, GetIsObjectType (10918) and GetType - Form (25329).
             ConditionFunction::GetIsObjectType => {
                 let wanted = number(call, 0)?;

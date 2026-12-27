@@ -341,7 +341,28 @@ struct Details {
 }
 
 /// The relationships by their two actor records, the lower id first.
-type Relationships = HashMap<(u32, u32), Relationship>;
+#[derive(Default)]
+struct Relationships {
+    pairs: HashMap<(u32, u32), Relationship>,
+    incomplete: bool,
+}
+
+fn counterpart((one, two): (u32, u32), actor: u32) -> Option<u32> {
+    if one == actor {
+        Some(two)
+    } else if two == actor {
+        Some(one)
+    } else {
+        None
+    }
+}
+
+impl Relationship {
+    fn value(self) -> Option<i8> {
+        let rank = i8::try_from(self.rank).ok()?; // silent-ok: an invalid rank has no value.
+        (rank <= 8).then_some(4 - rank)
+    }
+}
 
 type Givers = HashMap<Gift, Vec<Giver>>;
 
@@ -436,6 +457,7 @@ pub struct EngineFacts<'a> {
     days: Option<f64>,
     player: Option<PlayerPlace>,
     weather: Option<u32>,
+    view: Option<&'a ViewState>,
     /// The actor that the player talks to.
     speaker: Option<FormId>,
     /// What the actors said so far. A conversation adds to it.
@@ -464,6 +486,7 @@ impl<'a> EngineFacts<'a> {
             days: None,
             player: None,
             weather: None,
+            view: None,
             speaker: None,
             memory: RefCell::default(),
             is_start: false,
@@ -483,6 +506,11 @@ impl<'a> EngineFacts<'a> {
     /// Answer questions about the days since the start of the game.
     pub fn with_days(mut self, days: Option<f64>) -> Self {
         self.days = days;
+        self
+    }
+
+    fn with_view(mut self, view: &'a ViewState) -> Self {
+        self.view = Some(view);
         self
     }
 
@@ -923,7 +951,7 @@ impl<'a> EngineFacts<'a> {
         let (one, two) = (actor(reference)?, actor(other)?);
         let mut known = self.cache.relationships.borrow_mut();
         let known = known.get_or_insert_with(|| self.read_relationships());
-        Some(known.get(&(one.min(two), one.max(two))).copied())
+        Some(known.pairs.get(&(one.min(two), one.max(two))).copied())
     }
 
     fn read_relationships(&self) -> Relationships {
@@ -935,14 +963,20 @@ impl<'a> EngineFacts<'a> {
                     .query_map([], |row| row.get(0))?
                     .collect::<rusqlite::Result<Vec<u32>>>()
             });
-        let mut relationships = Relationships::new();
-        for record in self.read(records.map(Some)).into_iter().flatten() {
+        let mut relationships = Relationships::default();
+        let Some(records) = self.read(records.map(Some)) else {
+            relationships.incomplete = true;
+            return relationships;
+        };
+        for record in records {
             let Some(fields) = self.fields(record, "RELA") else {
+                relationships.incomplete = true;
                 continue;
             };
             // Parent, child, rank, two unknown bytes and the association type.
             let data = fields.find(b"DATA").and_then(|data| data.as_array::<16>());
             let Some([a, b, c, d, e, f, g, h, rank, 0, _, _, association @ ..]) = data else {
+                relationships.incomplete = true;
                 let fault = format!("RELA {record:08X} has no usable data");
                 self.faults.borrow_mut().push(fault);
                 continue;
@@ -953,7 +987,13 @@ impl<'a> EngineFacts<'a> {
                 rank: *rank,
                 association: u32::from_le_bytes(*association),
             };
-            relationships.insert((one.min(two), one.max(two)), relationship);
+            if relationships
+                .pairs
+                .insert((one.min(two), one.max(two)), relationship)
+                .is_some()
+            {
+                relationships.incomplete = true;
+            }
         }
         relationships
     }
@@ -1727,6 +1767,22 @@ pub fn single(number: f64) -> f32 {
 }
 
 impl GameState for EngineFacts<'_> {
+    fn loaded_3d(&self, reference: FormId) -> Option<bool> {
+        let loaded = self.view?.loaded.as_ref()?;
+        // Player bodies are separate from streamed reference models.
+        if reference.0 == PLAYER_REFERENCE {
+            return None;
+        }
+        if loaded.contains(&reference.0) {
+            return Some(true);
+        }
+        self.authored_base(reference).map(|_| false)
+    }
+
+    fn first_person(&self) -> Option<bool> {
+        self.view?.first_person
+    }
+
     fn base_record(&self, reference: FormId) -> Option<FormId> {
         let base = self.authored_base(reference)?;
         // The function asks for the actor that the leveled list picked, and none was picked yet.
@@ -2678,8 +2734,41 @@ impl GameState for EngineFacts<'_> {
             // retail-default: <https://en.uesp.net/wiki/Skyrim:Disposition>: the rank is 0 at first.
             return Some(0);
         };
-        let rank = i8::try_from(relationship.rank).ok()?; // silent-ok: a rank outside the format is no answer.
-        (rank <= 8).then_some(4 - rank)
+        relationship.value()
+    }
+
+    fn lowest_relationship_rank(&self, reference: FormId) -> Option<i8> {
+        let actor = self.base_record(reference)?.0;
+        if self.record_type(actor)? != "NPC_" {
+            return None;
+        }
+        let mut cache = self.cache.relationships.borrow_mut();
+        let records = cache.get_or_insert_with(|| self.read_relationships());
+        if records.incomplete {
+            return None;
+        }
+        let mut ranks = HashMap::new();
+        for (&pair, relationship) in &records.pairs {
+            if let Some(other) = counterpart(pair, actor) {
+                ranks.insert(other, relationship.value()?);
+            }
+        }
+        if let Some(state) = self.scripts {
+            let mut changed = HashSet::new();
+            for (&pair, &rank) in &state.relationships {
+                let Some(other) = counterpart(pair, reference.0) else {
+                    continue;
+                };
+                let base = self.base_record(FormId(other))?.0;
+                // Changes name references, while the authored pairs name base records.
+                if !changed.insert(base) || self.record_type(base)? != "NPC_" {
+                    return None;
+                }
+                ranks.insert(base, rank);
+            }
+        }
+        // GetLowestRelationshipRank (11023) uses zero only for an empty set.
+        Some(ranks.into_values().min().unwrap_or(0)) // silent-ok: no defined relationships.
     }
 
     fn has_spell(&self, reference: FormId, spell: FormId) -> Option<bool> {
@@ -2829,10 +2918,36 @@ pub fn with_facts<T>(
     ask(sources.facts(&moment))
 }
 
+/// Only a running renderer can supply model readiness. An empty live set differs from no snapshot.
+#[derive(Debug, Default)]
+struct ViewState {
+    loaded: Option<HashSet<u32>>,
+    first_person: Option<bool>,
+}
+
+impl ViewState {
+    fn capture(world: &mut World) -> Self {
+        use crate::physics::ControlledCamera;
+        let loaded = crate::streaming::lod_trees::loaded_reference_ids(world);
+        let mut cameras = world.query_filtered::<&Camera, With<ControlledCamera>>();
+        let first_person = match cameras.single(world) {
+            Ok(camera) if camera.is_active => world
+                .get_resource::<MoveMode>()
+                .map(|mode| *mode == MoveMode::Walk),
+            Ok(_) | Err(_) => None,
+        };
+        Self {
+            loaded,
+            first_person,
+        }
+    }
+}
+
 /// What the answers depend on besides the pack, as it was at one moment. Another thread can use it
 /// while the game goes on.
 #[derive(Debug, Default)]
 pub struct Moment {
+    view: ViewState,
     player: Option<PlayerPlace>,
     hour: Option<f64>,
     days: Option<f64>,
@@ -2853,6 +2968,7 @@ impl Moment {
             .map(|weather| weather.form_id);
         let since_start = std::time::UNIX_EPOCH.elapsed();
         Self {
+            view: ViewState::capture(world),
             player: player_place(world),
             hour: clock.map(|clock| clock.hour()),
             days: clock.map(|clock| clock.days()),
@@ -2897,6 +3013,7 @@ impl FactSources {
     pub fn facts<'a>(&'a self, moment: &'a Moment) -> EngineFacts<'a> {
         let facts = EngineFacts::new(&self.connection, moment.scripts.as_ref(), moment.hour)
             .with_days(moment.days)
+            .with_view(&moment.view)
             .with_player(moment.player)
             .with_weather(moment.weather)
             .with_memory(moment.memory.clone())
@@ -3614,6 +3731,9 @@ mod tests {
             assert_eq!(facts.has_spell(child, FormId(spell)), Some(known));
         }
 
+        assert_eq!(facts.lowest_relationship_rank(child), Some(3));
+        assert_eq!(facts.lowest_relationship_rank(woman), Some(3));
+        assert_eq!(facts.lowest_relationship_rank(follower), Some(0));
         assert_eq!(facts.relationship_rank(child, woman), Some(3));
         assert_eq!(facts.relationship_rank(woman, child), Some(3));
         assert_eq!(facts.relationship_rank(woman, follower), Some(0));
@@ -3621,6 +3741,8 @@ mod tests {
         scripts.relationships.insert((769, 770), 4);
         scripts.globals.insert(0x197, 6.0);
         let changed = EngineFacts::new(&connection, Some(&scripts), None);
+        assert_eq!(changed.lowest_relationship_rank(woman), Some(3));
+        assert_eq!(changed.lowest_relationship_rank(follower), Some(4));
         assert_eq!(changed.relationship_rank(woman, follower), Some(4));
         assert_eq!(changed.global_value(FormId(0x197)), Some(6.0));
         let related =
@@ -4318,6 +4440,15 @@ mod tests {
     }
 
     #[test]
+    fn a_broken_relationship_cannot_prove_an_empty_set() {
+        let connection = pack();
+        insert(&connection, 0x196, "RELA", vec![(*b"DATA", vec![1])]);
+        let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(facts.lowest_relationship_rank(FormId(OUTSIDE)), None);
+        assert!(!facts.take_faults().is_empty());
+    }
+
+    #[test]
     fn the_calendar_follows_the_clock() {
         let connection = pack();
         let value = |number: f32| vec![(*b"FLTV", number.to_le_bytes().to_vec())];
@@ -4331,6 +4462,39 @@ mod tests {
         // The engine does not know how long a month is.
         assert_eq!(at(Some(3.0), 12.0).global_value(day), None);
         assert_eq!(at(None, 12.0).global_value(passed), None);
+    }
+
+    #[test]
+    fn camera_and_model_readiness_use_the_captured_view() {
+        use crate::physics::ControlledCamera;
+        use crate::streaming::StreamingWorld;
+
+        let mut world = World::new();
+        let connection = pack();
+        let facts = |view| EngineFacts::new(&connection, None, None).with_view(view);
+        let before = ViewState::capture(&mut world);
+        assert_eq!(facts(&before).first_person(), None);
+        assert_eq!(facts(&before).loaded_3d(FormId(INSIDE)), None);
+        world.init_resource::<StreamingWorld>();
+        world.insert_resource(MoveMode::Walk);
+        let camera = world.spawn((Camera::default(), ControlledCamera)).id();
+        let mut walking = ViewState::capture(&mut world);
+        walking.loaded = Some(HashSet::from([INSIDE]));
+        world.insert_resource(MoveMode::Noclip);
+        let flying = ViewState::capture(&mut world);
+        assert_eq!(facts(&walking).first_person(), Some(true));
+        assert_eq!(facts(&walking).loaded_3d(FormId(INSIDE)), Some(true));
+        assert_eq!(facts(&walking).loaded_3d(FormId(OUTSIDE)), Some(false));
+        assert_eq!(facts(&walking).loaded_3d(FormId(PLAYER_REFERENCE)), None);
+        assert_eq!(facts(&walking).loaded_3d(FormId(0x999)), None);
+        assert_eq!(facts(&flying).first_person(), Some(false));
+        assert_eq!(facts(&flying).loaded_3d(FormId(INSIDE)), Some(false));
+        world
+            .entity_mut(camera)
+            .get_mut::<Camera>()
+            .unwrap()
+            .is_active = false;
+        assert_eq!(ViewState::capture(&mut world).first_person, None);
     }
 
     #[test]

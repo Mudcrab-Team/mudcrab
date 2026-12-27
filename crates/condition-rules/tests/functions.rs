@@ -156,6 +156,9 @@ fn every_function() -> Vec<ConditionItem> {
         condition(278, form(RECORD), none()),
         condition(611, number(1), none()),
         condition(432, number(31), none()),
+        condition(555, none(), none()),
+        condition(391, none(), none()),
+        condition(616, none(), none()),
         condition(487, none(), none()),
         condition(99, form(OTHER), none()),
         condition(584, form(OTHER), number(i32::from(b'Z'))),
@@ -494,7 +497,7 @@ fn a_missing_subject_or_quest_is_reported() {
     for item in &every_function() {
         let about_subject = ![
             18, 56, 58, 59, 62, 74, 75, 77, 84, 130, 131, 149, 248, 266, 543, 550, 576, 605, 606,
-            610, 629, 659, 591, 592, 600, 601, 630, 358, 612, 117, 132,
+            610, 629, 659, 591, 592, 600, 601, 630, 358, 612, 117, 132, 391,
         ]
         .contains(&item.function);
         let answer = Functions(&Empty).function(Call {
@@ -530,7 +533,7 @@ fn the_alias_and_package_data_flags_are_reported() {
             // The flags change a reference parameter. They cannot matter without a parameter, or
             // for one that is the number of an alias anyway. For the others their effect is open.
             let named = [1, 32, 99, 180, 584, 136, 258, 259, 403, 630, 639, 650, 720];
-            let without = [46, 487, 255, 566, 604, 605];
+            let without = [46, 391, 555, 616, 487, 255, 566, 604, 605];
             if named.contains(&item.function) || without.contains(&item.function) {
                 assert!(matches!(answer, Err(UnknownReason::Fact(_))), "{item:?}");
             } else {
@@ -1068,6 +1071,15 @@ fn package_data_can_name_the_reference() {
 struct Yard;
 
 impl GameState for Yard {
+    fn loaded_3d(&self, reference: FormId) -> Option<bool> {
+        Some(reference == ACTOR)
+    }
+    fn first_person(&self) -> Option<bool> {
+        Some(false)
+    }
+    fn lowest_relationship_rank(&self, _reference: FormId) -> Option<i8> {
+        Some(-2)
+    }
     fn direct_owner(&self, reference: FormId) -> Option<Option<FormId>> {
         Some((reference == ACTOR).then_some(RECORD))
     }
@@ -1188,6 +1200,9 @@ fn functions_about_clothes_places_and_doors() {
         (611, number(2), none(), 0.0),
         (432, number(31), none(), 1.0),
         (432, number(43), none(), 0.0),
+        (555, none(), none(), 1.0),
+        (391, none(), none(), 0.0),
+        (616, none(), none(), -2.0),
         (487, none(), none(), 1.0),
         (99, form(OTHER), none(), -90.0),
         (584, form(OTHER), number(i32::from(b'X')), 355.0),

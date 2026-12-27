@@ -155,6 +155,19 @@ IsOwner (12478) reads only the owner on the reference. An omitted argument tests
 owner. IsNullPackageData (12460) handles linked references on the actor running the package.
 A lost link stays unknown. Object lists need live package data.
 
+## View and relationship queries
+
+HasLoaded3D (Creation Kit wiki 11833 and 25388) reads the set of streamed references with
+validated drawable models when the question is asked. A hidden model still counts. A pending
+model does not. Player bodies use another path and stay unknown. IsPC1stPerson (12480) uses
+the active controlled camera. Walking is first person and free flight is not. Without a live
+snapshot these queries stay unknown, including in the offline pack measurement.
+
+GetLowestRelationshipRank (11023) takes the minimum over the actor's defined pairs. Zero is
+the answer for an empty set. Script ranks replace the authored ranks for the corresponding
+base records. An incomplete relationship index or multiple changed references for one partner
+leave the result unknown.
+
 ## Console commands
 
 `ConditionCoverage` counts the conditions of the pack whose function the evaluator has, and names
