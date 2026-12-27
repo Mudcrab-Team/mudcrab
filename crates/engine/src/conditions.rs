@@ -9,7 +9,8 @@
 //! was authored. See `docs/specs/engine/conditions.md`.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use bevy::prelude::*;
 use condition_rules::{
@@ -20,7 +21,11 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 
 use crate::config::EngineConfig;
 use crate::console::{AppConsoleExt, ConsoleCommand};
-use crate::papyrus_host::WorldState;
+use crate::papyrus_host::{
+    PropertyStatus, PropertyValue, QuestState, ScriptDefaults, ScriptVariable, WorldState,
+    authored_properties,
+};
+use crate::quests::{AliasFlags, Candidate, Fill, QuestStart};
 use crate::sun::GameClock;
 
 const PLAYER_REFERENCE: u32 = 0x14;
@@ -34,6 +39,8 @@ const CALENDAR: [u32; 4] = [0x35, 0x36, 0x37, 0x39];
 const CELL_SIDE: f64 = 4096.0;
 /// Header flag of a reference that starts disabled.
 const INITIALLY_DISABLED: u32 = 0x800;
+/// Header flag of a placed actor that starts dead. Other references use it for something else.
+const STARTS_DEAD: u32 = 0x200;
 /// `NPC_/ACBS` flag of a female actor.
 const ACBS_FEMALE: u32 = 0x1;
 /// Offset of the template flags in `NPC_/ACBS`, and the flags for the parts that are read here.
@@ -186,7 +193,12 @@ pub struct EngineFacts<'a> {
     /// What scripts changed. `None` when scripts are off, and then nothing was changed.
     scripts: Option<&'a WorldState>,
     hour: Option<f64>,
-    /// Database errors. The question has no answer then, and the caller must show them.
+    script_defaults: Option<&'a ScriptDefaults>,
+    quest_starts: RefCell<HashMap<u32, Option<Rc<QuestStart>>>>,
+    /// The placed references of each actor record, read when a unique actor is first needed.
+    placed_actors: RefCell<Option<HashMap<u32, Vec<u32>>>>,
+    /// Errors of the database and the scripts. The question has no answer then, and the caller must
+    /// show them.
     faults: RefCell<Vec<String>>,
 }
 
@@ -200,11 +212,20 @@ impl<'a> EngineFacts<'a> {
             connection,
             scripts,
             hour,
+            script_defaults: None,
+            quest_starts: RefCell::default(),
+            placed_actors: RefCell::default(),
             faults: RefCell::default(),
         }
     }
 
-    /// The database errors since the last call.
+    /// Answer questions about script variables from the converted scripts as well.
+    pub fn with_script_defaults(mut self, defaults: &'a ScriptDefaults) -> Self {
+        self.script_defaults = Some(defaults);
+        self
+    }
+
+    /// The errors since the last call.
     pub fn take_faults(&self) -> Vec<String> {
         self.faults.take()
     }
@@ -332,6 +353,136 @@ impl<'a> EngineFacts<'a> {
         (self.record_type(quest)? == "QUST").then_some(FormId(quest))
     }
 
+    /// How a quest starts. `None` when the record is no quest.
+    pub(crate) fn quest_start(&self, quest: u32) -> Option<Rc<QuestStart>> {
+        if let Some(known) = self.quest_starts.borrow().get(&quest) {
+            return known.clone();
+        }
+        let start = self.fields(quest, "QUST").and_then(|fields| {
+            QuestStart::read(&fields.0, |candidate, flags| {
+                self.alias_candidate(candidate, flags)
+            })
+        });
+        let start = start.map(Rc::new);
+        self.quest_starts.borrow_mut().insert(quest, start.clone());
+        start
+    }
+
+    /// The reference for an alias, when it is certain that it can fill the alias in a new game.
+    fn alias_candidate(&self, candidate: Candidate, flags: AliasFlags) -> Option<u32> {
+        let reference = match candidate {
+            Candidate::Reference(PLAYER_REFERENCE) => return Some(PLAYER_REFERENCE),
+            Candidate::Reference(reference) => reference,
+            Candidate::UniqueActor(actor) => {
+                let reference = self.placed_actor(actor)?;
+                // Creation Kit wiki, Quest Alias Tab (revision 26283): the reference needs a
+                // persist location.
+                self.fields(reference, "ACHR")?.link(b"XLCN")?;
+                reference
+            }
+        };
+        let header = self.column(
+            "SELECT header_flags FROM \"references\" WHERE id = ?1",
+            reference,
+        )?;
+        if header & STARTS_DEAD != 0
+            && !flags.allows_dead()
+            && self.record_type(reference)? == "ACHR"
+        {
+            return None;
+        }
+        (flags.allows_disabled() || self.authored_disabled(reference) == Some(false))
+            .then_some(reference)
+    }
+
+    /// The placed reference of an actor record, when there is exactly one.
+    fn placed_actor(&self, actor: u32) -> Option<u32> {
+        let mut placed = self.placed_actors.borrow_mut();
+        let placed = placed.get_or_insert_with(|| {
+            let rows = self
+                .connection
+                .prepare(
+                    "SELECT placed.base_form_id, placed.id FROM records \
+                     JOIN \"references\" AS placed ON placed.id = records.form_id \
+                     WHERE records.record_type = 'ACHR'",
+                )
+                .and_then(|mut statement| {
+                    statement
+                        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                        .collect::<rusqlite::Result<Vec<(u32, u32)>>>()
+                });
+            let mut placed = HashMap::<_, Vec<_>>::new();
+            for (actor, reference) in self.read(rows.map(Some)).into_iter().flatten() {
+                placed.entry(actor).or_default().push(reference);
+            }
+            placed
+        });
+        match placed.get(&actor)?.as_slice() {
+            [reference] => Some(*reference),
+            _ => None,
+        }
+    }
+
+    /// Whether a reference starts disabled. `None` with an enable parent, because the state depends
+    /// on that one then, and the chain is not followed here.
+    fn authored_disabled(&self, reference: u32) -> Option<bool> {
+        let row = self
+            .connection
+            .prepare_cached(
+                "SELECT header_flags, enable_parent_id FROM \"references\" WHERE id = ?1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row([reference], |row| {
+                        Ok((row.get::<_, u32>(0)?, row.get::<_, Option<u32>>(1)?))
+                    })
+                    .optional()
+            });
+        let (flags, parent) = self.read(row)?;
+        parent.is_none().then_some(flags & INITIALLY_DISABLED != 0)
+    }
+
+    /// The state of a quest now. A quest that no script changed is as a new game starts it. `None`
+    /// when the engine cannot tell whether the quest starts then.
+    fn quest_state(&self, quest: FormId) -> Option<QuestState> {
+        if let Some(state) = self
+            .scripts
+            .and_then(|scripts| scripts.quests.get(&quest.0))
+        {
+            return Some(state.clone());
+        }
+        self.quest_start(quest.0)?.new_game()
+    }
+
+    /// What the start of a new game put into an alias.
+    fn new_game_fill(&self, quest: FormId, alias: i32) -> Option<Fill> {
+        let alias = u16::try_from(alias).ok()?; // silent-ok: no alias has such a number.
+        let start = self.quest_start(quest.0)?;
+        let fill = start.alias(alias)?;
+        if start.new_game()?.running {
+            return Some(fill);
+        }
+        // The aliases of a quest that never ran are empty. A script that started it filled them in a
+        // way that is not recorded for every alias.
+        let started = self
+            .scripts
+            .is_some_and(|scripts| scripts.quests.contains_key(&quest.0));
+        (!started).then_some(Fill::Empty)
+    }
+
+    /// The scripts of a record.
+    fn script_names(&self, record: u32) -> Option<Vec<String>> {
+        let names = self
+            .connection
+            .prepare_cached("SELECT script_name FROM scripts WHERE form_id = ?1")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([record], |row| row.get(0))?
+                    .collect::<rusqlite::Result<_>>()
+            });
+        self.read(names.map(Some))
+    }
+
     /// The location of the place where a reference was put. `Some(None)` when that place has none.
     fn location(&self, reference: FormId) -> Option<Option<u32>> {
         let cell = self.cell(reference)?;
@@ -388,36 +539,104 @@ impl GameState for EngineFacts<'_> {
             .collect()
     }
 
-    // A quest is known only once a script has started it or set a stage. The engine does not start
-    // the quests of a new game, so silence about a quest says nothing.
     fn quest_stage(&self, quest: FormId) -> Option<u16> {
-        let state = self.scripts?.quests.get(&quest.0)?;
-        // Without a stage that was set, the quest stands at 0.
-        let highest = state.stages_done.last().copied().unwrap_or(state.stage);
-        u16::try_from(highest).ok() // silent-ok: a stage outside the format is no answer.
+        // silent-ok: a stage outside the format is no answer.
+        u16::try_from(self.quest_state(quest)?.highest_stage()).ok()
     }
 
     fn quest_stage_done(&self, quest: FormId, stage: i32) -> Option<bool> {
-        let state = self.scripts?.quests.get(&quest.0)?;
+        let state = self.quest_state(quest)?;
         Some(state.stages_done.contains(&i64::from(stage)))
     }
 
     fn is_quest_running(&self, quest: FormId) -> Option<bool> {
-        let running = self.scripts?.quests.get(&quest.0)?.running;
-        // Setting a stage starts a quest in the game, but the script host does not record it.
-        running.then_some(true)
+        Some(self.quest_state(quest)?.running)
+    }
+
+    fn is_quest_completed(&self, quest: FormId) -> Option<bool> {
+        let start = self.quest_start(quest.0)?;
+        let Some(state) = self.quest_state(quest) else {
+            // Nothing but the start-up stages can have completed it.
+            let completed = start.completed_by(start.start_up_stages())?;
+            return (!completed).then_some(false);
+        };
+        if state.completed {
+            return Some(true);
+        }
+        start.completed_by(&state.stages_done)
     }
 
     fn alias_reference(&self, quest: FormId, alias: i32) -> Option<Option<FormId>> {
-        let alias = u16::try_from(alias).ok()?; // silent-ok: no alias has such a number.
-        // An absent entry means that nothing filled the alias yet, not that it stays empty.
-        let filled = self.scripts?.aliases.get(&(quest.0, alias))?;
-        Some(Some(FormId(*filled)))
+        let filled = self.scripts.and_then(|scripts| {
+            let alias = u16::try_from(alias).ok()?; // silent-ok: no alias has such a number.
+            scripts.aliases.get(&(quest.0, alias))
+        });
+        if let Some(reference) = filled {
+            return Some(Some(FormId(*reference)));
+        }
+        match self.new_game_fill(quest, alias)? {
+            Fill::Empty => Some(None),
+            Fill::Reference(reference) => Some(Some(FormId(reference))),
+            Fill::Location(_) | Fill::Unknown => None,
+        }
+    }
+
+    fn alias_location(&self, quest: FormId, alias: i32) -> Option<Option<FormId>> {
+        match self.new_game_fill(quest, alias)? {
+            Fill::Empty => Some(None),
+            Fill::Location(location) => Some(Some(FormId(location))),
+            Fill::Reference(_) | Fill::Unknown => None,
+        }
+    }
+
+    // The engine runs no quest scripts, so a variable still holds what it started with.
+    fn quest_variable(&self, quest: FormId, name: &str) -> Option<f32> {
+        let mut answer = None;
+        for script in self.script_names(quest.0)? {
+            let declared = match self.script_defaults {
+                Some(defaults) => defaults.variable(&script, name).unwrap_or_else(|error| {
+                    let fault = format!("script {script} cannot be read: {error}");
+                    self.faults.borrow_mut().push(fault);
+                    ScriptVariable::NoScript
+                }),
+                None => ScriptVariable::NoScript,
+            };
+            if declared == ScriptVariable::Undeclared {
+                continue;
+            }
+            // A property named `Name` keeps its value in the variable `::Name_var`.
+            let property = authored_properties(self.connection, quest.0, &script)
+                .into_iter()
+                .find(|property| {
+                    format!("::{}_var", property.name).eq_ignore_ascii_case(name)
+                        && !matches!(property.status, PropertyStatus::Removed { .. })
+                });
+            let value = match (property, declared) {
+                (Some(property), _) => match (property.status, property.value) {
+                    (PropertyStatus::Edited, PropertyValue::Int(value)) => value as f32,
+                    (PropertyStatus::Edited, PropertyValue::Float(value)) => value as f32,
+                    (PropertyStatus::Edited, PropertyValue::Bool(value)) => {
+                        f32::from(u8::from(value))
+                    }
+                    _ => return None,
+                },
+                (None, ScriptVariable::Value(value)) => value,
+                (None, _) => continue,
+            };
+            // Which script the condition means is not certain when two of them have the variable.
+            if answer.replace(value).is_some() {
+                return None;
+            }
+        }
+        answer
     }
 
     fn faction_rank(&self, reference: FormId, faction: FormId) -> Option<Option<i8>> {
         let key = (reference.0, faction.0);
         if let Some(rank) = self.scripts.and_then(|scripts| scripts.factions.get(&key)) {
+            let Some(rank) = rank else {
+                return Some(None);
+            };
             return Some(Some(i8::try_from(*rank).ok()?)); // silent-ok: a rank outside the format is no answer.
         }
         let actor = self.actor_part(self.authored_base(reference)?, USE_FACTIONS)?;
@@ -458,21 +677,7 @@ impl GameState for EngineFacts<'_> {
                 return Some(false);
             }
         }
-        let row = self
-            .connection
-            .prepare_cached(
-                "SELECT header_flags, enable_parent_id FROM \"references\" WHERE id = ?1",
-            )
-            .and_then(|mut statement| {
-                statement
-                    .query_row([reference.0], |row| {
-                        Ok((row.get::<_, u32>(0)?, row.get::<_, Option<u32>>(1)?))
-                    })
-                    .optional()
-            });
-        let (flags, parent) = self.read(row)?;
-        // With an enable parent the state depends on that one, and the chain is not followed here.
-        parent.is_none().then_some(flags & INITIALLY_DISABLED != 0)
+        self.authored_disabled(reference.0)
     }
 
     fn race(&self, reference: FormId) -> Option<Option<FormId>> {
@@ -649,8 +854,12 @@ fn evaluate_command() -> ConsoleCommand {
                 return Err(format!("{owner:08X} has no condition lists"));
             }
             let hour = world.get_resource::<GameClock>().map(|clock| clock.hour);
+            let defaults = open_script_defaults(world)?;
             let scripts = crate::papyrus_plugin::script_state(world);
-            let facts = EngineFacts::new(&connection, scripts.as_deref(), hour);
+            let mut facts = EngineFacts::new(&connection, scripts.as_deref(), hour);
+            if let Some(defaults) = &defaults {
+                facts = facts.with_script_defaults(defaults);
+            }
             // Aliases and script variables in the conditions are the ones of this quest.
             if scope.quest.is_none() {
                 scope.quest = facts.owning_quest(owner, &lists[0].owner_kind);
@@ -663,7 +872,7 @@ fn evaluate_command() -> ConsoleCommand {
                 facts
                     .take_faults()
                     .into_iter()
-                    .map(|fault| format!("database error: {fault}")),
+                    .map(|fault| format!("error: {fault}")),
             );
             Ok(lines.join("\n"))
         },
@@ -731,6 +940,21 @@ fn open_database(world: &World) -> Result<Connection, String> {
     let path = config.assets_dir().join("skyrim_world.db");
     Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| format!("cannot open {}: {error}", path.display()))
+}
+
+/// The converted scripts of the pack. `None` when it has none.
+fn open_script_defaults(world: &World) -> Result<Option<ScriptDefaults>, String> {
+    let config = world
+        .get_resource::<EngineConfig>()
+        .ok_or("no world is loaded in this run")?;
+    let scripts = config.assets_dir().join("scripts");
+    if !scripts.is_dir() {
+        return Ok(None);
+    }
+    let defaults = ScriptDefaults::new(scripts);
+    defaults
+        .map(Some)
+        .map_err(|error| format!("cannot read the scripts of the pack: {error}"))
 }
 
 #[cfg(test)]
@@ -901,21 +1125,228 @@ mod tests {
             ),
         ];
         for (id, record_type, fields) in records {
-            let record = ArchivedRecordData {
-                subrecords: fields
-                    .into_iter()
-                    .map(|(tag, data)| ArchivedSubRecord { tag, data })
-                    .collect(),
-            };
-            let data = rkyv::to_bytes::<rkyv::rancor::Error>(&record).unwrap();
-            connection
-                .execute(
-                    "INSERT INTO records VALUES (?1, ?2, ?3)",
-                    params![id, record_type, data.as_slice()],
-                )
-                .unwrap();
+            insert(&connection, id, record_type, fields);
         }
         connection
+    }
+
+    fn insert(connection: &Connection, id: u32, record_type: &str, fields: Vec<Field>) {
+        let record = ArchivedRecordData {
+            subrecords: fields
+                .into_iter()
+                .map(|(tag, data)| ArchivedSubRecord { tag, data })
+                .collect(),
+        };
+        let data = rkyv::to_bytes::<rkyv::rancor::Error>(&record).unwrap();
+        connection
+            .execute(
+                "INSERT INTO records VALUES (?1, ?2, ?3)",
+                params![id, record_type, data.as_slice()],
+            )
+            .unwrap();
+    }
+
+    const RUNNING: u32 = 0x140;
+    const WAITING: u32 = 0x141;
+    const DOUBTFUL: u32 = 0x142;
+
+    fn alias(id: u32, flags: u32, fill: Option<([u8; 4], u32)>) -> Vec<Field> {
+        let mut fields = vec![(*b"ALST", link(id)), (*b"FNAM", link(flags))];
+        fields.extend(fill.map(|(tag, id)| (tag, link(id))));
+        fields.push((*b"ALED", vec![]));
+        fields
+    }
+
+    /// Three quests: one that runs from the start, one that waits for a script and one that needs an
+    /// alias whose fill is not known. The placed actor at `INSIDE` is the only one of her record.
+    fn pack_with_quests() -> Connection {
+        let connection = pack();
+        insert(&connection, INSIDE, "ACHR", vec![(*b"XLCN", link(TOWN))]);
+        insert(&connection, OUTSIDE, "ACHR", vec![(*b"XLCN", link(TOWN))]);
+        let start_up = (*b"INDX", vec![5, 0, 2, 0]);
+        let last = [(*b"INDX", vec![20, 0, 0, 0]), (*b"QSDT", vec![1])];
+
+        let mut running = vec![(*b"DNAM", vec![1; 12]), start_up.clone()];
+        running.extend(last.clone());
+        running.extend(alias(0, 0, Some((*b"ALUA", COPY))));
+        // The reference starts disabled, which this alias does not allow.
+        running.extend(alias(1, 2, Some((*b"ALFR", OUTSIDE))));
+        running.extend(alias(2, 0x82, Some((*b"ALFR", OUTSIDE))));
+        running.extend(alias(3, 2, None));
+        running.extend([
+            (*b"ALLS", link(4)),
+            (*b"FNAM", link(0)),
+            (*b"ALFL", link(HOLD)),
+            (*b"ALED", vec![]),
+        ]);
+        insert(&connection, RUNNING, "QUST", running);
+
+        let mut waiting = vec![(*b"DNAM", vec![0; 12]), start_up.clone()];
+        waiting.extend(last);
+        waiting.extend(alias(0, 0x200, Some((*b"ALFR", INSIDE))));
+        insert(&connection, WAITING, "QUST", waiting);
+
+        let mut doubtful = vec![(*b"DNAM", vec![1; 12]), start_up];
+        doubtful.extend(alias(0, 0, Some((*b"ALCO", WOMAN))));
+        insert(&connection, DOUBTFUL, "QUST", doubtful);
+        connection
+    }
+
+    #[test]
+    fn an_untouched_quest_is_as_a_new_game_starts_it() {
+        let connection = pack_with_quests();
+        let facts = EngineFacts::new(&connection, None, None);
+        let [running, waiting, doubtful] = [RUNNING, WAITING, DOUBTFUL].map(FormId);
+
+        assert_eq!(facts.is_quest_running(running), Some(true));
+        assert_eq!(facts.quest_stage(running), Some(5));
+        assert_eq!(facts.quest_stage_done(running, 5), Some(true));
+        assert_eq!(facts.quest_stage_done(running, 20), Some(false));
+        assert_eq!(facts.is_quest_completed(running), Some(false));
+        let filled = |alias| facts.alias_reference(running, alias);
+        assert_eq!(filled(0), Some(Some(FormId(INSIDE))));
+        assert_eq!(filled(1), None);
+        assert_eq!(filled(2), Some(Some(FormId(OUTSIDE))));
+        assert_eq!(filled(3), Some(None));
+        assert_eq!(facts.alias_location(running, 4), Some(Some(FormId(HOLD))));
+        // The quest has no such alias.
+        assert_eq!(filled(9), None);
+        assert_eq!(filled(-1), None);
+
+        assert_eq!(facts.is_quest_running(waiting), Some(false));
+        assert_eq!(facts.quest_stage(waiting), Some(0));
+        assert_eq!(facts.quest_stage_done(waiting, 5), Some(false));
+        assert_eq!(facts.alias_reference(waiting, 0), Some(None));
+
+        assert_eq!(facts.is_quest_running(doubtful), None);
+        assert_eq!(facts.quest_stage(doubtful), None);
+        assert_eq!(facts.is_quest_completed(doubtful), Some(false));
+        assert_eq!(facts.alias_reference(doubtful, 0), None);
+
+        // The record is no quest.
+        assert_eq!(facts.is_quest_running(FormId(NORD)), None);
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_quest_that_scripts_changed_keeps_their_state() {
+        let connection = pack_with_quests();
+        let mut scripts = WorldState::default();
+        scripts.quests.insert(
+            WAITING,
+            QuestState {
+                running: true,
+                stage: 20,
+                stages_done: [5, 20].into(),
+                completed: false,
+            },
+        );
+        scripts.quests.insert(
+            DOUBTFUL,
+            QuestState {
+                completed: true,
+                ..QuestState::default()
+            },
+        );
+        scripts.aliases.insert((RUNNING, 0), GUARD);
+        let facts = EngineFacts::new(&connection, Some(&scripts), None);
+        assert_eq!(facts.is_quest_running(FormId(WAITING)), Some(true));
+        assert_eq!(facts.quest_stage(FormId(WAITING)), Some(20));
+        // Stage 20 completes the quest.
+        assert_eq!(facts.is_quest_completed(FormId(WAITING)), Some(true));
+        // The script host did not say what it put there.
+        assert_eq!(facts.alias_reference(FormId(WAITING), 0), None);
+        assert_eq!(facts.is_quest_completed(FormId(DOUBTFUL)), Some(true));
+        assert_eq!(
+            facts.alias_reference(FormId(RUNNING), 0),
+            Some(Some(FormId(GUARD)))
+        );
+    }
+
+    #[test]
+    fn a_unique_actor_needs_one_placed_reference() {
+        let connection = pack_with_quests();
+        let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(facts.placed_actor(COPY), Some(INSIDE));
+        assert_eq!(facts.placed_actor(LEVELED), None);
+        connection
+            .execute_batch(
+                "INSERT INTO \"references\" VALUES (515, 40, NULL, 273, 0, 0, 0, 0, NULL);",
+            )
+            .unwrap();
+        insert(&connection, 515, "ACHR", vec![]);
+        let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(facts.placed_actor(COPY), None);
+    }
+
+    #[test]
+    fn a_quest_variable_starts_with_its_property_or_the_value_of_the_script() {
+        let connection = pack_with_quests();
+        connection
+            .execute_batch(
+                "CREATE TABLE scripts(form_id INTEGER, script_name TEXT);
+                 CREATE TABLE script_properties(form_id INTEGER, script_name TEXT,
+                    property_index INTEGER, name TEXT, property_type INTEGER, status INTEGER,
+                    value_count INTEGER);
+                 CREATE TABLE script_property_values(form_id INTEGER, script_name TEXT,
+                    property_index INTEGER, value_index INTEGER, object_form_id INTEGER,
+                    alias_id INTEGER, string_value TEXT, integer_value INTEGER,
+                    float_bits INTEGER, boolean_value INTEGER);
+                 INSERT INTO scripts VALUES (320, 'child'), (321, 'child'), (321, 'base'),
+                    (322, 'missing');
+                 INSERT INTO script_properties VALUES (320, 'child', 0, 'Count', 3, 1, 1),
+                    (322, 'missing', 0, 'Open', 5, 1, 1);
+                 INSERT INTO script_property_values VALUES
+                    (320, 'child', 0, 0, NULL, NULL, NULL, 7, NULL, NULL),
+                    (322, 'missing', 0, 0, NULL, NULL, NULL, NULL, NULL, 1);",
+            )
+            .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        for (name, parent, types, values) in [
+            (
+                "child",
+                "base",
+                "[\"::Count_var\"] = \"int\", ready = \"bool\", [\"::Who_var\"] = \"actor\"",
+                "[\"::Count_var\"] = 3, ready = true",
+            ),
+            (
+                "base",
+                "",
+                "Pace = \"float\", unset = \"int\"",
+                "Pace = 1.5",
+            ),
+        ] {
+            let text = format!(
+                "local Script = {{}}\nScript.__index = Script\nScript.__name = \"{name}\"\n\
+                 Script.__parent = \"{parent}\"\nScript.__autoState = \"\"\n\
+                 Script.__types = {{ {types} }}\n\
+                 function Script.new(runtime) return setmetatable({{ __runtime = runtime, {values} }}, Script) end\n\
+                 return Script\n"
+            );
+            std::fs::write(folder.path().join(format!("{name}.luau")), text).unwrap();
+        }
+        let defaults = ScriptDefaults::new(folder.path()).unwrap();
+        let facts = EngineFacts::new(&connection, None, None).with_script_defaults(&defaults);
+        let value = |quest, name| facts.quest_variable(FormId(quest), name);
+        assert_eq!(value(RUNNING, "::count_VAR"), Some(7.0));
+        assert_eq!(value(RUNNING, "Ready"), Some(1.0));
+        assert_eq!(value(RUNNING, "pace"), Some(1.5));
+        assert_eq!(value(RUNNING, "unset"), Some(0.0));
+        assert_eq!(value(RUNNING, "::Who_var"), None);
+        assert_eq!(value(RUNNING, "nothing"), None);
+        // No property here, so the value of the script counts.
+        assert_eq!(value(WAITING, "::Count_var"), Some(3.0));
+        // Two scripts of the quest have it.
+        assert_eq!(value(WAITING, "Pace"), None);
+        assert_eq!(value(DOUBTFUL, "::Open_var"), Some(1.0));
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+
+        let without = EngineFacts::new(&connection, None, None);
+        assert_eq!(
+            without.quest_variable(FormId(RUNNING), "::Count_var"),
+            Some(7.0)
+        );
+        assert_eq!(without.quest_variable(FormId(RUNNING), "Ready"), None);
     }
 
     #[test]
@@ -997,8 +1428,10 @@ mod tests {
     fn factions_come_from_the_actor_record_unless_a_script_set_a_rank() {
         let connection = pack();
         let mut scripts = WorldState::default();
-        scripts.factions.insert((OUTSIDE, GUARDS), 4);
-        scripts.factions.insert((OUTSIDE, NORD), 1000);
+        scripts.factions.insert((OUTSIDE, GUARDS), Some(4));
+        scripts.factions.insert((OUTSIDE, NORD), Some(1000));
+        // A script removed the actor from a faction of its record.
+        scripts.factions.insert((OUTSIDE, TRADERS), None);
         let rank = |facts: &EngineFacts<'_>, reference, faction| {
             facts.faction_rank(FormId(reference), FormId(faction))
         };
@@ -1013,7 +1446,7 @@ mod tests {
 
         let changed = EngineFacts::new(&connection, Some(&scripts), None);
         assert_eq!(rank(&changed, OUTSIDE, GUARDS), Some(Some(4)));
-        assert_eq!(rank(&changed, OUTSIDE, TRADERS), Some(Some(-1)));
+        assert_eq!(rank(&changed, OUTSIDE, TRADERS), Some(None));
         assert_eq!(rank(&changed, OUTSIDE, NORD), None);
         assert_eq!(rank(&changed, INSIDE, GUARDS), Some(Some(2)));
         assert_eq!(changed.take_faults(), Vec::<String>::new());
@@ -1103,7 +1536,7 @@ mod tests {
         assert_eq!(facts.is_disabled(FormId(OUTSIDE)), Some(false));
         assert_eq!(facts.quest_stage(FormId(QUEST)), Some(20));
         assert_eq!(facts.quest_stage_done(FormId(QUEST), 15), Some(false));
-        assert_eq!(facts.is_quest_running(FormId(QUEST)), None);
+        assert_eq!(facts.is_quest_running(FormId(QUEST)), Some(false));
         assert_eq!(
             facts.alias_reference(FormId(QUEST), 3),
             Some(Some(FormId(INSIDE)))
@@ -1213,7 +1646,7 @@ mod tests {
 
     /// Asks every list of a real pack about one reference and prints how many have an answer.
     /// `MUDCRAB_CONDITION_PACK` names the `skyrim_world.db`, `MUDCRAB_CONDITION_SUBJECT` the
-    /// reference in hexadecimal.
+    /// reference in hexadecimal and `MUDCRAB_CONDITION_SCRIPTS`, if set, the converted scripts.
     #[test]
     #[ignore = "needs a converted pack"]
     fn measure_a_real_pack() {
@@ -1228,7 +1661,13 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        let facts = EngineFacts::new(&connection, None, Some(8.0));
+        let mut facts = EngineFacts::new(&connection, None, Some(8.0));
+        let defaults = std::env::var("MUDCRAB_CONDITION_SCRIPTS")
+            .ok()
+            .map(|folder| ScriptDefaults::new(folder).unwrap());
+        if let Some(defaults) = &defaults {
+            facts = facts.with_script_defaults(defaults);
+        }
         let (mut yes, mut no, mut unknown, mut conditions) = (0, 0, 0, 0);
         let mut report = UnknownReport::default();
         for owner in owners {
@@ -1256,7 +1695,23 @@ mod tests {
         for (key, count) in ranked.iter().take(25) {
             println!("{count:6} function {}: {}", key.function, key.reason);
         }
-        println!("{} database errors", facts.take_faults().len());
+        let quests: Vec<u32> = connection
+            .prepare("SELECT form_id FROM records WHERE record_type = 'QUST'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let starts = quests.iter().filter_map(|quest| facts.quest_start(*quest));
+        let with_game: Vec<_> = starts.filter(|start| start.starts_with_game()).collect();
+        let known = with_game.iter().filter(|start| start.new_game().is_some());
+        println!(
+            "{} quests, {} start with the game, {} of them certainly",
+            quests.len(),
+            with_game.len(),
+            known.count()
+        );
+        println!("{} errors", facts.take_faults().len());
         println!("{:?}", coverage(&connection).unwrap().covered);
     }
 }

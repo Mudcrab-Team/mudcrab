@@ -1,0 +1,67 @@
+# Quests of a new game
+
+`crates/engine/src/quests.rs` works out from a `QUST` record how its quest starts. The condition
+functions ([conditions](conditions.md)) and the script host ([scripts](papyrus-host.md)) both use it.
+
+A quest that no script has changed is as a new game starts it, before any quest script has run. The
+engine does not run quest scripts by itself yet, so nothing moves a quest on. The state is worked out
+when something asks for it. The first change by a script copies it, and the scripts own it from then
+on.
+
+The rules come from the Creation Kit wiki. The number after a page is its revision. None of them has
+been compared with the running game.
+
+## Which quests run
+
+| Quest | State in a new game |
+| --- | --- |
+| Without the flag "start game enabled" (`DNAM` flag 1), or with an event (`ENAM`) | Not running, stage 0, no stage done, aliases empty |
+| With the flag, and every alias that it needs has a known fill | Running, and its start-up stages (`INDX` flag 2) are done |
+| With the flag, and the fill of a needed alias is not known | Unknown |
+
+Only the flagged quests start with the game, and only the Story Manager starts a quest with an event
+(Quest Data Tab, 14621). A quest does not start when an alias that is not optional stays empty (Quest
+Alias Tab, 26283). That is why one alias can make the whole state unknown.
+
+The stage of a quest is the highest one that is done (GetStage, 11519). A done stage with an item
+that completes or fails the quest completes it (`QSDT` flags 1 and 2; GetQuestCompleted, 24120). When
+the item has conditions, the answer is unknown.
+
+## What fills an alias
+
+The aliases are filled in the order of the record (Quest Alias Tab, 26283).
+
+| Fill | Result |
+| --- | --- |
+| `ALFR`, a reference | That reference |
+| `ALUA`, a unique actor | Its placed reference, when there is exactly one and it has a persist location (`XLCN`) |
+| `ALFL`, a location | That location |
+| None | Empty |
+| `ALFI` of another alias | What that alias got. The last one wins |
+| Every other fill, and every fill with match conditions | Unknown |
+
+A reference fills an alias only when it is certain that it may. These cases are unknown:
+
+- It starts disabled or has an enable parent, and the alias does not have "allow disabled".
+- It starts dead, and the alias does not have "allow dead".
+- Another alias of the quest holds it already, and this one does not have "allow reuse". A unique
+  actor does not need that flag.
+- The quest does not start with the game, and the alias does not have "allow reserved". Another quest
+  can have reserved the reference by then.
+
+## What a script changes
+
+`Start` and `SetCurrentStageID` start a quest that is not running: its start-up stages are done, and
+its known aliases are filled. Setting a stage starts a quest (Quest Stages Tab, 14654). A quest that
+could not fill an alias starts anyway in the script host, and the host does not say so.
+`CompleteQuest` completes a quest without a stage.
+
+No stage fragment runs, no quest stops, and no objective is tracked.
+
+## Script variables of a quest
+
+`GetVMQuestVariable` reads a variable of a quest script. No quest script runs, so the variable still
+holds what it started with: the value of the property in the record, and without one the value that
+the script gives it. A variable without a value starts at 0 or false (Default Value Reference, 9273).
+The second kind needs the converted scripts of the pack. The answer is unknown when two scripts of
+the quest have a variable with the same name.

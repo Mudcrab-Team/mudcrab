@@ -56,6 +56,7 @@ pub mod physics;
 mod post_process_order;
 pub mod prepass_vertex_alpha;
 pub mod profiling;
+pub mod quests;
 pub mod raw_texel;
 pub mod render;
 mod render_teardown;

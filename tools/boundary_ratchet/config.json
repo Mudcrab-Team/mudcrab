@@ -265,6 +265,15 @@
       "enforce_api": false,
       "allowed_deps": ["*"]
     },
+    "quests": {
+      "layer": 2,
+      "owner": "quests",
+      "modules": ["quests"],
+      "paths": ["crates/engine/src/quests.rs"],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
     "render_passes": {
       "layer": 2,
       "owner": "render",

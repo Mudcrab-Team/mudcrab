@@ -1,0 +1,488 @@
+//! What a quest record says about the start of its quest: whether it starts with a new game, which
+//! stages run then and what fills its aliases.
+//!
+//! The script host and the condition functions share this. It covers the simple cases and leaves the
+//! others unknown. See `docs/specs/engine/quests.md` for the rules and their sources.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use shared::records::ArchivedSubRecord;
+
+use crate::papyrus_host::QuestState;
+
+/// `QUST/DNAM` flag of a quest that starts with a new game.
+const START_GAME_ENABLED: u16 = 0x1;
+/// `INDX` flag of a stage that runs each time the quest starts.
+const START_UP_STAGE: u8 = 0x2;
+/// `QSDT` flags of a stage item that completes or fails the quest. A failed quest counts as
+/// completed as well (Creation Kit wiki, GetQuestCompleted, revision 24120).
+const ENDS_QUEST: u8 = 0x1 | 0x2;
+
+/// The subrecords that say how an alias is filled. `CTDA` holds the match conditions.
+const FILL_TAGS: [[u8; 4]; 10] = [
+    *b"ALFR", *b"ALUA", *b"ALFL", *b"ALFA", *b"ALEQ", *b"ALCO", *b"ALNA", *b"ALFE", *b"KNAM",
+    *b"CTDA",
+];
+
+/// The `FNAM` flags of an alias.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AliasFlags(u16);
+
+impl AliasFlags {
+    const OPTIONAL: u16 = 0x2;
+    const ALLOW_REUSE: u16 = 0x8;
+    const ALLOW_DEAD: u16 = 0x10;
+    const ALLOW_DISABLED: u16 = 0x80;
+    const ALLOW_RESERVED: u16 = 0x200;
+
+    fn has(self, flag: u16) -> bool {
+        self.0 & flag != 0
+    }
+
+    pub fn allows_dead(self) -> bool {
+        self.has(Self::ALLOW_DEAD)
+    }
+
+    pub fn allows_disabled(self) -> bool {
+        self.has(Self::ALLOW_DISABLED)
+    }
+}
+
+/// The record that an alias names for its fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Candidate {
+    /// A reference.
+    Reference(u32),
+    /// The actor record of a unique actor. Its placed reference fills the alias.
+    UniqueActor(u32),
+}
+
+/// What an alias holds after the quest started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fill {
+    Empty,
+    Reference(u32),
+    Location(u32),
+    /// The engine cannot tell.
+    Unknown,
+}
+
+/// The start of one quest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuestStart {
+    with_game: bool,
+    /// Whether every alias that the quest needs is known to be filled.
+    needs_met: bool,
+    stages: BTreeSet<i64>,
+    aliases: BTreeMap<u16, Fill>,
+    /// Stages with an item that completes the quest, and whether that item has conditions.
+    ending: Vec<(i64, bool)>,
+}
+
+/// An alias while its subrecords are read.
+struct Alias {
+    id: Option<u16>,
+    is_location: bool,
+    flags: AliasFlags,
+    /// Tag and number of each fill subrecord. A tag that names no record keeps no number.
+    fills: Vec<([u8; 4], Option<u32>)>,
+    forces: Option<u16>,
+}
+
+/// The number in a subrecord of four bytes.
+fn number(data: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(data.try_into().ok()?)) // silent-ok: a number of another size cannot be read, and the alias or stage stays unknown.
+}
+
+fn alias_id(data: &[u8]) -> Option<u16> {
+    u16::try_from(number(data)?).ok() // silent-ok: no alias has such a number.
+}
+
+impl QuestStart {
+    /// Read the record. `find` gives the reference for a candidate, or `None` when it is not certain
+    /// that the candidate can fill the alias. `None` for a record without quest data.
+    pub fn read(
+        fields: &[ArchivedSubRecord],
+        find: impl Fn(Candidate, AliasFlags) -> Option<u32>,
+    ) -> Option<Self> {
+        let general = fields.iter().find(|field| field.tag == *b"DNAM")?;
+        let &[low, high, ..] = general.data.as_slice() else {
+            return None;
+        };
+        // Only the Story Manager starts a quest with an event (Creation Kit wiki, Quest Data Tab,
+        // revision 14621). No event is 0.
+        let has_event = fields
+            .iter()
+            .any(|field| field.tag == *b"ENAM" && field.data.iter().any(|byte| *byte != 0));
+        let mut start = Self {
+            with_game: !has_event && u16::from_le_bytes([low, high]) & START_GAME_ENABLED != 0,
+            needs_met: true,
+            ..Self::default()
+        };
+        let mut stage = None;
+        let mut in_ending = false;
+        let mut alias: Option<Alias> = None;
+        for field in fields {
+            let data = field.data.as_slice();
+            if let Some(open) = &mut alias {
+                match &field.tag {
+                    b"ALED" => {
+                        if let Some(alias) = alias.take() {
+                            start.fill(&alias, &find);
+                        }
+                    }
+                    b"FNAM" => {
+                        if let &[low, high, ..] = data {
+                            open.flags = AliasFlags(u16::from_le_bytes([low, high]));
+                        }
+                    }
+                    // No alias is -1.
+                    b"ALFI" => open.forces = alias_id(data),
+                    tag if FILL_TAGS.contains(tag) => open.fills.push((*tag, number(data))),
+                    _ => {}
+                }
+                continue;
+            }
+            match &field.tag {
+                b"INDX" => {
+                    in_ending = false;
+                    stage = None;
+                    if let &[low, high, flags, ..] = data {
+                        let index = i64::from(u16::from_le_bytes([low, high]));
+                        stage = Some(index);
+                        if flags & START_UP_STAGE != 0 {
+                            start.stages.insert(index);
+                        }
+                    }
+                }
+                b"QSDT" => {
+                    in_ending = data.first().is_some_and(|flags| flags & ENDS_QUEST != 0);
+                    if let Some(stage) = stage.filter(|_| in_ending) {
+                        start.ending.push((stage, false));
+                    }
+                }
+                b"CTDA" if in_ending => {
+                    if let Some((_, conditional)) = start.ending.last_mut() {
+                        *conditional = true;
+                    }
+                }
+                // The objectives follow the stages.
+                b"QOBJ" => in_ending = false,
+                tag @ (b"ALST" | b"ALLS") => {
+                    in_ending = false;
+                    alias = Some(Alias {
+                        id: alias_id(data),
+                        is_location: tag == b"ALLS",
+                        flags: AliasFlags::default(),
+                        fills: Vec::new(),
+                        forces: None,
+                    });
+                }
+                _ => {}
+            }
+        }
+        // An alias can be filled by a later one, so the needs are checked at the end.
+        start.check_needs(fields);
+        Some(start)
+    }
+
+    /// Fill one alias. The game fills them in the order of the record.
+    fn fill(&mut self, alias: &Alias, find: &impl Fn(Candidate, AliasFlags) -> Option<u32>) {
+        let Some(id) = alias.id else {
+            return;
+        };
+        let fill = match alias.fills.as_slice() {
+            // Nothing fills it, unless an earlier alias was forced into it.
+            [] => self.aliases.get(&id).copied().unwrap_or(Fill::Empty), // silent-ok: an alias that nothing filled is empty.
+            _ if self.aliases.contains_key(&id) => Fill::Unknown,
+            [(tag, Some(record))] if *record != 0 => match (tag, alias.is_location) {
+                (b"ALFL", true) => Fill::Location(*record),
+                (b"ALFR", false) => self.reference(Candidate::Reference(*record), alias, find),
+                (b"ALUA", false) => self.reference(Candidate::UniqueActor(*record), alias, find),
+                _ => Fill::Unknown,
+            },
+            _ => Fill::Unknown,
+        };
+        self.aliases.insert(id, fill);
+        if let Some(target) = alias.forces
+            && fill != Fill::Empty
+        {
+            self.aliases.insert(target, fill);
+        }
+    }
+
+    fn reference(
+        &self,
+        candidate: Candidate,
+        alias: &Alias,
+        find: &impl Fn(Candidate, AliasFlags) -> Option<u32>,
+    ) -> Fill {
+        // Another quest can have reserved the reference. The quests of a new game ignore that.
+        if !self.with_game && !alias.flags.has(AliasFlags::ALLOW_RESERVED) {
+            return Fill::Unknown;
+        }
+        let Some(reference) = find(candidate, alias.flags) else {
+            return Fill::Unknown;
+        };
+        let fill = Fill::Reference(reference);
+        // The wiki names the unique actor as a fill that may use a reference twice.
+        let may_repeat = matches!(candidate, Candidate::UniqueActor(_))
+            || alias.flags.has(AliasFlags::ALLOW_REUSE);
+        if !may_repeat && self.aliases.values().any(|other| *other == fill) {
+            return Fill::Unknown;
+        }
+        fill
+    }
+
+    /// A quest does not start when an alias that is not optional stays empty.
+    fn check_needs(&mut self, fields: &[ArchivedSubRecord]) {
+        let mut id = None;
+        for field in fields {
+            match &field.tag {
+                b"ALST" | b"ALLS" => {
+                    id = alias_id(&field.data);
+                    self.needs_met &= id.is_some();
+                }
+                b"FNAM" => {
+                    // `FNAM` of an objective comes before the aliases.
+                    let Some(id) = id else { continue };
+                    let optional = field.data.first().is_some_and(|flags| {
+                        AliasFlags(u16::from(*flags)).has(AliasFlags::OPTIONAL)
+                    });
+                    let filled = !matches!(
+                        self.aliases.get(&id),
+                        None | Some(Fill::Empty | Fill::Unknown)
+                    );
+                    self.needs_met &= optional || filled;
+                }
+                b"ALED" => id = None,
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether the quest starts with a new game.
+    pub fn starts_with_game(&self) -> bool {
+        self.with_game
+    }
+
+    /// The state in a new game before any script ran. `None` when the engine cannot tell whether the
+    /// quest starts.
+    pub fn new_game(&self) -> Option<QuestState> {
+        if !self.with_game {
+            return Some(QuestState::default());
+        }
+        self.needs_met.then(|| {
+            let mut state = QuestState::default();
+            self.begin(&mut state);
+            state
+        })
+    }
+
+    /// Start the quest: run the start-up stages.
+    pub fn begin(&self, state: &mut QuestState) {
+        state.start(&self.stages);
+    }
+
+    /// What an alias holds after the start. `None` when the quest has no such alias.
+    pub fn alias(&self, alias: u16) -> Option<Fill> {
+        self.aliases.get(&alias).copied()
+    }
+
+    /// The aliases with a known reference.
+    pub fn filled_references(&self) -> impl Iterator<Item = (u16, u32)> {
+        self.aliases.iter().filter_map(|(alias, fill)| match fill {
+            Fill::Reference(reference) => Some((*alias, *reference)),
+            Fill::Empty | Fill::Location(_) | Fill::Unknown => None,
+        })
+    }
+
+    /// Whether the stages that were set complete the quest. `None` when an item with conditions
+    /// decides it.
+    pub fn completed_by(&self, stages: &BTreeSet<i64>) -> Option<bool> {
+        let mut answer = Some(false);
+        for (_, conditional) in self
+            .ending
+            .iter()
+            .filter(|(stage, _)| stages.contains(stage))
+        {
+            if !conditional {
+                return Some(true);
+            }
+            answer = None;
+        }
+        answer
+    }
+
+    /// The stages that run when the quest starts.
+    pub fn start_up_stages(&self) -> &BTreeSet<i64> {
+        &self.stages
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLACED: u32 = 0x200;
+    const ACTOR: u32 = 0x300;
+    const TOWN: u32 = 0x400;
+
+    fn field(tag: &[u8; 4], data: &[u8]) -> ArchivedSubRecord {
+        ArchivedSubRecord {
+            tag: *tag,
+            data: data.to_vec(),
+        }
+    }
+
+    fn quest(flags: u16) -> Vec<ArchivedSubRecord> {
+        let mut data = flags.to_le_bytes().to_vec();
+        data.resize(12, 0);
+        vec![field(b"DNAM", &data)]
+    }
+
+    fn stage(index: u16, flags: u8) -> ArchivedSubRecord {
+        let [low, high] = index.to_le_bytes();
+        field(b"INDX", &[low, high, flags, 0])
+    }
+
+    /// An alias with its flags and one more subrecord for each entry.
+    fn alias(id: u32, flags: u16, more: &[(&[u8; 4], u32)]) -> Vec<ArchivedSubRecord> {
+        let mut fields = vec![
+            field(b"ALST", &id.to_le_bytes()),
+            field(b"FNAM", &u32::from(flags).to_le_bytes()),
+        ];
+        fields.extend(more.iter().map(|(tag, id)| field(tag, &id.to_le_bytes())));
+        fields.push(field(b"ALED", &[]));
+        fields
+    }
+
+    fn read(fields: &[ArchivedSubRecord]) -> QuestStart {
+        QuestStart::read(fields, |candidate, flags| match candidate {
+            Candidate::Reference(id) => (id != 0x999 || flags.allows_disabled()).then_some(id),
+            Candidate::UniqueActor(ACTOR) => Some(PLACED),
+            Candidate::UniqueActor(_) => None,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn only_a_start_enabled_quest_runs_in_a_new_game() {
+        let mut fields = quest(0x110);
+        fields.extend([stage(0, 0x2), stage(10, 0)]);
+        assert_eq!(read(&fields).new_game(), Some(QuestState::default()));
+
+        fields[0] = quest(0x111).remove(0);
+        fields.push(field(b"ENAM", b"SCPT"));
+        assert!(!read(&fields).starts_with_game());
+        fields.pop();
+        fields.push(field(b"ENAM", &[0; 4]));
+
+        let state = read(&fields).new_game().unwrap();
+        assert!(state.running);
+        assert_eq!(state.stages_done, BTreeSet::from([0]));
+        assert_eq!(state.highest_stage(), 0);
+        assert_eq!(QuestStart::read(&fields[1..], |_, _| None), None);
+    }
+
+    #[test]
+    fn aliases_take_the_records_that_they_name() {
+        let mut fields = quest(1);
+        fields.extend(alias(0, 0, &[(b"ALFR", PLACED)]));
+        fields.extend(alias(1, 0, &[(b"ALUA", ACTOR)]));
+        fields.extend(alias(2, 0x2, &[]));
+        // A spell of the alias is no fill.
+        fields.extend(alias(3, 0x2, &[(b"ALSP", 5)]));
+        fields.extend(alias(4, 0x2, &[(b"ALFR", 0x201), (b"CTDA", 0)]));
+        fields.push(field(b"ALLS", &5_u32.to_le_bytes()));
+        fields.push(field(b"FNAM", &[0; 4]));
+        fields.push(field(b"ALFL", &TOWN.to_le_bytes()));
+        fields.push(field(b"ALED", &[]));
+        let start = read(&fields);
+        assert_eq!(start.alias(0), Some(Fill::Reference(PLACED)));
+        assert_eq!(start.alias(1), Some(Fill::Reference(PLACED)));
+        assert_eq!(start.alias(2), Some(Fill::Empty));
+        assert_eq!(start.alias(3), Some(Fill::Empty));
+        assert_eq!(start.alias(4), Some(Fill::Unknown));
+        assert_eq!(start.alias(5), Some(Fill::Location(TOWN)));
+        assert_eq!(start.alias(6), None);
+        assert!(start.new_game().unwrap().running);
+        assert_eq!(
+            start.filled_references().collect::<Vec<_>>(),
+            [(0, PLACED), (1, PLACED)]
+        );
+    }
+
+    #[test]
+    fn a_needed_alias_without_a_known_fill_leaves_the_start_unknown() {
+        for needed in [
+            alias(0, 0, &[]),
+            alias(0, 0, &[(b"ALCO", 5)]),
+            alias(0, 0, &[(b"ALFR", 0x999)]),
+            alias(0, 0, &[(b"ALUA", 0x301)]),
+            alias(0x1_0000, 0, &[(b"ALFR", PLACED)]),
+        ] {
+            let mut fields = quest(1);
+            fields.extend(needed);
+            assert_eq!(read(&fields).new_game(), None);
+        }
+        let mut fields = quest(1);
+        fields.extend(alias(0, 0x80, &[(b"ALFR", 0x999)]));
+        assert!(read(&fields).new_game().is_some());
+    }
+
+    #[test]
+    fn a_reference_is_used_once_unless_the_alias_allows_it() {
+        for (flags, expected) in [(0x2, Fill::Unknown), (0x2 | 0x8, Fill::Reference(PLACED))] {
+            let mut fields = quest(1);
+            fields.extend(alias(0, 0, &[(b"ALFR", PLACED)]));
+            fields.extend(alias(1, flags, &[(b"ALFR", PLACED)]));
+            assert_eq!(read(&fields).alias(1), Some(expected));
+        }
+    }
+
+    #[test]
+    fn an_alias_can_be_forced_into_another_one() {
+        let mut fields = quest(1);
+        // The target comes later and needs a fill.
+        fields.extend(alias(0, 0, &[(b"ALFI", 1), (b"ALFR", PLACED)]));
+        fields.extend(alias(1, 0, &[]));
+        // The target came earlier. The last one that fills it wins.
+        fields.extend(alias(2, 0x2, &[(b"ALFI", 1), (b"ALFR", 0x201)]));
+        fields.extend(alias(3, 0x2, &[(b"ALFI", u32::MAX)]));
+        let start = read(&fields);
+        assert_eq!(start.alias(1), Some(Fill::Reference(0x201)));
+        assert!(start.new_game().is_some());
+    }
+
+    #[test]
+    fn another_quest_can_reserve_what_a_later_quest_wants() {
+        for (flags, expected) in [(0, Fill::Unknown), (0x200, Fill::Reference(PLACED))] {
+            let mut fields = quest(0);
+            fields.extend(alias(0, flags, &[(b"ALFR", PLACED)]));
+            assert_eq!(read(&fields).alias(0), Some(expected));
+        }
+    }
+
+    #[test]
+    fn stage_items_complete_the_quest() {
+        let mut fields = quest(0);
+        fields.extend([
+            stage(10, 0),
+            field(b"QSDT", &[0]),
+            field(b"CTDA", &[]),
+            stage(20, 0),
+            field(b"QSDT", &[1]),
+            field(b"CTDA", &[]),
+            stage(30, 0),
+            field(b"QSDT", &[2]),
+            field(b"QOBJ", &[0, 0]),
+            field(b"CTDA", &[]),
+        ]);
+        let start = read(&fields);
+        let after = |stages: &[i64]| start.completed_by(&stages.iter().copied().collect());
+        assert_eq!(after(&[10]), Some(false));
+        assert_eq!(after(&[10, 20]), None);
+        assert_eq!(after(&[20, 30]), Some(true));
+    }
+}

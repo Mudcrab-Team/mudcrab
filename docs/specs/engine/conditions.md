@@ -21,7 +21,8 @@ rules has been compared with the running game.
 | Hour | Game clock |
 | Disabled | Script state, then the authored flag |
 | Faction rank | Script state, then the record of the actor, through its templates |
-| Quest stage, quest running, quest alias | Script state only |
+| Quest stage, quest running, quest completed, quest alias | Script state, then the start of a new game ([quests](quests.md)) |
+| Script variable of a quest | The property in the record, then the value in the converted script |
 
 These cases have no answer:
 
@@ -29,12 +30,14 @@ These cases have no answer:
 - A keyword that only the race of an actor has. It is open whether it counts.
 - The place of the player, and the date.
 - A reference with an enable parent, unless a script enabled or disabled it.
-- A quest that no script has touched. The engine does not start the quests of a new game.
+- A quest that starts with the game, when it is not certain that all its aliases can be filled.
+- An alias with a fill that the engine does not follow, such as match conditions or a story event.
 - Everything about inventories, equipment, actor values, spells, perks, relationships, dialogue,
   scenes, story events, death and distances.
 
-The place of a reference is the authored one, also after something moved it. An actor that a script
-removed from a faction still counts as a member, because the script host has no `RemoveFromFaction`.
+The answers about quests describe the start of a new game, until a script changes the quest. The
+engine does not run quest scripts by itself. The place of a reference is the authored one, also after
+something moved it.
 
 Conditions that ask about an alias or a script variable of "the" quest need to know which quest that
 is. The lists do not name it. It is found from the record that holds the list:
@@ -65,3 +68,6 @@ conditions of perk effects are not included, because they need the actors of the
 MUDCRAB_CONDITION_PACK=<path of skyrim_world.db> MUDCRAB_CONDITION_SUBJECT=<reference id> \
   cargo test -p engine --lib measure_a_real_pack -- --ignored --nocapture
 ```
+
+`MUDCRAB_CONDITION_SCRIPTS=<folder of converted scripts>` adds the values that scripts give their
+variables.
