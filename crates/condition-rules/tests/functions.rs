@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 
 use condition_rules::{
-    Call, Comparison, ConditionFunction, ConditionItem, Facts, Flags, FormId, Functions, GameState,
-    ItemCount, Operator, Parameter, RunOn, Scope, Sex, UnknownReason, evaluate,
+    Activity, Call, Comparison, ConditionFunction, ConditionItem, Crimes, Facts, Flags, FormId,
+    Functions, GameState, ItemCount, Operator, Parameter, RunOn, Scope, Sex, UnknownReason,
+    WeatherKind, evaluate,
 };
 
 const ACTOR: FormId = FormId(0x100);
@@ -203,6 +204,52 @@ fn every_function() -> Vec<ConditionItem> {
         condition(650, form(OTHER), number(0)),
         condition(651, form(RECORD), none()),
         condition(659, none(), none()),
+        condition(32, form(OTHER), none()),
+        condition(62, none(), none()),
+        condition(75, none(), none()),
+        condition(149, form(RECORD), none()),
+        condition(248, form(RECORD), none()),
+        condition(266, none(), none()),
+        condition(289, number(1), none()),
+        condition(375, number(0), none()),
+        condition(376, form(RECORD), none()),
+        condition(459, form(RECORD), none()),
+        condition(720, form(OTHER), none()),
+        condition(0, none(), none()),
+        condition(25, none(), none()),
+        condition(49, none(), none()),
+        condition(50, none(), none()),
+        condition(61, none(), none()),
+        condition(101, none(), none()),
+        condition(127, none(), none()),
+        condition(144, none(), none()),
+        condition(244, none(), none()),
+        condition(263, none(), none()),
+        condition(286, none(), none()),
+        condition(313, none(), none()),
+        condition(314, none(), none()),
+        condition(327, none(), none()),
+        condition(329, none(), none()),
+        condition(402, none(), none()),
+        condition(415, none(), none()),
+        condition(453, none(), none()),
+        condition(568, none(), none()),
+        condition(569, none(), none()),
+        condition(574, none(), none()),
+        condition(580, none(), none()),
+        condition(590, none(), none()),
+        condition(594, none(), none()),
+        condition(632, none(), none()),
+        condition(633, none(), none()),
+        condition(635, none(), none()),
+        condition(656, none(), none()),
+        condition(672, none(), none()),
+        condition(673, none(), none()),
+        condition(700, none(), none()),
+        condition(701, none(), none()),
+        condition(702, none(), none()),
+        condition(714, none(), none()),
+        condition(730, none(), none()),
     ]
 }
 
@@ -374,7 +421,8 @@ fn a_missing_subject_or_quest_is_reported() {
     };
     for item in &every_function() {
         let about_subject = ![
-            18, 56, 58, 59, 74, 77, 84, 130, 131, 543, 550, 576, 605, 606, 610, 629, 659,
+            18, 56, 58, 59, 62, 74, 75, 77, 84, 130, 131, 149, 248, 266, 543, 550, 576, 605, 606,
+            610, 629, 659,
         ]
         .contains(&item.function);
         let answer = Functions(&Empty).function(Call {
@@ -408,7 +456,7 @@ fn the_alias_and_package_data_flags_are_reported() {
                 scope: SCOPE,
             });
             // The flags change a reference parameter; for the others their effect is open.
-            if [1, 136, 258, 259, 403, 650].contains(&item.function) {
+            if [1, 32, 136, 258, 259, 403, 650, 720].contains(&item.function) {
                 assert!(matches!(answer, Err(UnknownReason::Fact(_))), "{item:?}");
             } else {
                 assert!(
@@ -425,10 +473,11 @@ fn exactly_the_tested_functions_are_answered() {
     let known: Vec<u16> = (0..=u16::MAX)
         .filter(|function| ConditionFunction::from_number(*function).is_some())
         .collect();
-    let tested: Vec<u16> = every_function().iter().map(|item| item.function).collect();
+    let mut tested: Vec<u16> = every_function().iter().map(|item| item.function).collect();
+    tested.sort_unstable();
     assert_eq!(known, tested);
     assert_eq!(
-        ask(&Game::default(), 0, form(RECORD)),
+        ask(&Game::default(), 9999, form(RECORD)),
         Err(UnknownReason::Function)
     );
 }
@@ -804,4 +853,80 @@ fn the_subject_is_not_an_empty_alias() {
     let mut item = condition(136, number(1), Parameter::default());
     item.flags = Flags::USE_ALIASES;
     assert_eq!(ask_places(ACTOR, &item), Ok(0.0));
+}
+
+/// The actor fights and sneaks, and it rains.
+struct Fight;
+
+impl GameState for Fight {
+    fn activity(&self, reference: FormId, activity: Activity) -> Option<f32> {
+        (reference == ACTOR).then_some(match activity {
+            Activity::InCombat | Activity::Sneaking => 1.0,
+            Activity::Attack => 2.0,
+            _ => 0.0,
+        })
+    }
+    fn weather(&self) -> Option<FormId> {
+        Some(RECORD)
+    }
+    fn weather_share(&self, kind: WeatherKind) -> Option<f32> {
+        Some(if kind == WeatherKind::Rainy {
+            0.25
+        } else {
+            0.0
+        })
+    }
+    fn is_scene_playing(&self, scene: FormId) -> Option<bool> {
+        Some(scene == RECORD)
+    }
+    fn crime_gold(&self, _: FormId, faction: Option<FormId>, crimes: Crimes) -> Option<u32> {
+        Some(match (faction, crimes) {
+            (Some(_), _) => 0,
+            (None, Crimes::All) => 40,
+            (None, Crimes::Violent) => 30,
+            (None, Crimes::Nonviolent) => 10,
+        })
+    }
+    fn cell(&self, reference: FormId) -> Option<FormId> {
+        Some(if reference == RECORD { TOWN } else { HOLD })
+    }
+    fn height_difference(&self, _reference: FormId, _other: FormId) -> Option<f32> {
+        Some(-8.0)
+    }
+}
+
+#[test]
+fn functions_about_the_moment() {
+    let none = Parameter::default;
+    let ask = |function, first| {
+        let item = condition(function, first, none());
+        Functions(&Fight).function(Call {
+            item: &item,
+            scope: SCOPE,
+        })
+    };
+    for (function, first, expected) in [
+        (286, none(), 1.0),
+        (289, number(0), 1.0),
+        (574, none(), 2.0),
+        (580, none(), 0.0),
+        (149, form(RECORD), 1.0),
+        (149, form(OTHER), 0.0),
+        (62, none(), 0.25),
+        (75, none(), 0.0),
+        (266, none(), 0.0),
+        (248, form(RECORD), 1.0),
+        (248, form(OTHER), 0.0),
+        (459, number(0), 40.0),
+        (375, number(0), 30.0),
+        (376, number(0), 10.0),
+        (459, form(OTHER), 0.0),
+        (32, form(OTHER), 1.0),
+        (32, form(RECORD), 0.0),
+        (720, form(OTHER), -8.0),
+    ] {
+        assert_eq!(ask(function, first), Ok(expected), "{function}");
+    }
+    // The actor may ignore this fight, and then it would not count.
+    assert!(matches!(ask(289, number(1)), Err(UnknownReason::Fact(_))));
 }

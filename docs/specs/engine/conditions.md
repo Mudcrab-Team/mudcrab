@@ -28,6 +28,11 @@ rules has been compared with the running game.
 | Relationship and association | `RELA` record of the two actors |
 | Linked reference, location reference type | The placed reference (`XLKR`, `XLRT`) |
 | Number stored for a keyword of a location | 0, as long as no script can store one |
+| Sneaking, combat, sleeping, sitting, riding, flying, casting, talking and similar | "No" for every actor, because nothing in the engine makes one act yet |
+| Scene, crime gold | "No" and 0, because the engine plays no scenes and has no crimes yet |
+| Distance and height | The authored places, within one interior cell or one worldspace |
+| Weather | The weather that the engine draws, without transitions |
+| Random number | A generator with a seed from the caller |
 | Dead | The flag "starts dead" of the placed actor. The player is alive |
 | Quest stage, quest running, quest completed, quest alias | Script state, then the start of a new game ([quests](quests.md)) |
 | Script variable of a quest | The property in the record, then the value in the converted script |
@@ -47,7 +52,11 @@ These cases have no answer:
 - The level of an actor that follows the level of the player. It is open how the game rounds it.
 - The rank of two actors without a relationship.
 - The number of dead actors when a corpse of the record is placed. It is open whether it counts.
-- Everything about equipment, actor values, dialogue, scenes, story events and distances.
+- Whether the player walks or sprints.
+- Everything about equipment, actor values, AI packages and story events.
+
+The answers "nothing goes on" describe this engine and not the original game, where some actors are
+busy from the first moment. A system that makes actors act has to give its state to `EngineFacts`.
 
 An empty alias is not the location of a reference that has one, and not the subject itself. It is
 open how the game compares it with a reference that has no location either.

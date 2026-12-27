@@ -4,18 +4,19 @@
 //! two console commands show the result. Nothing in the game uses the answers yet.
 //!
 //! [`EngineFacts`] answers from the records of the pack, the state that scripts changed and the
-//! game clock. The engine has no inventories, dialogue or AI yet, so questions about those have no
-//! answer, and the evaluator reports them. The place of a reference is the one that
+//! game clock. The engine has no combat, dialogue, scenes or AI yet, so an actor does nothing. What
+//! the records leave open has no answer, and the evaluator reports it. The place of a reference is the one that
 //! was authored. See `docs/specs/engine/conditions.md`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use bevy::prelude::*;
 use condition_rules::{
-    Call, Comparison, ConditionFunction, ConditionItem, Flags, FormId, Functions, GameState,
-    ItemCount, Operator, Parameter, RunOn, Scope, Sex, UnknownReason, Verdict, evaluate,
+    Activity, Call, Comparison, ConditionFunction, ConditionItem, Crimes, Flags, FormId, Functions,
+    GameState, ItemCount, Operator, Parameter, RunOn, Scope, Sex, UnknownReason, Verdict,
+    WeatherKind, evaluate,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 
@@ -51,6 +52,8 @@ const ACBS_LEVEL: usize = 8;
 /// Offset of the flags in `RACE/DATA`, and the flag of a race of children.
 const RACE_FLAGS: usize = 32;
 const RACE_CHILD: u32 = 0x4;
+/// Offset of the flags for the kind of weather in `WTHR/DATA`.
+const WEATHER_FLAGS: usize = 11;
 /// Offset of the template flags in `NPC_/ACBS`, and the flags for the parts that are read here.
 const ACBS_TEMPLATE_FLAGS: usize = 18;
 const USE_TRAITS: u16 = 0x0001;
@@ -245,6 +248,9 @@ pub struct EngineFacts<'a> {
     /// What scripts changed. `None` when scripts are off, and then nothing was changed.
     scripts: Option<&'a WorldState>,
     hour: Option<f64>,
+    weather: Option<u32>,
+    /// State of the random numbers. `None` without a source of them.
+    random: Cell<Option<u64>>,
     script_defaults: Option<&'a ScriptDefaults>,
     cache: Rc<RecordCache>,
     /// Errors of the database and the scripts. The question has no answer then, and the caller must
@@ -262,6 +268,8 @@ impl<'a> EngineFacts<'a> {
             connection,
             scripts,
             hour,
+            weather: None,
+            random: Cell::default(),
             script_defaults: None,
             cache: Rc::default(),
             faults: RefCell::default(),
@@ -271,6 +279,18 @@ impl<'a> EngineFacts<'a> {
     /// Share what was worked out from the records of the same pack.
     pub fn with_cache(mut self, cache: Rc<RecordCache>) -> Self {
         self.cache = cache;
+        self
+    }
+
+    /// Answer questions about the weather. The engine changes it at once, without a transition.
+    pub fn with_weather(mut self, weather: Option<u32>) -> Self {
+        self.weather = weather;
+        self
+    }
+
+    /// Answer questions for a random number. The same seed gives the same numbers.
+    pub fn with_random_numbers(self, seed: u64) -> Self {
+        self.random.set(Some(seed));
         self
     }
 
@@ -300,6 +320,46 @@ impl<'a> EngineFacts<'a> {
             .prepare_cached(sql)
             .and_then(|mut statement| statement.query_row([id], |row| row.get(0)).optional());
         self.read(row).flatten()
+    }
+
+    fn is_record(&self, record: u32, record_type: &str) -> Option<bool> {
+        Some(self.record_type(record)? == record_type)
+    }
+
+    /// Whether a reference is an actor. `None` for one that does not exist.
+    fn is_actor(&self, reference: FormId) -> Option<bool> {
+        if reference.0 == PLAYER_REFERENCE {
+            return Some(true);
+        }
+        self.is_record(reference.0, "ACHR")
+    }
+
+    /// The interior cell or the worldspace of a reference, and its place there.
+    fn position(&self, reference: FormId) -> Option<(u32, [f32; 3])> {
+        let row = self
+            .connection
+            .prepare_cached(
+                "SELECT CASE WHEN is_exterior THEN worldspace_id ELSE cell_id END,
+                        pos_x, pos_y, pos_z
+                 FROM \"references\" WHERE id = ?1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row([reference.0], |row| {
+                        let space: Option<u32> = row.get(0)?;
+                        let place = [row.get(1)?, row.get(2)?, row.get(3)?];
+                        Ok(space.map(|space| (space, place)))
+                    })
+                    .optional()
+            });
+        self.read(row).flatten()
+    }
+
+    /// From one reference to another in the same space.
+    fn offset(&self, from: FormId, to: FormId) -> Option<[f32; 3]> {
+        let (from_space, [from_x, from_y, from_z]) = self.position(from)?;
+        let (to_space, [to_x, to_y, to_z]) = self.position(to)?;
+        (from_space == to_space).then_some([to_x - from_x, to_y - from_y, to_z - from_z])
     }
 
     fn record_type(&self, record: u32) -> Option<String> {
@@ -960,6 +1020,77 @@ impl GameState for EngineFacts<'_> {
         self.hour.map(|hour| hour as f32)
     }
 
+    // Nothing in the engine makes an actor act yet. The player moves, but not through this module.
+    fn activity(&self, reference: FormId, activity: Activity) -> Option<f32> {
+        let moves = matches!(activity, Activity::Moving | Activity::Sprinting);
+        let known = self.is_actor(reference)? && !(moves && reference.0 == PLAYER_REFERENCE);
+        known.then_some(0.0)
+    }
+
+    fn sitting(&self, reference: FormId) -> Option<u8> {
+        self.is_actor(reference)?.then_some(0)
+    }
+
+    // The engine has no dialogue yet. Something that is no actor never talks.
+    fn is_talking_to_player(&self, reference: FormId) -> Option<bool> {
+        self.is_actor(reference).map(|_| false)
+    }
+
+    // The engine plays no scenes yet.
+    fn is_scene_playing(&self, scene: FormId) -> Option<bool> {
+        self.is_record(scene.0, "SCEN")?.then_some(false)
+    }
+
+    fn is_scene_action_complete(&self, scene: FormId, _action: i32) -> Option<bool> {
+        self.is_scene_playing(scene)
+    }
+
+    // The player cannot commit a crime yet.
+    fn crime_gold(
+        &self,
+        reference: FormId,
+        _faction: Option<FormId>,
+        _crimes: Crimes,
+    ) -> Option<u32> {
+        self.is_actor(reference)?.then_some(0)
+    }
+
+    fn weather(&self) -> Option<FormId> {
+        self.weather.map(FormId)
+    }
+
+    fn weather_share(&self, kind: WeatherKind) -> Option<f32> {
+        let weather = self.fields(self.weather?, "WTHR")?;
+        let flags = weather.find(b"DATA")?.get(WEATHER_FLAGS)?;
+        let flag = match kind {
+            WeatherKind::Pleasant => 0x1,
+            WeatherKind::Rainy => 0x4,
+            WeatherKind::Snowy => 0x8,
+        };
+        Some(f32::from(u8::from(flags & flag != 0)))
+    }
+
+    /// SplitMix64, which needs nothing but a seed.
+    fn random_percent(&self) -> Option<f32> {
+        let state = self.random.get()?.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        self.random.set(Some(state));
+        let mut mixed = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let [percent, ..] = ((mixed ^ (mixed >> 31)) % 100).to_le_bytes();
+        Some(f32::from(percent))
+    }
+
+    // The distance between two spaces is not known.
+    fn distance(&self, from: FormId, to: FormId) -> Option<f32> {
+        let squares = self.offset(from, to)?.map(|side| side * side);
+        Some(squares.iter().sum::<f32>().sqrt())
+    }
+
+    fn height_difference(&self, reference: FormId, other: FormId) -> Option<f32> {
+        let [_, _, height] = self.offset(reference, other)?;
+        Some(height)
+    }
+
     fn is_disabled(&self, reference: FormId) -> Option<bool> {
         if let Some(scripts) = self.scripts {
             if scripts.disabled.contains(&reference.0) {
@@ -1228,7 +1359,7 @@ impl GameState for EngineFacts<'_> {
                 self.alias_reference(quest, call.item.run_on_argument)
                     .map_or(unknown, Ok)
             }
-            // No vanilla condition names a keyword for the link.
+            // No condition of the measured pack names a keyword for the link.
             RunOn::LinkedReference if call.item.reference.is_none() => {
                 let subject = call.scope.subject.ok_or(UnknownReason::NoSubject)?;
                 self.linked_reference(subject, None).map_or(unknown, Ok)
@@ -1315,7 +1446,16 @@ fn evaluate_command() -> ConsoleCommand {
             let hour = world.get_resource::<GameClock>().map(|clock| clock.hour);
             let defaults = open_script_defaults(world)?;
             let scripts = crate::papyrus_plugin::script_state(world);
-            let mut facts = EngineFacts::new(&connection, scripts.as_deref(), hour);
+            let weather = world
+                .get_resource::<crate::color_pipeline::SceneGradeSource>()
+                .and_then(|source| source.weather.as_ref())
+                .map(|weather| weather.form_id);
+            // Every call of the command draws new numbers.
+            let since_start = std::time::UNIX_EPOCH.elapsed();
+            let seed = since_start.map_or(0, |time| u64::from(time.subsec_nanos()));
+            let mut facts = EngineFacts::new(&connection, scripts.as_deref(), hour)
+                .with_weather(weather)
+                .with_random_numbers(seed);
             if let Some(defaults) = &defaults {
                 facts = facts.with_script_defaults(defaults);
             }
@@ -1971,6 +2111,80 @@ mod tests {
     }
 
     #[test]
+    fn an_actor_does_nothing_until_the_engine_can_act() {
+        let connection = pack_with_quests();
+        let facts = EngineFacts::new(&connection, None, None);
+        let [actor, player] = [INSIDE, PLAYER_REFERENCE].map(FormId);
+        for reference in [actor, player] {
+            assert_eq!(facts.activity(reference, Activity::Sneaking), Some(0.0));
+            assert_eq!(facts.sitting(reference), Some(0));
+            assert_eq!(facts.is_talking_to_player(reference), Some(false));
+            assert_eq!(facts.crime_gold(reference, None, Crimes::All), Some(0));
+        }
+        // The player can walk.
+        assert_eq!(facts.activity(actor, Activity::Moving), Some(0.0));
+        assert_eq!(facts.activity(player, Activity::Moving), None);
+        // A race is no actor.
+        assert_eq!(facts.activity(FormId(NORD), Activity::Sneaking), None);
+        assert_eq!(facts.is_talking_to_player(FormId(0x999)), None);
+
+        assert_eq!(facts.is_scene_playing(FormId(SCENE)), Some(false));
+        assert_eq!(
+            facts.is_scene_action_complete(FormId(SCENE), 1),
+            Some(false)
+        );
+        assert_eq!(facts.is_scene_playing(FormId(QUEST)), None);
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn distances_need_one_space() {
+        let connection = pack();
+        connection
+            .execute_batch(
+                "ALTER TABLE \"references\" ADD COLUMN pos_z REAL;
+                 UPDATE \"references\" SET pos_z = 0;
+                 UPDATE \"references\" SET pos_x = 3, pos_y = 4, pos_z = 12 WHERE id = 514;",
+            )
+            .unwrap();
+        let facts = EngineFacts::new(&connection, None, None);
+        let [inside, outside, guard] = [INSIDE, OUTSIDE, GUARD].map(FormId);
+        assert_eq!(facts.distance(inside, guard), Some(13.0));
+        assert_eq!(facts.height_difference(inside, guard), Some(12.0));
+        assert_eq!(facts.height_difference(guard, inside), Some(-12.0));
+        assert_eq!(facts.distance(inside, outside), None);
+        assert_eq!(facts.distance(inside, FormId(PLAYER_REFERENCE)), None);
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_weather_and_random_numbers_come_from_the_caller() {
+        let connection = pack();
+        let mut rain = vec![0; 19];
+        rain[WEATHER_FLAGS] = 0x14;
+        insert(&connection, 0x1A0, "WTHR", vec![(*b"DATA", rain)]);
+        let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(facts.weather(), None);
+        assert_eq!(facts.weather_share(WeatherKind::Rainy), None);
+        assert_eq!(facts.random_percent(), None);
+
+        let facts = facts.with_weather(Some(0x1A0)).with_random_numbers(7);
+        assert_eq!(facts.weather(), Some(FormId(0x1A0)));
+        assert_eq!(facts.weather_share(WeatherKind::Rainy), Some(1.0));
+        assert_eq!(facts.weather_share(WeatherKind::Snowy), Some(0.0));
+        assert_eq!(facts.weather_share(WeatherKind::Pleasant), Some(0.0));
+        let rolls: Vec<_> = (0..2000).map(|_| facts.random_percent().unwrap()).collect();
+        assert!(
+            rolls
+                .iter()
+                .all(|roll| (0.0..100.0).contains(roll) && roll.fract() == 0.0)
+        );
+        assert!(rolls.contains(&0.0) && rolls.contains(&99.0));
+        let again = EngineFacts::new(&connection, None, None).with_random_numbers(7);
+        assert_eq!(again.random_percent(), Some(rolls[0]));
+    }
+
+    #[test]
     fn a_placed_corpse_leaves_the_number_of_dead_open() {
         let connection = pack_with_items();
         let facts = EngineFacts::new(&connection, None, None);
@@ -2377,7 +2591,10 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        let mut facts = EngineFacts::new(&connection, None, Some(8.0));
+        // `SkyrimClear` in the morning.
+        let mut facts = EngineFacts::new(&connection, None, Some(8.0))
+            .with_weather(Some(0x81A))
+            .with_random_numbers(1);
         let defaults = std::env::var("MUDCRAB_CONDITION_SCRIPTS")
             .ok()
             .map(|folder| ScriptDefaults::new(folder).unwrap());

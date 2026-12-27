@@ -14,6 +14,145 @@
 use crate::evaluate::{Call, Facts, UnknownReason};
 use crate::item::{Flags, FormId, Parameter};
 
+/// Something that an actor does or that is done to it, which one condition function reports. The
+/// numbers are the ones of the function. 0 always means that nothing of the kind goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Activity {
+    /// Whether the actor wants to block.
+    WantsToBlock,
+    /// 0 not moving, 1 forward, 2 backward, 3 left, 4 right.
+    Moving,
+    /// 0 not sleeping, 1 loading the idle, 2 getting ready, 3 sleeping, 4 waking up.
+    Sleeping,
+    /// Whether the actor has ever spoken to the player.
+    TalkedToPlayer,
+    /// Whether the actor is alarmed.
+    Alarmed,
+    /// Whether the actor has a weapon, a spell or the fists drawn.
+    WeaponOrMagicOut,
+    /// Whether the actor has been eaten.
+    Eaten,
+    /// Number of warnings that the actor has given a trespasser.
+    TrespassWarnings,
+    /// Whether the actor is restrained.
+    Restrained,
+    /// 0 nothing drawn, 1 only the fists, 2 a weapon.
+    WeaponOut,
+    /// Whether the actor is sneaking.
+    Sneaking,
+    /// Whether the actor is in combat.
+    InCombat,
+    /// Whether the actor is in an animation with another one.
+    PairedAnimation,
+    /// Whether the actor is the current victim of a crime.
+    CrimeVictim,
+    /// Whether the actor rides.
+    RidingMount,
+    /// Whether the actor flees.
+    Fleeing,
+    /// Whether the player has bribed the actor.
+    BribedByPlayer,
+    /// Number of allies that fight with the actor, 0 outside of combat.
+    CombatGroupMembers,
+    /// Whether a script made the actor a teammate of the player.
+    PlayerTeammate,
+    /// Whether the actor sprints.
+    Sprinting,
+    /// Whether the actor blocks.
+    Blocking,
+    /// 0 for none, otherwise the step of the attack.
+    Attack,
+    /// Whether the actor is bleeding out.
+    BleedingOut,
+    /// Whether the actor plays a part in a running scene.
+    InScene,
+    /// Whether the actor flies.
+    Flying,
+    /// Whether the actor casts a spell.
+    Casting,
+    /// 0 for none, otherwise the step of the flight.
+    FlyingState,
+    /// Whether the player has asked the actor to do something.
+    Favor,
+    /// Whether the actor is under arrest.
+    Arrested,
+    /// Whether the actor attacks.
+    Attacking,
+    /// Whether the actor does a power attack.
+    PowerAttacking,
+    /// Whether the actor was summoned or raised by a spell.
+    Commanded,
+    /// Whether the actor is staggered.
+    Staggered,
+    /// Whether the actor recoils.
+    Recoiling,
+    /// Whether another actor rides this one.
+    Ridden,
+    /// Whether the actor rides something that flies.
+    OnFlyingMount,
+}
+
+impl Activity {
+    /// Find the activity by the number of its function in the `CTDA` data.
+    fn from_number(number: u16) -> Option<Self> {
+        Some(match number {
+            0 => Self::WantsToBlock,
+            25 => Self::Moving,
+            49 => Self::Sleeping,
+            50 => Self::TalkedToPlayer,
+            61 => Self::Alarmed,
+            101 => Self::WeaponOrMagicOut,
+            127 => Self::Eaten,
+            144 => Self::TrespassWarnings,
+            244 => Self::Restrained,
+            263 => Self::WeaponOut,
+            286 => Self::Sneaking,
+            289 => Self::InCombat,
+            313 => Self::PairedAnimation,
+            314 => Self::CrimeVictim,
+            327 => Self::RidingMount,
+            329 => Self::Fleeing,
+            402 => Self::BribedByPlayer,
+            415 => Self::CombatGroupMembers,
+            453 => Self::PlayerTeammate,
+            568 => Self::Sprinting,
+            569 => Self::Blocking,
+            574 => Self::Attack,
+            580 => Self::BleedingOut,
+            590 => Self::InScene,
+            594 => Self::Flying,
+            632 => Self::Casting,
+            633 => Self::FlyingState,
+            635 => Self::Favor,
+            656 => Self::Arrested,
+            672 => Self::Attacking,
+            673 => Self::PowerAttacking,
+            700 => Self::Commanded,
+            701 => Self::Staggered,
+            702 => Self::Recoiling,
+            714 => Self::Ridden,
+            730 => Self::OnFlyingMount,
+            _ => return None,
+        })
+    }
+}
+
+/// Kinds of weather that a condition function asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WeatherKind {
+    Pleasant,
+    Rainy,
+    Snowy,
+}
+
+/// Which crimes of the player are asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Crimes {
+    All,
+    Violent,
+    Nonviolent,
+}
+
 /// A condition function that [`Functions`] answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ConditionFunction {
@@ -137,6 +276,20 @@ pub enum ConditionFunction {
     HasAssociationType,
     /// Number that is stored for a keyword of the location that the subject is in.
     GetKeywordDataForCurrentLocation,
+    /// What the subject is doing.
+    Activity(Activity),
+    /// Whether the current weather is a certain one.
+    GetIsCurrentWeather,
+    /// Whether the current weather is of a kind.
+    IsWeather(WeatherKind),
+    /// Whether a scene is playing.
+    IsScenePlaying,
+    /// Gold that the player owes for crimes.
+    GetCrimeGold(Crimes),
+    /// Whether the subject is in the same cell as a reference.
+    GetInSameCell,
+    /// How much higher a reference is than the subject.
+    GetTargetHeight,
 }
 
 impl ConditionFunction {
@@ -203,7 +356,17 @@ impl ConditionFunction {
             610 => Self::LocAliasHasKeyword,
             650 => Self::IsLinkedTo,
             651 => Self::GetKeywordDataForCurrentLocation,
-            _ => return None,
+            32 => Self::GetInSameCell,
+            62 => Self::IsWeather(WeatherKind::Rainy),
+            75 => Self::IsWeather(WeatherKind::Snowy),
+            149 => Self::GetIsCurrentWeather,
+            248 => Self::IsScenePlaying,
+            266 => Self::IsWeather(WeatherKind::Pleasant),
+            375 => Self::GetCrimeGold(Crimes::Violent),
+            376 => Self::GetCrimeGold(Crimes::Nonviolent),
+            459 => Self::GetCrimeGold(Crimes::All),
+            720 => Self::GetTargetHeight,
+            _ => return Activity::from_number(number).map(Self::Activity),
         })
     }
 
@@ -217,6 +380,8 @@ impl ConditionFunction {
                 | Self::IsLinkedTo
                 | Self::HasFamilyRelationship
                 | Self::HasAssociationType
+                | Self::GetInSameCell
+                | Self::GetTargetHeight
         )
     }
 }
@@ -349,6 +514,41 @@ pub trait GameState {
 
     /// The sex of a reference. `None` also for one that is not an actor.
     fn sex(&self, _reference: FormId) -> Option<Sex> {
+        None
+    }
+
+    /// What a reference is doing, as the number that the function gives.
+    fn activity(&self, _reference: FormId, _activity: Activity) -> Option<f32> {
+        None
+    }
+
+    /// The current weather. During a change it is the new one.
+    fn weather(&self) -> Option<FormId> {
+        None
+    }
+
+    /// How much of the current weather is of a kind, from 0 to 1. Only a change gives a fraction.
+    fn weather_share(&self, _kind: WeatherKind) -> Option<f32> {
+        None
+    }
+
+    /// Whether a scene is playing.
+    fn is_scene_playing(&self, _scene: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Gold that the player owes a faction. Without one it is the crime faction of the reference.
+    fn crime_gold(
+        &self,
+        _reference: FormId,
+        _faction: Option<FormId>,
+        _crimes: Crimes,
+    ) -> Option<u32> {
+        None
+    }
+
+    /// How much higher `other` is than `reference`.
+    fn height_difference(&self, _reference: FormId, _other: FormId) -> Option<f32> {
         None
     }
 
@@ -830,6 +1030,49 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                     game.event_data(&call.item.parameters),
                     "the story event data",
                 )
+            }
+            ConditionFunction::Activity(activity) => {
+                // Not 0: a fight that the actor ignores does not count.
+                let not_ignored = activity == Activity::InCombat && number(call, 0)? != 0;
+                let state = fact(
+                    game.activity(subject(call)?, activity),
+                    "what the subject is doing",
+                )?;
+                if not_ignored && state != 0.0 {
+                    return Err(UnknownReason::Fact(
+                        "whether the subject ignores the combat",
+                    ));
+                }
+                Ok(state)
+            }
+            ConditionFunction::GetIsCurrentWeather => {
+                let expected = record(call, 0)?;
+                Ok(truth(
+                    fact(game.weather(), "the current weather")? == expected,
+                ))
+            }
+            ConditionFunction::IsWeather(kind) => {
+                fact(game.weather_share(kind), "the kind of the current weather")
+            }
+            ConditionFunction::IsScenePlaying => yes_no(
+                game.is_scene_playing(record(call, 0)?),
+                "whether the scene is playing",
+            ),
+            ConditionFunction::GetCrimeGold(crimes) => {
+                let faction = optional_record(call, 0)?;
+                let gold = game.crime_gold(subject(call)?, faction, crimes);
+                Ok(whole_number(u64::from(fact(gold, "the crime gold")?)))
+            }
+            ConditionFunction::GetInSameCell => {
+                let subject = subject(call)?;
+                let other = reference(game, call)?;
+                let cell = |reference| fact(game.cell(reference), "the current cell");
+                Ok(truth(cell(subject)? == cell(other)?))
+            }
+            ConditionFunction::GetTargetHeight => {
+                let subject = subject(call)?;
+                let other = reference(game, call)?;
+                fact(game.height_difference(subject, other), "the height")
             }
             ConditionFunction::GetKeywordDataForCurrentLocation => {
                 let keyword = record(call, 0)?;
