@@ -975,6 +975,32 @@ fn link_or_copy_with(
     link(from, to).or_else(|_| fs::copy(from, to).map(|_| ()))
 }
 
+/// A warning for the player when files in `from` cannot be hard-linked into `to`, so that
+/// `link_or_copy` will copy them (exFAT, FAT32, some network shares, or two drives). `to` need
+/// not exist yet. A probe that cannot be set up says nothing: the real operation reports it.
+pub(crate) fn hard_link_warning(from: &Path, to: &Path) -> Option<String> {
+    hard_link_warning_with(from, to, |from, to| fs::hard_link(from, to))
+}
+
+fn hard_link_warning_with(
+    from: &Path,
+    to: &Path,
+    link: fn(&Path, &Path) -> std::io::Result<()>,
+) -> Option<String> {
+    let destination = std::path::absolute(to).ok()?;
+    let existing = destination.ancestors().find(|path| path.is_dir())?;
+    let source = tempfile::NamedTempFile::new_in(from).ok()?;
+    let target = tempfile::tempdir_in(existing).ok()?;
+    let error = link(source.path(), &target.path().join("link")).err()?;
+    Some(format!(
+        "hard links do not work from {} to {} ({error}); files will be copied instead, which takes \
+         much longer and needs much more free disk space. Keep the output and cache on one drive \
+         that supports hard links (NTFS, ext4 or APFS)",
+        from.display(),
+        to.display()
+    ))
+}
+
 /// How many spill copies of one blob `link_or_copy_spilling` makes before it gives up and copies.
 const MAX_SPILLS: u32 = 64;
 
@@ -1635,6 +1661,26 @@ pub(crate) fn record_grass_artifact(manifest: &mut ConversionManifest, root: &Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hard_link_warning_only_when_linking_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let from = root.path().join("staging");
+        fs::create_dir(&from).unwrap();
+        // Not created yet, like a first run's cache directory.
+        let to = root.path().join("cache/nested");
+
+        let linked = hard_link_warning_with(&from, &to, |_, _| Ok(()));
+        assert_eq!(linked, None);
+        let warning = hard_link_warning_with(&from, &to, |_, _| {
+            Err(std::io::ErrorKind::Unsupported.into())
+        })
+        .unwrap();
+        assert!(warning.contains("NTFS, ext4 or APFS"), "{warning}");
+        // The probe leaves nothing behind and does not create the destination.
+        assert_eq!(fs::read_dir(&from).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn optional_capability_parse_is_tolerant_per_entry() {

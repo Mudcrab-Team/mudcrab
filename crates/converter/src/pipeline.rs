@@ -17,7 +17,7 @@ use crate::{
         IngestionSelection, StagedOutput, StagingJournal, asset_configuration_hash_for_schema,
         body_compose_inputs, can_reuse_meshes, can_reuse_scripts_and_archives, configuration_hash,
         configuration_hash_for_schema, current_configuration_hash_for_schema, default_gait_inputs,
-        hash_bytes, hash_file, link_or_copy, load_staged_outputs,
+        hard_link_warning, hash_bytes, hash_file, link_or_copy, load_staged_outputs,
     },
     compose::{self, BodyPart, BodyPartKind},
     config::{PipelineConfig, TextureEncoder},
@@ -491,6 +491,16 @@ impl AssetPipeline {
             .wrap_err_with(|| format!("failed to create {}", staging.join("vfs").display()))?;
         if config.resume_staging.is_some() {
             invalidate_staged_generated_outputs(&staging)?;
+        }
+        // Publication links staging into a sibling of the output, and cache persistence links it
+        // into the cache directory. One warning covers both.
+        let output_parent = config.output_dir.parent().expect("checked above");
+        if let Some(message) = [output_parent, &config.ingestion_cache_dir()]
+            .into_iter()
+            .find_map(|destination| hard_link_warning(&staging, destination))
+        {
+            send_notice(&progress_tx, ProgressStage::Discovering, None, &message).await;
+            manifest_notices.push(message);
         }
 
         // A run that stops keeps its staging folder, whether it failed or was interrupted: the
