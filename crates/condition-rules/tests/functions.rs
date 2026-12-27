@@ -184,6 +184,10 @@ fn every_function() -> Vec<ConditionItem> {
         condition(640, number(24), none()),
         condition(704, none(), none()),
         condition(715, none(), none()),
+        condition(125, none(), none()),
+        condition(596, number(0), form(RECORD)),
+        condition(613, number(1), none()),
+        condition(630, form(RECORD), text("::Open_var")),
         condition(181, number(1), number(0)),
         condition(182, form(RECORD), none()),
         condition(237, none(), none()),
@@ -438,7 +442,7 @@ fn a_missing_subject_or_quest_is_reported() {
     for item in &every_function() {
         let about_subject = ![
             18, 56, 58, 59, 62, 74, 75, 77, 84, 130, 131, 149, 248, 266, 543, 550, 576, 605, 606,
-            610, 629, 659, 591, 592, 600, 601,
+            610, 629, 659, 591, 592, 600, 601, 630,
         ]
         .contains(&item.function);
         let answer = Functions(&Empty).function(Call {
@@ -472,7 +476,7 @@ fn the_alias_and_package_data_flags_are_reported() {
                 scope: SCOPE,
             });
             // The flags change a reference parameter; for the others their effect is open.
-            if [1, 32, 136, 258, 259, 403, 650, 720].contains(&item.function) {
+            if [1, 32, 136, 258, 259, 403, 630, 650, 720].contains(&item.function) {
                 assert!(matches!(answer, Err(UnknownReason::Fact(_))), "{item:?}");
             } else {
                 assert!(
@@ -890,6 +894,18 @@ impl GameState for Camp {
     fn package(&self, _reference: FormId) -> Option<Option<FormId>> {
         Some(Some(RECORD))
     }
+    fn is_guard(&self, reference: FormId) -> Option<bool> {
+        Some(reference == ACTOR)
+    }
+    fn equipped_spell_has_keyword(&self, _: FormId, source: i32, keyword: FormId) -> Option<bool> {
+        Some(source == 1 && keyword == RECORD)
+    }
+    fn script_variable(&self, reference: FormId, name: &str) -> Option<f32> {
+        (reference == OTHER && name == "::Open_var").then_some(2.0)
+    }
+    fn sitting(&self, reference: FormId) -> Option<u8> {
+        Some(if reference == ACTOR { 0 } else { 3 })
+    }
     fn allows_world_interactions(&self, _reference: FormId) -> Option<bool> {
         Some(true)
     }
@@ -920,6 +936,11 @@ fn functions_about_an_actor_and_its_camp() {
         (277, number(1), none(), 4.0),
         (640, number(24), none(), 0.5),
         (715, none(), none(), 1.0),
+        (125, none(), none(), 1.0),
+        (596, number(1), form(RECORD), 1.0),
+        (596, number(0), form(RECORD), 0.0),
+        (613, number(1), none(), 0.0),
+        (630, form(OTHER), text("::Open_var"), 2.0),
         (214, form(RECORD), none(), 1.0),
         (214, form(OTHER), none(), 0.0),
         (161, form(RECORD), none(), 1.0),
@@ -937,6 +958,8 @@ fn functions_about_an_actor_and_its_camp() {
     }
     // The player never counts as undead.
     assert_eq!(ask(FormId(0x14), 715, none(), none()), Ok(0.0));
+    let seated = ask(OTHER, 613, number(1), none());
+    assert!(matches!(seated, Err(UnknownReason::Unsettled(_))));
     let empty = ask(ACTOR, 601, number(2), form(RECORD));
     assert!(matches!(empty, Err(UnknownReason::Unsettled(_))));
 }

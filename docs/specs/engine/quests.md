@@ -38,16 +38,20 @@ The aliases are filled in the order of the record (Quest Alias Tab, 26283).
 | `ALFL`, a location | That location |
 | None | Empty |
 | `ALFI` of another alias | What that alias got. The last one wins |
-| `ALFA` and `ALRT`, a reference type in the location of an earlier alias | The reference that the location lists with this type, when there is exactly one |
+| `ALFA` and `ALRT`, a reference type in the location of an earlier alias | The reference that the location lists with this type, when there is exactly one. With several, one of them, and the engine does not know which |
 | `ALCO` and `ALCA`, a new object at or in an earlier alias | A created reference, when the earlier alias is filled and no leveled list picks the object. It has no id |
 | Every other fill, and every fill with match conditions | Unknown |
 
 A reference fills an alias only when it is certain that it may. These cases are unknown:
 
-- It starts disabled, by its own flag or by its enable parent, and the alias does not have "allow disabled".
+- It starts disabled, by its own flag or by its enable parent, and the alias does not have "allow
+  disabled". An alias that names the reference itself (`ALFR`) takes it anyway (Bethesda Tutorial Quest
+  Loose Ends, 24907).
 - It starts dead, and the alias does not have "allow dead".
 - Another alias of the quest holds it already, and this one does not have "allow reuse". A unique
   actor does not need that flag.
+- One of several references can fill the alias, but not all of them may, or the earlier aliases can
+  hold every one of them.
 - The quest does not start with the game, and the alias does not have "allow reserved". Another quest
   can have reserved the reference by then.
 
@@ -70,8 +74,9 @@ No stage fragment runs, no quest stops, and no objective is tracked.
 
 ## Script variables of a quest
 
-`GetVMQuestVariable` reads a variable of a quest script. No quest script runs, so the variable still
-holds what it started with: the value of the property in the record, and without one the value that
+`GetVMQuestVariable` reads a variable of a quest script, and `GetVMScriptVariable` one of a script of a
+reference. There is no answer once these scripts were attached, because they can have changed the
+variable. Before that it holds what it starts with: the value of the property in the record, and without one the value that
 the script gives it. A variable without a value starts at 0 or false (Default Value Reference, 9273).
 The second kind needs the converted scripts of the pack. The answer is unknown when two scripts of
 the quest have a variable with the same name.

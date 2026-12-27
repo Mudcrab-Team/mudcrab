@@ -9,7 +9,7 @@
 //! was authored. See `docs/specs/engine/conditions.md`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use bevy::prelude::*;
@@ -57,6 +57,11 @@ const WEATHER_FLAGS: usize = 11;
 const ACBS_TEMPLATE_FLAGS: usize = 18;
 const USE_TRAITS: u16 = 0x0001;
 const USE_STATS: u16 = 0x0002;
+/// Place of the flags in `CLAS/DATA`.
+const CLASS_FLAGS: usize = 35;
+/// The class is one of guards. Four classes have this flag, and they are the ones whose editor id
+/// starts with "Guard".
+const GUARD_CLASS: u8 = 0x01;
 const USE_FACTIONS: u16 = 0x0004;
 const USE_SPELLS_AND_PERKS: u16 = 0x0008;
 const USE_AI_DATA: u16 = 0x0010;
@@ -499,7 +504,9 @@ impl<'a> EngineFacts<'a> {
     fn alias_candidate(&self, candidate: Candidate, flags: AliasFlags) -> Option<u32> {
         let reference = match candidate {
             Candidate::Reference(PLAYER_REFERENCE) => return Some(PLAYER_REFERENCE),
-            Candidate::Reference(reference) => reference,
+            Candidate::Reference(reference) => {
+                return self.can_fill(reference, true, flags).then_some(reference);
+            }
             Candidate::UniqueActor(actor) => {
                 let reference = self.placed_actor(actor)?;
                 // Creation Kit wiki, Quest Alias Tab (revision 26283): the reference needs a
@@ -514,23 +521,38 @@ impl<'a> EngineFacts<'a> {
                     _ => return None,
                 }
             }
+            Candidate::SeveralInLocation { location, kind } => {
+                let references = self.location_references(location, kind)?;
+                let fits = |reference: &u32| self.can_fill(*reference, false, flags);
+                return u32::try_from(references.len())
+                    .ok() // silent-ok: no location lists so many, and the fill stays unknown.
+                    .filter(|_| references.iter().all(fits));
+            }
             // A leveled list can give nothing.
             Candidate::NewObject(object) => {
                 return (self.record_type(object)? != "LVLI").then_some(object);
             }
         };
-        let header = self.column(
+        self.can_fill(reference, false, flags).then_some(reference)
+    }
+
+    /// Whether it is certain that a placed reference can fill an alias. `is_named` is for an alias
+    /// that names the reference itself.
+    fn can_fill(&self, reference: u32, is_named: bool, flags: AliasFlags) -> bool {
+        let Some(header) = self.column(
             "SELECT header_flags FROM \"references\" WHERE id = ?1",
             reference,
-        )?;
-        if header & STARTS_DEAD != 0
-            && !flags.allows_dead()
-            && self.record_type(reference)? == "ACHR"
-        {
-            return None;
+        ) else {
+            return false;
+        };
+        let is_dead =
+            header & STARTS_DEAD != 0 && self.record_type(reference).as_deref() != Some("REFR");
+        if is_dead && !flags.allows_dead() {
+            return false;
         }
-        (flags.allows_disabled() || self.authored_disabled(reference) == Some(false))
-            .then_some(reference)
+        // Creation Kit wiki, Bethesda Tutorial Quest Loose Ends (revision 24907): an alias with a
+        // specific reference takes a disabled one also without "allow disabled".
+        is_named || flags.allows_disabled() || self.authored_disabled(reference) == Some(false)
     }
 
     /// The placed reference of an actor record, when there is exactly one.
@@ -945,6 +967,65 @@ impl<'a> EngineFacts<'a> {
         self.read(names.map(Some))
     }
 
+    /// The value of a script variable before any script ran. A later owner of the script, such as the
+    /// reference after its base record, changes the properties of an earlier one.
+    fn authored_variable(&self, owners: &[u32], name: &str) -> Option<f32> {
+        // A script that ran can have changed the variable.
+        let ran =
+            |scripts: &WorldState| owners.iter().any(|owner| scripts.attached.contains(owner));
+        if self.scripts.is_some_and(ran) {
+            return None;
+        }
+        // Records spell the name of one script in different ways.
+        let mut scripts = BTreeMap::<String, Vec<(u32, String)>>::new();
+        for owner in owners {
+            for script in self.script_names(*owner)? {
+                let owners = scripts.entry(script.to_ascii_lowercase()).or_default();
+                owners.push((*owner, script));
+            }
+        }
+        let mut answer = None;
+        for (script, owners) in scripts {
+            let declared = match self.script_defaults {
+                Some(defaults) => defaults.variable(&script, name).unwrap_or_else(|error| {
+                    let fault = format!("script {script} cannot be read: {error}");
+                    self.faults.borrow_mut().push(fault);
+                    ScriptVariable::NoScript
+                }),
+                None => ScriptVariable::NoScript,
+            };
+            if declared == ScriptVariable::Undeclared {
+                continue;
+            }
+            // A property named `Name` keeps its value in the variable `::Name_var`.
+            let property = owners
+                .iter()
+                .rev()
+                .flat_map(|(owner, script)| authored_properties(self.connection, *owner, script))
+                .find(|property| {
+                    format!("::{}_var", property.name).eq_ignore_ascii_case(name)
+                        && !matches!(property.status, PropertyStatus::Removed { .. })
+                });
+            let value = match (property, declared) {
+                (Some(property), _) => match (property.status, property.value) {
+                    (PropertyStatus::Edited, PropertyValue::Int(value)) => value as f32,
+                    (PropertyStatus::Edited, PropertyValue::Float(value)) => value as f32,
+                    (PropertyStatus::Edited, PropertyValue::Bool(value)) => {
+                        f32::from(u8::from(value))
+                    }
+                    _ => return None,
+                },
+                (None, ScriptVariable::Value(value)) => value,
+                (None, _) => continue,
+            };
+            // Which script the condition means is not certain when two of them have the variable.
+            if answer.replace(value).is_some() {
+                return None;
+            }
+        }
+        answer
+    }
+
     /// The location of the place where a reference was put. `Some(None)` when that place has none.
     fn authored_location(&self, reference: FormId) -> Option<Option<u32>> {
         let cell = self.cell(reference)?;
@@ -1047,7 +1128,7 @@ impl GameState for EngineFacts<'_> {
         match self.new_game_fill(quest, alias)? {
             Fill::Empty => Some(None),
             Fill::Reference(reference) => Some(Some(FormId(reference))),
-            Fill::Location(_) | Fill::Created | Fill::Unknown => None,
+            _ => None,
         }
     }
 
@@ -1055,50 +1136,51 @@ impl GameState for EngineFacts<'_> {
         match self.new_game_fill(quest, alias)? {
             Fill::Empty => Some(None),
             Fill::Location(location) => Some(Some(FormId(location))),
-            Fill::Reference(_) | Fill::Created | Fill::Unknown => None,
+            _ => None,
         }
     }
 
     // The engine runs no quest scripts, so a variable still holds what it started with.
     fn quest_variable(&self, quest: FormId, name: &str) -> Option<f32> {
-        let mut answer = None;
-        for script in self.script_names(quest.0)? {
-            let declared = match self.script_defaults {
-                Some(defaults) => defaults.variable(&script, name).unwrap_or_else(|error| {
-                    let fault = format!("script {script} cannot be read: {error}");
-                    self.faults.borrow_mut().push(fault);
-                    ScriptVariable::NoScript
-                }),
-                None => ScriptVariable::NoScript,
-            };
-            if declared == ScriptVariable::Undeclared {
-                continue;
-            }
-            // A property named `Name` keeps its value in the variable `::Name_var`.
-            let property = authored_properties(self.connection, quest.0, &script)
-                .into_iter()
-                .find(|property| {
-                    format!("::{}_var", property.name).eq_ignore_ascii_case(name)
-                        && !matches!(property.status, PropertyStatus::Removed { .. })
-                });
-            let value = match (property, declared) {
-                (Some(property), _) => match (property.status, property.value) {
-                    (PropertyStatus::Edited, PropertyValue::Int(value)) => value as f32,
-                    (PropertyStatus::Edited, PropertyValue::Float(value)) => value as f32,
-                    (PropertyStatus::Edited, PropertyValue::Bool(value)) => {
-                        f32::from(u8::from(value))
-                    }
-                    _ => return None,
-                },
-                (None, ScriptVariable::Value(value)) => value,
-                (None, _) => continue,
-            };
-            // Which script the condition means is not certain when two of them have the variable.
-            if answer.replace(value).is_some() {
-                return None;
-            }
+        self.authored_variable(&[quest.0], name)
+    }
+
+    // Nothing in the engine puts something into a hand or equips a spell or a shout yet. The
+    // default outfit is worn, so clothes are only excluded for someone who has none of them.
+    fn is_equipped(&self, reference: FormId, item: FormId) -> Option<bool> {
+        if self.is_actor(reference)? && self.record_type(item.0)? == "ARMO" {
+            let count = self.item_count(reference, item)?;
+            return (count == ItemCount::default()).then_some(false);
         }
-        answer
+        Some(false)
+    }
+
+    fn equipped_item_type(&self, reference: FormId, _source: i32) -> Option<u8> {
+        self.is_actor(reference)?.then_some(0)
+    }
+
+    fn equipped_shout(&self, reference: FormId) -> Option<Option<FormId>> {
+        self.is_actor(reference)?.then_some(None)
+    }
+
+    fn equipped_spell_has_keyword(&self, reference: FormId, _: i32, _: FormId) -> Option<bool> {
+        self.is_actor(reference)?.then_some(false)
+    }
+
+    // Creation Kit wiki, `EPTemperingItemIsEnchanted` (revision 23512): 0 outside of tempering, and
+    // the engine has no tempering yet.
+    fn is_tempering_enchanted_item(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    fn is_guard(&self, reference: FormId) -> Option<bool> {
+        let actor = self.actor_part(self.authored_base(reference)?, USE_STATS)?;
+        let class = self.fields(actor.link(b"CNAM")?, "CLAS")?;
+        Some(*class.find(b"DATA")?.get(CLASS_FLAGS)? & GUARD_CLASS != 0)
+    }
+
+    fn script_variable(&self, reference: FormId, name: &str) -> Option<f32> {
+        self.authored_variable(&[self.authored_base(reference)?, reference.0], name)
     }
 
     fn faction_rank(&self, reference: FormId, faction: FormId) -> Option<Option<i8>> {
@@ -2011,8 +2093,9 @@ mod tests {
         running.extend(last.clone());
         running.extend(alias(0, 0, Some((*b"ALUA", COPY))));
         // The reference starts disabled, which this alias does not allow.
-        running.extend(alias(1, 2, Some((*b"ALFR", OUTSIDE))));
-        running.extend(alias(2, 0x82, Some((*b"ALFR", OUTSIDE))));
+        running.extend(alias(1, 2, Some((*b"ALUA", WOMAN))));
+        // An alias that names the reference takes it anyway.
+        running.extend(alias(2, 2, Some((*b"ALFR", OUTSIDE))));
         running.extend(alias(3, 2, None));
         running.extend([
             (*b"ALLS", link(4)),
@@ -2439,6 +2522,20 @@ mod tests {
         };
         assert_eq!(find(CAMP), Some(INSIDE));
         assert_eq!(find(CAMP + 0x100), None);
+
+        // One of the two starts disabled. Only an alias that names it takes it as it is.
+        let several = Candidate::SeveralInLocation {
+            location: CAMP + 0x100,
+            kind: BOSS,
+        };
+        let named = Candidate::Reference(OUTSIDE);
+        let allowed = AliasFlags(0x80);
+        assert_eq!(facts.alias_candidate(several, AliasFlags::default()), None);
+        assert_eq!(facts.alias_candidate(several, allowed), Some(2));
+        assert_eq!(
+            facts.alias_candidate(named, AliasFlags::default()),
+            Some(OUTSIDE)
+        );
         assert_eq!(facts.take_faults(), Vec::<String>::new());
     }
 
@@ -2453,6 +2550,14 @@ mod tests {
             assert_eq!(facts.is_talking_to_player(reference), Some(false));
             assert_eq!(facts.crime_gold(reference, None, Crimes::All), Some(0));
         }
+        for reference in [actor, player] {
+            assert_eq!(facts.equipped_item_type(reference, 1), Some(0));
+            assert_eq!(facts.equipped_shout(reference), Some(None));
+            let has = facts.equipped_spell_has_keyword(reference, 0, FormId(NORD));
+            assert_eq!(has, Some(false));
+        }
+        assert_eq!(facts.equipped_shout(FormId(0x999)), None);
+        assert_eq!(facts.is_tempering_enchanted_item(), Some(false));
         // The player can walk.
         assert_eq!(facts.activity(actor, Activity::Moving), Some(0.0));
         assert_eq!(facts.activity(player, Activity::Moving), None);
@@ -2466,6 +2571,49 @@ mod tests {
             Some(false)
         );
         assert_eq!(facts.is_scene_playing(FormId(QUEST)), None);
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn clothes_are_not_worn_by_someone_without_them() {
+        const ARMOR: u32 = 0x170;
+        let connection = pack_with_quests();
+        insert(&connection, ARMOR, "ARMO", vec![]);
+        insert(&connection, ARMOR + 1, "WEAP", vec![]);
+        let facts = EngineFacts::new(&connection, None, None);
+        let player = FormId(PLAYER_REFERENCE);
+        let count = facts.item_count(player, FormId(ARMOR));
+        let has_none = count.filter(|count| *count == ItemCount::default());
+        let worn = facts.is_equipped(player, FormId(ARMOR));
+        assert_eq!(worn, has_none.map(|_| false));
+        assert_eq!(facts.is_equipped(player, FormId(ARMOR + 1)), Some(false));
+        assert_eq!(facts.is_equipped(player, FormId(0x999)), None);
+    }
+
+    #[test]
+    fn the_class_of_an_actor_says_whether_it_is_a_guard() {
+        const FIRST: u32 = 0x180;
+        let connection = pack();
+        for (at, flags) in [(0, GUARD_CLASS), (1, 0)] {
+            let mut data = vec![0; CLASS_FLAGS];
+            data.push(flags);
+            insert(&connection, FIRST + at, "CLAS", vec![(*b"DATA", data)]);
+            let class = link(FIRST + at);
+            let traits = (*b"ACBS", acbs(false, 0));
+            let actor = vec![traits, (*b"CNAM", class)];
+            insert(&connection, FIRST + 2 + at, "NPC_", actor);
+            let place = format!(
+                "INSERT INTO \"references\" VALUES ({}, 40, NULL, {}, 0, 0, 0, 0, NULL, NULL);",
+                FIRST + 4 + at,
+                FIRST + 2 + at
+            );
+            connection.execute_batch(&place).unwrap();
+            insert(&connection, FIRST + 4 + at, "ACHR", vec![]);
+        }
+        let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(facts.is_guard(FormId(FIRST + 4)), Some(true));
+        assert_eq!(facts.is_guard(FormId(FIRST + 5)), Some(false));
+        assert_eq!(facts.is_guard(FormId(0x999)), None);
         assert_eq!(facts.take_faults(), Vec::<String>::new());
     }
 
@@ -2602,6 +2750,33 @@ mod tests {
         assert_eq!(value(WAITING, "Pace"), None);
         assert_eq!(value(DOUBTFUL, "::Open_var"), Some(1.0));
         assert_eq!(facts.take_faults(), Vec::<String>::new());
+
+        // The reference has its own value for one property, and another spelling of the script.
+        connection
+            .execute_batch(
+                "INSERT INTO scripts VALUES (273, 'child'), (273, 'missing'), (512, 'Child');
+                 INSERT INTO script_properties VALUES (273, 'child', 0, 'Count', 3, 1, 1),
+                    (273, 'missing', 0, 'Open', 5, 1, 1), (512, 'Child', 0, 'Count', 3, 1, 1);
+                 INSERT INTO script_property_values VALUES
+                    (273, 'child', 0, 0, NULL, NULL, NULL, 8, NULL, NULL),
+                    (273, 'missing', 0, 0, NULL, NULL, NULL, NULL, NULL, 1),
+                    (512, 'Child', 0, 0, NULL, NULL, NULL, 9, NULL, NULL);",
+            )
+            .unwrap();
+        let value = |name| facts.script_variable(FormId(INSIDE), name);
+        assert_eq!(value("::Count_var"), Some(9.0));
+        assert_eq!(value("::Open_var"), Some(1.0));
+        assert_eq!(value("nothing"), None);
+
+        // Their scripts ran.
+        let mut scripts = WorldState::default();
+        scripts.attached.extend([INSIDE, RUNNING]);
+        let changed =
+            EngineFacts::new(&connection, Some(&scripts), None).with_script_defaults(&defaults);
+        let [inside, running, waiting] = [INSIDE, RUNNING, WAITING].map(FormId);
+        assert_eq!(changed.script_variable(inside, "::Count_var"), None);
+        assert_eq!(changed.quest_variable(running, "::Count_var"), None);
+        assert_eq!(changed.quest_variable(waiting, "::Count_var"), Some(3.0));
 
         let without = EngineFacts::new(&connection, None, None);
         assert_eq!(

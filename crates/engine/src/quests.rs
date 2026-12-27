@@ -26,7 +26,7 @@ const FILL_TAGS: [[u8; 4]; 10] = [
 
 /// The `FNAM` flags of an alias.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AliasFlags(u16);
+pub struct AliasFlags(pub u16);
 
 impl AliasFlags {
     const OPTIONAL: u16 = 0x2;
@@ -58,6 +58,9 @@ pub enum Candidate {
     UniqueActor(u32),
     /// The reference of this type in a location.
     InLocation { location: u32, kind: u32 },
+    /// Like [`Candidate::InLocation`], but with several references that can all fill the alias. The
+    /// answer is their number.
+    SeveralInLocation { location: u32, kind: u32 },
     /// A new object of this record.
     NewObject(u32),
 }
@@ -70,6 +73,8 @@ pub enum Fill {
     Location(u32),
     /// A reference that the quest created.
     Created,
+    /// One of several references. The engine cannot tell which one.
+    OneOfSeveral,
     /// The engine cannot tell.
     Unknown,
 }
@@ -296,7 +301,10 @@ impl QuestStart {
         find: &impl Fn(Candidate, AliasFlags) -> Option<u32>,
     ) -> Fill {
         let place = alias.create_at.and_then(|place| self.aliases.get(&place));
-        let is_placed = matches!(place, Some(Fill::Reference(_) | Fill::Created));
+        let is_placed = matches!(
+            place,
+            Some(Fill::Reference(_) | Fill::Created | Fill::OneOfSeveral)
+        );
         if is_placed && find(Candidate::NewObject(object), alias.flags).is_some() {
             Fill::Created
         } else {
@@ -316,8 +324,28 @@ impl QuestStart {
         match (location, alias.kind) {
             (Some(Fill::Location(location)), Some(kind)) => {
                 let location = *location;
-                self.reference(Candidate::InLocation { location, kind }, alias, find)
+                match self.reference(Candidate::InLocation { location, kind }, alias, find) {
+                    Fill::Unknown => {
+                        let several = Candidate::SeveralInLocation { location, kind };
+                        self.one_of_several(several, alias, find)
+                    }
+                    fill => fill,
+                }
             }
+            _ => Fill::Unknown,
+        }
+    }
+
+    /// Whether one of several references is left for an alias, whatever the earlier ones took.
+    fn one_of_several(
+        &self,
+        candidate: Candidate,
+        alias: &Alias,
+        find: &impl Fn(Candidate, AliasFlags) -> Option<u32>,
+    ) -> Fill {
+        let is_free = self.with_game || alias.flags.has(AliasFlags::ALLOW_RESERVED);
+        match find(candidate, alias.flags).and_then(|count| usize::try_from(count).ok()) {
+            Some(count) if is_free && count > self.aliases.len() => Fill::OneOfSeveral,
             _ => Fill::Unknown,
         }
     }
@@ -353,8 +381,8 @@ impl QuestStart {
             let forced = aliases.iter().any(|other| other.forces == Some(id));
             let holder = match self.aliases.get(&id) {
                 Some(Fill::Reference(reference)) => Some(Holder::Reference(*reference)),
-                Some(Fill::Unknown) | None if forced => Some(Holder::Anyone),
-                Some(Fill::Unknown) | None => alias.possible_holder(),
+                Some(Fill::Unknown | Fill::OneOfSeveral) | None if forced => Some(Holder::Anyone),
+                Some(Fill::Unknown | Fill::OneOfSeveral) | None => alias.possible_holder(),
                 Some(Fill::Empty | Fill::Location(_) | Fill::Created) => None,
             };
             if let Some(holder) = holder {
@@ -436,7 +464,7 @@ impl QuestStart {
     pub fn filled_references(&self) -> impl Iterator<Item = (u16, u32)> {
         self.aliases.iter().filter_map(|(alias, fill)| match fill {
             Fill::Reference(reference) => Some((*alias, *reference)),
-            Fill::Empty | Fill::Location(_) | Fill::Created | Fill::Unknown => None,
+            _ => None,
         })
     }
 
@@ -505,7 +533,12 @@ mod tests {
             Candidate::Reference(id) => (id != 0x999 || flags.allows_disabled()).then_some(id),
             Candidate::UniqueActor(ACTOR) => Some(PLACED),
             Candidate::UniqueActor(_) => None,
-            Candidate::InLocation { location, kind } => (location == TOWN).then_some(kind),
+            Candidate::InLocation { location, kind } => {
+                (location == TOWN && kind != 0x203).then_some(kind)
+            }
+            Candidate::SeveralInLocation { location, kind } => {
+                (location == TOWN && kind == 0x203).then_some(3)
+            }
             Candidate::NewObject(object) => (object != 0x998).then_some(object),
         })
         .unwrap()
@@ -606,6 +639,25 @@ mod tests {
                 assert_eq!(read(&fields).new_game(), None);
             }
         }
+    }
+
+    #[test]
+    fn one_of_several_references_fills_an_alias_while_enough_are_left() {
+        let mut fields = quest(1);
+        fields.push(field(b"ALLS", &[0; 4]));
+        fields.push(field(b"FNAM", &[0; 4]));
+        fields.push(field(b"ALFL", &TOWN.to_le_bytes()));
+        fields.push(field(b"ALED", &[]));
+        for id in 1..3 {
+            fields.extend(alias(id, 0, &[(b"ALFA", 0), (b"ALRT", 0x203)]));
+        }
+        let start = read(&fields);
+        assert_eq!(start.alias(2), Some(Fill::OneOfSeveral));
+        assert_eq!(start.filled_references().count(), 0);
+        assert!(start.new_game().is_some());
+        // The earlier aliases can hold all three.
+        fields.extend(alias(3, 0, &[(b"ALFA", 0), (b"ALRT", 0x203)]));
+        assert_eq!(read(&fields).new_game(), None);
     }
 
     #[test]

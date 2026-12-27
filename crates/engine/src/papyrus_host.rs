@@ -117,6 +117,8 @@ pub struct WorldState {
     /// The quests that scripts changed. The others are as a new game starts them.
     pub quests: HashMap<u32, QuestState>,
     pub map_markers: BTreeSet<u32>,
+    /// References and quests whose scripts were attached. Their variables can have changed.
+    pub attached: HashSet<u32>,
     /// Reference bound to each (quest, alias id).
     pub aliases: HashMap<(u32, u16), u32>,
     pub effects: Vec<Effect>,
@@ -284,7 +286,6 @@ pub struct PapyrusHost {
     forms: Rc<dyn FormSource>,
     log: Rc<RefCell<Vec<LogLine>>>,
     allowed: Option<HashSet<String>>,
-    attached: HashSet<u32>,
 }
 
 impl PapyrusHost {
@@ -369,7 +370,6 @@ impl PapyrusHost {
             forms,
             log,
             allowed: config.allowed,
-            attached: HashSet::new(),
         })
     }
 
@@ -454,7 +454,7 @@ impl PapyrusHost {
     ) -> AttachReport {
         self.budget.reset();
         let mut report = AttachReport::default();
-        if self.attached.contains(&form_id) {
+        if self.is_attached(form_id) {
             for event in events.iter().filter(|event| **event != "OnInit") {
                 self.send_to_form(form_id, event, &[]);
             }
@@ -483,7 +483,7 @@ impl PapyrusHost {
             return report;
         }
         report.first_attach = true;
-        self.attached.insert(form_id);
+        self.world().attached.insert(form_id);
         let instantiate: Function = match self.runtime.get("instantiate") {
             Ok(function) => function,
             Err(_) => return report,
@@ -1005,7 +1005,7 @@ impl PapyrusHost {
     }
 
     pub fn is_attached(&self, reference: u32) -> bool {
-        self.attached.contains(&reference)
+        self.world().attached.contains(&reference)
     }
 }
 
@@ -1517,7 +1517,7 @@ fn alias_reference(
     let start = forms.quest_start(quest)?;
     match start.new_game()?.running.then(|| start.alias(alias))?? {
         Fill::Reference(reference) => Some(reference),
-        Fill::Empty | Fill::Location(_) | Fill::Created | Fill::Unknown => None,
+        _ => None,
     }
 }
 

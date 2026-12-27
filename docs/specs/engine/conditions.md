@@ -39,11 +39,16 @@ rules has been compared with the running game.
 | Undead | The keyword `ActorTypeUndead`. The player never is |
 | Magic effect | The abilities of the actor, of its race and of its perks, because no spell is cast yet |
 | Current package, and what it allows or offers | None, because the engine runs no packages yet |
+| Guard | The class of the actor (`CNAM`) through its templates: bit 0 of the last byte of `CLAS/DATA` |
+| Item in a hand, equipped spell or shout | None, because the engine puts nothing into a hand yet |
+| Equipped item | "No", also for clothes that the actor does not have |
+| Kind of the used furniture | "No" for an actor that does not sit |
+| Tempering an enchanted item | "No", because the engine has no tempering yet (EPTemperingItemIsEnchanted, 23512) |
 | Reference types of a location, and how many of them live | `LCSR` and `ACSR` of the location, and the placed references |
 | Random number | A generator with a seed from the caller |
 | Dead | The flag "starts dead" of the placed actor. The player is alive |
 | Quest stage, quest running, quest completed, quest alias | Script state, then the start of a new game ([quests](quests.md)) |
-| Script variable of a quest | The property in the record, then the value in the converted script |
+| Script variable of a quest or a reference | The property in the record, then the value in the converted script. A reference comes before its base record |
 
 These cases have no answer:
 
@@ -63,7 +68,8 @@ These cases have no answer:
 - Whether the player walks or sprints.
 - The skills of every actor but the player, and the other actor values.
 - An actor value that an ability changes.
-- Everything about equipment, the data of packages and story events.
+- Clothes that an actor has. It is open which of them the actor wears.
+- The data of packages and story events.
 
 The answers "nothing goes on" describe this engine and not the original game, where some actors are
 busy from the first moment. A system that makes actors act has to give its state to `EngineFacts`.
@@ -72,6 +78,10 @@ The keywords of a race count for its actors. The pages of the wiki do not say so
 the page of the race (24677) calls them the keywords of all its actors, and the page of
 `GetIsCreature` (23364) uses `HasKeyword` for a keyword of this kind. The records agree: conditions ask
 actors for keywords that only races have.
+
+The meaning of the bit for guards comes from the records. Four classes have it, and those are the ones
+whose editor id starts with `Guard`. Two other classes say in their name that they are no guards, and
+they do not have it.
 
 An empty alias is not the location of a reference that has one, and not the subject itself. It is
 open how the game compares it with a reference that has no location either.

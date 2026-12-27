@@ -338,6 +338,14 @@ pub enum ConditionFunction {
     GetRefTypeCount(LifeState),
     /// Number of living or dead references of a type in the location that fills a quest alias.
     GetLocAliasRefTypeCount(LifeState),
+    /// Whether the class of the subject is one of guards.
+    IsGuard,
+    /// Whether the spell that the subject has equipped has a keyword.
+    SpellHasKeyword,
+    /// Whether the subject uses furniture of a kind.
+    IsFurnitureAnimType,
+    /// Value of a script variable of a reference.
+    GetVMScriptVariable,
 }
 
 impl ConditionFunction {
@@ -425,6 +433,10 @@ impl ConditionFunction {
             601 => Self::GetLocAliasRefTypeCount(LifeState::Alive),
             640 => Self::GetActorValuePercent,
             715 => Self::IsUndead,
+            125 => Self::IsGuard,
+            596 => Self::SpellHasKeyword,
+            613 => Self::IsFurnitureAnimType,
+            630 => Self::GetVMScriptVariable,
             _ => return Activity::from_number(number).map(Self::Activity),
         })
     }
@@ -441,6 +453,7 @@ impl ConditionFunction {
                 | Self::HasAssociationType
                 | Self::GetInSameCell
                 | Self::GetTargetHeight
+                | Self::GetVMScriptVariable
         )
     }
 }
@@ -490,9 +503,8 @@ pub trait GameState {
         None
     }
 
-    /// Whether the base record of a reference has a keyword. The wiki names only the base record.
-    /// Whether an actor also gets the keywords of its race is unverified, so return `None` when
-    /// only the race has it.
+    /// Whether the base record of a reference has a keyword. An actor also has the keywords of its
+    /// race.
     fn has_keyword(&self, _reference: FormId, _keyword: FormId) -> Option<bool> {
         None
     }
@@ -789,6 +801,27 @@ pub trait GameState {
         None
     }
 
+    /// Whether the spell of a casting source has a keyword. `Some(false)` when no spell is equipped
+    /// there.
+    fn equipped_spell_has_keyword(
+        &self,
+        _reference: FormId,
+        _source: i32,
+        _keyword: FormId,
+    ) -> Option<bool> {
+        None
+    }
+
+    /// Whether the class of a reference is one of guards.
+    fn is_guard(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// The value of a script variable of a reference, by the name that the compiled script has.
+    fn script_variable(&self, _reference: FormId, _name: &str) -> Option<f32> {
+        None
+    }
+
     /// Whether a reference has a spell.
     fn has_spell(&self, _reference: FormId, _spell: FormId) -> Option<bool> {
         None
@@ -931,6 +964,37 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                     game.quest_variable(record(call, 0)?, name),
                     "the quest variable",
                 )
+            }
+            // Creation Kit wiki, `GetVMScriptVariable` (revision 25341).
+            ConditionFunction::GetVMScriptVariable => {
+                let name = parameter(call, 1)
+                    .text
+                    .as_deref()
+                    .ok_or(UnknownReason::ParameterMissing(1))?;
+                fact(
+                    game.script_variable(reference(game, call)?, name),
+                    "the script variable",
+                )
+            }
+            // Creation Kit wiki, `IsGuard` (revision 12330).
+            ConditionFunction::IsGuard => {
+                yes_no(game.is_guard(subject(call)?), "the class of the subject")
+            }
+            // Creation Kit wiki, `SpellHasKeyword` (revision 16048).
+            ConditionFunction::SpellHasKeyword => {
+                let (source, keyword) = (number(call, 0)?, record(call, 1)?);
+                yes_no(
+                    game.equipped_spell_has_keyword(subject(call)?, source, keyword),
+                    "the equipped spell",
+                )
+            }
+            // The numbers of the kinds are not described, so only "none" has an answer.
+            ConditionFunction::IsFurnitureAnimType => {
+                number(call, 0)?;
+                match fact(game.sitting(subject(call)?), "whether the subject sits")? {
+                    0 => Ok(truth(false)),
+                    _ => Err(UnknownReason::Unsettled("the kind of the furniture")),
+                }
             }
             ConditionFunction::GetDistance => {
                 let subject = subject(call)?;
