@@ -537,6 +537,7 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                     game.faction_rank(subject(call)?, faction),
                     "the faction rank",
                 )
+                // retail-default: Creation Kit wiki, GetFactionRank: -1 outside the faction.
                 .map(|rank| rank.map_or(-1.0, f32::from))
             }
             ConditionFunction::GetIsReference => {
