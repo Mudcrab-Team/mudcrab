@@ -145,6 +145,42 @@ fn ask_both(
 fn every_function() -> Vec<ConditionItem> {
     let none = Parameter::default;
     vec![
+        condition(682, form(RECORD), none()),
+        condition(722, form(RECORD), none()),
+        condition(117, form(RECORD), none()),
+        condition(132, form(RECORD), none()),
+        condition(444, form(RECORD), none()),
+        condition(699, form(RECORD), none()),
+        condition(223, form(RECORD), none()),
+        condition(604, number(1), number(0)),
+        condition(639, form(OTHER), number(1)),
+        condition(6, number(90), none()),
+        condition(353, none(), none()),
+        condition(641, none(), none()),
+        condition(698, none(), none()),
+        condition(731, none(), none()),
+        condition(5, none(), none()),
+        condition(157, none(), none()),
+        condition(491, none(), none()),
+        condition(203, none(), none()),
+        condition(470, none(), none()),
+        condition(323, none(), none()),
+        condition(589, none(), none()),
+        condition(513, none(), none()),
+        condition(707, none(), none()),
+        condition(627, none(), none()),
+        condition(499, none(), none()),
+        condition(91, none(), none()),
+        condition(274, none(), none()),
+        condition(226, none(), none()),
+        condition(227, none(), none()),
+        condition(706, none(), none()),
+        condition(108, none(), none()),
+        condition(398, none(), none()),
+        condition(644, none(), none()),
+        condition(163, none(), none()),
+        condition(162, none(), none()),
+        condition(408, none(), none()),
         condition(1, form(RECORD), none()),
         condition(14, number(1), none()),
         condition(18, none(), none()),
@@ -451,7 +487,7 @@ fn a_missing_subject_or_quest_is_reported() {
     for item in &every_function() {
         let about_subject = ![
             18, 56, 58, 59, 62, 74, 75, 77, 84, 130, 131, 149, 248, 266, 543, 550, 576, 605, 606,
-            610, 629, 659, 591, 592, 600, 601, 630, 358, 612,
+            610, 629, 659, 591, 592, 600, 601, 630, 358, 612, 117, 132,
         ]
         .contains(&item.function);
         let answer = Functions(&Empty).function(Call {
@@ -469,7 +505,7 @@ fn a_missing_subject_or_quest_is_reported() {
         });
         assert_eq!(
             answer == Err(UnknownReason::NoQuest),
-            [181, 360, 566, 567, 600, 601, 605, 610].contains(&item.function),
+            [181, 360, 566, 567, 600, 601, 604, 605, 610].contains(&item.function),
             "{item:?}"
         );
     }
@@ -484,8 +520,11 @@ fn the_alias_and_package_data_flags_are_reported() {
                 item: &item,
                 scope: SCOPE,
             });
-            // The flags change a reference parameter; for the others their effect is open.
-            if [1, 32, 136, 258, 259, 403, 630, 650, 720].contains(&item.function) {
+            // The flags change a reference parameter. They cannot matter without a parameter, or
+            // for one that is the number of an alias anyway. For the others their effect is open.
+            let named = [1, 32, 136, 258, 259, 403, 630, 639, 650, 720];
+            let without = [46, 255, 566, 604, 605];
+            if named.contains(&item.function) || without.contains(&item.function) {
                 assert!(matches!(answer, Err(UnknownReason::Fact(_))), "{item:?}");
             } else {
                 assert!(
@@ -1014,6 +1053,162 @@ fn package_data_can_name_the_reference() {
     assert!(matches!(other, Err(UnknownReason::Fact(_))));
     let nothing = ask(4, |_, scope| scope.package = None);
     assert!(matches!(nothing, Err(UnknownReason::Fact(_))));
+}
+
+/// The actor stands at a marker in the town and wears two pieces with the keyword.
+struct Yard;
+
+impl GameState for Yard {
+    fn worn_with_keyword(&self, _reference: FormId, keyword: FormId) -> Option<u32> {
+        Some(if keyword == RECORD { 2 } else { 0 })
+    }
+    fn is_cell_in_region(&self, reference: FormId, region: FormId) -> Option<bool> {
+        Some(reference == FormId(0x14) && region == RECORD)
+    }
+    fn faction_rank(&self, reference: FormId, _faction: FormId) -> Option<Option<i8>> {
+        Some((reference == FormId(0x14)).then_some(1))
+    }
+    fn form_list(&self, record: FormId) -> Option<Vec<FormId>> {
+        Game::default().form_list(record)
+    }
+    fn is_in_location(&self, _reference: FormId, location: FormId) -> Option<bool> {
+        (location != HOLD).then_some(location == OTHER)
+    }
+    fn location(&self, reference: FormId) -> Option<Option<FormId>> {
+        Some((reference == ACTOR).then_some(TOWN))
+    }
+    fn alias_reference(&self, _quest: FormId, alias: i32) -> Option<Option<FormId>> {
+        Some(Some(if alias == 1 { ACTOR } else { OTHER }))
+    }
+    fn distance(&self, _from: FormId, to: FormId) -> Option<f32> {
+        (to == OTHER).then_some(100.0)
+    }
+    fn package_number(&self, _package: FormId, input: i32) -> Option<f32> {
+        (input == 10).then_some(150.0)
+    }
+    fn package_reference(&self, _scope: Scope, _input: i32) -> Option<Option<FormId>> {
+        Some(Some(OTHER))
+    }
+    fn place(&self, _reference: FormId) -> Option<[f32; 3]> {
+        Some([1.0, 2.0, 3.0])
+    }
+    fn is_actor(&self, reference: FormId) -> Option<bool> {
+        Some(reference == ACTOR)
+    }
+    fn is_unique(&self, _reference: FormId) -> Option<bool> {
+        Some(true)
+    }
+    fn may_fly(&self, _reference: FormId) -> Option<bool> {
+        Some(false)
+    }
+    fn has_flight_heights(&self, _reference: FormId) -> Option<bool> {
+        Some(true)
+    }
+    fn has_magic_effect_keyword(&self, _reference: FormId, keyword: FormId) -> Option<bool> {
+        Some(keyword == RECORD)
+    }
+    fn is_spell_target(&self, _reference: FormId, spell: FormId) -> Option<bool> {
+        Some(spell == RECORD)
+    }
+    fn is_locked(&self, _reference: FormId) -> Option<bool> {
+        Some(true)
+    }
+    fn open_state(&self, _reference: FormId) -> Option<u8> {
+        Some(3)
+    }
+    fn map_marker(&self, _reference: FormId) -> Option<u8> {
+        Some(2)
+    }
+    fn destruction_stage(&self, reference: FormId) -> Option<u8> {
+        Some(if reference == ACTOR { 0 } else { 1 })
+    }
+}
+
+#[test]
+fn functions_about_clothes_places_and_doors() {
+    let none = Parameter::default;
+    let ask = |function, first, second| {
+        let item = condition(function, first, second);
+        Functions(&Yard).function(Call {
+            item: &item,
+            scope: SCOPE,
+        })
+    };
+    let limit = |distance: f32| Parameter {
+        raw: Some(distance.to_bits()),
+        ..Parameter::default()
+    };
+    for (function, first, second, expected) in [
+        (682, form(RECORD), none(), 1.0),
+        (682, form(OTHER), none(), 0.0),
+        (722, form(OTHER), none(), 0.0),
+        (117, form(RECORD), none(), 1.0),
+        (117, form(OTHER), none(), 0.0),
+        (132, form(RECORD), none(), 1.0),
+        (71, form(RECORD), none(), 0.0),
+        (444, form(LIST), none(), 1.0),
+        (444, form(RECORD), none(), 0.0),
+        (604, number(1), number(0), 1.0),
+        (604, number(2), number(0), 0.0),
+        (639, form(OTHER), limit(100.5), 1.0),
+        (639, form(OTHER), limit(100.0), 0.0),
+        (6, number(i32::from(b'X')), none(), 1.0),
+        (6, number(i32::from(b'Z')), none(), 3.0),
+        (353, none(), none(), 1.0),
+        (641, none(), none(), 1.0),
+        (698, none(), none(), 0.0),
+        (731, none(), none(), 1.0),
+        (699, form(RECORD), none(), 1.0),
+        (223, form(OTHER), none(), 0.0),
+        (5, none(), none(), 1.0),
+        (157, none(), none(), 3.0),
+        (491, none(), none(), 2.0),
+        (203, none(), none(), 0.0),
+        (470, none(), none(), 0.0),
+    ] {
+        let answer = ask(function, first, second);
+        assert_eq!(answer, Ok(expected), "{function}");
+    }
+    // Two pieces have the keyword, but a shield would not count.
+    let pieces = ask(722, form(RECORD), none());
+    assert!(matches!(pieces, Err(UnknownReason::Unsettled(_))));
+    let axis = ask(6, number(1), none());
+    assert!(matches!(axis, Err(UnknownReason::Unsettled(_))));
+    // One location of a list without an answer leaves it open.
+    let place = ask(444, form(HOLD), none());
+    assert!(matches!(place, Err(UnknownReason::Fact(_))));
+}
+
+#[test]
+fn a_distance_can_come_from_package_data() {
+    let mut item = condition(639, number(14), number(10));
+    item.flags = Flags::USE_PACKAGE_DATA;
+    let ask = |scope| Functions(&Yard).function(Call { item: &item, scope });
+    assert_eq!(ask(SCOPE), Ok(1.0));
+    let package = None;
+    let nothing = ask(Scope { package, ..SCOPE });
+    assert!(matches!(nothing, Err(UnknownReason::Fact(_))));
+}
+
+#[test]
+fn an_empty_reference_is_the_target() {
+    let item = condition(1, number(0), Parameter::default());
+    let ask = |target| {
+        let scope = Scope { target, ..SCOPE };
+        Functions(&Yard).function(Call { item: &item, scope })
+    };
+    assert_eq!(ask(Some(OTHER)), Ok(100.0));
+    assert!(matches!(ask(None), Err(UnknownReason::Unsettled(_))));
+}
+
+#[test]
+fn the_flags_for_references_do_not_matter_without_one() {
+    let mut item = condition(566, number(1), Parameter::default());
+    item.flags = Flags::USE_ALIASES;
+    let ask = |item: &ConditionItem| Functions(&Yard).function(Call { item, scope: SCOPE });
+    assert_eq!(ask(&item), Ok(1.0));
+    item.function = 117;
+    assert!(matches!(ask(&item), Err(UnknownReason::Unsettled(_))));
 }
 
 /// The actor fights and sneaks, and it rains.

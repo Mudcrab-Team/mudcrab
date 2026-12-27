@@ -50,6 +50,7 @@ const STARTS_DEAD: u32 = 0x200;
 /// `NPC_/ACBS` flag of a female actor.
 const ACBS_FEMALE: u32 = 0x1;
 const ACBS_ESSENTIAL: u32 = 0x2;
+const ACBS_UNIQUE: u32 = 0x20;
 /// The level of the actor is a multiple of the player's level.
 const ACBS_LEVEL_OF_PLAYER: u32 = 0x80;
 const ACBS_GHOST: u32 = 0x2000_0000;
@@ -57,6 +58,11 @@ const ACBS_LEVEL: usize = 8;
 /// Offset of the flags in `RACE/DATA`, and the flag of a race of children.
 const RACE_FLAGS: usize = 32;
 const RACE_CHILD: u32 = 0x4;
+/// Only the races of dragons have it in the vanilla records.
+const RACE_FLIES: u32 = 0x80;
+/// Flags of a map marker (`FNAM`), as xEdit names them.
+const MARKER_VISIBLE: u32 = 0x1;
+const MARKER_TRAVEL: u32 = 0x2;
 /// Offset of the flags for the kind of weather in `WTHR/DATA`.
 const WEATHER_FLAGS: usize = 11;
 /// Offset of the template flags in `NPC_/ACBS`, and the flags for the parts that are read here.
@@ -240,6 +246,15 @@ struct Relationship {
     /// 0 for lover up to 8 for archnemesis.
     rank: u8,
     association: u32,
+}
+
+/// Parts of a row of `reference_details`.
+#[derive(Default)]
+struct Details {
+    locked: bool,
+    open: bool,
+    is_marker: bool,
+    marker: Option<u32>,
 }
 
 /// The relationships by their two actor records, the lower id first.
@@ -989,6 +1004,85 @@ impl<'a> EngineFacts<'a> {
         (!open).then_some(false)
     }
 
+    /// Whether a piece of armor has a keyword, itself or in the record that it is made from.
+    fn is_armor_with_keyword(&self, item: u32, keyword: FormId) -> Option<bool> {
+        if self.record_type(item)? != "ARMO" {
+            return Some(false);
+        }
+        let armor = self.fields(item, "ARMO")?;
+        let has = |fields: &Fields| fields.links(b"KWDA").contains(&keyword.0);
+        if has(&armor) {
+            return Some(true);
+        }
+        match armor.link(b"TNAM") {
+            Some(template) => Some(has(&self.fields(template, "ARMO")?)),
+            None => Some(false),
+        }
+    }
+
+    /// Everything that an actor may have on: what it carries, its outfit and its skin.
+    fn possible_clothes(&self, reference: FormId) -> Option<HashSet<u32>> {
+        let owner = self.actor_part(self.authored_base(reference)?, USE_INVENTORY)?;
+        let mut entries: Vec<u32> = owner.all(b"CNTO").filter_map(linked).collect();
+        if let Some(outfit) = owner.link(b"DOFT") {
+            entries.extend(self.fields(outfit, "OTFT")?.links(b"INAM"));
+        }
+        let mut clothes = HashSet::new();
+        for entry in entries {
+            clothes.extend(self.possible_items(entry)?.iter());
+        }
+        let traits = self.traits(reference)?;
+        clothes.extend(traits.link(b"WNAM"));
+        clothes.extend(self.fields(traits.link(b"RNAM")?, "RACE")?.link(b"WNAM"));
+        if let Some(scripts) = self.scripts {
+            let added = scripts
+                .items
+                .keys()
+                .filter(|(owner, _)| *owner == reference.0);
+            clothes.extend(added.map(|(_, item)| *item));
+        }
+        for gift in self.givers().keys() {
+            if let Gift::Item(item) = gift
+                && self.may_be_given(reference, *gift)
+            {
+                clothes.insert(*item);
+            }
+        }
+        Some(clothes)
+    }
+
+    fn race_flags(&self, reference: FormId) -> Option<u32> {
+        let race = self.fields(self.race(reference)??.0, "RACE")?;
+        let flags = race.find(b"DATA")?.get(RACE_FLAGS..)?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*flags))
+    }
+
+    /// Lock level, open by default, map marker and its flags of a placed reference. Only references
+    /// with something of the kind have a row.
+    fn details(&self, reference: FormId) -> Option<Details> {
+        self.authored_base(reference)?;
+        let row = self
+            .connection
+            .prepare_cached(
+                "SELECT lock_level IS NOT NULL, open_by_default, map_marker, map_marker_flags
+                 FROM reference_details WHERE reference_id = ?1",
+            )
+            .and_then(|mut statement| {
+                statement
+                    .query_row([reference.0], |row| {
+                        Ok(Details {
+                            locked: row.get(0)?,
+                            open: row.get(1)?,
+                            is_marker: row.get(2)?,
+                            marker: row.get(3)?,
+                        })
+                    })
+                    .optional()
+            });
+        // silent-ok: a reference without a row has none of the details.
+        self.read(row.map(|details| Some(details.unwrap_or_default())))
+    }
+
     /// Whether a magic effect changes an actor value.
     fn changes_value(&self, effect: u32, value: i32) -> Option<bool> {
         let fields = self.fields(effect, "MGEF")?;
@@ -1294,6 +1388,135 @@ impl GameState for EngineFacts<'_> {
         self.is_actor(reference)?.then_some(false)
     }
 
+    // It is open which clothes an actor wears, so only someone who has none of the kind is certain.
+    fn worn_with_keyword(&self, reference: FormId, keyword: FormId) -> Option<u32> {
+        if !self.is_actor(reference)? {
+            return None;
+        }
+        for item in self.possible_clothes(reference)? {
+            if self.is_armor_with_keyword(item, keyword)? {
+                return None;
+            }
+        }
+        Some(0)
+    }
+
+    fn is_cell_in_region(&self, reference: FormId, region: FormId) -> Option<bool> {
+        let cell = self.cell(reference)?;
+        let row = self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM cell_regions WHERE cell_id = ?1 AND region_id = ?2)",
+            )
+            .and_then(|mut statement| {
+                statement.query_row([cell.0, region.0], |row| row.get::<_, bool>(0))
+            });
+        self.read(row.map(Some))
+    }
+
+    fn place(&self, reference: FormId) -> Option<[f32; 3]> {
+        self.position(reference).map(|(_, place)| place)
+    }
+
+    fn is_actor(&self, reference: FormId) -> Option<bool> {
+        Self::is_actor(self, reference)
+    }
+
+    fn is_unique(&self, reference: FormId) -> Option<bool> {
+        let own = self.fields(self.authored_base(reference)?, "NPC_")?;
+        let own = u32::from_le_bytes(*own.find(b"ACBS")?.first_chunk::<4>()?);
+        // It is open which part of a template the flag belongs to.
+        let of_template = self.actor_flags(reference, USE_BASE_DATA)?;
+        ((own ^ of_template) & ACBS_UNIQUE == 0).then_some(own & ACBS_UNIQUE != 0)
+    }
+
+    // What else keeps a dragon on the ground is not known here.
+    fn may_fly(&self, reference: FormId) -> Option<bool> {
+        let can = self.is_actor(reference)? && self.race_flags(reference)? & RACE_FLIES != 0;
+        (!can).then_some(false)
+    }
+
+    fn has_flight_heights(&self, reference: FormId) -> Option<bool> {
+        let Some(world) = self.worldspace(reference)? else {
+            return Some(false);
+        };
+        Some(self.fields(world.0, "WRLD")?.find(b"MHDT").is_some())
+    }
+
+    fn has_magic_effect_keyword(&self, reference: FormId, keyword: FormId) -> Option<bool> {
+        if !self.is_actor(reference)? {
+            return None;
+        }
+        self.has_effect(reference, |effect| {
+            let keywords = self.fields(effect, "MGEF")?.links(b"KWDA");
+            Some(keywords.contains(&keyword.0))
+        })
+    }
+
+    // Nothing in the engine casts a spell, eats or drinks yet, so only abilities work on an actor.
+    fn is_spell_target(&self, reference: FormId, spell: FormId) -> Option<bool> {
+        if !self.is_actor(reference)? {
+            return None;
+        }
+        match self.record_type(spell.0)?.as_str() {
+            "ALCH" | "INGR" => return Some(false),
+            "SPEL" => {}
+            _ => return None,
+        }
+        let mut known = self.known_spells(reference)?;
+        known.extend(self.perk_abilities(reference)?);
+        if known.contains(&spell.0) {
+            let is_ability = !self.ability_effects(spell.0)?.is_empty();
+            return is_ability.then_some(true);
+        }
+        let leveled = |entry: &u32| self.record_type(*entry).as_deref() == Some("LVSP");
+        let open = known.iter().any(leveled) || self.may_be_given(reference, Gift::Spell(spell.0));
+        (!open).then_some(false)
+    }
+
+    fn is_locked(&self, reference: FormId) -> Option<bool> {
+        let changed = self
+            .scripts
+            .and_then(|scripts| scripts.locked.get(&reference.0));
+        match changed {
+            Some(locked) => Some(*locked),
+            None => Some(self.details(reference)?.locked),
+        }
+    }
+
+    // Nothing in the engine opens or closes a door yet. Load doors only lead somewhere.
+    fn open_state(&self, reference: FormId) -> Option<u8> {
+        if self.record_type(self.authored_base(reference)?)? != "DOOR" {
+            return Some(0);
+        }
+        Some(if self.details(reference)?.open { 1 } else { 3 })
+    }
+
+    fn map_marker(&self, reference: FormId) -> Option<u8> {
+        let details = self.details(reference)?;
+        if !details.is_marker {
+            return Some(0);
+        }
+        let flags = details.marker?;
+        // A script can show a marker, but the engine has no map that keeps it.
+        if self
+            .scripts
+            .is_some_and(|scripts| scripts.map_markers.contains(&reference.0))
+        {
+            return None;
+        }
+        Some(match (flags & MARKER_VISIBLE, flags & MARKER_TRAVEL) {
+            (0, _) => 0,
+            (_, 0) => 1,
+            _ => 2,
+        })
+    }
+
+    // Nothing in the engine damages an object yet.
+    fn destruction_stage(&self, reference: FormId) -> Option<u8> {
+        self.authored_base(reference).map(|_| 0)
+    }
+
     // Creation Kit wiki, `IsPlayerMovingIntoNewSpace` (revision 12504): 1 only in the loading
     // screen. The engine asks no conditions there.
     fn is_player_changing_place(&self) -> Option<bool> {
@@ -1447,7 +1670,10 @@ impl GameState for EngineFacts<'_> {
     fn activity(&self, reference: FormId, activity: Activity) -> Option<f32> {
         let moves = matches!(
             activity,
-            Activity::Moving | Activity::Sprinting | Activity::MovementSpeed
+            Activity::Moving
+                | Activity::MovementDirection
+                | Activity::Sprinting
+                | Activity::MovementSpeed
         );
         let known = self.is_actor(reference)? && !(moves && reference.0 == PLAYER_REFERENCE);
         known.then_some(0.0)
@@ -1808,9 +2034,7 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn is_child(&self, reference: FormId) -> Option<bool> {
-        let race = self.fields(self.race(reference)??.0, "RACE")?;
-        let flags = race.find(b"DATA")?.get(RACE_FLAGS..)?.first_chunk::<4>()?;
-        Some(u32::from_le_bytes(*flags) & RACE_CHILD != 0)
+        Some(self.race_flags(reference)? & RACE_CHILD != 0)
     }
 
     fn is_essential(&self, reference: FormId) -> Option<bool> {
@@ -1844,8 +2068,11 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn relationship_rank(&self, reference: FormId, other: FormId) -> Option<i8> {
-        // The rank of two actors without a relationship is not known.
-        let rank = i8::try_from(self.relationship(reference, other)??.rank).ok()?; // silent-ok: a rank outside the format is no answer.
+        let Some(relationship) = self.relationship(reference, other)? else {
+            // retail-default: <https://en.uesp.net/wiki/Skyrim:Disposition>: the rank is 0 at first.
+            return Some(0);
+        };
+        let rank = i8::try_from(relationship.rank).ok()?; // silent-ok: a rank outside the format is no answer.
         (rank <= 8).then_some(4 - rank)
     }
 
@@ -2653,7 +2880,7 @@ mod tests {
 
         assert_eq!(facts.relationship_rank(child, woman), Some(3));
         assert_eq!(facts.relationship_rank(woman, child), Some(3));
-        assert_eq!(facts.relationship_rank(woman, follower), None);
+        assert_eq!(facts.relationship_rank(woman, follower), Some(0));
         let related =
             |other, kind: Option<u32>| facts.has_association(woman, other, kind.map(FormId));
         assert_eq!(related(child, None), Some(true));
@@ -2816,6 +3043,116 @@ mod tests {
         assert_eq!(worn, has_none.map(|_| false));
         assert_eq!(facts.is_equipped(player, FormId(ARMOR + 1)), Some(false));
         assert_eq!(facts.is_equipped(player, FormId(0x999)), None);
+    }
+
+    #[test]
+    fn clothes_with_a_keyword_can_come_from_the_outfit_or_a_script() {
+        const ARMOR: u32 = 0x170;
+        const OUTFIT: u32 = 0x171;
+        const MADE_FROM: u32 = 0x172;
+        let connection = pack_with_quests();
+        let kind = (*b"KWDA", link(KEYWORD));
+        insert(&connection, ARMOR, "ARMO", vec![kind]);
+        insert(
+            &connection,
+            MADE_FROM,
+            "ARMO",
+            vec![(*b"TNAM", link(ARMOR))],
+        );
+        insert(
+            &connection,
+            OUTFIT,
+            "OTFT",
+            vec![(*b"INAM", link(MADE_FROM))],
+        );
+        let actor = |outfit: Option<u32>| {
+            let mut fields = vec![(*b"ACBS", acbs(true, 0)), (*b"RNAM", link(NORD))];
+            fields.extend(outfit.map(|outfit| (*b"DOFT", link(outfit))));
+            fields
+        };
+        insert(&connection, 0x174, "NPC_", actor(None));
+        insert(&connection, 0x175, "NPC_", actor(Some(OUTFIT)));
+        for at in [0x174, 0x175] {
+            let place = format!(
+                "INSERT INTO \"references\" VALUES ({}, 40, NULL, {at}, 0, 0, 0, 0, NULL, NULL);",
+                at + 4
+            );
+            connection.execute_batch(&place).unwrap();
+            insert(&connection, at + 4, "ACHR", vec![]);
+        }
+        let [bare, dressed] = [0x178, 0x179].map(FormId);
+        let facts = EngineFacts::new(&connection, None, None);
+        let worn = |facts: &EngineFacts, who| facts.worn_with_keyword(who, FormId(KEYWORD));
+        assert_eq!(worn(&facts, bare), Some(0));
+        assert_eq!(worn(&facts, dressed), None);
+        assert_eq!(facts.worn_with_keyword(dressed, FormId(0x999)), Some(0));
+        let mut scripts = WorldState::default();
+        scripts.items.insert((bare.0, ARMOR), 1);
+        let facts = EngineFacts::new(&connection, Some(&scripts), None);
+        assert_eq!(worn(&facts, bare), None);
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn locks_doors_and_markers_come_from_the_placed_reference() {
+        const DOOR: u32 = 0x180;
+        let connection = pack();
+        connection
+            .execute_batch(
+                "CREATE TABLE reference_details(reference_id INTEGER PRIMARY KEY,
+                    lock_level INTEGER, open_by_default INTEGER, map_marker INTEGER,
+                    map_marker_flags INTEGER);
+                 INSERT INTO \"references\" VALUES
+                    (400, 40, NULL, 384, 0, 0, 0, 0, NULL, NULL),
+                    (401, 40, NULL, 384, 0, 0, 0, 0, NULL, NULL),
+                    (402, 40, NULL, 385, 0, 0, 0, 0, NULL, NULL),
+                    (403, 40, NULL, 385, 0, 0, 0, 0, NULL, NULL);
+                 INSERT INTO reference_details VALUES (400, 25, 0, 0, NULL),
+                    (401, NULL, 1, 0, NULL), (402, NULL, 0, 1, 1), (403, NULL, 0, 1, 2);",
+            )
+            .unwrap();
+        insert(&connection, DOOR, "DOOR", vec![]);
+        insert(&connection, DOOR + 1, "STAT", vec![]);
+        let facts = EngineFacts::new(&connection, None, None);
+        let [locked, open, seen, hidden, plain] = [400, 401, 402, 403, OUTSIDE].map(FormId);
+        assert_eq!(facts.is_locked(locked), Some(true));
+        assert_eq!(facts.is_locked(open), Some(false));
+        assert_eq!(facts.is_locked(plain), Some(false));
+        assert_eq!(facts.is_locked(FormId(0x999)), None);
+        assert_eq!(facts.open_state(locked), Some(3));
+        assert_eq!(facts.open_state(open), Some(1));
+        assert_eq!(facts.open_state(seen), Some(0));
+        assert_eq!(facts.map_marker(seen), Some(1));
+        assert_eq!(facts.map_marker(hidden), Some(0));
+        assert_eq!(facts.map_marker(open), Some(0));
+        assert_eq!(facts.destruction_stage(open), Some(0));
+
+        let mut scripts = WorldState::default();
+        scripts.locked.insert(400, false);
+        scripts.map_markers.insert(403);
+        let facts = EngineFacts::new(&connection, Some(&scripts), None);
+        assert_eq!(facts.is_locked(locked), Some(false));
+        assert_eq!(facts.map_marker(hidden), None);
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn regions_and_flight_heights_come_from_the_place() {
+        let connection = pack();
+        connection
+            .execute_batch(
+                "CREATE TABLE cell_regions(cell_id INTEGER, region_id INTEGER);
+                 INSERT INTO cell_regions VALUES (51, 700);",
+            )
+            .unwrap();
+        let facts = EngineFacts::new(&connection, None, None);
+        let [inside, outside] = [INSIDE, OUTSIDE].map(FormId);
+        assert_eq!(facts.is_cell_in_region(outside, FormId(700)), Some(true));
+        assert_eq!(facts.is_cell_in_region(outside, FormId(701)), Some(false));
+        assert_eq!(facts.is_cell_in_region(inside, FormId(700)), Some(false));
+        assert_eq!(facts.has_flight_heights(inside), Some(false));
+        assert_eq!(facts.has_flight_heights(outside), Some(false));
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
     }
 
     #[test]

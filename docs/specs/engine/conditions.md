@@ -20,6 +20,11 @@ rules has been compared with the running game.
 | Place of the player | The active space and the body of the player. The camera that flies has no player |
 | Global, form list | Their records; `GameHour` and `GameDaysPassed` follow the game clock |
 | `GameDay`, `GameMonth`, `GameYear` | Their records, until the first midnight |
+| Regions of the cell of the player, height data of a worldspace | The cell (`cell_regions`) and the worldspace (`MHDT`) |
+| Unique, may fly | The record of the actor and the flags of its race. A race that can fly has no answer |
+| Locked, open, map marker | Script state, then the placed reference. Nothing in the engine opens a door |
+| Worn items with a keyword | "None" for an actor that cannot have such armor: inventory, outfit, skin, scripts and aliases |
+| Damage of an object | None, because the engine damages nothing yet |
 | Loading screen between two places | "No", because no condition is asked there (IsPlayerMovingIntoNewSpace, 12504) |
 | Number, or yes or no, in package data | The input of the package, then the one of its template (GetNumericPackageData, 24711) |
 | Reference in package data | The same input: a named reference, a linked one, a quest alias or the actor itself |
@@ -30,7 +35,7 @@ rules has been compared with the running game.
 | Perk, spell | Record of the actor, through its templates; for a spell also its race |
 | Level, child, essential, ghost | Records of the actor and its race, through its templates |
 | Number of dead actors of a record | 0, as long as nothing in the engine kills |
-| Relationship and association | `RELA` record of the two actors |
+| Relationship and association | `RELA` record of the two actors. Without one the rank is 0 |
 | Linked reference, location reference type | The placed reference (`XLKR`, `XLRT`) |
 | Number stored for a keyword of a location | 0, as long as no script can store one |
 | Sneaking, combat, sleeping, sitting, riding, flying, casting, talking and similar | "No" for every actor, because nothing in the engine makes one act yet |
@@ -42,7 +47,7 @@ rules has been compared with the running game.
 | `Variable01` to `Variable10`, `WaitingForPlayer` | 0, because no script can set one yet. That they start at 0 is unverified |
 | Part of the health, magicka or stamina that is left | All of it, as long as nothing damages a living actor |
 | Undead | The keyword `ActorTypeUndead`. The player never is |
-| Magic effect | The abilities of the actor, of its race and of its perks, because no spell is cast yet |
+| Magic effect, its keyword, spell that works on an actor | The abilities of the actor, of its race and of its perks, because no spell is cast yet |
 | Current package, and what it allows or offers | None, because the engine runs no packages yet |
 | Guard | The class of the actor (`CNAM`) through its templates: bit 0 of the last byte of `CLAS/DATA` |
 | Item in a hand, equipped spell or shout | None, because the engine puts nothing into a hand yet |
@@ -68,7 +73,6 @@ These cases have no answer:
 - A faction, a keyword or an item that an alias of a running quest can give, unless the record of the
   actor has the faction or the keyword already ([quests](quests.md)).
 - The level of an actor that follows the level of the player. It is open how the game rounds it.
-- The rank of two actors without a relationship.
 - The number of dead actors when a corpse of the record is placed. It is open whether it counts.
 - Whether the player walks or sprints.
 - The skills of every actor but the player, and the other actor values.
@@ -98,6 +102,18 @@ The numbers for the kinds of a target are the ones of xEdit.
 
 The persistent cell of a worldspace claims the place 0, 0 as well as the cell that is really there. A
 reference that stands there is in the other one.
+
+Two actors without a relationship record are acquaintances, rank 0. The page of the function does not
+say so, but [the page about disposition](https://en.uesp.net/wiki/Skyrim:Disposition) names it as the
+default.
+
+A parameter for a reference that is empty stands for the target of the condition. The wiki says so for
+`GetRelativeAngle` (11445); that it holds for the other functions is unverified.
+
+The flags for aliases and package data say how to read a parameter that names a reference. They have
+nothing to change for a function without a parameter, or for a parameter that is the number of an alias
+anyway. For `GetWithinDistance` with package data the second parameter is an input as well: all 26
+uses in the measured pack hold a small whole number there, which would make no sense as a distance.
 
 An empty alias is not the location of a reference that has one, and not the subject itself. It is
 open how the game compares it with a reference that has no location either.

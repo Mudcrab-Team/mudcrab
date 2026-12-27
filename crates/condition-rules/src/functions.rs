@@ -108,6 +108,40 @@ pub enum Activity {
     MovementSpeed,
     /// Number of friendly hits that the actor got.
     FriendHits,
+    /// 0 not in combat, 1 in combat, 2 searching.
+    CombatState,
+    /// 0 standing still, 1 forward, 2 right, 3 back, 4 left.
+    MovementDirection,
+    /// Whether the actor has another one as its target in combat.
+    CombatTarget,
+    /// Whether a target of the group that the actor fights with has a keyword.
+    CombatTargetKeyword,
+    /// Whether the actor casts one spell with both hands.
+    DualCasting,
+    /// How many days the player will serve in jail.
+    DaysInJail,
+    /// Whether the actor is in an alerted state.
+    Alerted,
+    /// Whether somebody walks into the actor.
+    SmallBump,
+    /// Whether the player feeds as a vampire. 0 for everybody else.
+    VampireFeed,
+    /// Whether the player eats a corpse. 0 for everybody else.
+    Cannibal,
+    /// Whether the actor has a bound weapon in a hand.
+    BoundWeapon,
+    /// 0 for bare hands, otherwise the kind of the weapon in the hand.
+    WeaponAnimation,
+    /// Whether the weapon in the hand is in a form list.
+    WeaponInList,
+    /// Whether the actor lies, leans or sits on something in a given way.
+    FurnitureState,
+    /// Whether the actor sits on furniture with a given record.
+    FurnitureObject,
+    /// Whether the actor sits on a given piece of furniture.
+    FurnitureReference,
+    /// Whether a given actor killed this one.
+    Killer,
 }
 
 impl Activity {
@@ -159,6 +193,23 @@ impl Activity {
             103 => Self::ShieldOut,
             623 => Self::MovementSpeed,
             288 => Self::FriendHits,
+            323 => Self::CombatState,
+            589 => Self::MovementDirection,
+            513 => Self::CombatTarget,
+            707 => Self::CombatTargetKeyword,
+            627 => Self::DualCasting,
+            499 => Self::DaysInJail,
+            91 => Self::Alerted,
+            274 => Self::SmallBump,
+            226 => Self::VampireFeed,
+            227 => Self::Cannibal,
+            706 => Self::BoundWeapon,
+            108 => Self::WeaponAnimation,
+            398 => Self::WeaponInList,
+            644 => Self::FurnitureState,
+            163 => Self::FurnitureObject,
+            162 => Self::FurnitureReference,
+            408 => Self::Killer,
             _ => return None,
         })
     }
@@ -366,6 +417,44 @@ pub enum ConditionFunction {
     GetHealthPercentage,
     /// Whether the player is in a loading screen on the way to another place.
     IsPlayerMovingIntoNewSpace,
+    /// Whether the subject has armor or a weapon with a keyword equipped.
+    WornHasKeyword,
+    /// Number of worn pieces of armor with a keyword.
+    WornApparelHasKeywordCount,
+    /// Whether the cell of the player belongs to a region.
+    IsPlayerInRegion,
+    /// Whether the player is a member of a faction.
+    GetPCInFaction,
+    /// Whether the subject is in one of the locations of a form list.
+    GetInCurrentLocFormList,
+    /// Whether the subject and the reference in a quest alias are in the same location.
+    IsInSameCurrentLocAsRefAlias,
+    /// Whether the subject is nearer to a reference than a distance.
+    GetWithinDistance,
+    /// Position of the subject on an axis.
+    GetPos,
+    /// Whether the subject is an actor.
+    IsActor,
+    /// Whether the record of the subject is marked as unique.
+    IsUnique,
+    /// Whether the subject may fly.
+    IsAllowedToFly,
+    /// Whether the worldspace of the subject has height data for flying.
+    CanFlyHere,
+    /// Whether a spell with a magic effect with a keyword works on the subject.
+    HasMagicEffectKeyword,
+    /// Whether a spell works on the subject.
+    IsSpellTarget,
+    /// Whether the subject is locked.
+    GetLocked,
+    /// 0 no door, 1 open, 2 opening, 3 closed, 4 closing.
+    GetOpenState,
+    /// 0 no marker or a hidden one, 1 visible, 2 ready for travel as well.
+    GetMapMarkerVisible,
+    /// Whether the subject is destroyed.
+    GetDestroyed,
+    /// The damage stage of the subject.
+    GetDestructionStage,
 }
 
 impl ConditionFunction {
@@ -461,6 +550,25 @@ impl ConditionFunction {
             570 => Self::HasEquippedSpell,
             430 => Self::GetHealthPercentage,
             358 => Self::IsPlayerMovingIntoNewSpace,
+            682 => Self::WornHasKeyword,
+            722 => Self::WornApparelHasKeywordCount,
+            117 => Self::IsPlayerInRegion,
+            132 => Self::GetPCInFaction,
+            444 => Self::GetInCurrentLocFormList,
+            604 => Self::IsInSameCurrentLocAsRefAlias,
+            639 => Self::GetWithinDistance,
+            6 => Self::GetPos,
+            353 => Self::IsActor,
+            641 => Self::IsUnique,
+            698 => Self::IsAllowedToFly,
+            731 => Self::CanFlyHere,
+            699 => Self::HasMagicEffectKeyword,
+            223 => Self::IsSpellTarget,
+            5 => Self::GetLocked,
+            157 => Self::GetOpenState,
+            491 => Self::GetMapMarkerVisible,
+            203 => Self::GetDestroyed,
+            470 => Self::GetDestructionStage,
             _ => return Activity::from_number(number).map(Self::Activity),
         })
     }
@@ -478,6 +586,20 @@ impl ConditionFunction {
                 | Self::GetInSameCell
                 | Self::GetTargetHeight
                 | Self::GetVMScriptVariable
+                | Self::GetWithinDistance
+        )
+    }
+
+    /// Whether the flags for aliases and package data have nothing to change: the function has no
+    /// parameter, or the parameter is the number of a quest alias anyway.
+    fn ignores_reference_flags(self) -> bool {
+        matches!(
+            self,
+            Self::GetDead
+                | Self::Activity(Activity::OffersServices)
+                | Self::GetIsAliasRef
+                | Self::LocAliasIsLocation
+                | Self::IsInSameCurrentLocAsRefAlias
         )
     }
 }
@@ -844,6 +966,71 @@ pub trait GameState {
         None
     }
 
+    /// Number of the armor and weapons with a keyword that an actor has equipped.
+    fn worn_with_keyword(&self, _reference: FormId, _keyword: FormId) -> Option<u32> {
+        None
+    }
+
+    /// Whether the cell of a reference belongs to a region.
+    fn is_cell_in_region(&self, _reference: FormId, _region: FormId) -> Option<bool> {
+        None
+    }
+
+    /// The position of a reference in its cell or worldspace.
+    fn place(&self, _reference: FormId) -> Option<[f32; 3]> {
+        None
+    }
+
+    /// Whether a reference is an actor.
+    fn is_actor(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether the record of an actor is marked as unique.
+    fn is_unique(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether an actor may fly: its race can, and nothing keeps it on the ground.
+    fn may_fly(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether a reference is in a worldspace that has height data for flying.
+    fn has_flight_heights(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether a spell that can apply a magic effect with the keyword works on a reference.
+    fn has_magic_effect_keyword(&self, _reference: FormId, _keyword: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether a spell, an enchantment, an ingredient or a potion works on a reference.
+    fn is_spell_target(&self, _reference: FormId, _spell: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether a reference is locked.
+    fn is_locked(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// 0 for no door, 1 open, 2 opening, 3 closed, 4 closing.
+    fn open_state(&self, _reference: FormId) -> Option<u8> {
+        None
+    }
+
+    /// 0 for no map marker or a hidden one, 1 for a visible one, 2 for one to travel to as well.
+    fn map_marker(&self, _reference: FormId) -> Option<u8> {
+        None
+    }
+
+    /// The damage stage of a reference, 0 without damage.
+    fn destruction_stage(&self, _reference: FormId) -> Option<u8> {
+        None
+    }
+
     /// Whether the player is in a loading screen on the way to another place.
     fn is_player_changing_place(&self) -> Option<bool> {
         None
@@ -934,7 +1121,7 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             ConditionFunction::from_number(call.item.function).ok_or(UnknownReason::Function)?;
         let flags = call.item.flags;
         // These flags change only parameters that name a reference; `reference` handles them.
-        if !function.takes_reference()
+        if !(function.takes_reference() || function.ignores_reference_flags())
             && (flags.contains(Flags::USE_ALIASES) || flags.contains(Flags::USE_PACKAGE_DATA))
         {
             return Err(UnknownReason::Unsettled(
@@ -965,14 +1152,123 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                 )
                 .map(truth)
             }
-            ConditionFunction::GetInFaction => {
-                let rank = game.faction_rank(subject(call)?, record(call, 0)?);
-                match fact(rank, "the faction rank")? {
-                    Some(rank) if rank < 0 => Err(UnknownReason::Unsettled(
-                        "whether a negative rank is membership",
+            ConditionFunction::GetInFaction => is_member(game, subject(call)?, record(call, 0)?),
+            // Creation Kit wiki, `WornHasKeyword` (revision 18055).
+            ConditionFunction::WornHasKeyword => {
+                let count = game.worn_with_keyword(subject(call)?, record(call, 0)?);
+                Ok(truth(fact(count, "what the subject wears")? > 0))
+            }
+            // Creation Kit wiki, `WornApparelHasKeywordCount` (revision 23314): without shields,
+            // amulets and necklaces.
+            ConditionFunction::WornApparelHasKeywordCount => {
+                let count = game.worn_with_keyword(subject(call)?, record(call, 0)?);
+                match fact(count, "what the subject wears")? {
+                    0 => Ok(0.0),
+                    _ => Err(UnknownReason::Unsettled(
+                        "which of the worn pieces are shields or amulets",
                     )),
-                    rank => Ok(truth(rank.is_some())),
                 }
+            }
+            // Creation Kit wiki, `IsPlayerInRegion` (revision 12501): only the cell counts.
+            ConditionFunction::IsPlayerInRegion => yes_no(
+                game.is_cell_in_region(PLAYER, record(call, 0)?),
+                "the regions of the cell of the player",
+            ),
+            ConditionFunction::GetPCInFaction => is_member(game, PLAYER, record(call, 0)?),
+            // Creation Kit wiki, `GetInCurrentLocFormList` (revision 10867): parent locations count.
+            ConditionFunction::GetInCurrentLocFormList => {
+                let list = record(call, 0)?;
+                let subject = subject(call)?;
+                let mut open = false;
+                for location in expand(game, list)? {
+                    match game.is_in_location(subject, location) {
+                        Some(true) => return Ok(truth(true)),
+                        Some(false) => {}
+                        None => open = true,
+                    }
+                }
+                yes_no((!open).then_some(false), "the current location")
+            }
+            ConditionFunction::IsInSameCurrentLocAsRefAlias => {
+                same_location(game, call, |reference| game.location(reference))
+            }
+            // Creation Kit wiki, `GetWithinDistance` (revision 23574): the same distance is no.
+            ConditionFunction::GetWithinDistance => {
+                let subject = subject(call)?;
+                let other = reference(game, call)?;
+                let limit = if call.item.flags.contains(Flags::USE_PACKAGE_DATA) {
+                    // The records name two inputs of the package then.
+                    let input = number(call, 1)?;
+                    fact(
+                        game.package_number(package(call)?, input),
+                        "the package data",
+                    )?
+                } else {
+                    let raw = parameter(call, 1).raw;
+                    f32::from_bits(raw.ok_or(UnknownReason::ParameterMissing(1))?)
+                };
+                let distance = fact(game.distance(subject, other), "the distance")?;
+                Ok(truth(distance < limit))
+            }
+            ConditionFunction::GetPos => {
+                // The parameter holds the letter of the axis.
+                let axis = match u8::try_from(number(call, 0)?) {
+                    Ok(b'X') => 0,
+                    Ok(b'Y') => 1,
+                    Ok(b'Z') => 2,
+                    _ => return Err(UnknownReason::Unsettled("which axis the parameter names")),
+                };
+                Ok(fact(game.place(subject(call)?), "the position")?[axis])
+            }
+            ConditionFunction::IsActor => yes_no(
+                game.is_actor(subject(call)?),
+                "whether the subject is an actor",
+            ),
+            ConditionFunction::IsUnique => yes_no(
+                game.is_unique(subject(call)?),
+                "whether the subject is unique",
+            ),
+            // Creation Kit wiki, `IsAllowedToFly` (revision 12202).
+            ConditionFunction::IsAllowedToFly => {
+                yes_no(game.may_fly(subject(call)?), "whether the subject may fly")
+            }
+            // Creation Kit wiki, `CanFlyHere` (revision 8207).
+            ConditionFunction::CanFlyHere => yes_no(
+                game.has_flight_heights(subject(call)?),
+                "the height data of the worldspace",
+            ),
+            // Creation Kit wiki, `HasMagicEffectKeyword` (revision 11845): an effect counts also when
+            // its conditions are not met.
+            ConditionFunction::HasMagicEffectKeyword => yes_no(
+                game.has_magic_effect_keyword(subject(call)?, record(call, 0)?),
+                "the magic effects on the subject",
+            ),
+            ConditionFunction::IsSpellTarget => yes_no(
+                game.is_spell_target(subject(call)?, record(call, 0)?),
+                "the spells that work on the subject",
+            ),
+            ConditionFunction::GetLocked => yes_no(
+                game.is_locked(subject(call)?),
+                "whether the subject is locked",
+            ),
+            ConditionFunction::GetOpenState => {
+                let state = game.open_state(subject(call)?);
+                fact(state, "whether the subject is open").map(f32::from)
+            }
+            ConditionFunction::GetMapMarkerVisible => {
+                let state = game.map_marker(subject(call)?);
+                fact(state, "the map marker").map(f32::from)
+            }
+            ConditionFunction::GetDestroyed => {
+                let stage = game.destruction_stage(subject(call)?);
+                match fact(stage, "the damage of the subject")? {
+                    0 => Ok(truth(false)),
+                    _ => Err(UnknownReason::Unsettled("which damage stage is destroyed")),
+                }
+            }
+            ConditionFunction::GetDestructionStage => {
+                let stage = game.destruction_stage(subject(call)?);
+                fact(stage, "the damage of the subject").map(f32::from)
             }
             ConditionFunction::GetIsID => {
                 let expected = record(call, 0)?;
@@ -1422,7 +1718,9 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                     "the location where the subject was placed",
                 )
             }
-            ConditionFunction::HasSameEditorLocAsRefAlias => same_placed_location(game, call),
+            ConditionFunction::HasSameEditorLocAsRefAlias => {
+                same_location(game, call, |reference| game.placed_location(reference))
+            }
             ConditionFunction::GetDeadCount => fact(
                 game.dead_count(record(call, 0)?),
                 "how many of the actors are dead",
@@ -1557,6 +1855,13 @@ fn reference(game: &(impl GameState + ?Sized), call: Call<'_>) -> Result<FormId,
             UnknownReason::Unsettled("what package data without a reference gives"),
         );
     }
+    let named = parameter(call, 0);
+    if named.raw == Some(0) && named.form.is_none() {
+        // Creation Kit wiki, `GetRelativeAngle` (revision 11445): an empty reference is the target.
+        return call.scope.target.ok_or(UnknownReason::Unsettled(
+            "what an empty reference gives without a target",
+        ));
+    }
     record(call, 0)
 }
 
@@ -1585,11 +1890,27 @@ fn not_in_empty_alias(
     }
 }
 
-/// Creation Kit wiki, `HasSameEditorLocAsRef` (revision 11862): the locations are the same, or with a
+/// Whether a reference is a member of a faction.
+fn is_member(
+    game: &(impl GameState + ?Sized),
+    reference: FormId,
+    faction: FormId,
+) -> Result<f32, UnknownReason> {
+    match fact(game.faction_rank(reference, faction), "the faction rank")? {
+        Some(rank) if rank < 0 => Err(UnknownReason::Unsettled(
+            "whether a negative rank is membership",
+        )),
+        rank => Ok(truth(rank.is_some())),
+    }
+}
+
+/// Creation Kit wiki, `HasSameEditorLocAsRef` (revision 11862) and `IsInSameCurrentLocAsRefAlias`
+/// (12393): the locations are the same, or with a
 /// keyword both are in the same location that has the keyword.
-fn same_placed_location(
+fn same_location(
     game: &(impl GameState + ?Sized),
     call: Call<'_>,
+    location_of: impl Fn(FormId) -> Option<Option<FormId>>,
 ) -> Result<f32, UnknownReason> {
     let alias = number(call, 0)?;
     let keyword = optional_record(call, 1)?;
@@ -1600,8 +1921,8 @@ fn same_placed_location(
         "the reference in the quest alias",
     )?;
     let place = |reference| {
-        let name = "the location where a reference was placed";
-        let Some(location) = fact(game.placed_location(reference), name)? else {
+        let name = "the location of a reference";
+        let Some(location) = fact(location_of(reference), name)? else {
             return Ok(None);
         };
         match keyword {
