@@ -1934,6 +1934,7 @@ fn insert_light(
     let falloff = f32::from_le_bytes(data[16..20].try_into().expect("four-byte light falloff"));
     // SQLite binds NaN as NULL, which `falloff NOT NULL` rejects and aborts the whole export.
     if !falloff.is_finite() {
+        tx.execute("DELETE FROM lights WHERE id = ?1", [form_id])?;
         omissions.record(
             OmissionCategory::LightNonFiniteFalloff,
             form_id,
