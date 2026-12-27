@@ -6938,8 +6938,13 @@ fn validate_publication_package(backup: &Path) -> Result<()> {
         .iter()
         .any(|name| root.join(name).exists());
     // Packs published before #787 carry a runtime copy, which alone counted as an artifact.
+    // An incomplete asset-only pack may have no converted entries when every conversion failed
+    // with `fail_fast` disabled.
     ensure!(
-        !manifest.entries.is_empty() || has_world || root.join(LEGACY_PACK_RUNTIME).is_file(),
+        !manifest.entries.is_empty()
+            || has_world
+            || !manifest.complete
+            || root.join(LEGACY_PACK_RUNTIME).is_file(),
         "backup has no converted or generated runtime artifacts"
     );
     if has_world {
