@@ -101,6 +101,9 @@ entry into script code is a coroutine, so a wait suspends one script and nothing
 | Class | Function | Behaviour |
 | :--- | :--- | :--- |
 | Game | `GetPlayer` | the player reference (`0x14`) as an `Actor` |
+| Game | `GetForm` | the form with this id in the pack, or `None` |
+| Form | `HasKeyword` | the keywords of the record, for a reference also what [conditions](conditions.md) know. An unknown answer is false and is logged once |
+| ObjectReference | `GetBaseObject` | the base record of a placed reference |
 | ObjectReference | `Disable`, `Enable`, `IsDisabled` | script state, plus an effect the plugin applies |
 | ObjectReference | `Lock` | records the lock state; no lock system yet |
 | ObjectReference | `GetLinkedRef` | reads `reference_linked_refs` |
@@ -109,14 +112,21 @@ entry into script code is a coroutine, so a wait suspends one script and nothing
 | ObjectReference | `AddToMap` | records the marker; no map yet |
 | Actor | `IsInFaction`, `SetFactionRank`, `RemoveFromFaction` | ranks scripts set, then the factions of the actor record. An unknown membership is false. `RemoveFromFaction` does not clear a crime faction |
 | Actor | `SetRelationshipRank`, `GetRelationshipRank` | the rank that scripts set for the two references, then the one of their actor records |
-| GlobalVariable | `GetValue`, `SetValue` | what scripts set, then the record. The clock cannot be set, and a constant global is not refused |
+| Actor | `GetActorValue`, `GetBaseActorValue`, `SetActorValue`, `ModActorValue`, `ForceActorValue` | what scripts did, on top of the record ([conditions](conditions.md)). `SetActorValue` sets the base, the other two change the permanent modifier. An unknown value stops the calling function. The names are the ones of the AI data, the skills, health, magicka, stamina, `Variable01` to `Variable10` and `WaitingForPlayer`; a change of another one is logged once |
+| Actor, ActorBase | `GetLevel`, `IsDead`, `IsUnique` | the records. Nothing kills an actor yet |
+| Faction | `SetAlly`, `SetEnemy`, `GetReaction` | what scripts set, then the record. Nobody fights because of it |
+| GlobalVariable | `GetValue`, `SetValue` | what scripts set, then the record. The clock gives the time of the game and cannot be set, and a constant global is not refused |
 | ReferenceAlias | `ForceRefTo` | the reference fills the alias. Nobody evaluates packages |
+| LocationAlias | `GetLocation`, `ForceLocationTo` | the location in the alias, or `None`, also when the fill is unknown |
+| ReferenceAlias, LocationAlias | `Clear` | empties an optional alias. For another one it stops the calling function |
 | ReferenceAlias | `GetReference` | the current alias fill, or `None`, also when the fill is unknown. A placed actor is an `Actor` |
 | TopicInfo | `GetOwningQuest` | the quest of the topic that the line belongs to |
 | Quest | `Start`, `Stop`, `IsRunning`, `IsStageDone`, `GetCurrentStageID`, `SetCurrentStageID`, `CompleteQuest` | in-memory quest state on top of the start of a new game ([quests](quests.md)). `GetCurrentStageID` gives the highest stage that is done. A quest whose start is unknown counts as not running |
+| Quest | `SetObjectiveDisplayed`, `SetObjectiveCompleted`, `SetObjectiveFailed`, the questions for them, `CompleteAllObjectives` | the state of each objective. Nothing shows it yet |
 | Form, Alias, ActiveMagicEffect | `RegisterForUpdate`, `RegisterForSingleUpdate`, `UnregisterForUpdate` | the scheduler |
 | Utility | `Wait`, `WaitMenuMode` | suspend the calling script |
-| Debug | `Trace`, `Notification` | log lines |
+| Utility | `RandomInt`, `RandomFloat`, `GetCurrentGameTime` | random numbers, and the days since the start of the game |
+| Debug | `Trace`, `Notification`, `OpenUserLog`, `TraceUser`, `CloseUserLog` | log lines. A user log has no file of its own |
 
 A native nobody bound logs `Class::Function` once, is counted, and returns `None`
 (`PapyrusHost::unbound_natives` ranks them). `Disable` hides the reference and turns its colliders

@@ -12,7 +12,10 @@
 //!   gives `None`. [`PapyrusHost::unbound_natives`] ranks them by call count.
 //! - Every entry into script code gets a fresh instruction budget.
 
-use crate::conditions::{ConditionList, EngineFacts, RecordCache, is_clock, load_lists};
+use crate::conditions::{
+    ConditionList, EngineFacts, GAME_DAYS_PASSED, RecordCache, actor_value_number, is_clock,
+    load_lists,
+};
 use crate::line_scripts::{LineScript, StageFunction, stage_functions};
 use crate::papyrus_runtime::{
     self as runtime, DEFAULT_CALL_BUDGET, DEFAULT_FRAME_BUDGET, DEFAULT_MEMORY_LIMIT,
@@ -24,6 +27,7 @@ use condition_rules::{FormId, GameState, Scope, Verdict};
 use mlua::{Function, IntoLua, Lua, MultiValue, Table, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -127,12 +131,70 @@ pub struct WorldState {
     /// The numbers in the variables of attached scripts, by form and lowercase name. There is one
     /// for each script of the form that has the variable.
     variables: HashMap<(u32, String), Vec<f32>>,
-    /// Reference bound to each (quest, alias id).
-    pub aliases: HashMap<(u32, u16), u32>,
+    /// Reference bound to each (quest, alias id). `None` when a script cleared the alias.
+    pub aliases: HashMap<(u32, u16), Option<u32>>,
+    /// The same for the aliases of locations.
+    locations: HashMap<(u32, u16), Option<u32>>,
+    /// What scripts did to the actor values, by actor reference and number of the value.
+    actor_values: HashMap<(u32, i32), ActorValueChange>,
+    /// The reaction of a faction to another one that a script set.
+    reactions: HashMap<(u32, u32), u8>,
+    /// The objectives that scripts touched, by quest and number.
+    pub objectives: BTreeMap<(u32, i64), Objective>,
+    /// The time of the game: days since the start and hour of the day.
+    clock: Option<(f64, f64)>,
     pub effects: Vec<Effect>,
 }
 
+/// What scripts did to one actor value (Creation Kit wiki, Actor Value, revision 23158).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ActorValueChange {
+    base: Option<f32>,
+    /// The permanent modifier. It is added to the base.
+    modifier: f32,
+}
+
+/// What scripts did to an objective of a quest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Objective {
+    pub displayed: bool,
+    pub completed: bool,
+    pub failed: bool,
+}
+
 impl WorldState {
+    /// The base of an actor value that a script set.
+    pub fn actor_base(&self, reference: u32, value: i32) -> Option<f32> {
+        self.actor_values.get(&(reference, value))?.base
+    }
+
+    /// What scripts added to an actor value.
+    pub fn actor_modifier(&self, reference: u32, value: i32) -> f32 {
+        match self.actor_values.get(&(reference, value)) {
+            Some(change) => change.modifier,
+            // No script touched the value, so nothing was added.
+            None => 0.0,
+        }
+    }
+
+    /// Set the base of an actor value, or add to it, or both.
+    pub fn change_actor_value(&mut self, actor: u32, value: i32, base: Option<f32>, added: f32) {
+        let change = self.actor_values.entry((actor, value)).or_default();
+        change.base = base.or(change.base);
+        change.modifier += added;
+    }
+
+    /// The location that a script or the start of a quest put into an alias. The inner `None` when a
+    /// script cleared it.
+    pub fn location_in_alias(&self, quest: u32, alias: u16) -> Option<Option<u32>> {
+        self.locations.get(&(quest, alias)).copied()
+    }
+
+    /// Tell the scripts the time of the game.
+    pub fn set_clock(&mut self, days: f64, hour: f64) {
+        self.clock = Some((days, hour));
+    }
+
     /// The key of two actors in [`Self::relationships`].
     pub fn pair(one: u32, other: u32) -> (u32, u32) {
         (one.min(other), one.max(other))
@@ -271,8 +333,35 @@ pub trait FormSource {
     fn relationship_rank(&self, _one: u32, _other: u32) -> Option<i8> {
         None
     }
-    /// The value of a global variable in a new game. `None` when the source cannot tell.
-    fn global_value(&self, _global: u32) -> Option<f32> {
+    /// The value of a global variable now. `None` when the source cannot tell.
+    fn global_value(&self, _world: &WorldState, _global: u32) -> Option<f32> {
+        None
+    }
+    /// An actor value now, and its base. `None` when the source cannot tell.
+    fn actor_value(&self, _world: &WorldState, _reference: u32, _value: i32) -> Option<f32> {
+        None
+    }
+    fn base_actor_value(&self, _world: &WorldState, _reference: u32, _value: i32) -> Option<f32> {
+        None
+    }
+    /// The level of an actor. `None` when the source cannot tell.
+    fn level(&self, _reference: u32) -> Option<u16> {
+        None
+    }
+    /// Whether an actor reference is dead, and whether an actor record is unique. `None` when the
+    /// source cannot tell.
+    fn is_dead(&self, _reference: u32) -> Option<bool> {
+        None
+    }
+    fn is_unique(&self, _actor: u32) -> Option<bool> {
+        None
+    }
+    /// Whether a form has a keyword. `None` when the source cannot tell.
+    fn has_keyword(&self, _world: &WorldState, _form: u32, _keyword: u32) -> Option<bool> {
+        None
+    }
+    /// How a faction reacts to another one in a new game: 0 neutral, 1 enemy, 2 ally, 3 friend.
+    fn faction_reaction(&self, _faction: u32, _other: u32) -> Option<u8> {
         None
     }
     /// The quest that a dialogue line belongs to.
@@ -1322,6 +1411,51 @@ pub fn class_for_record(record_type: &str) -> &'static str {
         "BOOK" => "Book",
         "STAT" => "Static",
         "LCTN" => "Location",
+        "SCEN" => "Scene",
+        "SPEL" => "Spell",
+        "PACK" => "Package",
+        "LVLI" => "LeveledItem",
+        "LVLN" => "LeveledActor",
+        "LVSP" => "LeveledSpell",
+        "FLST" => "FormList",
+        "IDLE" => "Idle",
+        "SOUN" => "Sound",
+        "SNCT" => "SoundCategory",
+        "MUSC" => "MusicType",
+        "WRLD" => "WorldSpace",
+        "DIAL" => "Topic",
+        "INFO" => "TopicInfo",
+        "PERK" => "Perk",
+        "RACE" => "Race",
+        "CLAS" => "Class",
+        "OTFT" => "Outfit",
+        "VTYP" => "VoiceType",
+        "EFSH" => "EffectShader",
+        "RFCT" => "VisualEffect",
+        "EXPL" => "Explosion",
+        "PROJ" => "Projectile",
+        "HAZD" => "Hazard",
+        "IMAD" => "ImageSpaceModifier",
+        "MGEF" => "MagicEffect",
+        "ENCH" => "Enchantment",
+        "WTHR" => "Weather",
+        "ASTP" => "AssociationType",
+        "ECZN" => "EncounterZone",
+        "IPDS" => "ImpactDataSet",
+        "LIGH" => "Light",
+        "INGR" => "Ingredient",
+        "ALCH" => "Potion",
+        "AMMO" => "Ammo",
+        "KEYM" => "Key",
+        "FLOR" => "Flora",
+        "FURN" => "Furniture",
+        "SHOU" => "Shout",
+        "WOOP" => "WordOfPower",
+        "SCRL" => "Scroll",
+        "SLGM" => "SoulGem",
+        "COBJ" => "ConstructibleObject",
+        "TACT" => "TalkingActivator",
+        "APPA" => "Apparatus",
         "CELL" => "Cell",
         _ => "Form",
     }
@@ -1363,6 +1497,14 @@ fn int_arg(value: Option<&Value>) -> Option<i64> {
     }
 }
 
+fn number_arg(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Integer(value)) => Some(f64::from(*value)),
+        Some(Value::Number(value)) => Some(*value),
+        _ => None,
+    }
+}
+
 fn bool_arg(value: Option<&Value>, default: bool) -> bool {
     match value {
         Some(Value::Boolean(value)) => *value,
@@ -1394,22 +1536,367 @@ fn log_once(runtime: &Table, key: &str, message: &str) {
     }
 }
 
-fn bind_natives(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Result<()> {
+fn native(
+    lua: &Lua,
+    runtime: &Table,
+    class: &str,
+    function: &str,
+    body: impl Fn(&Lua, &Table, &[Value]) -> NativeResult + 'static,
+) -> mlua::Result<()> {
+    let callback = lua.create_function(move |lua, (target, args): (Table, MultiValue)| {
+        let args: Vec<Value> = args.into_iter().collect();
+        body(lua, &target, &args)
+    })?;
+    runtime::register_native(runtime, class, function, callback)
+}
+
+/// Commands that ask for one thing about a form: keywords, base records, factions, locations of
+/// aliases, random numbers.
+fn bind_plain_values(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Result<()> {
     let (world, forms) = (parts.world.clone(), parts.forms.clone());
-    fn native(
-        lua: &Lua,
-        runtime: &Table,
-        class: &str,
-        function: &str,
-        body: impl Fn(&Lua, &Table, &[Value]) -> NativeResult + 'static,
-    ) -> mlua::Result<()> {
-        let callback = lua.create_function(move |lua, (target, args): (Table, MultiValue)| {
-            let args: Vec<Value> = args.into_iter().collect();
-            body(lua, &target, &args)
+
+    let source = forms.clone();
+    native(lua, runtime, "Game", "GetForm", move |lua, target, args| {
+        let form = int_arg(args.first()).and_then(|form| u32::try_from(form).ok()); // silent-ok: no form has such an id.
+        let record = form.and_then(|form| Some((form, source.record_type(form)?)));
+        match record {
+            Some((form, record)) => {
+                proxy(lua, &runtime_of(target)?, form, class_for_record(&record))
+            }
+            None => Ok(Value::Nil),
+        }
+    })?;
+    let source = forms.clone();
+    native(
+        lua,
+        runtime,
+        "ObjectReference",
+        "GetBaseObject",
+        move |lua, target, _| {
+            let base = source.base_form(form_of(target)?);
+            let record = base.and_then(|base| Some((base, source.record_type(base)?)));
+            match record {
+                Some((base, record)) => {
+                    proxy(lua, &runtime_of(target)?, base, class_for_record(&record))
+                }
+                None => Ok(Value::Nil),
+            }
+        },
+    )?;
+    let state = world.clone();
+    let source = forms.clone();
+    native(
+        lua,
+        runtime,
+        "Form",
+        "HasKeyword",
+        move |_, target, args| {
+            let form = form_of(target)?;
+            // Without a keyword there is nothing to have.
+            let Some(keyword) = form_arg(args.first()) else {
+                return Ok(Value::Boolean(false));
+            };
+            let answer = source.has_keyword(&state.borrow(), form, keyword);
+            if answer.is_none() {
+                log_once(
+                    &runtime_of(target)?,
+                    "host::HasKeyword",
+                    &format!(
+                        "Form.HasKeyword cannot tell for {form:08X} and others; it says false"
+                    ),
+                );
+            }
+            Ok(Value::Boolean(answer == Some(true)))
+        },
+    )?;
+
+    // Creation Kit wiki: SetAlly (revision 25839), SetEnemy (25868), GetReaction (25286).
+    for (name, plain, mild) in [("SetAlly", 2, 3), ("SetEnemy", 1, 0)] {
+        let state = world.clone();
+        native(lua, runtime, "Faction", name, move |_, target, args| {
+            let faction = form_of(target)?;
+            let Some(other) = form_arg(args.first()) else {
+                return Err(mlua::Error::runtime(format!("{name} needs a faction")));
+            };
+            let reaction = |is_mild| if is_mild { mild } else { plain };
+            let reactions = &mut state.borrow_mut().reactions;
+            reactions.insert((faction, other), reaction(bool_arg(args.get(1), false)));
+            reactions.insert((other, faction), reaction(bool_arg(args.get(2), false)));
+            Ok(Value::Nil)
         })?;
-        runtime::register_native(runtime, class, function, callback)
+    }
+    let state = world.clone();
+    let source = forms.clone();
+    native(
+        lua,
+        runtime,
+        "Faction",
+        "GetReaction",
+        move |_, target, args| {
+            let faction = form_of(target)?;
+            let Some(other) = form_arg(args.first()) else {
+                return Err(mlua::Error::runtime("GetReaction needs a faction"));
+            };
+            let set = state.borrow().reactions.get(&(faction, other)).copied();
+            let reaction = set.or_else(|| source.faction_reaction(faction, other));
+            let reaction = reaction.ok_or_else(|| {
+                mlua::Error::runtime(format!("the reaction of {faction:08X} is not known"))
+            })?;
+            Ok(Value::Number(f64::from(reaction)))
+        },
+    )?;
+
+    let alias_of = |target: &Table| {
+        let alias = target.get::<Option<u16>>("__alias_id")?;
+        let alias = alias.ok_or_else(|| mlua::Error::runtime("this is no alias of a quest"))?;
+        Ok::<_, mlua::Error>((form_of(target)?, alias))
+    };
+    let state = world.clone();
+    let source = forms.clone();
+    native(
+        lua,
+        runtime,
+        "LocationAlias",
+        "GetLocation",
+        move |lua, target, _| {
+            let (quest, alias) = alias_of(target)?;
+            match alias_location(&state.borrow(), &*source, quest, alias) {
+                Some(location) => proxy(lua, &runtime_of(target)?, location, "Location"),
+                None => Ok(Value::Nil),
+            }
+        },
+    )?;
+    let state = world.clone();
+    native(
+        lua,
+        runtime,
+        "LocationAlias",
+        "ForceLocationTo",
+        move |_, target, args| {
+            let location = form_arg(args.first());
+            state
+                .borrow_mut()
+                .locations
+                .insert(alias_of(target)?, location);
+            Ok(Value::Nil)
+        },
+    )?;
+    // Creation Kit wiki, Clear - ReferenceAlias (revision 24934): only an optional alias can be
+    // cleared.
+    for class in ["ReferenceAlias", "LocationAlias"] {
+        let state = world.clone();
+        let source = forms.clone();
+        native(lua, runtime, class, "Clear", move |_, target, _| {
+            let (quest, alias) = alias_of(target)?;
+            let start = source.quest_start(quest);
+            if start.is_some_and(|start| !start.is_optional(alias)) {
+                return Err(mlua::Error::runtime(format!(
+                    "alias {alias} of quest {quest:08X} is not optional and cannot be cleared"
+                )));
+            }
+            let mut world = state.borrow_mut();
+            let world = &mut *world;
+            let filled = match class {
+                "ReferenceAlias" => &mut world.aliases,
+                _ => &mut world.locations,
+            };
+            filled.insert((quest, alias), None);
+            Ok(Value::Nil)
+        })?;
     }
 
+    // The standard library starts each hasher with random keys.
+    let seed = RandomState::new().build_hasher().finish();
+    let random = Rc::new(Cell::new(seed));
+    let next = Rc::clone(&random);
+    native(lua, runtime, "Utility", "RandomInt", move |_, _, args| {
+        let (Some(low), Some(high)) = (int_arg(args.first()), int_arg(args.get(1))) else {
+            return Err(mlua::Error::runtime("RandomInt needs two numbers"));
+        };
+        let count = high.checked_sub(low).and_then(|span| span.checked_add(1));
+        let Some(count @ 1..) = count else {
+            return Err(mlua::Error::runtime("RandomInt needs a range"));
+        };
+        let number = low + (random_unit(&next) * count as f64) as i64;
+        Ok(Value::Number(number as f64))
+    })?;
+    native(lua, runtime, "Utility", "RandomFloat", move |_, _, args| {
+        let (Some(low), Some(high)) = (number_arg(args.first()), number_arg(args.get(1))) else {
+            return Err(mlua::Error::runtime("RandomFloat needs two numbers"));
+        };
+        Ok(Value::Number(low + random_unit(&random) * (high - low)))
+    })?;
+    let (state, source) = (world, forms);
+    native(
+        lua,
+        runtime,
+        "Utility",
+        "GetCurrentGameTime",
+        move |_, _, _| {
+            // Creation Kit wiki, GetCurrentGameTime - Utility (revision 25107): the same as the global.
+            let days = source.global_value(&state.borrow(), GAME_DAYS_PASSED);
+            let days = days.ok_or_else(|| mlua::Error::runtime("the time is not known"))?;
+            Ok(Value::Number(f64::from(days)))
+        },
+    )
+}
+
+/// A random number from 0 up to 1, without 1 (SplitMix64).
+fn random_unit(state: &Cell<u64>) -> f64 {
+    state.set(state.get().wrapping_add(0x9E37_79B9_7F4A_7C15));
+    let mut mixed = state.get();
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (mixed >> 32) as f64 / 4_294_967_296.0
+}
+
+/// The actor values: skills, behaviour and the variables that packages and dialogue look at.
+fn bind_actor_values(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Result<()> {
+    let (world, forms) = (parts.world.clone(), parts.forms.clone());
+    for name in ["GetActorValue", "GetBaseActorValue"] {
+        let state = world.clone();
+        let source = forms.clone();
+        native(lua, runtime, "Actor", name, move |_, target, args| {
+            let actor = form_of(target)?;
+            let value = string_arg(args.first());
+            let number = actor_value_number(&value);
+            let answer = number.and_then(|number| match name {
+                "GetActorValue" => source.actor_value(&state.borrow(), actor, number),
+                _ => source.base_actor_value(&state.borrow(), actor, number),
+            });
+            let answer = answer.ok_or_else(|| {
+                let reason = format!("the actor value {value} of {actor:08X} is not known");
+                mlua::Error::runtime(reason)
+            })?;
+            Ok(Value::Number(f64::from(answer)))
+        })?;
+    }
+    type Ask = fn(&dyn FormSource, u32) -> Option<bool>;
+    let questions: [(&str, &str, Ask); 2] = [
+        ("Actor", "IsDead", |forms, actor| forms.is_dead(actor)),
+        ("ActorBase", "IsUnique", |forms, actor| {
+            forms.is_unique(actor)
+        }),
+    ];
+    for (class, name, ask) in questions {
+        let source = forms.clone();
+        native(lua, runtime, class, name, move |_, target, _| {
+            let actor = form_of(target)?;
+            let answer = ask(&*source, actor);
+            let answer = answer.ok_or_else(|| {
+                mlua::Error::runtime(format!("{name} is not known for {actor:08X}"))
+            })?;
+            Ok(Value::Boolean(answer))
+        })?;
+    }
+    // Creation Kit wiki: SetActorValue (revision 25834) sets the base and leaves the modifiers,
+    // ModActorValue (25560) and ForceActorValue (25038) change the permanent modifier.
+    for name in ["SetActorValue", "ModActorValue", "ForceActorValue"] {
+        let state = world.clone();
+        let source = forms.clone();
+        native(lua, runtime, "Actor", name, move |_, target, args| {
+            let actor = form_of(target)?;
+            let value = string_arg(args.first());
+            let Some(amount) = number_arg(args.get(1)) else {
+                return Err(mlua::Error::runtime(format!("{name} needs a number")));
+            };
+            let amount = amount as f32;
+            let now = |number| source.actor_value(&state.borrow(), actor, number);
+            let change = actor_value_number(&value).and_then(|number| match name {
+                "SetActorValue" => Some((number, Some(amount), 0.0)),
+                "ModActorValue" => Some((number, None, amount)),
+                _ => Some((number, None, amount - now(number)?)),
+            });
+            let Some((number, base, added)) = change else {
+                log_once(
+                    &runtime_of(target)?,
+                    &format!("host::{name}::{value}"),
+                    &format!("Actor.{name} cannot change {value} yet"),
+                );
+                return Ok(Value::Nil);
+            };
+            let mut world = state.borrow_mut();
+            world.change_actor_value(actor, number, base, added);
+            Ok(Value::Nil)
+        })?;
+    }
+    let source = forms.clone();
+    native(lua, runtime, "Actor", "GetLevel", move |_, target, _| {
+        let actor = form_of(target)?;
+        let level = source.level(actor).ok_or_else(|| {
+            mlua::Error::runtime(format!("the level of {actor:08X} is not known"))
+        })?;
+        Ok(Value::Number(f64::from(level)))
+    })
+}
+
+/// The objectives of quests. They are only kept; nothing shows them yet.
+fn bind_objectives(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Result<()> {
+    type Part = fn(&mut Objective) -> &mut bool;
+    let list: [(&str, &str, Part); 3] = [
+        (
+            "SetObjectiveDisplayed",
+            "IsObjectiveDisplayed",
+            |objective| &mut objective.displayed,
+        ),
+        (
+            "SetObjectiveCompleted",
+            "IsObjectiveCompleted",
+            |objective| &mut objective.completed,
+        ),
+        ("SetObjectiveFailed", "IsObjectiveFailed", |objective| {
+            &mut objective.failed
+        }),
+    ];
+    let number = |args: &[Value]| {
+        let number = int_arg(args.first());
+        number.ok_or_else(|| mlua::Error::runtime("an objective needs its number"))
+    };
+    for (set, is, part) in list {
+        let state = parts.world.clone();
+        native(lua, runtime, "Quest", set, move |_, target, args| {
+            let key = (form_of(target)?, number(args)?);
+            let mut world = state.borrow_mut();
+            let objective = world.objectives.entry(key).or_default();
+            *part(objective) = bool_arg(args.get(1), true);
+            Ok(Value::Nil)
+        })?;
+        let state = parts.world.clone();
+        native(lua, runtime, "Quest", is, move |_, target, args| {
+            let key = (form_of(target)?, number(args)?);
+            let objective = state.borrow().objectives.get(&key).copied();
+            // silent-ok: an objective that no script touched is hidden and open.
+            Ok(Value::Boolean(*part(&mut objective.unwrap_or_default())))
+        })?;
+    }
+    let state = parts.world.clone();
+    let source = parts.forms.clone();
+    native(
+        lua,
+        runtime,
+        "Quest",
+        "CompleteAllObjectives",
+        move |_, target, _| {
+            let quest = form_of(target)?;
+            let mut world = state.borrow_mut();
+            for number in source
+                .quest_start(quest)
+                .iter()
+                .flat_map(|start| start.objectives())
+            {
+                world
+                    .objectives
+                    .entry((quest, *number))
+                    .or_default()
+                    .completed = true;
+            }
+            Ok(Value::Nil)
+        },
+    )
+}
+
+fn bind_natives(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Result<()> {
+    let (world, forms) = (parts.world.clone(), parts.forms.clone());
     // Game
     native(lua, runtime, "Game", "GetPlayer", {
         move |lua, target, _| proxy(lua, &runtime_of(target)?, PLAYER_REFERENCE, "Actor")
@@ -1732,8 +2219,7 @@ fn bind_natives(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Result<(
         "GetValue",
         move |_, target, _| {
             let global = form_of(target)?;
-            let set = state.borrow().globals.get(&global).copied();
-            let value = set.or_else(|| source.global_value(global));
+            let value = source.global_value(&state.borrow(), global);
             let value = value.ok_or_else(|| {
                 mlua::Error::runtime(format!("the value of global {global:08X} is not known"))
             })?;
@@ -1766,6 +2252,10 @@ fn bind_natives(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Result<(
         },
     )?;
 
+    bind_plain_values(lua, runtime, parts)?;
+    bind_actor_values(lua, runtime, parts)?;
+    bind_objectives(lua, runtime, parts)?;
+
     // ReferenceAlias
     let state = world.clone();
     native(
@@ -1779,7 +2269,10 @@ fn bind_natives(lua: &Lua, runtime: &Table, parts: &HostParts) -> mlua::Result<(
             let (Some(alias), Some(reference)) = (alias, form_arg(args.first())) else {
                 return Err(mlua::Error::runtime("ForceRefTo needs a reference"));
             };
-            state.borrow_mut().aliases.insert((quest, alias), reference);
+            state
+                .borrow_mut()
+                .aliases
+                .insert((quest, alias), Some(reference));
             Ok(Value::Nil)
         },
     )?;
@@ -1922,8 +2415,15 @@ fn start_quest<'a>(
             for (alias, reference) in start.filled_references() {
                 // Whether a disabled reference may fill it was checked for the authored state only.
                 if !world.disabled.contains(&reference) {
-                    world.aliases.entry((quest, alias)).or_insert(reference);
+                    world
+                        .aliases
+                        .entry((quest, alias))
+                        .or_insert(Some(reference));
                 }
+            }
+            for (alias, location) in start.filled_locations() {
+                let entry = world.locations.entry((quest, alias));
+                entry.or_insert(Some(location));
             }
         }
     }
@@ -1940,11 +2440,29 @@ fn alias_reference(
     alias: u16,
 ) -> Option<u32> {
     if let Some(reference) = world.aliases.get(&(quest, alias)) {
-        return Some(*reference);
+        return *reference;
     }
     let start = forms.quest_start(quest)?;
     match start.new_game()?.running.then(|| start.alias(alias))?? {
         Fill::Reference(reference) => Some(reference),
+        _ => None,
+    }
+}
+
+/// The location in an alias: what a script or a started quest put there, or what the start of a new
+/// game did.
+fn alias_location(
+    world: &WorldState,
+    forms: &dyn FormSource,
+    quest: u32,
+    alias: u16,
+) -> Option<u32> {
+    if let Some(location) = world.location_in_alias(quest, alias) {
+        return location;
+    }
+    let start = forms.quest_start(quest)?;
+    match start.new_game()?.running.then(|| start.alias(alias))?? {
+        Fill::Location(location) => Some(location),
         _ => None,
     }
 }
@@ -2159,8 +2677,10 @@ impl SqliteForms {
         scripts: Option<&WorldState>,
         question: impl FnOnce(&EngineFacts<'_>) -> T,
     ) -> T {
-        let facts =
-            EngineFacts::new(&self.connection, scripts, None).with_cache(self.cache.clone());
+        let clock = scripts.and_then(|scripts| scripts.clock);
+        let facts = EngineFacts::new(&self.connection, scripts, clock.map(|(_, hour)| hour))
+            .with_days(clock.map(|(days, _)| days))
+            .with_cache(self.cache.clone());
         let answer = question(&facts);
         self.faults.borrow_mut().extend(facts.take_faults());
         answer
@@ -2411,8 +2931,42 @@ impl FormSource for SqliteForms {
         self.ask(|facts| GameState::relationship_rank(facts, FormId(one), FormId(other)))
     }
 
-    fn global_value(&self, global: u32) -> Option<f32> {
-        self.ask(|facts| GameState::global_value(facts, FormId(global)))
+    fn global_value(&self, world: &WorldState, global: u32) -> Option<f32> {
+        self.ask_now(Some(world), |facts| {
+            GameState::global_value(facts, FormId(global))
+        })
+    }
+
+    fn actor_value(&self, world: &WorldState, reference: u32, value: i32) -> Option<f32> {
+        self.ask_now(Some(world), |facts| {
+            GameState::actor_value(facts, FormId(reference), value)
+        })
+    }
+
+    fn base_actor_value(&self, world: &WorldState, reference: u32, value: i32) -> Option<f32> {
+        self.ask_now(Some(world), |facts| {
+            GameState::base_actor_value(facts, FormId(reference), value)
+        })
+    }
+
+    fn is_dead(&self, reference: u32) -> Option<bool> {
+        self.ask(|facts| GameState::is_dead(facts, FormId(reference)))
+    }
+
+    fn is_unique(&self, actor: u32) -> Option<bool> {
+        self.ask(|facts| facts.is_unique_record(actor))
+    }
+
+    fn level(&self, reference: u32) -> Option<u16> {
+        self.ask(|facts| GameState::level(facts, FormId(reference)))
+    }
+
+    fn has_keyword(&self, world: &WorldState, form: u32, keyword: u32) -> Option<bool> {
+        self.ask_now(Some(world), |facts| facts.form_has_keyword(form, keyword))
+    }
+
+    fn faction_reaction(&self, faction: u32, other: u32) -> Option<u8> {
+        self.ask(|facts| facts.faction_reaction(faction, other))
     }
 
     fn owning_quest(&self, line: u32) -> Option<u32> {
@@ -2530,6 +3084,9 @@ impl ScriptDefaults {
 #[derive(Default)]
 pub struct MemoryForms {
     pub globals: HashMap<u32, f32>,
+    pub actor_values: HashMap<(u32, i32), f32>,
+    pub keywords: HashSet<(u32, u32)>,
+    pub dead: HashSet<u32>,
     /// The quest of each dialogue line.
     pub line_quests: HashMap<u32, u32>,
     pub scripts: BTreeMap<u32, Vec<(String, Vec<ScriptProperty>)>>,
@@ -2544,8 +3101,27 @@ pub struct MemoryForms {
 }
 
 impl FormSource for MemoryForms {
-    fn global_value(&self, global: u32) -> Option<f32> {
-        self.globals.get(&global).copied()
+    fn global_value(&self, world: &WorldState, global: u32) -> Option<f32> {
+        let set = world.globals.get(&global);
+        set.or_else(|| self.globals.get(&global)).copied()
+    }
+
+    fn base_actor_value(&self, world: &WorldState, reference: u32, value: i32) -> Option<f32> {
+        let set = world.actor_base(reference, value);
+        set.or_else(|| self.actor_values.get(&(reference, value)).copied())
+    }
+
+    fn actor_value(&self, world: &WorldState, reference: u32, value: i32) -> Option<f32> {
+        let base = self.base_actor_value(world, reference, value)?;
+        Some(base + world.actor_modifier(reference, value))
+    }
+
+    fn is_dead(&self, reference: u32) -> Option<bool> {
+        Some(self.dead.contains(&reference))
+    }
+
+    fn has_keyword(&self, _: &WorldState, form: u32, keyword: u32) -> Option<bool> {
+        Some(self.keywords.contains(&(form, keyword)))
     }
 
     fn relationship_rank(&self, _one: u32, _other: u32) -> Option<i8> {
@@ -2684,7 +3260,7 @@ mod tests {
 
         let alias = host.alias_object(QUEST, 4, "ReferenceAlias").unwrap();
         call(&alias.unwrap(), "ForceRefTo", &[Value::Table(actor)]);
-        assert_eq!(host.world().aliases[&(QUEST, 4)], REFERENCE);
+        assert_eq!(host.world().aliases[&(QUEST, 4)], Some(REFERENCE));
     }
 
     /// Run the functions of every line of a pack, and rank the commands that are missing.
@@ -2753,6 +3329,7 @@ mod tests {
         for run in pieces {
             host.begin_frame();
             *host.world() = WorldState::default();
+            host.world().set_clock(0.0, 8.0);
             for table in [
                 "unbound",
                 "fault_counts",
@@ -3345,7 +3922,9 @@ return Script
         assert_eq!(actor.get::<u32>("__form_id").unwrap(), 0x0008_7105);
         assert_eq!(actor.get::<u16>("__alias_id").unwrap(), 27);
         assert!(matches!(get_reference(&host, &actor), Value::Nil));
-        host.world().aliases.insert((0x0008_7105, 27), 0x0001_5514);
+        host.world()
+            .aliases
+            .insert((0x0008_7105, 27), Some(0x0001_5514));
         assert!(matches!(get_reference(&host, &actor), Value::Table(_)));
 
         // #1051: a quest script's alias properties, reference and location aliases.
@@ -4548,7 +5127,7 @@ return Script
         // Empty alias: GetReference gives None.
         assert!(matches!(get_reference(&host, &boss), Value::Nil));
         // The quest fills the alias later. The same property object now reads the new target.
-        host.world().aliases.insert((QUEST, 3), MARKER);
+        host.world().aliases.insert((QUEST, 3), Some(MARKER));
         let Value::Table(target) = get_reference(&host, &boss) else {
             panic!("a filled alias must give its reference");
         };
@@ -4606,6 +5185,267 @@ return Script
         on_player("SetFactionRank", &[Value::Number(2.0)]);
         assert_eq!(on_player("IsInFaction", &[]), Value::Boolean(true));
         assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    /// A class, its parent, and its native functions with the number of their arguments.
+    type ClassNatives<'a> = (&'a str, &'a str, &'a [(&'a str, usize)]);
+
+    /// Add native functions to the classes of [`fixture_dir`].
+    fn more_natives(dir: &Path, list: &[ClassNatives]) {
+        for (name, parent, functions) in list {
+            let path = dir.join(format!("{}.luau", name.to_lowercase()));
+            std::fs::write(path, natives(name, parent, functions)).unwrap();
+        }
+    }
+
+    #[test]
+    fn scripts_change_actor_values() {
+        let dir = fixture_dir();
+        let functions = [
+            ("GetActorValue", 1),
+            ("GetBaseActorValue", 1),
+            ("SetActorValue", 2),
+            ("ModActorValue", 2),
+            ("ForceActorValue", 2),
+            ("GetLevel", 0),
+            ("IsDead", 0),
+        ];
+        more_natives(dir.path(), &[("Actor", "ObjectReference", &functions)]);
+        let mut forms = base_forms();
+        forms.actor_values.insert((PLAYER_REFERENCE, 0), 2.0);
+        forms.dead.insert(REFERENCE);
+        let host = host_with(dir.path(), forms, false);
+        let change = |name: &str, value: &str, amount: f64| {
+            let value = Value::String(host.lua().create_string(value).unwrap());
+            let args = [value, Value::Number(amount)];
+            call(&host, PLAYER_REFERENCE, "Actor", name, &args);
+        };
+        let values = || {
+            let value = Value::String(host.lua().create_string("aggression").unwrap());
+            ["GetActorValue", "GetBaseActorValue"].map(|name| {
+                let args = std::slice::from_ref(&value);
+                number_arg(Some(&call(&host, PLAYER_REFERENCE, "Actor", name, args))).unwrap()
+            })
+        };
+        assert_eq!(values(), [2.0, 2.0]);
+        change("ModActorValue", "Aggression", 1.0);
+        assert_eq!(values(), [3.0, 2.0]);
+        // The base changes and the modifier stays.
+        change("SetActorValue", "AGGRESSION", 0.0);
+        assert_eq!(values(), [1.0, 0.0]);
+        change("ForceActorValue", "aggression", 5.0);
+        assert_eq!(values(), [5.0, 0.0]);
+        for (actor, dead) in [(PLAYER_REFERENCE, false), (REFERENCE, true)] {
+            let answer = call(&host, actor, "Actor", "IsDead", &[]);
+            assert_eq!(answer, Value::Boolean(dead));
+        }
+        assert_eq!(errors(&host), Vec::<String>::new());
+        change("SetActorValue", "VampirePerks", 1.0);
+        let told = |text| {
+            host.log_lines()
+                .iter()
+                .any(|line| line.message.contains(text))
+        };
+        assert!(told("cannot change VampirePerks yet"));
+    }
+
+    #[test]
+    fn a_quest_keeps_its_objectives() {
+        let dir = fixture_dir();
+        let functions = [
+            ("SetObjectiveDisplayed", 3),
+            ("SetObjectiveCompleted", 2),
+            ("IsObjectiveDisplayed", 1),
+            ("IsObjectiveCompleted", 1),
+            ("IsObjectiveFailed", 1),
+            ("CompleteAllObjectives", 0),
+        ];
+        more_natives(dir.path(), &[("Quest", "Form", &functions)]);
+        let mut forms = base_forms();
+        let fields = [
+            (*b"DNAM", vec![0, 0]),
+            (*b"QOBJ", vec![10, 0]),
+            (*b"QOBJ", vec![20, 0]),
+        ]
+        .map(|(tag, data)| shared::records::ArchivedSubRecord { tag, data });
+        let start = QuestStart::read(&fields, |_, _| None).unwrap();
+        forms.quest_starts.insert(QUEST, Rc::new(start));
+        let host = host_with(dir.path(), forms, true);
+        let ask = |name: &str, args: &[Value]| call(&host, QUEST, "Quest", name, args);
+        let ten = || Value::Number(10.0);
+        assert_eq!(ask("IsObjectiveDisplayed", &[ten()]), Value::Boolean(false));
+        ask(
+            "SetObjectiveDisplayed",
+            &[ten(), Value::Boolean(true), Value::Boolean(false)],
+        );
+        assert_eq!(ask("IsObjectiveDisplayed", &[ten()]), Value::Boolean(true));
+        assert_eq!(ask("IsObjectiveCompleted", &[ten()]), Value::Boolean(false));
+        ask("CompleteAllObjectives", &[]);
+        for number in [10.0, 20.0] {
+            let args = [Value::Number(number)];
+            assert_eq!(ask("IsObjectiveCompleted", &args), Value::Boolean(true));
+        }
+        ask("SetObjectiveCompleted", &[ten(), Value::Boolean(false)]);
+        assert_eq!(ask("IsObjectiveCompleted", &[ten()]), Value::Boolean(false));
+        assert_eq!(ask("IsObjectiveFailed", &[ten()]), Value::Boolean(false));
+        assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn scripts_ask_about_forms_factions_and_chance() {
+        const FACTION: u32 = 0x5000;
+        const OTHER: u32 = 0x5001;
+        let dir = fixture_dir();
+        more_natives(
+            dir.path(),
+            &[
+                ("Form", "", &[("HasKeyword", 1)]),
+                (
+                    "Faction",
+                    "Form",
+                    &[("SetAlly", 3), ("SetEnemy", 3), ("GetReaction", 1)],
+                ),
+                ("Game", "", &[("GetForm", 1)]),
+                (
+                    "Utility",
+                    "",
+                    &[
+                        ("RandomInt", 2),
+                        ("RandomFloat", 2),
+                        ("GetCurrentGameTime", 0),
+                    ],
+                ),
+            ],
+        );
+        let mut forms = base_forms();
+        forms.records.insert(FACTION, "FACT".into());
+        forms.keywords.insert((FACTION, OTHER));
+        forms.globals.insert(GAME_DAYS_PASSED, 1.5);
+        let host = host_with(dir.path(), forms, true);
+        let form = |form| proxy(host.lua(), host.runtime(), form, "Faction").unwrap();
+        let native = |class: &str, name: &str, args: &[Value]| {
+            let function: Function = host.runtime().get("native").unwrap();
+            let at = if class == "Game" { 0x5002 } else { 0x5003 };
+            let object = proxy(host.lua(), host.runtime(), at, class).unwrap();
+            let args = host.lua().create_sequence_from(args.to_vec()).unwrap();
+            let args = (host.runtime().clone(), object, name, args);
+            function.call::<Value>(args).unwrap()
+        };
+        let number = |value: f64| Value::Number(value);
+        let ask = |form, name: &str, args: &[Value]| call(&host, form, "Faction", name, args);
+
+        assert_eq!(
+            ask(FACTION, "HasKeyword", &[form(OTHER)]),
+            Value::Boolean(true)
+        );
+        assert_eq!(
+            ask(OTHER, "HasKeyword", &[form(OTHER)]),
+            Value::Boolean(false)
+        );
+        assert_eq!(
+            ask(OTHER, "HasKeyword", &[Value::Nil]),
+            Value::Boolean(false)
+        );
+
+        let args = [form(OTHER), Value::Boolean(false), Value::Boolean(true)];
+        ask(FACTION, "SetAlly", &args);
+        assert_eq!(
+            int_arg(Some(&ask(FACTION, "GetReaction", &[form(OTHER)]))),
+            Some(2)
+        );
+        assert_eq!(
+            int_arg(Some(&ask(OTHER, "GetReaction", &[form(FACTION)]))),
+            Some(3)
+        );
+        ask(FACTION, "SetEnemy", &args);
+        assert_eq!(
+            int_arg(Some(&ask(FACTION, "GetReaction", &[form(OTHER)]))),
+            Some(1)
+        );
+        assert_eq!(
+            int_arg(Some(&ask(OTHER, "GetReaction", &[form(FACTION)]))),
+            Some(0)
+        );
+
+        let found = native("Game", "GetForm", &[number(f64::from(FACTION))]);
+        assert_eq!(form_arg(Some(&found)), Some(FACTION));
+        assert_eq!(native("Game", "GetForm", &[number(1.0)]), Value::Nil);
+
+        let mut seen = BTreeSet::new();
+        for _ in 0..200 {
+            let dice = native("Utility", "RandomInt", &[number(-1.0), number(2.0)]);
+            seen.insert(int_arg(Some(&dice)).unwrap());
+            let part = native("Utility", "RandomFloat", &[number(3.0), number(4.0)]);
+            assert!((3.0..4.0).contains(&number_arg(Some(&part)).unwrap()));
+        }
+        assert_eq!(seen, BTreeSet::from([-1, 0, 1, 2]));
+        let time = native("Utility", "GetCurrentGameTime", &[]);
+        assert_eq!(number_arg(Some(&time)), Some(1.5));
+        assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_script_clears_an_alias_and_moves_a_location() {
+        const TOWN: u32 = 0x5000;
+        let dir = fixture_dir();
+        let more = [("GetLocation", 0), ("ForceLocationTo", 1), ("Clear", 0)];
+        more_natives(
+            dir.path(),
+            &[
+                (
+                    "ReferenceAlias",
+                    "Alias",
+                    &[("GetReference", 0), ("Clear", 0)],
+                ),
+                ("LocationAlias", "Alias", &more),
+            ],
+        );
+        let field = |tag: &[u8; 4], data: &[u8]| shared::records::ArchivedSubRecord {
+            tag: *tag,
+            data: data.to_vec(),
+        };
+        // Alias 1 is a needed reference, 2 an optional one, 3 an optional location.
+        let fields = [
+            field(b"DNAM", &[1, 0]),
+            field(b"ALST", &[1, 0, 0, 0]),
+            field(b"FNAM", &[0, 2, 0, 0]),
+            field(b"ALFR", &MARKER.to_le_bytes()),
+            field(b"ALED", &[]),
+            field(b"ALST", &[2, 0, 0, 0]),
+            field(b"FNAM", &[10, 0, 0, 0]),
+            field(b"ALFR", &MARKER.to_le_bytes()),
+            field(b"ALED", &[]),
+            field(b"ALLS", &[3, 0, 0, 0]),
+            field(b"FNAM", &[2, 0, 0, 0]),
+            field(b"ALFL", &TOWN.to_le_bytes()),
+            field(b"ALED", &[]),
+        ];
+        let mut forms = base_forms();
+        let start = QuestStart::read(&fields, |_, _| Some(MARKER)).unwrap();
+        forms.quest_starts.insert(QUEST, Rc::new(start));
+        let host = host_with(dir.path(), forms, true);
+        let ask = |alias: u16, class: &str, name: &str, args: &[Value]| {
+            let object = host.alias_object(QUEST, alias, class).unwrap().unwrap();
+            let call: Function = host.runtime().get("call_method").unwrap();
+            let args = host.lua().create_sequence_from(args.to_vec()).unwrap();
+            call.call::<Value>((host.runtime().clone(), object, name, args))
+        };
+        let reference = |alias| {
+            form_arg(Some(
+                &ask(alias, "ReferenceAlias", "GetReference", &[]).unwrap(),
+            ))
+        };
+        let location = || form_arg(Some(&ask(3, "LocationAlias", "GetLocation", &[]).unwrap()));
+        assert_eq!([reference(1), reference(2)], [Some(MARKER); 2]);
+        assert_eq!(location(), Some(TOWN));
+        assert!(ask(1, "ReferenceAlias", "Clear", &[]).is_err());
+        ask(2, "ReferenceAlias", "Clear", &[]).unwrap();
+        assert_eq!([reference(1), reference(2)], [Some(MARKER), None]);
+        let other = proxy(host.lua(), host.runtime(), TOWN + 1, "Form").unwrap();
+        ask(3, "LocationAlias", "ForceLocationTo", &[other]).unwrap();
+        assert_eq!(location(), Some(TOWN + 1));
+        ask(3, "LocationAlias", "Clear", &[]).unwrap();
+        assert_eq!(location(), None);
     }
 
     #[test]
@@ -4936,7 +5776,7 @@ return Script
             let hero: Table = object.get("::Hero_var").unwrap();
             assert!(anyone.equals(&hero).unwrap(), "{order:?}");
             assert_eq!(hero.get::<String>("__name").unwrap(), "ReferenceAlias");
-            host.world().aliases.insert((QUEST, 5), MARKER);
+            host.world().aliases.insert((QUEST, 5), Some(MARKER));
             assert!(matches!(get_reference(&host, &hero), Value::Table(_)));
             assert_eq!(warnings(&host), Vec::<String>::new(), "{order:?}");
         }
@@ -5320,7 +6160,7 @@ return Script
         let second: Table = guards.get(2).unwrap();
         assert_eq!(first.get::<i64>("__alias_id").unwrap(), 1);
         assert_eq!(second.get::<i64>("__alias_id").unwrap(), 2);
-        host.world().aliases.insert((QUEST, 2), MARKER);
+        host.world().aliases.insert((QUEST, 2), Some(MARKER));
         assert!(matches!(get_reference(&host, &first), Value::Nil));
         assert!(matches!(get_reference(&host, &second), Value::Table(_)));
         assert_eq!(warnings(&host), Vec::<String>::new());

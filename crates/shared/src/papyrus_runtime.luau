@@ -618,6 +618,14 @@ function Runtime:register_builtin_natives()
         runtime:log(level_for(severity or 0), "Papyrus trace: " .. tostring(text))
         return nil
     end)
+    -- A user log has no file of its own. Its lines go to the log of the engine.
+    self:register_native("Debug", "OpenUserLog", function() return true end)
+    self:register_native("Debug", "CloseUserLog", function() return nil end)
+    self:register_native("Debug", "TraceUser", function(_, name, text, severity)
+        local line = "Papyrus trace (" .. tostring(name) .. "): " .. tostring(text)
+        runtime:log(level_for(severity or 0), line)
+        return true
+    end)
     self:register_native("Debug", "Notification", function(_, text)
         runtime:log("info", "Papyrus notification: " .. tostring(text))
         return nil

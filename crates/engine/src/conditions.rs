@@ -44,7 +44,7 @@ const GAME_HOUR: u32 = 0x38;
 /// days, so their authored values hold until the first midnight.
 const CALENDAR: [u32; 3] = [0x35, 0x36, 0x37];
 /// The `GameDaysPassed` global, which follows the game clock.
-const GAME_DAYS_PASSED: u32 = 0x39;
+pub const GAME_DAYS_PASSED: u32 = 0x39;
 /// How many decoded records [`RecordCache`] keeps.
 const CACHED_RECORDS: usize = 16_384;
 /// Side of an exterior cell in game units.
@@ -965,8 +965,10 @@ impl<'a> EngineFacts<'a> {
             let forced = self
                 .scripts
                 .and_then(|scripts| scripts.aliases.get(&(giver.quest, giver.alias)));
-            if forced == Some(&reference.0) {
-                return true;
+            match forced {
+                Some(None) => return false,
+                Some(Some(forced)) if *forced == reference.0 => return true,
+                _ => {}
             }
             match giver.holder {
                 Holder::Reference(holder) => holder == reference.0,
@@ -1296,6 +1298,26 @@ impl<'a> EngineFacts<'a> {
         self.quest_start(quest.0)?.new_game()
     }
 
+    /// The base of an actor value in a new game.
+    fn authored_actor_value(&self, reference: FormId, value: i32) -> Option<f32> {
+        let part = |flag| self.actor_part(self.authored_base(reference)?, flag);
+        let slot = usize::try_from(value).ok()?; // silent-ok: no actor value has a negative number.
+        match value {
+            // Aggression, confidence, energy, morality, mood and assistance.
+            0..=5 => Some(f32::from(*part(USE_AI_DATA)?.find(b"AIDT")?.get(slot)?)),
+            // The record of the player has the skills of its race at level 1. The class of any other
+            // actor has a say in them.
+            6..=23 if reference.0 == PLAYER_REFERENCE => {
+                Some(f32::from(*part(USE_STATS)?.find(b"DNAM")?.get(slot - 6)?))
+            }
+            // Variable01 to Variable10 and WaitingForPlayer.
+            // retail-default: Creation Kit wiki, Actor Value (revision 23158): the implicit base is
+            // "usually 0". That it is 0 for these is unverified.
+            68..=77 | 95 => self.is_actor(reference)?.then_some(0.0),
+            _ => None,
+        }
+    }
+
     /// What the start of a new game put into an alias.
     fn new_game_fill(&self, quest: FormId, alias: i32) -> Option<Fill> {
         let alias = u16::try_from(alias).ok()?; // silent-ok: no alias has such a number.
@@ -1310,6 +1332,33 @@ impl<'a> EngineFacts<'a> {
             .scripts
             .is_some_and(|scripts| scripts.quests.contains_key(&quest.0));
         (!started).then_some(Fill::Empty)
+    }
+
+    /// Whether a form has a keyword. A placed reference also has the ones of its base record.
+    pub fn form_has_keyword(&self, form: u32, keyword: u32) -> Option<bool> {
+        let kind = self.record_type(form)?;
+        if kind == "ACHR" || kind == "REFR" || form == PLAYER_REFERENCE {
+            return self.has_keyword(FormId(form), FormId(keyword));
+        }
+        Some(self.fields(form, &kind)?.links(b"KWDA").contains(&keyword))
+    }
+
+    /// Whether an actor record has the flag for a unique actor.
+    pub fn is_unique_record(&self, actor: u32) -> Option<bool> {
+        let record = self.fields(actor, "NPC_")?;
+        let flags = record.find(b"ACBS")?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*flags) & ACBS_UNIQUE != 0)
+    }
+
+    /// How a faction reacts to another one: 0 neutral, 1 enemy, 2 ally, 3 friend.
+    pub fn faction_reaction(&self, faction: u32, other: u32) -> Option<u8> {
+        let fields = self.fields(faction, "FACT")?;
+        let id = other.to_le_bytes();
+        let relation = fields.all(b"XNAM").find(|data| data.starts_with(&id));
+        match relation {
+            Some(data) => data.get(8).copied(),
+            None => Some(0),
+        }
     }
 
     /// The lines of a topic in their order. The pack does not change, so they are read once.
@@ -1503,6 +1552,52 @@ impl<'a> EngineFacts<'a> {
     }
 }
 
+/// The number of an actor value by its name in scripts (Creation Kit wiki, Actor Value, revision
+/// 23158). `None` for the ones that nothing in the engine asks for. The numbers are the ones that
+/// conditions use; see `docs/specs/engine/conditions.md`.
+pub fn actor_value_number(name: &str) -> Option<i32> {
+    const FIRST: [&str; 27] = [
+        "aggression",
+        "confidence",
+        "energy",
+        "morality",
+        "mood",
+        "assistance",
+        "onehanded",
+        "twohanded",
+        "marksman",
+        "block",
+        "smithing",
+        "heavyarmor",
+        "lightarmor",
+        "pickpocket",
+        "lockpicking",
+        "sneak",
+        "alchemy",
+        "speechcraft",
+        "alteration",
+        "conjuration",
+        "destruction",
+        "illusion",
+        "restoration",
+        "enchanting",
+        "health",
+        "magicka",
+        "stamina",
+    ];
+    let name = name.to_ascii_lowercase();
+    if name == "waitingforplayer" {
+        return Some(95);
+    }
+    if let Some(number) = name.strip_prefix("variable") {
+        // silent-ok: another name that starts like this has no number here.
+        let number = number.parse::<i32>().ok()?;
+        return (1..=10).contains(&number).then_some(67 + number);
+    }
+    let position = FIRST.iter().position(|known| *known == name)?;
+    i32::try_from(position).ok() // silent-ok: the list is short.
+}
+
 /// Whether a global variable belongs to the clock of the game.
 pub fn is_clock(global: u32) -> bool {
     global == GAME_HOUR || global == GAME_DAYS_PASSED || CALENDAR.contains(&global)
@@ -1614,7 +1709,7 @@ impl GameState for EngineFacts<'_> {
             scripts.aliases.get(&(quest.0, alias))
         });
         if let Some(reference) = filled {
-            return Some(Some(FormId(*reference)));
+            return Some(reference.map(FormId));
         }
         match self.new_game_fill(quest, alias)? {
             Fill::Empty => Some(None),
@@ -1624,6 +1719,13 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn alias_location(&self, quest: FormId, alias: i32) -> Option<Option<FormId>> {
+        let set = self.scripts.and_then(|scripts| {
+            let alias = u16::try_from(alias).ok()?; // silent-ok: no alias has such a number.
+            scripts.location_in_alias(quest.0, alias)
+        });
+        if let Some(location) = set {
+            return Some(location.map(FormId));
+        }
         match self.new_game_fill(quest, alias)? {
             Fill::Empty => Some(None),
             Fill::Location(location) => Some(Some(FormId(location))),
@@ -2034,33 +2136,30 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn base_actor_value(&self, reference: FormId, value: i32) -> Option<f32> {
-        let part = |flag| self.actor_part(self.authored_base(reference)?, flag);
-        let slot = usize::try_from(value).ok()?; // silent-ok: no actor value has a negative number.
-        match value {
-            // Aggression, confidence, energy, morality, mood and assistance.
-            0..=5 => Some(f32::from(*part(USE_AI_DATA)?.find(b"AIDT")?.get(slot)?)),
-            // The record of the player has the skills of its race at level 1. The class of any other
-            // actor has a say in them.
-            6..=23 if reference.0 == PLAYER_REFERENCE => {
-                Some(f32::from(*part(USE_STATS)?.find(b"DNAM")?.get(slot - 6)?))
-            }
-            // Variable01 to Variable10 and WaitingForPlayer.
-            // retail-default: Creation Kit wiki, Actor Value (revision 23158): the implicit base is
-            // "usually 0". That it is 0 for these is unverified.
-            68..=77 | 95 => self.is_actor(reference)?.then_some(0.0),
-            _ => None,
-        }
+        let set = self
+            .scripts
+            .and_then(|scripts| scripts.actor_base(reference.0, value));
+        set.or_else(|| self.authored_actor_value(reference, value))
     }
 
-    // No script can change an actor value yet, and nobody wears or drinks anything.
+    // Nobody wears or drinks anything.
     fn actor_value(&self, reference: FormId, value: i32) -> Option<f32> {
         let base = self.base_actor_value(reference, value)?;
         let changed = self.has_effect(reference, |effect| self.changes_value(effect, value))?;
-        (!changed).then_some(base)
+        let added = self
+            .scripts
+            .map_or(0.0, |scripts| scripts.actor_modifier(reference.0, value));
+        (!changed).then_some(base + added)
     }
 
     fn actor_value_part(&self, reference: FormId, value: i32) -> Option<f32> {
         // Health, magicka and stamina. Nothing damages a living actor yet.
+        if self
+            .scripts
+            .is_some_and(|scripts| scripts.actor_modifier(reference.0, value) != 0.0)
+        {
+            return None;
+        }
         let is_whole = matches!(value, 24..=26) && !self.is_dead(reference)?;
         is_whole.then_some(1.0)
     }
@@ -3039,7 +3138,7 @@ mod tests {
                 ..QuestState::default()
             },
         );
-        scripts.aliases.insert((RUNNING, 0), GUARD);
+        scripts.aliases.insert((RUNNING, 0), Some(GUARD));
         let facts = EngineFacts::new(&connection, Some(&scripts), None);
         assert_eq!(facts.is_quest_running(FormId(WAITING)), Some(true));
         assert_eq!(facts.quest_stage(FormId(WAITING)), Some(20));
@@ -3355,6 +3454,28 @@ mod tests {
         assert_eq!(facts.actor_value(fighter, 17), None);
         assert_eq!(facts.actor_value_part(fighter, 24), Some(1.0));
         assert_eq!(facts.actor_value_part(fighter, 17), None);
+
+        // A script sets the base and adds to it. The ability still leaves the sum open.
+        let mut scripts = WorldState::default();
+        let number = |name| actor_value_number(name).unwrap();
+        assert_eq!(number("WaitingForPlayer"), 95);
+        assert_eq!(number("health"), 24);
+        assert_eq!(actor_value_number("Variable11"), None);
+        for (name, base) in [
+            ("Aggression", 1.0),
+            ("Confidence", 0.0),
+            ("Variable07", 4.0),
+        ] {
+            scripts.change_actor_value(INSIDE, number(name), Some(base), 0.0);
+        }
+        scripts.change_actor_value(INSIDE, 73, None, 2.0);
+        let changed = EngineFacts::new(&connection, Some(&scripts), None);
+        assert_eq!(changed.actor_value(fighter, 0), Some(1.0));
+        assert_eq!(changed.base_actor_value(fighter, 1), Some(0.0));
+        assert_eq!(changed.actor_value(fighter, 1), None);
+        assert_eq!(changed.actor_value(fighter, 73), Some(2.0));
+        assert_eq!(changed.base_actor_value(fighter, 73), Some(0.0));
+        assert_eq!(changed.actor_value(fighter, 74), Some(4.0));
 
         assert_eq!(facts.has_magic_effect(fighter, FormId(COURAGE)), Some(true));
         assert_eq!(facts.has_magic_effect(fighter, FormId(WOMAN)), Some(false));
@@ -4061,7 +4182,7 @@ mod tests {
         let mut scripts = WorldState::default();
         scripts.disabled.insert(INSIDE);
         scripts.enabled.insert(OUTSIDE);
-        scripts.aliases.insert((QUEST, 3), INSIDE);
+        scripts.aliases.insert((QUEST, 3), Some(INSIDE));
         let quest = scripts.quests.entry(QUEST).or_default();
         // A lower stage was set last. The highest one counts.
         quest.stages_done.extend([20, 10]);

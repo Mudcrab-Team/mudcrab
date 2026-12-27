@@ -94,7 +94,7 @@ The limits:
 - `SetCurrentStageID` does not wait for a function that waits, for example with `Utility.Wait`. In
   the game it does (SetCurrentStageID, 25862).
 - At most 16 stages run inside each other. The log reports the one that is left out.
-- No objective is tracked.
+- The host keeps the state of the objectives, but nothing shows it.
 
 ## Script variables of a quest
 

@@ -15,6 +15,7 @@
 //! scripted reference whose model the ray hits (retail shows an activation prompt only for
 //! activatable references). `docs/specs/engine/papyrus-host.md` lists the rest.
 
+use crate::sun::GameClock;
 use crate::{
     door_crossing::{
         DOOR_BLOCKER_SLACK, DOOR_REACH, DoorCrossing, no_door_crossing, ray_hits_door,
@@ -131,8 +132,11 @@ pub fn install(app: &mut App, host: PapyrusHost) {
 }
 
 /// The per-frame script budget starts whole at the top of each frame's script systems.
-fn begin_script_frame(host: NonSend<PapyrusHostResource>) {
+fn begin_script_frame(host: NonSend<PapyrusHostResource>, clock: Option<Res<GameClock>>) {
     host.0.begin_frame();
+    if let Some(clock) = clock {
+        host.0.world().set_clock(clock.days(), clock.hour());
+    }
 }
 
 /// Attach scripts to every reference the streamer just spawned.

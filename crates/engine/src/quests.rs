@@ -118,6 +118,9 @@ pub struct QuestStart {
     /// The log entries of every stage, numbered through the whole record.
     entries: BTreeMap<i64, Vec<u32>>,
     repeats: bool,
+    objectives: BTreeSet<i64>,
+    /// The aliases that may stay empty.
+    optional: BTreeSet<u16>,
     aliases: BTreeMap<u16, Fill>,
     /// Stages with an item that completes the quest, and whether that item has conditions.
     ending: Vec<(i64, bool)>,
@@ -283,7 +286,14 @@ impl QuestStart {
                     }
                 }
                 // The objectives follow the stages.
-                b"QOBJ" => in_ending = false,
+                b"QOBJ" => {
+                    in_ending = false;
+                    // silent-ok: a damaged objective has no number to complete it by.
+                    if let Some(number) = field.data.first_chunk::<2>() {
+                        let number = i64::from(u16::from_le_bytes(*number));
+                        start.objectives.insert(number);
+                    }
+                }
                 tag @ (b"ALST" | b"ALLS") => {
                     in_ending = false;
                     alias = Some(Alias {
@@ -477,6 +487,9 @@ impl QuestStart {
                         self.aliases.get(&id),
                         None | Some(Fill::Empty | Fill::Unknown)
                     );
+                    if optional {
+                        self.optional.insert(id);
+                    }
                     if !(optional || filled) {
                         self.unmet.push(Some(id));
                     }
@@ -518,6 +531,24 @@ impl QuestStart {
     /// What an alias holds after the start. `None` when the quest has no such alias.
     pub fn alias(&self, alias: u16) -> Option<Fill> {
         self.aliases.get(&alias).copied()
+    }
+
+    /// Whether an alias may stay empty.
+    pub fn is_optional(&self, alias: u16) -> bool {
+        self.optional.contains(&alias)
+    }
+
+    /// The numbers of the objectives.
+    pub fn objectives(&self) -> &BTreeSet<i64> {
+        &self.objectives
+    }
+
+    /// The aliases with a known location.
+    pub fn filled_locations(&self) -> impl Iterator<Item = (u16, u32)> {
+        self.aliases.iter().filter_map(|(alias, fill)| match fill {
+            Fill::Location(location) => Some((*alias, *location)),
+            _ => None,
+        })
     }
 
     /// The aliases with a known reference.

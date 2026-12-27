@@ -76,7 +76,7 @@ These cases have no answer:
 - The level of an actor that follows the level of the player. It is open how the game rounds it.
 - The number of dead actors when a corpse of the record is placed. It is open whether it counts.
 - Whether the player walks or sprints.
-- The skills of every actor but the player, and the other actor values.
+- The skills of every actor but the player, and the other actor values, unless a script set the base.
 - An actor value that an ability changes.
 - Clothes that an actor has. It is open which of them the actor wears.
 - The data of story events, and package data that asks for any object of a kind.
