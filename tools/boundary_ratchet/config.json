@@ -256,6 +256,15 @@
       "enforce_api": false,
       "allowed_deps": ["*"]
     },
+    "conditions": {
+      "layer": 2,
+      "owner": "conditions",
+      "modules": ["conditions"],
+      "paths": ["crates/engine/src/conditions.rs"],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
     "render_passes": {
       "layer": 2,
       "owner": "render",

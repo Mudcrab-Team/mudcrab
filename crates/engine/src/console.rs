@@ -40,6 +40,24 @@ pub struct ConsoleCommand {
     pub handler: CommandHandler,
 }
 
+impl ConsoleCommand {
+    /// A command without a short form.
+    pub fn new(
+        name: &'static str,
+        usage: &'static str,
+        help: &'static str,
+        handler: impl Fn(&mut World, &[&str]) -> Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            name,
+            short: None,
+            usage,
+            help,
+            handler: Box::new(handler),
+        }
+    }
+}
+
 /// A registered command. The handler is shared so a command can run with `&mut World`.
 pub struct RegisteredCommand {
     pub name: &'static str,

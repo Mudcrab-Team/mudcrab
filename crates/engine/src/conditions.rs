@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use bevy::prelude::*;
 use condition_rules::{
     Call, Comparison, ConditionFunction, ConditionItem, Flags, FormId, Functions, GameState,
-    Operator, Parameter, RunOn, Scope, Sex, UnknownReason, UnknownReport, Verdict, evaluate,
+    Operator, Parameter, RunOn, Scope, Sex, UnknownReason, Verdict, evaluate,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 
@@ -566,12 +566,11 @@ pub fn register_condition_commands(app: &mut App) {
 }
 
 fn coverage_command() -> ConsoleCommand {
-    ConsoleCommand {
-        name: "ConditionCoverage",
-        short: None,
-        usage: "ConditionCoverage",
-        help: "count the conditions of the pack whose function the evaluator has",
-        handler: Box::new(|world, _| {
+    ConsoleCommand::new(
+        "ConditionCoverage",
+        "ConditionCoverage",
+        "count the conditions of the pack whose function the evaluator has",
+        |world, _| {
             let coverage = coverage(&open_database(world)?).map_err(|error| error.to_string())?;
             let missing: Vec<_> = coverage
                 .missing
@@ -586,20 +585,19 @@ fn coverage_command() -> ConsoleCommand {
                 coverage.conditions,
                 missing.join(", ")
             ))
-        }),
-    }
+        },
+    )
 }
 
 const EVALUATE_USAGE: &str =
     "EvaluateConditions <record id> [subject id] [target id] [quest id] (hex, - for none)";
 
 fn evaluate_command() -> ConsoleCommand {
-    ConsoleCommand {
-        name: "EvaluateConditions",
-        short: None,
-        usage: EVALUATE_USAGE,
-        help: "answer the condition lists of a record; the subject is the player unless named",
-        handler: Box::new(|world, args| {
+    ConsoleCommand::new(
+        "EvaluateConditions",
+        EVALUATE_USAGE,
+        "answer the condition lists of a record; the subject is the player unless named",
+        |world, args| {
             let (owner, mut scope) = parse_evaluate_args(args)?;
             let connection = open_database(world)?;
             let lists = load_lists(&connection, owner)?;
@@ -624,8 +622,8 @@ fn evaluate_command() -> ConsoleCommand {
                     .map(|fault| format!("database error: {fault}")),
             );
             Ok(lines.join("\n"))
-        }),
-    }
+        },
+    )
 }
 
 /// Read the record and the references of `EvaluateConditions`.
@@ -686,7 +684,7 @@ fn open_database(world: &World) -> Result<Connection, String> {
     let config = world
         .get_resource::<EngineConfig>()
         .ok_or("no world is loaded in this run")?;
-    let path = config.assets_dir.join("skyrim_world.db");
+    let path = config.assets_dir().join("skyrim_world.db");
     Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| format!("cannot open {}: {error}", path.display()))
 }
@@ -694,6 +692,7 @@ fn open_database(world: &World) -> Result<Connection, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use condition_rules::UnknownReport;
     use shared::records::{ArchivedRecordData, ArchivedSubRecord};
 
     const NORD: u32 = 0x100;
@@ -716,6 +715,8 @@ mod tests {
     const INSIDE: u32 = 0x200;
     const OUTSIDE: u32 = 0x201;
     const GUARD: u32 = 0x202;
+
+    type Field = ([u8; 4], Vec<u8>);
 
     fn acbs(female: bool, templates: u16) -> Vec<u8> {
         let mut data = vec![0; 24];
@@ -768,7 +769,7 @@ mod tests {
                     (288, 'QUST', 0, 3, 0, 4, NULL, NULL, 9999, NULL, NULL, 'text', 0, NULL, NULL, 2, 513, 7);",
             )
             .unwrap();
-        let records: [(u32, &str, Vec<([u8; 4], Vec<u8>)>); 11] = [
+        let records: [(u32, &str, Vec<Field>); 11] = [
             (NORD, "RACE", vec![(*b"KWDA", link(RACE_KEYWORD))]),
             (VOICE, "VTYP", vec![]),
             (
@@ -1040,6 +1041,41 @@ mod tests {
                 parse_evaluate_args(bad).unwrap_err().contains("usage"),
                 "{bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_console_commands_read_the_pack_of_the_running_engine() {
+        use crate::console::{ConsoleState, execute_line};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("skyrim_world.db");
+        pack()
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+        let mut app = App::new();
+        app.init_resource::<ConsoleState>()
+            .insert_resource(EngineConfig {
+                assets_dir: directory.path().to_owned(),
+                ..default()
+            });
+        register_condition_commands(&mut app);
+        for line in [
+            "ConditionCoverage",
+            "EvaluateConditions 120 200",
+            "EvaluateConditions 9999",
+        ] {
+            execute_line(app.world_mut(), line);
+        }
+        let text = app.world().resource::<ConsoleState>().scrollback.join("\n");
+        for expected in [
+            "3 of 4 conditions call a function that the evaluator has",
+            "most frequent other functions: 9999 (1)",
+            "QUST 00000120 list 0: unknown",
+            "condition 2, function 59: whether the quest stage is done is not available",
+            "00009999 has no condition lists",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
         }
     }
 

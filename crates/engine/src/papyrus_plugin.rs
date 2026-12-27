@@ -42,7 +42,7 @@ pub struct ScriptDisabled;
 struct PapyrusHostResource(PapyrusHost);
 
 /// What scripts changed so far. `None` when scripts are off.
-pub(crate) fn script_state(world: &World) -> Option<std::cell::RefMut<'_, WorldState>> {
+pub fn script_state(world: &World) -> Option<std::cell::RefMut<'_, WorldState>> {
     Some(world.get_non_send::<PapyrusHostResource>()?.0.world())
 }
 
