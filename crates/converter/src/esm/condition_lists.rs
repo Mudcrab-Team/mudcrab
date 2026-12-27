@@ -345,8 +345,10 @@ mod tests {
         // The first one names an absent record; the reader cleared the last one.
         quest.subrecords[1] = in_faction(0x0003_0000);
         quest.subrecords[7] = in_faction(0);
-        let mut slots = ClearedConditionSlots::default();
-        slots.param1 = true;
+        let slots = ClearedConditionSlots {
+            param1: true,
+            ..ClearedConditionSlots::default()
+        };
         let rejected = PerkRejectedSections {
             cleared_condition_links: std::collections::BTreeMap::from([((None, 2), slots)]),
             ..PerkRejectedSections::default()
