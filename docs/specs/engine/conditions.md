@@ -168,6 +168,25 @@ the answer for an empty set. Script ranks replace the authored ranks for the cor
 base records. An incomplete relationship index or multiple changed references for one partner
 leave the result unknown.
 
+## Optional runtime providers
+
+A Bevy plugin can insert a `conditions::RuntimeConditions` resource. A tool can instead use
+`EngineFacts::with_providers`. Registration is per function number and rejects built-ins and
+duplicates. No providers are installed by default. The built-in coverage count is unchanged.
+
+Each callback receives a `condition_rules::RuntimeQuery` with the resolved scope, two original
+parameters and their alias and package flags. It must check the inputs it needs and return a
+finite number or an explicit `UnknownReason`. The evaluator handles the comparison, globals and
+list operators. A missing registration or a nonfinite result leaves the condition unknown.
+
+Capture immutable data by value. Remove and register a provider again when publishing a new
+snapshot. A captured `Moment` keeps the old registry. Sharing mutable data inside a callback
+would bypass that guarantee. Providers can run on a worker thread and must be thread safe.
+
+The synthetic SQLite tests in `conditions/tests/runtime.rs` exercise parameter transport for 32
+extension numbers, independent of game content. They do not establish the meaning of any of
+those functions. When a built-in takes over a number, move its case to the built-in tests.
+
 ## Console commands
 
 `ConditionCoverage` counts the conditions of the pack whose function the evaluator has, and names

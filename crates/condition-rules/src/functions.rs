@@ -1,7 +1,7 @@
 //! Condition functions, over plain questions about the game state.
 //!
 //! By the counts in Mudcrab-Team/mudcrab#648 the first 42 of them cover 90.18% of the 118,971
-//! conditions in the vanilla records. Every other function is reported as [`UnknownReason::Function`].
+//! conditions in the vanilla records. An extension can supply functions outside the built-in set.
 //!
 //! The rules follow the Creation Kit wiki, whose pages are listed at
 //! <https://ck.uesp.net/wiki/Condition_Functions>. The page of every function was read in full on
@@ -673,6 +673,12 @@ const GOLD: FormId = FormId(0xF);
 /// The outer `None` always means "not available", and the condition is then reported as unknown. So
 /// an engine can implement only the systems that it has, and the defaults answer nothing.
 pub trait GameState {
+    /// Ask the runtime about a function without a built-in rule. An absent provider leaves the
+    /// function unknown. The evaluator still owns scope resolution and comparison.
+    fn runtime_function(&self, _query: RuntimeQuery<'_>) -> Result<f32, UnknownReason> {
+        Err(UnknownReason::Function)
+    }
+
     /// The base record of a reference. For an actor from a leveled list this is the actor record
     /// that was picked.
     fn base_record(&self, _reference: FormId) -> Option<FormId> {
@@ -1194,6 +1200,22 @@ pub trait GameState {
     }
 }
 
+/// Inputs available to an extension after run-on and swap. The provider returns a raw number
+/// independently of the comparison, the global used by it and the surrounding list.
+#[derive(Clone, Copy, Debug)]
+pub struct RuntimeQuery<'a> {
+    /// Number from the converted condition.
+    pub function: u16,
+    /// Subject and target are already resolved. Either can still be absent.
+    pub scope: Scope,
+    /// Unmodified parameters, including any missing fields.
+    pub parameters: &'a [Parameter; 2],
+    /// Reference arguments name quest aliases.
+    pub uses_aliases: bool,
+    /// Reference arguments name package inputs.
+    pub uses_package_data: bool,
+}
+
 /// Answers the functions of [`ConditionFunction`] from a [`GameState`].
 #[derive(Clone, Copy, Debug)]
 pub struct Functions<'a, G: ?Sized>(pub &'a G);
@@ -1201,9 +1223,21 @@ pub struct Functions<'a, G: ?Sized>(pub &'a G);
 impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
     fn function(&self, call: Call<'_>) -> Result<f32, UnknownReason> {
         let game = self.0;
-        let function =
-            ConditionFunction::from_number(call.item.function).ok_or(UnknownReason::Function)?;
         let flags = call.item.flags;
+        let Some(function) = ConditionFunction::from_number(call.item.function) else {
+            let value = game.runtime_function(RuntimeQuery {
+                function: call.item.function,
+                scope: call.scope,
+                parameters: &call.item.parameters,
+                uses_aliases: flags.contains(Flags::USE_ALIASES),
+                uses_package_data: flags.contains(Flags::USE_PACKAGE_DATA),
+            })?;
+            return if value.is_finite() {
+                Ok(value)
+            } else {
+                Err(UnknownReason::Fact("a finite runtime value"))
+            };
+        };
         // These flags change only parameters that name a reference; `reference` handles them.
         if !(function.takes_reference() || function.ignores_reference_flags())
             && (flags.contains(Flags::USE_ALIASES) || flags.contains(Flags::USE_PACKAGE_DATA))
