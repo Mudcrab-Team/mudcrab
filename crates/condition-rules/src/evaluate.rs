@@ -196,13 +196,20 @@ fn check(
 /// Apply run-on and swap.
 ///
 /// Run-on target makes the target the subject and the subject the target. Every other run-on
-/// replaces only the subject. The swap flag then exchanges the two. This order is
-/// unverified: no in-game test has confirmed it yet.
+/// replaces only the subject. Combining swap with a subject-replacing run-on is unsettled because
+/// no in-game test has confirmed whether swap applies before or after run-on.
 fn resolve_scope(
     item: &ConditionItem,
     scope: Scope,
     facts: &(impl Facts + ?Sized),
 ) -> Result<Scope, UnknownReason> {
+    if item.flags.contains(Flags::SWAP_SUBJECT_TARGET)
+        && !matches!(item.run_on, RunOn::Subject | RunOn::Target)
+    {
+        return Err(UnknownReason::Unsettled(
+            "whether the swap applies before or after run-on",
+        ));
+    }
     let resolved = match item.run_on {
         RunOn::Subject => scope,
         RunOn::Target => Scope {
