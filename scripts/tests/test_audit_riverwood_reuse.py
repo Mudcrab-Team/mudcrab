@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from host_support import symlink
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "audit-riverwood-reuse.py"
 SPEC = importlib.util.spec_from_file_location("audit_riverwood_reuse", SCRIPT)
@@ -258,14 +260,14 @@ class AuditRiverwoodReuseTests(unittest.TestCase):
         outside = self.root / "outside.ktx2"
         outside.write_bytes(b"texture")
         candidate_link = self.candidate / "textures" / "linked.ktx2"
-        candidate_link.symlink_to(outside)
+        symlink(candidate_link, outside)
         with self.assertRaises(AUDIT.AuditError):
             AUDIT.inventory(self.candidate)
         candidate_link.unlink()
 
         self.write_asset(self.candidate, "textures/stone.ktx2", b"texture")
         reference_link = self.reference / "textures" / "stone.ktx2"
-        reference_link.symlink_to(outside)
+        symlink(reference_link, outside)
         self.write_manifest({"textures/stone.ktx2": b"texture"})
         candidate_path = self.root / "candidate-inventory.json"
         candidate_path.write_text(json.dumps(AUDIT.inventory(self.candidate)), encoding="utf-8")
@@ -331,7 +333,8 @@ class AuditRiverwoodReuseTests(unittest.TestCase):
         self.write_asset(self.reference, "textures/uninstalled.ktx2", uninstalled)
         self.write_asset(self.reference, "meshes/uninstalled.glb", b"not a GLB")
         (self.root / "outside.ktx2").write_bytes(b"outside")
-        (self.reference / "textures" / "unselected-link.ktx2").symlink_to(
+        symlink(
+            self.reference / "textures" / "unselected-link.ktx2",
             self.root / "outside.ktx2"
         )
         self.write_manifest(

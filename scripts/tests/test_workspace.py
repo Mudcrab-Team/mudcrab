@@ -13,6 +13,8 @@ import time
 import unittest
 from unittest.mock import patch
 
+from host_support import symlink
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "workspace.py"
 SPEC = importlib.util.spec_from_file_location("workspace", SCRIPT)
@@ -118,6 +120,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch.object(workspace.subprocess, "run", side_effect=OSError("missing")):
             self.assertFalse(workspace.Workspace.sccache_server_uses("/fake/sccache", {}, cache))
 
+    @unittest.skipIf(os.name == "nt", "Windows has no priority tool to put before the command")
     def test_builds_and_tests_run_at_low_priority(self):
         prefix = workspace.Workspace.low_priority_prefix()
         self.assertTrue(prefix, "no priority tool found")
@@ -304,7 +307,7 @@ with module.lease(pathlib.Path(sys.argv[2])):
         original = self.base / "original"
         original.write_bytes(b"12345")
         os.link(original, self.base / "hardlink")
-        (self.base / "symlink").symlink_to(original)
+        symlink(self.base / "symlink", original)
         seen = set()
         first = workspace.inventory(original, seen)
         second = workspace.inventory(self.base / "hardlink", seen)
@@ -376,7 +379,7 @@ with module.lease(pathlib.Path(sys.argv[2])):
         build = self.managed()
         external = self.base / "retained"
         external.mkdir()
-        (build / "outside").symlink_to(external, target_is_directory=True)
+        symlink(build / "outside", external, target_is_directory=True)
         idle = subprocess.CompletedProcess([], 1, "", "")
         with patch.object(workspace.shutil, "which", return_value="lsof"), patch.object(workspace.subprocess, "run", return_value=idle):
             self.assertEqual(self.ws.prune(7, True)[0]["status"], "held: scan errors or symlinks")
