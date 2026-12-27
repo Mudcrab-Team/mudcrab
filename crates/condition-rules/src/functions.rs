@@ -431,6 +431,20 @@ pub enum ConditionFunction {
     IsInSameCurrentLocAsRefAlias,
     /// Whether the subject is nearer to a reference than a distance.
     GetWithinDistance,
+    /// Direct ownership of a placed object.
+    IsOwner,
+    /// Whether a nullable package input is empty.
+    IsNullPackageData,
+    /// Class of the base object.
+    GetIsObjectType,
+    /// Whether the class of the object allows carrying it.
+    IsCarryable,
+    /// Whether two references share an editor location.
+    HasSameEditorLocAsRef,
+    /// Signed turn from the subject toward another reference.
+    GetHeadingAngle,
+    /// Difference of two rotations about an axis.
+    GetRelativeAngle,
     /// Position of the subject on an axis.
     GetPos,
     /// Whether the subject is an actor.
@@ -557,6 +571,13 @@ impl ConditionFunction {
             444 => Self::GetInCurrentLocFormList,
             604 => Self::IsInSameCurrentLocAsRefAlias,
             639 => Self::GetWithinDistance,
+            278 => Self::IsOwner,
+            611 => Self::IsNullPackageData,
+            432 => Self::GetIsObjectType,
+            487 => Self::IsCarryable,
+            180 => Self::HasSameEditorLocAsRef,
+            99 => Self::GetHeadingAngle,
+            584 => Self::GetRelativeAngle,
             6 => Self::GetPos,
             353 => Self::IsActor,
             641 => Self::IsUnique,
@@ -584,6 +605,9 @@ impl ConditionFunction {
                 | Self::HasFamilyRelationship
                 | Self::HasAssociationType
                 | Self::GetInSameCell
+                | Self::HasSameEditorLocAsRef
+                | Self::GetHeadingAngle
+                | Self::GetRelativeAngle
                 | Self::GetTargetHeight
                 | Self::GetVMScriptVariable
                 | Self::GetWithinDistance
@@ -596,6 +620,7 @@ impl ConditionFunction {
         matches!(
             self,
             Self::GetDead
+                | Self::IsCarryable
                 | Self::Activity(Activity::OffersServices)
                 | Self::GetIsAliasRef
                 | Self::LocAliasIsLocation
@@ -698,6 +723,31 @@ pub trait GameState {
 
     /// The current value of a global.
     fn global_value(&self, _global: FormId) -> Option<f32> {
+        None
+    }
+
+    /// Owner named on the reference itself. An unowned reference gives Some(None).
+    fn direct_owner(&self, _reference: FormId) -> Option<Option<FormId>> {
+        None
+    }
+
+    /// Whether a package input is known to be null.
+    fn null_package_data(&self, _scope: Scope, _input: i32) -> Option<bool> {
+        None
+    }
+
+    /// Numeric form type of the base object.
+    fn object_type(&self, _reference: FormId) -> Option<i32> {
+        None
+    }
+
+    /// Rotation in degrees around the three placement axes.
+    fn angles(&self, _reference: FormId) -> Option<[f32; 3]> {
+        None
+    }
+
+    /// Horizontal displacement in a shared coordinate space, east and north.
+    fn horizontal_offset(&self, _from: FormId, _to: FormId) -> Option<[f32; 2]> {
         None
     }
 
@@ -1217,14 +1267,83 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                 let distance = fact(game.distance(subject, other), "the distance")?;
                 Ok(truth(distance < limit))
             }
+            // IsOwner (12478). An omitted owner asks about an unowned reference.
+            ConditionFunction::IsOwner => {
+                let wanted = optional_record(call, 0)?;
+                let owner = fact(game.direct_owner(subject(call)?), "the direct owner")?;
+                Ok(truth(owner == wanted))
+            }
+            // IsNullPackageData (12460). An unreadable input is not a null value.
+            ConditionFunction::IsNullPackageData => {
+                let input = number(call, 0)?;
+                package(call)?;
+                subject(call)?;
+                if call.item.run_on != RunOn::Subject || flags.contains(Flags::SWAP_SUBJECT_TARGET)
+                {
+                    return Err(UnknownReason::Fact("the actor running the package"));
+                }
+                yes_no(
+                    game.null_package_data(call.scope, input),
+                    "whether the package input is null",
+                )
+            }
+            // Creation Kit wiki, GetIsObjectType (10918) and GetType - Form (25329).
+            ConditionFunction::GetIsObjectType => {
+                let wanted = number(call, 0)?;
+                let actual = fact(game.object_type(subject(call)?), "the base object type")?;
+                Ok(truth(actual == wanted))
+            }
+            // IsCarryable (23601) includes every light, regardless of its flags.
+            ConditionFunction::IsCarryable => {
+                let kind = fact(game.object_type(subject(call)?), "the base object type")?;
+                Ok(truth(matches!(
+                    kind,
+                    23 | 26 | 27 | 30..=33 | 41 | 42 | 45 | 46 | 48 | 49 | 52 | 53
+                )))
+            }
+            // HasSameEditorLocAsRef (11862).
+            ConditionFunction::HasSameEditorLocAsRef => {
+                let other = reference(game, call)?;
+                compare_locations(
+                    game,
+                    subject(call)?,
+                    optional_record(call, 1)?,
+                    Some(other),
+                    |id| game.placed_location(id),
+                )
+            }
+            // GetRelativeAngle (11445) subtracts the target angle and wraps at 360.
+            ConditionFunction::GetRelativeAngle => {
+                let other = reference(game, call)?;
+                let axis = axis(call, 1)?;
+                let own = fact(game.angles(subject(call)?), "the subject rotation")?;
+                let target = fact(game.angles(other), "the target rotation")?;
+                Ok((own[axis] - target[axis]).rem_euclid(360.0) % 360.0)
+            }
+            // GetHeadingAngle (10813) and GetHeadingAngle - ObjectReference (25162).
+            ConditionFunction::GetHeadingAngle => {
+                let from = subject(call)?;
+                let to = reference(game, call)?;
+                let [east, north] =
+                    fact(game.horizontal_offset(from, to), "the horizontal offset")?;
+                if east == 0.0 && north == 0.0 {
+                    return Err(UnknownReason::Unsettled(
+                        "the heading to a coincident point",
+                    ));
+                }
+                let yaw = fact(game.angles(from), "the subject rotation")?[2];
+                let turn = (east.atan2(north).to_degrees() - yaw) % 360.0;
+                if matches!(turn.abs(), 180.0) {
+                    return Err(UnknownReason::Unsettled("the sign of an exact half turn"));
+                }
+                Ok(if turn.abs() > 180.0 {
+                    turn - turn.signum() * 360.0
+                } else {
+                    turn
+                })
+            }
             ConditionFunction::GetPos => {
-                // The parameter holds the letter of the axis.
-                let axis = match u8::try_from(number(call, 0)?) {
-                    Ok(b'X') => 0,
-                    Ok(b'Y') => 1,
-                    Ok(b'Z') => 2,
-                    _ => return Err(UnknownReason::Unsettled("which axis the parameter names")),
-                };
+                let axis = axis(call, 0)?;
                 Ok(fact(game.place(subject(call)?), "the position")?[axis])
             }
             ConditionFunction::IsActor => yes_no(
@@ -1806,6 +1925,16 @@ fn record(call: Call<'_>, slot: usize) -> Result<FormId, UnknownReason> {
         .ok_or(UnknownReason::ParameterMissing(slot))
 }
 
+/// The parameter holds the letter of the axis.
+fn axis(call: Call<'_>, slot: usize) -> Result<usize, UnknownReason> {
+    match u8::try_from(number(call, slot)?) {
+        Ok(b'X') => Ok(0),
+        Ok(b'Y') => Ok(1),
+        Ok(b'Z') => Ok(2),
+        _ => Err(UnknownReason::Unsettled("which axis the parameter names")),
+    }
+}
+
 /// The signed number in a parameter.
 fn number(call: Call<'_>, slot: usize) -> Result<i32, UnknownReason> {
     parameter(call, slot)
@@ -1926,6 +2055,16 @@ fn same_location(
         game.alias_reference(quest, alias),
         "the reference in the quest alias",
     )?;
+    compare_locations(game, subject, keyword, filled, location_of)
+}
+
+fn compare_locations(
+    game: &(impl GameState + ?Sized),
+    subject: FormId,
+    keyword: Option<FormId>,
+    filled: Option<FormId>,
+    location_of: impl Fn(FormId) -> Option<Option<FormId>>,
+) -> Result<f32, UnknownReason> {
     let place = |reference| {
         let name = "the location of a reference";
         let Some(location) = fact(location_of(reference), name)? else {

@@ -2037,6 +2037,29 @@ impl GameState for EngineFacts<'_> {
         }
     }
 
+    fn direct_owner(&self, reference: FormId) -> Option<Option<FormId>> {
+        let kind = self.record_type(reference.0)?;
+        if !matches!(kind.as_str(), "ACHR" | "REFR") {
+            return None;
+        }
+        let fields = self.fields(reference.0, &kind)?;
+        match fields.find(b"XOWN") {
+            None => Some(None),
+            Some(data) => Some(Some(FormId(linked(data)?))),
+        }
+    }
+
+    fn null_package_data(&self, scope: Scope, input: i32) -> Option<bool> {
+        let data = self.package_input(scope.package?, input)?;
+        // Only the linked reference case is available. Object lists need a running package.
+        if data.kind != b"SingleRef"
+            || data.value(b"PTDA")?.first_chunk::<4>()? != &3_u32.to_le_bytes()
+        {
+            return None;
+        }
+        Some(self.package_reference(scope, input)?.is_none())
+    }
+
     fn package_reference(&self, scope: Scope, input: i32) -> Option<Option<FormId>> {
         let input = self.package_input(scope.package?, input)?;
         if input.kind != b"SingleRef" {
@@ -2241,6 +2264,71 @@ impl GameState for EngineFacts<'_> {
     }
 
     // The distance between two spaces is not known.
+    fn horizontal_offset(&self, from: FormId, to: FormId) -> Option<[f32; 2]> {
+        let [east, north, _] = self.offset(from, to)?;
+        Some([east, north])
+    }
+
+    fn angles(&self, reference: FormId) -> Option<[f32; 3]> {
+        if reference.0 == PLAYER_REFERENCE {
+            return None;
+        }
+        let row = self
+            .connection
+            .prepare_cached(r#"SELECT rot_x, rot_y, rot_z FROM "references" WHERE id = ?1"#)
+            .and_then(|mut statement| {
+                statement
+                    .query_row([reference.0], |row| {
+                        Ok([row.get::<_, Option<f32>>(0)?, row.get(1)?, row.get(2)?])
+                    })
+                    .optional()
+            });
+        let [x, y, z] = self.read(row)?;
+        let angles = [x?, y?, z?].map(f32::to_degrees);
+        angles
+            .iter()
+            .all(|angle| angle.is_finite())
+            .then_some(angles)
+    }
+
+    // Creation Kit wiki, GetType - Form (25329). Only mapped base types are known.
+    fn object_type(&self, reference: FormId) -> Option<i32> {
+        let base = self.base_record(reference)?;
+        Some(match self.record_type(base.0)?.as_str() {
+            "SCRL" => 23,
+            "ACTI" => 24,
+            "TACT" => 25,
+            "ARMO" => 26,
+            "BOOK" => 27,
+            "CONT" => 28,
+            "DOOR" => 29,
+            "INGR" => 30,
+            "LIGH" => 31,
+            "MISC" => 32,
+            "APPA" => 33,
+            "STAT" => 34,
+            "SCOL" => 35,
+            "MSTT" => 36,
+            "GRAS" => 37,
+            "TREE" => 38,
+            "FLOR" => 39,
+            "FURN" => 40,
+            "WEAP" => 41,
+            "AMMO" => 42,
+            "NPC_" => 43,
+            "KEYM" => 45,
+            "ALCH" => 46,
+            "IDLM" => 47,
+            "NOTE" => 48,
+            "COBJ" => 49,
+            "PROJ" => 50,
+            "HAZD" => 51,
+            "SLGM" => 52,
+            "LVLI" => 53,
+            _ => return None,
+        })
+    }
+
     fn distance(&self, from: FormId, to: FormId) -> Option<f32> {
         let squares = self.offset(from, to)?.map(|side| side * side);
         Some(squares.iter().sum::<f32>().sqrt())
@@ -3859,6 +3947,44 @@ mod tests {
     }
 
     #[test]
+    fn direct_ownership_distinguishes_absent_and_broken_links() {
+        let connection = pack();
+        insert(&connection, INSIDE, "REFR", vec![(*b"XOWN", link(GUARDS))]);
+        insert(&connection, OUTSIDE, "REFR", vec![]);
+        insert(&connection, GUARD, "ACHR", vec![(*b"XOWN", vec![0])]);
+        let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(
+            facts.direct_owner(FormId(INSIDE)),
+            Some(Some(FormId(GUARDS)))
+        );
+        assert_eq!(facts.direct_owner(FormId(OUTSIDE)), Some(None));
+        assert_eq!(facts.direct_owner(FormId(GUARD)), None);
+        assert_eq!(facts.direct_owner(FormId(0x999)), None);
+    }
+
+    #[test]
+    fn placement_angles_and_base_types_need_known_references() {
+        let connection = pack();
+        connection
+            .execute_batch(
+                r#"
+            ALTER TABLE "references" ADD COLUMN rot_x REAL;
+            ALTER TABLE "references" ADD COLUMN rot_y REAL;
+            ALTER TABLE "references" ADD COLUMN rot_z REAL;
+            UPDATE "references" SET rot_x=0, rot_y=0, rot_z=1.5707963267948966 WHERE id=512;
+        "#,
+            )
+            .unwrap();
+        let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(facts.object_type(FormId(INSIDE)), Some(43));
+        assert_eq!(facts.object_type(FormId(0x999)), None);
+        assert_eq!(facts.angles(FormId(INSIDE)), Some([0.0, 0.0, 90.0]));
+        assert_eq!(facts.angles(FormId(OUTSIDE)), None);
+        assert_eq!(facts.angles(FormId(PLAYER_REFERENCE)), None);
+        assert!(facts.take_faults().is_empty());
+    }
+
+    #[test]
     fn distances_need_one_space() {
         let connection = pack();
         connection
@@ -4275,13 +4401,16 @@ mod tests {
             (*b"UNAM", vec![9]),
         ];
         let own = vec![
-            (*b"PKCU", counted(2, TEMPLATE)),
+            (*b"PKCU", counted(3, TEMPLATE)),
             kind("Float"),
             (*b"CNAM", 1.5_f32.to_le_bytes().to_vec()),
             kind("SingleRef"),
             (*b"PTDA", target(0, 0x201)),
+            kind("SingleRef"),
+            (*b"PTDA", target(3, 0)),
             (*b"UNAM", vec![4]),
             (*b"UNAM", vec![8]),
+            (*b"UNAM", vec![10]),
             tail,
         ];
         insert(&connection, TEMPLATE, "PACK", of_template);
@@ -4298,6 +4427,27 @@ mod tests {
             package: Some(package),
             ..Scope::default()
         };
+        connection
+            .execute_batch(
+                "CREATE TABLE reference_linked_refs(reference_id INTEGER, position INTEGER,
+             keyword_id INTEGER, linked_ref_id INTEGER);
+             INSERT INTO reference_linked_refs VALUES (512,0,NULL,513),(513,0,NULL,NULL);",
+            )
+            .unwrap();
+        let empty = |id| {
+            facts.null_package_data(
+                Scope {
+                    subject: Some(FormId(id)),
+                    ..scope
+                },
+                10,
+            )
+        };
+        assert_eq!(empty(INSIDE), Some(false));
+        assert_eq!(empty(OUTSIDE), None);
+        assert_eq!(empty(GUARD), Some(true));
+        assert_eq!(facts.null_package_data(scope, 8), None);
+        assert_eq!(facts.null_package_data(scope, 99), None);
         let references = [6, 7, 8, 2].map(|input| facts.package_reference(scope, input));
         assert_eq!(
             references,

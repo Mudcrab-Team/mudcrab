@@ -137,6 +137,24 @@ is. The lists do not name it. It is found from the record that holds the list:
 Other records have no quest. A pack from an older converter has no `info_topics`, and one from the
 legacy reader has it empty: the quest of a dialogue line is unknown then.
 
+## Object classes and placement
+
+The following revision numbers refer to the Creation Kit wiki. `GetIsObjectType` (10918) compares
+the type of the base record with the numeric parameter. The type numbers follow `GetType - Form`
+(25329), an inference for condition parameters. Unmapped types give no answer. `IsCarryable`
+(23601) tests the class alone, including all lights. `HasSameEditorLocAsRef` (11862) compares
+placed locations, optionally at their nearest ancestor with the requested keyword.
+
+`GetRelativeAngle` (11445) subtracts the target rotation from the subject rotation on the chosen
+axis and wraps in degrees. `GetHeadingAngle` (10813 and 25162) measures the clockwise turn from
+the subject toward the target in one coordinate space. Coincident horizontal positions and the sign
+of an exact half turn are unresolved. Rotations come from the placement in radians. The player's
+current rotation is unavailable. A player with a known position can still be the heading target.
+
+IsOwner (12478) reads only the owner on the reference. An omitted argument tests for an absent
+owner. IsNullPackageData (12460) handles linked references on the actor running the package.
+A lost link stays unknown. Object lists need live package data.
+
 ## Console commands
 
 `ConditionCoverage` counts the conditions of the pack whose function the evaluator has, and names

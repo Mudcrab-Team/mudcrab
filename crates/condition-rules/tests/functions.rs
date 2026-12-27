@@ -153,6 +153,13 @@ fn every_function() -> Vec<ConditionItem> {
         condition(699, form(RECORD), none()),
         condition(223, form(RECORD), none()),
         condition(604, number(1), number(0)),
+        condition(278, form(RECORD), none()),
+        condition(611, number(1), none()),
+        condition(432, number(31), none()),
+        condition(487, none(), none()),
+        condition(99, form(OTHER), none()),
+        condition(584, form(OTHER), number(i32::from(b'Z'))),
+        condition(180, form(OTHER), number(0)),
         condition(639, form(OTHER), number(1)),
         condition(6, number(90), none()),
         condition(353, none(), none()),
@@ -522,8 +529,8 @@ fn the_alias_and_package_data_flags_are_reported() {
             });
             // The flags change a reference parameter. They cannot matter without a parameter, or
             // for one that is the number of an alias anyway. For the others their effect is open.
-            let named = [1, 32, 136, 258, 259, 403, 630, 639, 650, 720];
-            let without = [46, 255, 566, 604, 605];
+            let named = [1, 32, 99, 180, 584, 136, 258, 259, 403, 630, 639, 650, 720];
+            let without = [46, 487, 255, 566, 604, 605];
             if named.contains(&item.function) || without.contains(&item.function) {
                 assert!(matches!(answer, Err(UnknownReason::Fact(_))), "{item:?}");
             } else {
@@ -862,6 +869,8 @@ fn ask_places(subject: FormId, item: &ConditionItem) -> Result<f32, UnknownReaso
 fn functions_about_places_links_and_relationships() {
     let none = Parameter::default;
     let vectors = [
+        (180, form(OTHER), number(0), 0.0),
+        (180, form(OTHER), form(OF_HOLDS), 1.0),
         (181, number(0), number(0), 0.0),
         (181, number(2), number(0), 1.0),
         (181, number(0), form(OF_HOLDS), 1.0),
@@ -1059,6 +1068,29 @@ fn package_data_can_name_the_reference() {
 struct Yard;
 
 impl GameState for Yard {
+    fn direct_owner(&self, reference: FormId) -> Option<Option<FormId>> {
+        Some((reference == ACTOR).then_some(RECORD))
+    }
+    fn null_package_data(&self, _scope: Scope, input: i32) -> Option<bool> {
+        Some(input == 1)
+    }
+    fn object_type(&self, reference: FormId) -> Option<i32> {
+        Some(if reference == ACTOR { 31 } else { 43 })
+    }
+    fn angles(&self, reference: FormId) -> Option<[f32; 3]> {
+        Some(if reference == ACTOR {
+            [85.0, 120.0, 0.0]
+        } else {
+            [90.0, 115.0, 0.0]
+        })
+    }
+    fn horizontal_offset(&self, _from: FormId, to: FormId) -> Option<[f32; 2]> {
+        Some(if to == OTHER {
+            [-1.0, 0.0]
+        } else {
+            [0.0, -1.0]
+        })
+    }
     fn worn_with_keyword(&self, _reference: FormId, keyword: FormId) -> Option<u32> {
         Some(if keyword == RECORD { 2 } else { 0 })
     }
@@ -1150,6 +1182,16 @@ fn functions_about_clothes_places_and_doors() {
         (444, form(RECORD), none(), 0.0),
         (604, number(1), number(0), 1.0),
         (604, number(2), number(0), 0.0),
+        (278, form(RECORD), none(), 1.0),
+        (278, number(0), none(), 0.0),
+        (611, number(1), none(), 1.0),
+        (611, number(2), none(), 0.0),
+        (432, number(31), none(), 1.0),
+        (432, number(43), none(), 0.0),
+        (487, none(), none(), 1.0),
+        (99, form(OTHER), none(), -90.0),
+        (584, form(OTHER), number(i32::from(b'X')), 355.0),
+        (584, form(OTHER), number(i32::from(b'Y')), 5.0),
         (639, form(OTHER), limit(100.5), 1.0),
         (639, form(OTHER), limit(100.0), 0.0),
         (6, number(i32::from(b'X')), none(), 1.0),
@@ -1169,6 +1211,25 @@ fn functions_about_clothes_places_and_doors() {
         let answer = ask(function, first, second);
         assert_eq!(answer, Ok(expected), "{function}");
     }
+    assert!(matches!(
+        ask(99, form(RECORD), none()),
+        Err(UnknownReason::Unsettled(_))
+    ));
+    assert!(matches!(
+        ask(584, form(OTHER), number(0)),
+        Err(UnknownReason::Unsettled(_))
+    ));
+    let item = condition(487, none(), none());
+    assert_eq!(
+        Functions(&Yard).function(Call {
+            item: &item,
+            scope: Scope {
+                subject: Some(OTHER),
+                ..SCOPE
+            }
+        }),
+        Ok(0.0)
+    );
     // Two pieces have the keyword, but a shield would not count.
     let pieces = ask(722, form(RECORD), none());
     assert!(matches!(pieces, Err(UnknownReason::Unsettled(_))));
