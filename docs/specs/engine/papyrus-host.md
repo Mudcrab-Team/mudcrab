@@ -15,8 +15,8 @@ Scripts are **opt-in**: nothing in this document happens unless the engine is ru
 ## 1. What runs
 
 **Load.** The host reads `<assets>/scripts/<lowercase name>.luau` the first time a script or class
-is named. The runtime built into the engine is used, not the copy the converter writes into the pack
-(`scripts/papyrus_runtime.luau`).
+is named. The runtime built into the engine is used. Packs carry no runtime copy; a
+`scripts/papyrus_runtime.luau` left in an older pack is ignored.
 
 **Attach.** When the streamer spawns a reference, the host looks up the scripts on the reference and
 on its base record (`scripts`, `script_properties`, `script_property_values`). Base values apply
@@ -70,7 +70,7 @@ verified in a retail runtime probe.
 
 Script ABI 6 routes these opcodes through the runtime. Older scripts still load, but their inline
 array operations retain the old behavior. The scripts-only rebuild lane in `--reuse-assets`
-regenerates the PEX-derived Luau scripts and the runtime copy (#1107).
+regenerates the PEX-derived Luau scripts (#1107).
 
 **Allowlist.** Four scripts: `defaultDisableSelfOnActivate`, `defaultUnlockOnLoad`,
 `dunDeadMensRotatingDoor` and `dunPOIDragonNoteScript`. Every other converted script stays detached

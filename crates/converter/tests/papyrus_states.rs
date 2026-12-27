@@ -486,10 +486,7 @@ async fn rebuild_old_script_abi(abi: u32) {
             "legacy script must be regenerated"
         );
     }
-    assert_eq!(
-        std::fs::read_to_string(output.join("scripts/papyrus_runtime.luau")).unwrap(),
-        include_str!("../../shared/src/papyrus_runtime.luau")
-    );
+    assert!(!output.join("scripts/papyrus_runtime.luau").exists());
 }
 
 /// Builds an operand naming a local or instance field.

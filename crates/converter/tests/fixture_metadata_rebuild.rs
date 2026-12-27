@@ -2587,10 +2587,12 @@ fn age_source(
         entry.output_size = marker.len() as u64;
     }
     assert!(!originals.is_empty(), "the fixture has scripts");
-    replace_file(
-        &source.join("scripts/papyrus_runtime.luau"),
+    // A pre-#787 pack carries a runtime copy; reuse must ignore it.
+    fs::write(
+        source.join("scripts/papyrus_runtime.luau"),
         b"-- runtime for an older script ABI\n",
-    );
+    )
+    .unwrap();
     manifest.save(&path).unwrap();
     originals
 }
@@ -2645,10 +2647,7 @@ async fn check_script_abi_upgrade(source_abi: u32) {
     for (script, bytes) in &originals {
         assert_eq!(&fs::read(output.join(script)).unwrap(), bytes, "{script}");
     }
-    assert_eq!(
-        fs::read(output.join("scripts/papyrus_runtime.luau")).unwrap(),
-        include_bytes!("../../shared/src/papyrus_runtime.luau")
-    );
+    assert!(!output.join("scripts/papyrus_runtime.luau").exists());
     for (relative, hash) in &kept {
         assert_eq!(
             &hash_file(&output.join(relative)).unwrap(),
@@ -3181,10 +3180,7 @@ fn assert_script_recovery_publication(
         );
     }
     assert!(output.join("grass_cache.rkyv").is_file());
-    assert_eq!(
-        fs::read(output.join("scripts/papyrus_runtime.luau")).unwrap(),
-        include_bytes!("../../shared/src/papyrus_runtime.luau")
-    );
+    assert!(!output.join("scripts/papyrus_runtime.luau").exists());
     let connection = Connection::open(output.join("skyrim_world.db")).unwrap();
     let count: u64 = connection
         .query_row(
@@ -3520,10 +3516,7 @@ async fn metadata_odd_archive_names_publication(corrupt_payload: bool, fail_fast
         );
     }
     assert!(output.join("grass_cache.rkyv").is_file());
-    assert_eq!(
-        fs::read(output.join("scripts/papyrus_runtime.luau")).unwrap(),
-        include_bytes!("../../shared/src/papyrus_runtime.luau")
-    );
+    assert!(!output.join("scripts/papyrus_runtime.luau").exists());
     let connection = Connection::open(output.join("skyrim_world.db")).unwrap();
     let count: u64 = connection
         .query_row(
