@@ -58,7 +58,7 @@ const ACBS_LEVEL: usize = 8;
 /// Offset of the flags in `RACE/DATA`, and the flag of a race of children.
 const RACE_FLAGS: usize = 32;
 const RACE_CHILD: u32 = 0x4;
-/// Only the races of dragons have it in the vanilla records.
+/// The flag of a race that can fly. In the measured pack, six races of dragons have it, and no other.
 const RACE_FLIES: u32 = 0x80;
 /// Flags of a map marker (`FNAM`), as xEdit names them.
 const MARKER_VISIBLE: u32 = 0x1;
