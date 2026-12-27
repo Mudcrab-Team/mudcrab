@@ -43,6 +43,9 @@ the running game.
 | A blocking line without choices leaves its own topic as the only one | Dialogue Branch, 23509 |
 | Who leaves from choices with a `Walk Away` topic hears its line | Topic Info, 23817 |
 | Who leaves otherwise hears a farewell | Misc Tab, 13180 |
+| A `Say Once` line is said once by each actor | Topic Info, 23817 |
+| A line with `Hours Until Reset` comes back after these hours. Until then it is as if it did not exist | Topic Info, 23817; Talk:Topic, 24602 |
+| After a line of an exclusive branch, the branch blocks until a line of another branch | Dialogue Branch, 23509 |
 | An actor without a name cannot be spoken to | Category:Dialogue, 23358 |
 
 The list is sorted by the priority of the topics (Topic/Choice Lists, 16779). The page does not say
@@ -50,7 +53,9 @@ which end comes first: the highest first is unverified. The order of equal topic
 two blocking topics or greetings of quests with the same priority, are unverified too.
 
 This engine's own choices, all unverified: an actor with nothing to offer says its greeting and the
-conversation is over; a dead actor cannot be spoken to; an actor is aimed at through a box of a
+conversation is over; a dead actor cannot be spoken to; an
+actor has talked to the player (`GetTalkedToPC`) from the end of the first conversation in which it
+said something; a line of a topic without a branch leaves an exclusive branch as it is; an actor is aimed at through a box of a
 person's size; and the last words stay for three seconds and a twentieth of a second per letter,
 because nothing speaks them.
 
@@ -74,7 +79,6 @@ the line and what is missing, and the conversation leaves it out and writes it t
   records and lines that were read stay in memory.
 - When an actor says a greeting, the other lines without a question (`Idle`, combat and more), and the
   default text of the topics without one.
-- What was said before: `Say Once` and the reset time.
-- That an exclusive branch keeps the conversation.
+- What was said lasts as long as the run, because the engine saves no game yet.
 - That the actor turns to the player and stops what it does.
 - Voice files, lip movement, and the scripts of a line.

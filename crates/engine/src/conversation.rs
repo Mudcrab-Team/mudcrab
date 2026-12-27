@@ -16,6 +16,7 @@ use crate::actors::Actor;
 use crate::conditions::{FactSources, Moment, pack_directory};
 use crate::console::ConsoleState;
 use crate::dialogue::{Dialogue, Step};
+use crate::dialogue_memory::DialogueMemory;
 use crate::door_crossing::{
     DOOR_BLOCKER_SLACK, DOOR_REACH, DoorCrossing, no_door_crossing, ray_hits_door,
 };
@@ -58,8 +59,16 @@ struct Question {
 /// What came back from the thread.
 struct Reply {
     number: u64,
-    /// The name of the speaker, when it is known, and what happens.
-    answer: Result<(Option<String>, Step), String>,
+    answer: Result<Told, String>,
+}
+
+/// What an actor told.
+struct Told {
+    /// The name of the actor, when it is known.
+    name: Option<String>,
+    step: Step,
+    /// What all actors said, with this step.
+    memory: DialogueMemory,
 }
 
 /// The thread that works out the answers. It starts with the first question and ends with the game.
@@ -129,7 +138,7 @@ fn work(questions: &Receiver<Question>, answers: &Sender<Reply>) {
     }
 }
 
-fn answer(sources: &FactSources, question: &Question) -> Result<(Option<String>, Step), String> {
+fn answer(sources: &FactSources, question: &Question) -> Result<Told, String> {
     let dialogue = Dialogue::new(sources.facts(&question.moment), question.speaker);
     let name = dialogue.name()?;
     let mut step = match question.ask {
@@ -138,7 +147,11 @@ fn answer(sources: &FactSources, question: &Question) -> Result<(Option<String>,
         Ask::Leave(walk_away) => dialogue.leave(walk_away),
     }?;
     step.notes.extend(dialogue.take_faults());
-    Ok((name, step))
+    Ok(Told {
+        name,
+        step,
+        memory: dialogue.memory(),
+    })
 }
 
 /// A conversation that takes the input of the player.
@@ -270,6 +283,7 @@ impl Plugin for ConversationPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Conversation>()
             .init_resource::<Worker>()
+            .init_resource::<DialogueMemory>()
             .add_systems(Startup, spawn_panel)
             .add_systems(
                 PreUpdate,
@@ -428,18 +442,22 @@ fn fail(conversation: &mut Conversation, error: &str) {
     conversation.receive(None, ends);
 }
 
-fn receive_replies(mut worker: ResMut<Worker>, mut conversation: ResMut<Conversation>) {
+fn receive_replies(
+    mut worker: ResMut<Worker>,
+    mut conversation: ResMut<Conversation>,
+    mut memory: ResMut<DialogueMemory>,
+) {
     while let Some(reply) = worker.reply() {
         match reply {
             Ok(reply) if reply.number != conversation.asked => {}
             Ok(Reply {
-                answer: Ok((name, step)),
-                ..
+                answer: Ok(told), ..
             }) => {
-                for note in &step.notes {
+                for note in &told.step.notes {
                     info!(target: "dialogue", "not certain: {note}");
                 }
-                conversation.receive(name, step);
+                *memory = told.memory;
+                conversation.receive(told.name, told.step);
             }
             Ok(Reply {
                 answer: Err(error), ..
@@ -785,6 +803,9 @@ mod tests {
         game.wait(|conversation| conversation.talk.is_none());
         let last = game.conversation().last_words.as_ref().unwrap();
         assert_eq!(last.said, ["Line 1"]);
+        let memory = game.app.world().resource::<DialogueMemory>();
+        assert!(memory.has_talked(ACTOR));
+        assert!(memory.last_said(ACTOR, 0x1002).is_some());
         // The control is back one frame later.
         assert!(game.conversation().blocks_gameplay());
         game.app.update();

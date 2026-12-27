@@ -38,7 +38,7 @@ rules has been compared with the running game.
 | Relationship and association | `RELA` record of the two actors. Without one the rank is 0 |
 | Linked reference, location reference type | The placed reference (`XLKR`, `XLRT`) |
 | Number stored for a keyword of a location | 0, as long as no script can store one |
-| Sneaking, combat, sleeping, sitting, riding, flying, casting, talking and similar | "No" for every actor, because nothing in the engine makes one act yet |
+| Sneaking, combat, sleeping, sitting, riding, flying, casting, talking and similar | "No" for every actor, because nothing in the engine makes one act yet. Only a [conversation](dialogue.md) with the player counts |
 | Scene, crime gold | "No" and 0, because the engine plays no scenes and has no crimes yet |
 | Distance and height | The authored places, within one interior cell or one worldspace |
 | Weather | The weather that the engine draws, without transitions |

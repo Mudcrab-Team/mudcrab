@@ -25,6 +25,7 @@ use shared::initial_enable::{EnableDecisionInput, EnableStateResolver, InitialEn
 
 use crate::config::EngineConfig;
 use crate::console::{AppConsoleExt, ConsoleCommand};
+use crate::dialogue_memory::DialogueMemory;
 use crate::papyrus_host::{
     PropertyStatus, PropertyValue, QuestState, ScriptDefaults, ScriptVariable, WorldState,
     authored_properties,
@@ -410,6 +411,8 @@ pub struct EngineFacts<'a> {
     weather: Option<u32>,
     /// The actor that the player talks to.
     speaker: Option<FormId>,
+    /// What the actors said so far. A conversation adds to it.
+    memory: RefCell<DialogueMemory>,
     /// The facts are the ones at the start of the game.
     is_start: bool,
     /// State of the random numbers. `None` without a source of them.
@@ -435,6 +438,7 @@ impl<'a> EngineFacts<'a> {
             player: None,
             weather: None,
             speaker: None,
+            memory: RefCell::default(),
             is_start: false,
             random: Cell::default(),
             script_defaults: None,
@@ -477,6 +481,22 @@ impl<'a> EngineFacts<'a> {
     pub fn with_script_defaults(mut self, defaults: &'a ScriptDefaults) -> Self {
         self.script_defaults = Some(defaults);
         self
+    }
+
+    /// Answer questions about what the actors said.
+    pub fn with_memory(mut self, memory: DialogueMemory) -> Self {
+        self.memory = RefCell::new(memory);
+        self
+    }
+
+    /// What the actors said so far.
+    pub fn memory(&self) -> &RefCell<DialogueMemory> {
+        &self.memory
+    }
+
+    /// The hours since the first midnight of the game.
+    pub fn hours(&self) -> Option<f64> {
+        Some(self.days? * 24.0 + self.hour?)
     }
 
     /// The actor is in a conversation with the player.
@@ -1892,8 +1912,12 @@ impl GameState for EngineFacts<'_> {
         self.hour.map(single)
     }
 
-    // Nothing in the engine makes an actor act yet. The player moves, but not through this module.
+    // Apart from conversations, nothing in the engine makes an actor act yet. The player moves, but
+    // not through this module.
     fn activity(&self, reference: FormId, activity: Activity) -> Option<f32> {
+        if activity == Activity::TalkedToPlayer && self.memory.borrow().has_talked(reference.0) {
+            return Some(1.0);
+        }
         let moves = matches!(
             activity,
             Activity::Moving
@@ -2455,6 +2479,7 @@ pub struct Moment {
     days: Option<f64>,
     weather: Option<u32>,
     scripts: Option<WorldState>,
+    memory: DialogueMemory,
     /// Where the random numbers start.
     seed: u64,
 }
@@ -2474,6 +2499,10 @@ impl Moment {
             days: clock.map(|clock| clock.days()),
             weather,
             scripts: crate::papyrus_plugin::script_state(world).map(|state| state.clone()),
+            memory: world
+                .get_resource::<DialogueMemory>()
+                .cloned()
+                .unwrap_or_default(), // silent-ok: without conversations nobody said anything.
             seed: since_start.map_or(0, |time| u64::from(time.subsec_nanos())),
         }
     }
@@ -2511,6 +2540,7 @@ impl FactSources {
             .with_days(moment.days)
             .with_player(moment.player)
             .with_weather(moment.weather)
+            .with_memory(moment.memory.clone())
             .with_random_numbers(moment.seed)
             .with_cache(Rc::clone(&self.cache));
         match &self.script_defaults {

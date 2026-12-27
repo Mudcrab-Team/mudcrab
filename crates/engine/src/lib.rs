@@ -21,6 +21,7 @@ pub mod console;
 mod console_selection;
 pub mod conversation;
 pub mod dialogue;
+pub mod dialogue_memory;
 pub mod door_crossing;
 pub mod doors;
 pub mod emittance;

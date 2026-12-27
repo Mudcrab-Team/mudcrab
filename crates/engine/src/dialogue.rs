@@ -3,8 +3,8 @@
 //! [`Dialogue`] finds the topics that an actor offers to the player, the lines that can answer a
 //! topic and the topics that follow a line. [`Dialogue::start`], [`Dialogue::say`] and
 //! [`Dialogue::leave`] are the steps of a conversation, which [`crate::conversation`] shows in the
-//! game. The console command `Topics` lists the answers. There is no voice, and nothing remembers
-//! what was said. See `docs/specs/engine/dialogue.md`.
+//! game. The console command `Topics` lists the answers. There is no voice. See
+//! `docs/specs/engine/dialogue.md`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -17,11 +17,13 @@ use condition_rules::{
 
 use crate::conditions::{EngineFacts, Fields, load_lists, with_facts};
 use crate::console::{AppConsoleExt, ConsoleCommand};
+use crate::dialogue_memory::DialogueMemory;
 
 const PLAYER: FormId = FormId(0x14);
 /// Flags in `DLBR/DNAM`. A branch without them is only reached from other lines.
 const TOP_LEVEL: u32 = 1;
 const BLOCKING: u32 = 2;
+const EXCLUSIVE: u32 = 4;
 /// Offset of the priority in `QUST/DNAM`.
 const QUEST_PRIORITY: usize = 2;
 /// The kinds of topic in `DIAL/SNAM` that an actor says without being asked.
@@ -30,10 +32,14 @@ const FAREWELL: [u8; 4] = *b"GBYE";
 /// Flags in `INFO/ENAM`.
 const GOODBYE: u16 = 0x1;
 const RANDOM: u16 = 0x2;
+const SAY_ONCE: u16 = 0x4;
 const RANDOM_END: u16 = 0x20;
 const INVISIBLE_CONTINUE: u16 = 0x40;
 const WALK_AWAY: u16 = 0x80;
 const WALK_AWAY_INVISIBLE: u16 = 0x100;
+/// What the second number of `INFO/ENAM` is for a day. In the measured pack it is 2730 for lines that
+/// need an hour before they come back, and never more than a day.
+const DAY_BEFORE_RESET: f64 = 65_535.0;
 /// The subrecords that can come before the dialogue conditions of a quest. The conditions for its
 /// event follow `NEXT`, and the others belong to stages, objectives and aliases.
 const BEFORE_QUEST_CONDITIONS: [&str; 4] = ["DNAM", "ENAM", "QTGL", "FLTR"];
@@ -133,17 +139,24 @@ impl<'a> Dialogue<'a> {
         self.facts.take_faults()
     }
 
+    /// What the actors said so far, with the lines of this conversation.
+    pub fn memory(&self) -> DialogueMemory {
+        self.facts.memory().borrow().clone()
+    }
+
     /// The topics at the start of a conversation.
     pub fn menu(&self) -> Result<Menu, String> {
         let mut blocking: Vec<(u8, Topic)> = Vec::new();
         let mut maybe_blocking = Vec::new();
         let mut menu = Menu::default();
+        let entered = self.facts.memory().borrow();
+        let entered = entered.exclusive_branch(self.speaker.0);
         for branch in self.ids("SELECT form_id FROM records WHERE record_type = 'DLBR'", [])? {
             let Some(fields) = self.facts.fields(branch, "DLBR") else {
                 continue;
             };
             let flags = word(&fields, b"DNAM").ok_or_else(|| damaged(branch))?;
-            let is_blocking = flags & BLOCKING != 0;
+            let is_blocking = flags & BLOCKING != 0 || entered == Some(branch);
             // The other category is for commands to followers.
             let is_talk = word(&fields, b"TNAM") == Some(0);
             if !is_talk || !(is_blocking || flags & TOP_LEVEL != 0) {
@@ -243,8 +256,13 @@ impl<'a> Dialogue<'a> {
                 return Some((verdict, LineFlags::default()));
             }
             reason = join(missing, &open);
-            let flags = self.flags(line.id);
-            let found = flags.map(|flags| (verdict.and(usable), flags));
+            let found = self.flags(line.id).and_then(|flags| {
+                let ready = self.ready(line.id)?;
+                if ready == Verdict::Unknown {
+                    reason = join(&reason, "when the line was said is not available");
+                }
+                Ok((verdict.and(usable).and(ready), flags))
+            });
             found.map_err(|error| fault = Some(error)).ok() // silent-ok: the error is returned below.
         }));
         if let Some(fault) = fault {
@@ -278,13 +296,19 @@ impl<'a> Dialogue<'a> {
         if self.facts.is_dead(self.speaker) == Some(true) {
             return Err(format!("{:08X} is dead", self.speaker.0));
         }
-        let menu = self.menu()?;
+        let mut menu = self.menu()?;
         let mut step = match &menu.blocking {
             Some(topic) => self.tell(&topic.lines)?,
             None => self.tell_answer(self.greeting(&menu)?)?,
         };
+        // A topic whose line cannot be said again is no choice.
+        if let Some(topic) = &menu.blocking
+            && self.answer(topic.id)? == Answer::Nothing
+        {
+            menu = self.menu()?;
+        }
         self.offer(&menu, &mut step);
-        Ok(step)
+        Ok(self.finished(step))
     }
 
     /// The player chooses a topic.
@@ -293,7 +317,7 @@ impl<'a> Dialogue<'a> {
         if !step.ends && step.choices.is_empty() {
             self.offer(&self.menu()?, &mut step);
         }
-        Ok(step)
+        Ok(self.finished(step))
     }
 
     /// The player leaves, maybe from choices with a topic for that.
@@ -302,12 +326,64 @@ impl<'a> Dialogue<'a> {
             Some(topic) => self.answer(topic)?,
             None => self.farewell()?,
         };
-        Ok(Step {
+        Ok(self.finished(Step {
             choices: Vec::new(),
             walk_away: None,
             ends: true,
             ..self.tell_answer(answer)?
+        }))
+    }
+
+    /// Remember a conversation that is over.
+    fn finished(&self, step: Step) -> Step {
+        if step.ends {
+            let mut memory = self.facts.memory().borrow_mut();
+            memory.end_conversation(self.speaker.0);
+        }
+        step
+    }
+
+    /// Whether the actor can say a line, after it may have said it before.
+    fn ready(&self, line: u32) -> Result<Verdict, String> {
+        let said = self.facts.memory().borrow().last_said(self.speaker.0, line);
+        let Some(said) = said else {
+            return Ok(Verdict::True);
+        };
+        let fields = self.record(line, "INFO")?;
+        if self.flags_of(&fields) & SAY_ONCE != 0 {
+            return Ok(Verdict::False);
+        }
+        let reset = match fields.find(b"ENAM") {
+            Some([_, _, low, high, ..]) => u16::from_le_bytes([*low, *high]),
+            _ => 0,
+        };
+        if reset == 0 {
+            return Ok(Verdict::True);
+        }
+        let hours = f64::from(reset) * 24.0 / DAY_BEFORE_RESET;
+        Ok(match (self.facts.hours(), said.hours) {
+            (Some(now), Some(then)) => Verdict::from(now - then >= hours),
+            _ => Verdict::Unknown,
         })
+    }
+
+    /// Remember that the actor says a line. One of another branch ends an exclusive branch.
+    fn remember(&self, line: u32) -> Result<(), String> {
+        let sql = "SELECT topic_id FROM info_topics WHERE info_id = ?1";
+        let topic = self.ids(sql, [line])?.first().copied();
+        let topic = topic.ok_or_else(|| format!("line {line:08X} has no topic"))?;
+        let branch = self.record(topic, "DIAL")?.link(b"BNAM");
+        let branch = branch.filter(|branch| *branch != 0);
+        let flags = branch
+            .map(|branch| self.record(branch, "DLBR"))
+            .transpose()?
+            .and_then(|fields| word(&fields, b"DNAM"));
+        let mut memory = self.facts.memory().borrow_mut();
+        memory.remember(self.speaker.0, line, self.facts.hours());
+        if let (Some(branch), Some(flags)) = (branch, flags) {
+            memory.enter(self.speaker.0, branch, flags & EXCLUSIVE != 0);
+        }
+        Ok(())
     }
 
     /// Offer the topics of the menu after a line without choices. Without any topic the
@@ -346,6 +422,7 @@ impl<'a> Dialogue<'a> {
         let mut next = pick(lines)?;
         while told.insert(next) {
             let line = self.line(next)?;
+            self.remember(next)?;
             step.said.extend(line.responses);
             if line.goodbye {
                 step.ends = true;
@@ -1069,6 +1146,106 @@ mod tests {
         pack.passes(0x312, false);
         let start = pack.ask(|dialogue| dialogue.start());
         assert_eq!(outcome(&start), ("322".into(), vec![], true));
+    }
+
+    /// Speak to the actor at an hour, with what was said before.
+    fn at<T>(
+        pack: &Pack,
+        memory: &mut DialogueMemory,
+        hours: Option<f64>,
+        ask: impl FnOnce(&Dialogue<'_>) -> Result<T, String>,
+    ) -> T {
+        let facts = EngineFacts::new(&pack.0, None, hours)
+            .with_days(Some(0.0))
+            .with_memory(memory.clone());
+        let dialogue = Dialogue::new(facts, FormId(ACTOR));
+        let answer = ask(&dialogue).unwrap();
+        assert_eq!(dialogue.take_faults(), Vec::<String>::new());
+        *memory = dialogue.memory();
+        answer
+    }
+
+    #[test]
+    fn a_line_is_said_once_or_again_after_some_hours() {
+        let pack = Pack::new();
+        pack.branch(0x300, TOP_LEVEL, RUNNING, 50.0);
+        pack.line(0x302, 0x301, 0, spoken(0x302, SAY_ONCE, vec![]));
+        // Two hours.
+        let reset = [vec![0, 0], 5461_u16.to_le_bytes().to_vec()].concat();
+        let words = (*b"NAM1", b"303\0".to_vec());
+        pack.line(0x303, 0x301, 1, vec![(*b"ENAM", reset), words]);
+        let mut memory = DialogueMemory::default();
+        let mut say = |hours| at(&pack, &mut memory, hours, |dialogue| dialogue.say(0x301));
+        assert_eq!(say(Some(1.0)).said, ["302"]);
+        assert_eq!(say(Some(1.0)).said, ["303"]);
+        let too_early = say(Some(2.9));
+        assert!(too_early.said.is_empty() && too_early.ends, "{too_early:?}");
+        assert_eq!(say(Some(3.1)).said, ["303"]);
+        let without_clock = say(None);
+        assert!(without_clock.said.is_empty());
+        assert!(without_clock.notes[0].contains("when the line was said"));
+    }
+
+    #[test]
+    fn an_exclusive_branch_keeps_the_conversation_until_another_one() {
+        let pack = Pack::new();
+        for (branch, kind) in [(0x300, TOP_LEVEL), (0x310, TOP_LEVEL | EXCLUSIVE)] {
+            pack.branch(branch, kind, RUNNING, 50.0);
+            let topic = vec![
+                (*b"PNAM", 50.0_f32.to_le_bytes().to_vec()),
+                (*b"QNAM", link(RUNNING)),
+                (*b"BNAM", link(branch)),
+            ];
+            let sql = "DELETE FROM records WHERE form_id = ?1";
+            pack.0.execute(sql, [branch + 1]).unwrap();
+            pack.record(branch + 1, "DIAL", topic);
+            pack.line(branch + 2, branch + 1, 0, spoken(branch + 2, 0, vec![]));
+        }
+        let mut memory = DialogueMemory::default();
+        let mut ask = |topic| {
+            let step = at(&pack, &mut memory, None, |dialogue| match topic {
+                Some(topic) => dialogue.say(topic),
+                None => dialogue.start(),
+            });
+            outcome(&step)
+        };
+        assert_eq!(ask(None), (String::new(), vec![0x301, 0x311], false));
+        assert_eq!(ask(Some(0x311)), ("312".into(), vec![0x311], false));
+        assert_eq!(ask(None), ("312".into(), vec![0x311], false));
+        assert_eq!(ask(Some(0x301)).1, [0x301, 0x311]);
+    }
+
+    #[test]
+    fn a_blocking_line_that_is_said_once_gives_way_to_the_list() {
+        let pack = Pack::new();
+        pack.branch(0x300, TOP_LEVEL, RUNNING, 50.0);
+        pack.line(0x302, 0x301, 0, vec![]);
+        pack.branch(0x310, BLOCKING, RUNNING, 50.0);
+        pack.line(0x312, 0x311, 0, spoken(0x312, SAY_ONCE, vec![]));
+        let mut memory = DialogueMemory::default();
+        let mut start = || outcome(&at(&pack, &mut memory, None, |talk| talk.start()));
+        assert_eq!(start(), ("312".into(), vec![0x301], false));
+        assert_eq!(start(), (String::new(), vec![0x301], false));
+    }
+
+    #[test]
+    fn an_actor_has_talked_after_a_conversation_with_words() {
+        const TALKED_TO_PLAYER: u16 = 50;
+        let pack = Pack::new();
+        pack.branch(0x300, TOP_LEVEL, RUNNING, 50.0);
+        pack.line(0x302, 0x301, 0, spoken(0x302, 0, vec![]));
+        pack.condition((0x302, "INFO"), "ENAM", TALKED_TO_PLAYER, 0, 0.0);
+        let mut memory = DialogueMemory::default();
+        let mut ask = |ask: fn(&Dialogue<'_>) -> Result<Step, String>| {
+            at(&pack, &mut memory, None, ask).choices.len()
+        };
+        assert_eq!(ask(|dialogue| dialogue.start()), 1);
+        // Nothing was said yet.
+        ask(|dialogue| dialogue.leave(None));
+        assert_eq!(ask(|dialogue| dialogue.start()), 1);
+        assert_eq!(ask(|dialogue| dialogue.say(0x301)), 1);
+        ask(|dialogue| dialogue.leave(None));
+        assert_eq!(ask(|dialogue| dialogue.start()), 0);
     }
 
     #[test]
