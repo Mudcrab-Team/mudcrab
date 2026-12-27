@@ -7,12 +7,16 @@
 //! subrecords and names the subrecord in front of each run.
 
 use super::{
-    gameplay_common::{Links, insert_conditions, sql_index},
+    gameplay_common::{
+        CONDITION_REFERENCE_TARGETS, Links, condition_param_targets, insert_conditions, sql_index,
+    },
     perks::{PerkRejectedSections, collect_conditions},
     projection_omissions::{OmissionCategory, ProjectionOmissions},
     records::RawRecord,
 };
+use crate::records::deciders::conditions::parameter_kinds;
 use rusqlite::{Result, Transaction, params};
+use std::collections::{HashMap, HashSet};
 
 /// Tables owned by this module. A complete snapshot drops and recreates them.
 pub(crate) const CONDITION_LIST_TABLES: [&str; 1] = ["condition_lists"];
@@ -47,38 +51,157 @@ fn is_condition_tag(tag: &[u8]) -> bool {
     matches!(tag, b"CTDA" | b"CIS1" | b"CIS2")
 }
 
-fn count_conditions(subrecords: &[Subrecord]) -> usize {
-    subrecords
-        .iter()
-        .filter(|(tag, _)| tag.as_slice() == b"CTDA")
-        .count()
-}
-
-/// Cut the condition runs out of a record.
+/// Cut the condition runs out of a record in one linear pass.
 fn condition_runs(subrecords: &[Subrecord]) -> Vec<ConditionRun<'_>> {
     let mut runs = Vec::new();
+    let mut ctda_count = 0usize;
+    let mut tag_counts: HashMap<&[u8], usize> = HashMap::new();
     let mut cursor = 0;
     while cursor < subrecords.len() {
         if subrecords[cursor].0.as_slice() != b"CTDA" {
+            *tag_counts.entry(subrecords[cursor].0.as_slice()).or_insert(0) += 1;
             cursor += 1;
             continue;
         }
         let start = cursor;
-        while cursor < subrecords.len() && is_condition_tag(&subrecords[cursor].0) {
-            cursor += 1;
-        }
-        let before = &subrecords[..start];
-        let after = before.split_last().map(|((tag, _), earlier)| {
-            let same = earlier.iter().filter(|(other, _)| other == tag).count();
+        let first_condition = ctda_count;
+        let after = start.checked_sub(1).map(|prev| {
+            let tag = subrecords[prev].0.as_slice();
+            let same = tag_counts.get(tag).copied().unwrap_or(1) - 1;
             (String::from_utf8_lossy(tag).into_owned(), same)
         });
+        while cursor < subrecords.len() && is_condition_tag(&subrecords[cursor].0) {
+            let tag = subrecords[cursor].0.as_slice();
+            if tag == b"CTDA" {
+                ctda_count += 1;
+            }
+            *tag_counts.entry(tag).or_insert(0) += 1;
+            cursor += 1;
+        }
         runs.push(ConditionRun {
             subrecords: &subrecords[start..cursor],
             after,
-            first_condition: count_conditions(before),
+            first_condition,
         });
     }
     runs
+}
+
+/// Revalidate stored non-`PERK` condition links whose targets were deleted or changed record type
+/// during a subset export.
+pub(crate) fn refresh_incoming(
+    tx: &Transaction<'_>,
+    links: &Links<'_>,
+    changed_targets: &[u32],
+) -> Result<()> {
+    if changed_targets.is_empty() {
+        return Ok(());
+    }
+    let changed_set: HashSet<u32> = changed_targets.iter().copied().collect();
+    let targets_json = serde_json::json!(changed_targets).to_string();
+    let rows: Vec<(
+        u32,
+        String,
+        i64,
+        i64,
+        u8,
+        u16,
+        Option<u32>,
+        Option<u32>,
+        Option<u32>,
+        Option<u32>,
+        Option<u32>,
+    )> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT owner_id, owner_kind, parent_index, position, flags, function_index,
+                    comparison_global_id, param1_raw, param1_form_id, param2_form_id, reference_id
+             FROM record_conditions
+             WHERE owner_kind NOT IN ('PERK', 'PERK_EFFECT')
+               AND (comparison_global_id IN (SELECT value FROM json_each(?1))
+                 OR param1_form_id IN (SELECT value FROM json_each(?1))
+                 OR param2_form_id IN (SELECT value FROM json_each(?1))
+                 OR reference_id IN (SELECT value FROM json_each(?1)))",
+        )?;
+        let mapped = stmt.query_map([&targets_json], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get::<_, u8>(4)?,
+                row.get::<_, u16>(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+                row.get(10)?,
+            ))
+        })?;
+        mapped.collect::<Result<Vec<_>>>()?
+    };
+    let mut clear_global = tx.prepare_cached(
+        "UPDATE record_conditions SET comparison_global_id=NULL
+         WHERE owner_id=?1 AND owner_kind=?2 AND parent_index=?3 AND position=?4",
+    )?;
+    let mut clear_param1 = tx.prepare_cached(
+        "UPDATE record_conditions SET param1_raw=NULL, param1_form_id=NULL
+         WHERE owner_id=?1 AND owner_kind=?2 AND parent_index=?3 AND position=?4",
+    )?;
+    let mut clear_param2 = tx.prepare_cached(
+        "UPDATE record_conditions SET param2_raw=NULL, param2_form_id=NULL
+         WHERE owner_id=?1 AND owner_kind=?2 AND parent_index=?3 AND position=?4",
+    )?;
+    let mut clear_ref = tx.prepare_cached(
+        "UPDATE record_conditions SET reference_id=NULL
+         WHERE owner_id=?1 AND owner_kind=?2 AND parent_index=?3 AND position=?4",
+    )?;
+    for (
+        owner_id,
+        owner_kind,
+        parent_index,
+        position,
+        flags,
+        function_index,
+        comparison_global_id,
+        param1_raw,
+        param1_form_id,
+        param2_form_id,
+        reference_id,
+    ) in rows
+    {
+        let mut ctda = [0u8; 16];
+        ctda[0] = flags;
+        ctda[8..10].copy_from_slice(&function_index.to_le_bytes());
+        ctda[12..16].copy_from_slice(&param1_raw.unwrap_or(0).to_le_bytes());
+        let (first_kind, second_kind) = parameter_kinds(&ctda);
+        if let Some(id) = comparison_global_id
+            && changed_set.contains(&id)
+            && links.resolve(Some(id), &[b"GLOB"]).is_none()
+        {
+            clear_global.execute(params![owner_id, &owner_kind, parent_index, position])?;
+        }
+        if let Some(id) = param1_form_id
+            && changed_set.contains(&id)
+            && condition_param_targets(first_kind)
+                .is_some_and(|targets| links.resolve(Some(id), targets).is_none())
+        {
+            clear_param1.execute(params![owner_id, &owner_kind, parent_index, position])?;
+        }
+        if let Some(id) = param2_form_id
+            && changed_set.contains(&id)
+            && condition_param_targets(second_kind)
+                .is_some_and(|targets| links.resolve(Some(id), targets).is_none())
+        {
+            clear_param2.execute(params![owner_id, &owner_kind, parent_index, position])?;
+        }
+        if let Some(id) = reference_id
+            && changed_set.contains(&id)
+            && links.resolve(Some(id), CONDITION_REFERENCE_TARGETS).is_none()
+        {
+            clear_ref.execute(params![owner_id, &owner_kind, parent_index, position])?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove the stored lists of a record. `PERK` rows belong to the perk writer and stay.
@@ -242,7 +365,7 @@ mod tests {
             delete_record(&tx, quest.form_id).unwrap();
             insert_record(
                 &tx,
-                &Links { master: &master },
+                &Links::new(&master),
                 quest,
                 rejected,
                 &mut omissions,

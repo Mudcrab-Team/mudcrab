@@ -189,6 +189,14 @@ fn extract_raw_subrecords(payload: &[u8]) -> (Vec<RawSubrecord<'_>>, Option<[u8;
     let mut complete = true;
     while pos < payload.len() {
         if payload.len() - pos < 6 {
+            if payload.len() - pos >= 4 {
+                truncated_tag = Some([
+                    payload[pos],
+                    payload[pos + 1],
+                    payload[pos + 2],
+                    payload[pos + 3],
+                ]);
+            }
             complete = false;
             break;
         }
@@ -344,12 +352,15 @@ pub(crate) fn inhouse_rejected_conditions(
         .subrecords
         .iter()
         .any(|(tag, data)| tag.as_slice() == b"CTDA" && has_zero_ctda_link(data));
-    let has_rejected = rejected_fields.iter().any(|tag| is_condition(tag));
-    if !has_rejected && payload_complete && !has_zero_link {
+    let has_rejected_condition = rejected_fields.iter().any(|tag| is_condition(tag));
+    if rejected_fields.is_empty() && payload_complete && !has_zero_link {
         return sections;
     }
     let (raw, truncated_tag, _) = extract_raw_subrecords(raw_payload);
-    sections.top_level = has_rejected
+    let has_any_condition = raw.iter().any(|(tag, _)| is_condition(tag))
+        || canonical.subrecords.iter().any(|(tag, _)| is_condition(tag));
+    sections.top_level = has_rejected_condition
+        || (!rejected_fields.is_empty() && has_any_condition)
         || (!payload_complete
             && (raw.iter().any(|(tag, _)| tag == b"CTDA")
                 || truncated_tag.is_some_and(|tag| is_condition(&tag))));

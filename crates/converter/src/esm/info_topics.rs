@@ -20,3 +20,15 @@ pub(crate) fn insert(tx: &Transaction<'_>, info_id: u32, topic_id: u32) -> Resul
         .execute([info_id, topic_id])?;
     Ok(())
 }
+
+pub(crate) fn delete_info(tx: &Transaction<'_>, info_id: u32) -> Result<()> {
+    tx.prepare_cached("DELETE FROM info_topics WHERE info_id=?1")?
+        .execute([info_id])?;
+    Ok(())
+}
+
+pub(crate) fn delete_topic(tx: &Transaction<'_>, topic_id: u32) -> Result<()> {
+    tx.prepare_cached("DELETE FROM info_topics WHERE topic_id=?1")?
+        .execute([topic_id])?;
+    Ok(())
+}
