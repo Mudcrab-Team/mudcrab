@@ -19,6 +19,21 @@ pub fn cpu_lod_config(
     config
 }
 
+/// The projection repeats a loss of the reader when it hits a condition: a dropped field withholds
+/// the whole list, and a cleared link leaves one condition without an answer. The line must name
+/// that category alone.
+fn is_condition_reader_loss(warning: &str) -> bool {
+    warning
+        .strip_prefix("world database projection left rows out: ")
+        .is_some_and(|omissions| {
+            !omissions.contains("; ")
+                && ((omissions.starts_with("condition_list_undecoded: ")
+                    && omissions.ends_with("the reader dropped a condition field"))
+                    || (omissions.starts_with("condition_cleared_link: ")
+                        && omissions.ends_with("target cleared by reader")))
+        })
+}
+
 /// Reader recovery publishes usable assets without certifying complete record data.
 #[allow(dead_code)]
 pub fn assert_reader_warning_publication(report: &PipelineReport, output: &Path) {
@@ -40,6 +55,7 @@ pub fn assert_reader_warning_publication(report: &PipelineReport, output: &Path)
             .iter()
             .all(|warning| warning.contains("in-house reader")
                 || warning.contains("inhouse adapter")
+                || is_condition_reader_loss(warning)
                 || (warning.starts_with("grass cache omitted ")
                     && warning.contains(" malformed LAND selection items; first cell "))),
         "unexpected non-reader failure: {report:?}"
