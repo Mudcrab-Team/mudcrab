@@ -139,6 +139,7 @@ const MAIN_CORE_TABLES: &[&str] = &[
 /// Persistent indexes owned by the core exporter and in-house provenance writers.
 const MAIN_CORE_INDEXES: &[&str] = &[
     "idx_cells_grid",
+    "idx_info_topics_topic",
     "idx_npcs_editor_id",
     "idx_perk_entry_points_entry_point",
     "idx_perks_editor_id",

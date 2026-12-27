@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS info_topics (
     topic_id INTEGER NOT NULL,
     position INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS info_topics_by_topic ON info_topics(topic_id, position);
+CREATE INDEX IF NOT EXISTS idx_info_topics_topic ON info_topics(topic_id, position);
 ";
 
 /// The topic of each line, and the position of the line in it.

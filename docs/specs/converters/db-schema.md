@@ -2528,7 +2528,7 @@ CREATE TABLE IF NOT EXISTS info_topics (
     topic_id INTEGER NOT NULL,     -- DIAL record whose group holds the INFO
     position INTEGER NOT NULL      -- place of the INFO in its topic, from 0
 );
-CREATE INDEX IF NOT EXISTS info_topics_by_topic ON info_topics(topic_id, position);
+CREATE INDEX IF NOT EXISTS idx_info_topics_topic ON info_topics(topic_id, position);
 ```
 
 A record other than `PERK` can hold several condition lists, for example one per quest stage. Each
