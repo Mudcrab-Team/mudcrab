@@ -647,3 +647,238 @@ fn current_load_and_procedure_require_actor_observations() {
     );
     assert!(read_input(&sources, &after, Some(actor), &item(143)).is_err());
 }
+
+#[test]
+fn console_observations_bind_only_the_named_subject_and_event_slot() {
+    use crate::console::{ConsoleState, execute_line};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("skyrim_world.db");
+    let db = pack();
+    db.execute_batch(
+        "INSERT INTO condition_lists VALUES (909, 'TEST', 0, NULL, NULL, 1);
+         INSERT INTO record_conditions VALUES
+            (909, 'TEST', 0, 0, 0, 0, 1.0, NULL, 45, 514, 514, NULL, 0, NULL, NULL, 3, NULL, 0),
+            (909, 'TEST', 0, 1, 0, 0, 0.0, NULL, 141, 0, NULL, NULL, 0, NULL, NULL, 7, NULL, 7);",
+    )
+    .unwrap();
+    db.execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+        .unwrap();
+    let mut app = App::new();
+    app.init_resource::<ConsoleState>()
+        .insert_resource(EngineConfig {
+            assets_dir: directory.path().to_owned(),
+            ..default()
+        });
+    register_condition_commands(&mut app);
+    let mut ask = |line| {
+        app.world_mut()
+            .resource_mut::<ConsoleState>()
+            .scrollback
+            .clear();
+        execute_line(app.world_mut(), line);
+        app.world().resource::<ConsoleState>().scrollback.join("\n")
+    };
+    let full = ask(
+        "EvaluateConditions 38D 200 combat.200=201 detected.201.202=1 event.7=202 speaking.202=0",
+    );
+    assert!(full.contains("list 0: true"), "{full}");
+    let next = ask("EvaluateConditions 38D 200");
+    assert!(
+        next.contains("CombatTarget") && next.contains("EventData"),
+        "{next}"
+    );
+    let wrong = ask(
+        "EvaluateConditions 38D 200 combat.200=201 detected.202.201=1 event.8=202 speaking.202=0",
+    );
+    assert!(
+        wrong.contains("list 0: unknown") && wrong.contains("EventData"),
+        "{wrong}"
+    );
+    for bad in [
+        "combat.0=1",
+        "combat.1=xyz",
+        "event.x=1",
+        "speaking.2=2",
+        "other.1=1",
+    ] {
+        assert!(scenario::console_scenario(&[bad]).is_err());
+    }
+    assert!(scenario::console_scenario(&["combat.1=2", "combat.01=3"]).is_err());
+}
+
+#[test]
+fn a_scenario_keeps_directed_facts_distinct_and_preserves_missing_data() {
+    use condition_rules::Facts;
+    let sources = sources();
+    let a = FormId(INSIDE);
+    let b = FormId(OUTSIDE);
+    let mut state = scenario::console_scenario(&[
+        "hostile.200.201=0",
+        "action.200=0",
+        "last-hostile=201",
+        "dual.200=1",
+    ])
+    .unwrap()
+    .unwrap();
+    let pair = state.pairs.get_mut(&(a, b)).unwrap();
+    pair.attack_desire = Some(2.5);
+    pair.relation = Some(Relation::Friend);
+    let actor = state.actors.get_mut(&a).unwrap();
+    actor.disease_sources = Some(vec![false, true]);
+    actor.previous_hands = [Some(3), None];
+    actor.crime_faction = Some(FormId(81));
+    actor.clothing = Some(25.5);
+    actor.intimidatable = Some(false);
+    state.actors.entry(b).or_default().crime_faction = Some(FormId(81));
+    state
+        .clearance
+        .insert(b, [Some(0.0), Some(4.0), Some(5.0), Some(6.0)]);
+    state
+        .legacy
+        .insert(b, HashMap::from([("Old".to_owned(), 1.5)]));
+    let mut providers = RuntimeConditions::default();
+    providers.register(45, |_| Ok(1.0)).unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None)
+        .with_providers(&providers)
+        .with_scenario(state);
+    let ask = |id, from, to, raw| {
+        let mut test = item(id);
+        test.parameters[0].form = Some(to);
+        test.parameters[0].raw = Some(raw);
+        test.parameters[1].text = Some("Old".into());
+        Functions(&facts).function(Call {
+            item: &test,
+            scope: Scope {
+                subject: Some(from),
+                ..Scope::default()
+            },
+        })
+    };
+    for (id, expected) in [
+        (45, 1.0),
+        (66, 2.5),
+        (449, 3.0),
+        (719, 0.0),
+        (39, 1.0),
+        (41, 25.5),
+        (79, 1.5),
+        (305, 0.0),
+        (515, 0.0),
+        (516, 4.0),
+        (517, 5.0),
+        (518, 6.0),
+        (652, 1.0),
+        (655, 0.0),
+        (664, 3.0),
+        (674, 0.0),
+        (724, 1.0),
+    ] {
+        assert_eq!(ask(id, a, b, 0), Ok(expected), "{id}");
+    }
+    assert_eq!(ask(674, b, a, 0), Ok(1.0));
+    for id in [66, 719, 39, 41, 79, 305, 515, 655, 724] {
+        assert!(ask(id, b, a, 0).is_err(), "{id}");
+    }
+    assert!(ask(664, a, b, 1).is_err());
+    assert!(ask(36, a, b, 0).is_err());
+}
+
+#[test]
+fn explicit_greetings_and_hit_forecasts_have_independent_scopes() {
+    let sources = sources();
+    let state = scenario::console_scenario(&["greeter=200", "survives.201=0"])
+        .unwrap()
+        .unwrap();
+    let moment = Moment::default();
+    let facts = sources.facts(&moment).with_scenario(state);
+    let ask = |function, subject, target| {
+        let mut test = item(function);
+        test.parameters[0].form = Some(FormId(target));
+        condition_rules::Facts::function(
+            &Functions(&facts),
+            Call {
+                item: &test,
+                scope: Scope {
+                    subject: Some(FormId(subject)),
+                    ..Scope::default()
+                },
+            },
+        )
+    };
+    assert_eq!(ask(123, INSIDE, OUTSIDE), Ok(1.0));
+    assert_eq!(ask(123, OUTSIDE, INSIDE), Ok(0.0));
+    assert!(ask(141, INSIDE, OUTSIDE).is_err());
+    assert_eq!(ask(678, PLAYER_REFERENCE, OUTSIDE), Ok(1.0));
+    assert!(ask(678, PLAYER_REFERENCE, INSIDE).is_err());
+    assert!(ask(678, INSIDE, OUTSIDE).is_err());
+}
+
+#[test]
+fn a_supplied_combat_target_changes_only_the_observed_actors_activity() {
+    let sources = sources();
+    insert(&sources.connection, OUTSIDE, "ACHR", vec![]);
+    let scenario = scenario::console_scenario(&["combat.200=201"])
+        .unwrap()
+        .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(scenario);
+    for activity in [Activity::InCombat, Activity::CombatState] {
+        assert_eq!(facts.activity(FormId(INSIDE), activity), Some(1.0));
+        assert_eq!(facts.activity(FormId(OUTSIDE), activity), Some(0.0));
+    }
+    assert_eq!(
+        facts.activity(FormId(INSIDE), Activity::CombatTargetKeyword),
+        None
+    );
+}
+
+#[test]
+fn camera_event_uses_explicit_target_and_separates_categories_from_distance() {
+    let sources = sources();
+    let state = scenario::console_scenario(&[
+        "camera=200",
+        "clearance.200=0,50,-,120",
+        "distance=23.5",
+        "camera-action=3",
+        "projectile=4",
+        "delivery=2",
+        "casting=1",
+    ])
+    .unwrap()
+    .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(state);
+    let ask = |function, first, second| {
+        let mut test = item(function);
+        test.parameters[0].raw = Some(first);
+        test.parameters[1].raw = second;
+        condition_rules::Facts::function(
+            &Functions(&facts),
+            Call {
+                item: &test,
+                scope: Scope::default(),
+            },
+        )
+    };
+    assert_eq!(ask(407, 4, None), Ok(23.5));
+    for (selector, value) in [(6, 3), (18, 4), (19, 2), (20, 1)] {
+        assert_eq!(ask(407, selector, Some(value)), Ok(1.0));
+        assert_eq!(ask(407, selector, Some(value + 1)), Ok(0.0));
+        assert_eq!(
+            ask(407, selector, None),
+            Err(UnknownReason::ParameterMissing(1))
+        );
+    }
+    assert!(ask(407, 999, None).is_err());
+    assert_eq!(ask(515, 0, None), Ok(0.0));
+    assert_eq!(ask(516, 0, None), Ok(50.0));
+    assert!(ask(517, 0, None).is_err());
+    assert_eq!(ask(518, 0, None), Ok(120.0));
+    assert!(matches!(ask(36, 0, None), Err(UnknownReason::Unsettled(_))));
+    for bad in [
+        "distance=NaN",
+        "distance=-1",
+        "clearance.200=1,2,3",
+        "clearance.200=0,inf,5,6",
+    ] {
+        assert!(scenario::console_scenario(&[bad]).is_err());
+    }
+}

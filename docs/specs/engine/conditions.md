@@ -260,6 +260,46 @@ the ambiguous HasEquippedSpell condition still applies.
 The Creation Kit XML sources are GetCurrentCastingType (10590), GetCurrentDeliveryType (10592),
 GetEquippedSpell - Actor (25137) and GetEquippedItemType (10686).
 
+### Replaying observations
+
+Add one or more observations at the end of an `EvaluateConditions` command. They apply
+only to this call. All reference IDs are nonzero hexadecimal numbers. Event selectors and
+action codes are decimal. Boolean values are 0 or 1. For example, this synthetic invocation
+binds the opponent of reference 200 to 201, reports that 201 detects 202, and identifies
+the reference in event slot 7 as 202.
+
+```text
+EvaluateConditions 38D 200 combat.200=201 detected.201.202=1 event.7=202 speaking.202=0
+```
+
+The other accepted forms are `hostile.FROM.TO=0`, `action.ACTOR=3`, `last-hostile=ACTOR`
+and `dual.OWNER=1`. Repeated observations and malformed values fail the command.
+No command initiates combat, modifies an actor or writes a save. The event slot supplies
+a run-on reference only. It does not invent numeric story event data.
+
+A caller can attach a `ConditionScenario` with `EngineFacts::with_scenario`. Supply
+observations for one evaluation context only, especially for effects and camera paths.
+Explicit registered callbacks retain priority. Omitted measurements stay unknown.
+Camera clearances use a named target or an explicit camera event target and are in game units. Legacy quest variables
+require a separate observation because the old command is deprecated. The reported
+clothing value, attack desire and intimidation capability are external observations.
+The reader implements no formula for these values. Dialogue speech must be distinguished
+from scene playback. Shared crime faction compares two known memberships, a tentative
+interpretation in wiki revision 22818. A dual cast flag describes the observed effect
+on its owner and does not model the aimed-delivery discrepancy in revision 23211.
+
+The query sources and their Creation Kit XML revision numbers are listed beside each
+reader in `conditions/scenario.rs`. Scenario results are separate from the fixed pack
+measurement below.
+
+For a single camera event, `camera=200 clearance.200=0,50,-,120 distance=23.5` supplies a
+target, distances to obstacles on its right, left, back and front, and a separate target
+distance. A dash omits a measurement. Use decimal `camera-action`, `projectile`, `delivery`
+and `casting` codes from the same event. GetVATSValue (11623) supports distance selector 4
+and compares selectors 6, 18, 19 and 20 to the second parameter. The selector numbers come
+from the converter's `vats_function` enum. Other selectors remain unresolved.
+MenuMode (13129) has no documented consistent value and stays unknown.
+
 ## Measuring a pack
 
 ```text
@@ -272,3 +312,16 @@ engine.
 
 `MUDCRAB_CONDITION_SCRIPTS=<folder of converted scripts>` adds the values that scripts give their
 variables.
+
+Two additional console observations describe a greeting or physical hit forecast.
+Use `greeter=ACTOR` only for a confirmed greeting to the player. IsGreetingPlayer (12329)
+does not establish when a greeting begins or ends. Use `survives.TARGET=0` or
+`survives.TARGET=1` for the projected outcome of a single physical hit. ShouldAttackKill
+(15837) requires the player as subject and the matching target. The adapter consumes an
+external forecast and does not calculate damage.
+
+To run a separate scenario measurement, set `MUDCRAB_CONDITION_SCENARIO` to the trailing
+observations accepted by the console, separated by spaces. For example, `combat.200=201`
+describes an active fight for actor 200 with opponent 201. It says nothing about 201's own
+opponent or the combat group. The runner labels the scenario in its output. Omit this
+variable for the fixed starting state. Never combine counts from different scenarios.

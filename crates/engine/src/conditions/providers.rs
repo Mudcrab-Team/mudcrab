@@ -72,6 +72,10 @@ impl RuntimeConditions {
             .is_some()
     }
 
+    pub(super) fn registered(&self, function: u16) -> bool {
+        self.functions.contains_key(&function)
+    }
+
     pub(super) fn answer(&self, query: RuntimeQuery<'_>) -> Option<Result<f32, UnknownReason>> {
         if let Some(provider) = self.functions.get(&query.function) {
             return Some(provider(query));

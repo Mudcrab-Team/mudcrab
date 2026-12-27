@@ -9,6 +9,8 @@
 //! the one that was authored, and the player is where the caller says. See `docs/specs/engine/conditions.md`.
 
 mod inputs;
+mod scenario;
+pub use scenario::{ActorObservation, ActorPair, CameraObservation, ConditionScenario, Relation};
 mod providers;
 
 pub use inputs::{
@@ -469,6 +471,7 @@ pub struct EngineFacts<'a> {
     days: Option<f64>,
     player: Option<PlayerPlace>,
     weather: Option<u32>,
+    scenario: Option<Box<ConditionScenario>>,
     providers: Option<&'a RuntimeConditions>,
     view: Option<&'a ViewState>,
     /// The actor that the player talks to.
@@ -499,6 +502,7 @@ impl<'a> EngineFacts<'a> {
             days: None,
             player: None,
             weather: None,
+            scenario: None,
             providers: None,
             view: None,
             speaker: None,
@@ -509,6 +513,12 @@ impl<'a> EngineFacts<'a> {
             cache: Rc::default(),
             faults: RefCell::default(),
         }
+    }
+
+    /// Supply a single scenario for this evaluator only. No changes reach the world.
+    pub fn with_scenario(mut self, scenario: ConditionScenario) -> Self {
+        self.scenario = Some(Box::new(scenario));
+        self
     }
 
     /// Share what was worked out from the records of the same pack.
@@ -984,8 +994,7 @@ impl<'a> EngineFacts<'a> {
         Some(relation.is_some_and(|pair| pair.parent == base))
     }
 
-    fn parent_query(&self, query: RuntimeQuery<'_>) -> Result<f32, UnknownReason> {
-        let actor = query.scope.subject.ok_or(UnknownReason::NoSubject)?;
+    fn observed_reference(&self, query: RuntimeQuery<'_>) -> Result<FormId, UnknownReason> {
         let parameter = &query.parameters[0];
         let missing = UnknownReason::ParameterMissing(0);
         let other = if query.uses_package_data {
@@ -1003,6 +1012,12 @@ impl<'a> EngineFacts<'a> {
         } else {
             parameter.form.ok_or(missing)?
         };
+        Ok(other)
+    }
+
+    fn parent_query(&self, query: RuntimeQuery<'_>) -> Result<f32, UnknownReason> {
+        let actor = query.scope.subject.ok_or(UnknownReason::NoSubject)?;
+        let other = self.observed_reference(query)?;
         self.parent_role(actor, other)
             .map(|value| f32::from(u8::from(value)))
             .ok_or(UnknownReason::Fact(
@@ -1948,6 +1963,14 @@ pub fn single(number: f64) -> f32 {
 
 impl GameState for EngineFacts<'_> {
     fn runtime_function(&self, query: RuntimeQuery<'_>) -> Result<f32, UnknownReason> {
+        if let Some(scenario) = &self.scenario
+            && !self.providers.is_some_and(|p| p.registered(query.function))
+        {
+            match scenario.answer(self, query) {
+                Err(UnknownReason::Function) => {}
+                answer => return answer,
+            }
+        }
         if let Some(answer) = self.providers.and_then(|providers| providers.answer(query)) {
             return answer;
         }
@@ -2459,6 +2482,20 @@ impl GameState for EngineFacts<'_> {
     // Apart from conversations, nothing in the engine makes an actor act yet. The player moves, but
     // not through this module.
     fn activity(&self, reference: FormId, activity: Activity) -> Option<f32> {
+        if self
+            .scenario
+            .as_ref()
+            .is_some_and(|state| state.opponents.contains_key(&reference))
+        {
+            match activity {
+                Activity::InCombat | Activity::CombatState => return Some(1.0),
+                // A specific opponent does not determine a group or satisfy every target filter.
+                Activity::CombatTarget
+                | Activity::CombatTargetKeyword
+                | Activity::CombatGroupMembers => return None,
+                _ => {}
+            }
+        }
         if activity == Activity::TalkedToPlayer && self.memory.borrow().has_talked(reference.0) {
             return Some(1.0);
         }
@@ -2996,6 +3033,18 @@ impl GameState for EngineFacts<'_> {
     fn run_on(&self, call: Call<'_>) -> Result<Option<FormId>, UnknownReason> {
         let unknown = Err(UnknownReason::RunOn(call.item.run_on));
         match call.item.run_on {
+            RunOn::CombatTarget => self
+                .scenario
+                .as_ref()
+                .and_then(|state| state.opponents.get(&call.scope.subject?))
+                .copied()
+                .map_or(unknown, |id| Ok(Some(id))),
+            RunOn::EventData => self
+                .scenario
+                .as_ref()
+                .and_then(|state| state.events.get(&call.item.run_on_argument))
+                .copied()
+                .map_or(unknown, |id| Ok(Some(id))),
             RunOn::QuestAlias => {
                 let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;
                 self.alias_reference(quest, call.item.run_on_argument)
@@ -3075,8 +3124,7 @@ fn coverage_command() -> ConsoleCommand {
     )
 }
 
-const EVALUATE_USAGE: &str =
-    "EvaluateConditions <record id> [subject id] [target id] [quest id] (hex, - for none)";
+const EVALUATE_USAGE: &str = "EvaluateConditions <record id> [subject id] [target id] [quest id] [observations...] (hex ids, - for none)";
 
 fn evaluate_command() -> ConsoleCommand {
     ConsoleCommand::new(
@@ -3084,8 +3132,14 @@ fn evaluate_command() -> ConsoleCommand {
         EVALUATE_USAGE,
         "answer the condition lists of a record; the subject is the player unless named",
         |world, args| {
-            let (owner, mut scope, quest_given) = parse_evaluate_args(args)?;
+            let split = args.iter().take_while(|s| !s.contains('=')).count();
+            let (owner, mut scope, quest_given) = parse_evaluate_args(&args[..split])?;
+            let observed = scenario::console_scenario(&args[split..])?;
             with_facts(world, |facts| {
+                let facts = match observed {
+                    Some(state) => facts.with_scenario(state),
+                    None => facts,
+                };
                 let lists = load_lists(facts.connection(), owner)?;
                 if lists.is_empty() {
                     return Err(format!("{owner:08X} has no condition lists"));
@@ -5002,6 +5056,17 @@ mod tests {
             .map(|folder| ScriptDefaults::new(folder).unwrap());
         if let Some(defaults) = &defaults {
             facts = facts.with_script_defaults(defaults);
+        }
+        if let Some(raw) = std::env::var_os("MUDCRAB_CONDITION_SCENARIO") {
+            let args: Vec<_> = raw.to_str().unwrap().split_whitespace().collect();
+            let scenario = scenario::console_scenario(&args)
+                .unwrap()
+                .expect("empty scenario");
+            facts = facts.with_scenario(scenario);
+            println!(
+                "scenario measurement with {} supplied observations",
+                args.len()
+            );
         }
         let (mut yes, mut no, mut unknown, mut conditions) = (0, 0, 0, 0);
         let mut report = UnknownReport::default();
