@@ -552,10 +552,13 @@ impl PapyrusHost {
         let class_name: String = object.get("__name").unwrap_or_default();
         // A script of another base type (a quest script in a reference's VMAD) must not
         // attach (#577): it would run events against the wrong kind of form.
-        // silent-ok: a check that fails counts as another base type, which is reported.
-        if !self.inherits(&class_name, required_class).unwrap_or(false) {
+        let refused = match self.inherits(&class_name, required_class) {
+            Ok(true) => None,
+            Ok(false) => Some(format!("script does not extend {required_class}")),
+            Err(error) => Some(format!("its base types cannot be read: {error}")),
+        };
+        if let Some(reason) = refused {
             self.detach(form_id, &object);
-            let reason = format!("script does not extend {required_class}");
             self.note(
                 "error",
                 format!("script {name} not attached to {form_id:08X}: {reason}"),
