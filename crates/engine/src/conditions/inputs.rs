@@ -117,6 +117,10 @@ impl RuntimeInputs {
         None
     }
 
+    pub(super) fn has_inventory(&self, subject: Option<FormId>) -> bool {
+        subject.is_some_and(|id| self.inventories.contains_key(&id))
+    }
+
     pub(super) fn answer(&self, query: RuntimeQuery<'_>) -> Result<f32, UnknownReason> {
         let subject = || query.scope.subject.ok_or(UnknownReason::NoSubject);
         match query.function {

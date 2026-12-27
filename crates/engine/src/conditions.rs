@@ -1129,6 +1129,125 @@ impl<'a> EngineFacts<'a> {
         Some(items)
     }
 
+    /// Distinct items that could contribute to an inventory keyword count. The existing
+    /// item counter handles multiplicity and unresolved sources for each matching record.
+    fn inventory_candidates(&self, reference: FormId) -> Option<HashSet<u32>> {
+        let base = self.authored_base(reference)?;
+        let actor = self.record_type(base)? == "NPC_";
+        let owner = if actor {
+            self.actor_part(base, USE_INVENTORY)?
+        } else {
+            self.fields(base, "CONT")?
+        };
+        let mut entries = Vec::new();
+        for entry in owner.all(b"CNTO") {
+            let [a, b, c, d, ..] = *entry.as_array::<8>()?;
+            entries.push(u32::from_le_bytes([a, b, c, d]));
+        }
+        if let Some(outfit) = owner.find(b"DOFT") {
+            let outfit = self.fields(linked(outfit)?, "OTFT")?;
+            for entry in outfit.all(b"INAM") {
+                for word in entry.as_chunks::<4>().0 {
+                    entries.push(linked(word)?);
+                }
+                if !entry.len().is_multiple_of(4) {
+                    return None;
+                }
+            }
+        }
+        if actor
+            && self.is_dead(reference) != Some(false)
+            && let Some(death) = self.actor_part(base, USE_TRAITS)?.find(b"INAM")
+        {
+            entries.push(linked(death)?);
+        }
+        if let Some(state) = self.scripts {
+            for &(holder, item) in state.items.keys() {
+                if holder == reference.0 {
+                    entries.push(item);
+                }
+            }
+        }
+        for gift in self.givers().keys() {
+            if let Gift::Item(item) = gift
+                && self.may_be_given(reference, *gift)
+            {
+                entries.push(*item);
+            }
+        }
+        let mut candidates = HashSet::new();
+        for entry in entries {
+            let possible = self.possible_items(entry)?;
+            if possible.is_empty() {
+                return None;
+            }
+            candidates.extend(possible.iter().copied());
+        }
+        Some(candidates)
+    }
+
+    fn inventory_keyword_count(&self, holder: FormId, keyword: FormId) -> Option<u32> {
+        if !self.is_record(keyword.0, "KYWD")? {
+            return None;
+        }
+        let mut total = 0_u32;
+        for id in self.inventory_candidates(holder)? {
+            let kind = self.record_type(id)?;
+            let fields = self.fields(id, &kind)?;
+            if fields
+                .all(b"KWDA")
+                .any(|data| !data.len().is_multiple_of(4))
+            {
+                return None;
+            }
+            let matches = if kind == "ARMO" {
+                self.is_armor_with_keyword(id, keyword)?
+            } else {
+                self.form_has_keyword(id, keyword.0)?
+            };
+            if matches {
+                let count = self.item_count(holder, FormId(id))?;
+                total = total.checked_add(count.carried)?.checked_add(count.worn)?;
+            }
+        }
+        Some(total)
+    }
+
+    /// Read from the pack and script deltas only when no explicit provider owns the call.
+    fn inventory_query(&self, query: RuntimeQuery<'_>) -> Result<f32, UnknownReason> {
+        if !matches!(query.function, 465 | 497) {
+            return Err(UnknownReason::Function);
+        }
+        if query.uses_aliases || query.uses_package_data {
+            return Err(UnknownReason::Unsettled(
+                "how the inventory argument is bound",
+            ));
+        }
+        let subject = query.scope.subject.ok_or(UnknownReason::NoSubject)?;
+        let parameter = &query.parameters[0];
+        // Creation Kit wiki, GetKeywordItemCount (10963).
+        if query.function == 465 {
+            let keyword = parameter.form.ok_or(UnknownReason::ParameterMissing(0))?;
+            return self
+                .inventory_keyword_count(subject, keyword)
+                .map(|count| single(f64::from(count)))
+                .ok_or(UnknownReason::Fact("the inventory keyword count"));
+        }
+        // CanPayCrimeGold (8214) compares the actor's carried gold and the total owed.
+        let faction = match (parameter.raw, parameter.form) {
+            (_, Some(id)) if self.is_record(id.0, "FACT") == Some(true) => Some(id),
+            (Some(0), None) => None,
+            _ => return Err(UnknownReason::ParameterMissing(0)),
+        };
+        let owed = self
+            .crime_gold(subject, faction, Crimes::All)
+            .ok_or(UnknownReason::Fact("the crime gold"))?;
+        let gold = self
+            .item_count(subject, FormId(0xF))
+            .ok_or(UnknownReason::Fact("the gold"))?;
+        Ok(f32::from(u8::from(gold.carried >= owed)))
+    }
+
     /// How many items of a kind a reference has before a script gives it some. `None` when a
     /// leveled list, an outfit or a quest can add one.
     pub(crate) fn start_items(&self, reference: FormId, item: FormId) -> Option<u32> {
@@ -1783,7 +1902,10 @@ pub fn single(number: f64) -> f32 {
 
 impl GameState for EngineFacts<'_> {
     fn runtime_function(&self, query: RuntimeQuery<'_>) -> Result<f32, UnknownReason> {
-        self.providers.ok_or(UnknownReason::Function)?.answer(query)
+        if let Some(answer) = self.providers.and_then(|providers| providers.answer(query)) {
+            return answer;
+        }
+        self.inventory_query(query)
     }
 
     fn loaded_3d(&self, reference: FormId) -> Option<bool> {

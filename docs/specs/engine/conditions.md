@@ -208,6 +208,18 @@ takes priority over a typed reader. The following numbers are Creation Kit wiki 
 The offline pack measurement has none of these inputs. It does not seed inventories, animation
 variables or a calendar to obtain answers.
 
+## Inventory records and script changes
+
+For GetKeywordItemCount (Creation Kit wiki 10963), a supplied complete inventory takes
+precedence for that holder only. Otherwise the engine considers distinct candidate records
+from the inventory, outfits, death items, quest gifts and script changes. It asks the item
+counter once per matching record. An unresolved matching leveled item or wearable leaves the
+result unknown. A callback takes priority even when it reports missing information.
+
+CanPayCrimeGold (8214) compares carried gold with the existing crime total for the actor and
+optional faction. The current engine records no crimes. A known empty wallet can cover a zero
+balance. A missing wallet, missing actor or undecodable faction gives no answer.
+
 ## Console commands
 
 `ConditionCoverage` counts the conditions of the pack whose function the evaluator has, and names

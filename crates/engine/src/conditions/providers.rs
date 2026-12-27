@@ -72,10 +72,14 @@ impl RuntimeConditions {
             .is_some()
     }
 
-    pub(super) fn answer(&self, query: RuntimeQuery<'_>) -> Result<f32, UnknownReason> {
-        match self.functions.get(&query.function) {
-            Some(provider) => provider(query),
-            None => self.inputs.answer(query),
+    pub(super) fn answer(&self, query: RuntimeQuery<'_>) -> Option<Result<f32, UnknownReason>> {
+        if let Some(provider) = self.functions.get(&query.function) {
+            return Some(provider(query));
+        }
+        match query.function {
+            465 if !self.inputs.has_inventory(query.scope.subject) => None,
+            497 => None,
+            _ => Some(self.inputs.answer(query)),
         }
     }
 }

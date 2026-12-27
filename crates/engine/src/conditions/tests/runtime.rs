@@ -143,12 +143,11 @@ fn converted_parameter_shapes_reach_the_provider_for_each_extension_number() {
     for moment in [&before, &after] {
         let result = evaluate(items, scope, &Functions(&sources.facts(moment)));
         assert_eq!(result.unknowns.len(), items.len());
-        assert!(
-            result
-                .unknowns
-                .iter()
-                .all(|gap| gap.reason == UnknownReason::Function)
-        );
+        assert!(result.unknowns.iter().all(|gap| match gap.function {
+            465 => gap.reason == UnknownReason::Fact("the inventory keyword count"),
+            497 => gap.reason == UnknownReason::ParameterMissing(0),
+            _ => gap.reason == UnknownReason::Function,
+        }));
     }
     let functions = sources.facts(&captured);
     let full = evaluate(items, scope, &Functions(&functions));
@@ -392,4 +391,114 @@ fn weekdays_require_an_anchor_and_follow_midnight_across_a_week() {
         .register(170, |_| Ok(4.0))
         .unwrap();
     assert_eq!(ask(&mut world), Ok(4.0));
+}
+
+#[test]
+fn inventory_fallback_counts_distinct_entries_and_script_changes_once() {
+    let connection = pack_with_items();
+    let keyword = 0x443;
+    insert(&connection, keyword, "KYWD", vec![]);
+    // A second item is added only by a script. A matching leveled item stays uncertain.
+    insert(&connection, 0x444, "MISC", vec![(*b"KWDA", link(keyword))]);
+    let mark = |id, kind| {
+        connection
+            .execute("DELETE FROM records WHERE form_id = ?1", [id])
+            .unwrap();
+        insert(&connection, id, kind, vec![(*b"KWDA", link(keyword))]);
+    };
+    mark(KEY, "KEYM");
+    let mut scripts = WorldState::default();
+    scripts.items.insert((IN_CHEST, KEY), -1);
+    scripts.items.insert((IN_CHEST, 0x444), 6);
+    let facts = EngineFacts::new(&connection, Some(&scripts), None);
+    let count =
+        |facts: &EngineFacts| facts.inventory_keyword_count(FormId(IN_CHEST), FormId(keyword));
+    assert_eq!(count(&facts), Some(8));
+    assert_eq!(
+        facts.inventory_keyword_count(FormId(ALIVE), FormId(keyword)),
+        Some(1)
+    );
+    assert!(facts.take_faults().is_empty());
+    mark(GEM, "MISC");
+    assert_eq!(count(&EngineFacts::new(&connection, None, None)), None);
+}
+
+#[test]
+fn explicit_inventory_and_unknown_callbacks_take_priority_over_the_pack() {
+    use condition_rules::Facts;
+    let connection = pack_with_items();
+    let keyword = FormId(0x445);
+    insert(&connection, keyword.0, "KYWD", vec![]);
+    let mut query = item(465);
+    query.parameters[0].form = Some(keyword);
+    let call = Call {
+        item: &query,
+        scope: Scope {
+            subject: Some(FormId(IN_CHEST)),
+            ..Scope::default()
+        },
+    };
+    let mut providers = RuntimeConditions::default();
+    let ask = |providers: &RuntimeConditions| {
+        let facts = EngineFacts::new(&connection, None, None).with_providers(providers);
+        Functions(&facts).function(call)
+    };
+    providers.inputs_mut().set_inventory(FormId(ALIVE), vec![]);
+    assert_eq!(ask(&providers), Ok(0.0));
+    providers.inputs_mut().set_inventory(
+        FormId(IN_CHEST),
+        vec![InventoryStack {
+            count: 9,
+            keywords: HashSet::from([keyword]),
+        }],
+    );
+    assert_eq!(ask(&providers), Ok(9.0));
+    let missing = UnknownReason::Fact("a missing plugin snapshot");
+    providers.register(465, move |_| Err(missing)).unwrap();
+    assert_eq!(ask(&providers), Err(missing));
+}
+
+#[test]
+fn affordability_requires_a_known_actor_wallet_and_faction_argument() {
+    use condition_rules::Facts;
+    let connection = pack_with_items();
+    let ask = |id, parameter: Parameter| {
+        let mut test = item(497);
+        test.parameters[0] = parameter;
+        let facts = EngineFacts::new(&connection, None, None);
+        Functions(&facts).function(Call {
+            item: &test,
+            scope: Scope {
+                subject: Some(FormId(id)),
+                ..Scope::default()
+            },
+        })
+    };
+    let omitted = Parameter {
+        raw: Some(0),
+        ..Parameter::default()
+    };
+    assert_eq!(
+        ask(ALIVE, omitted.clone()),
+        Err(UnknownReason::Fact("the gold"))
+    );
+    insert(&connection, 0xF, "MISC", vec![]);
+    insert(&connection, 0x471, "FACT", vec![]);
+    assert_eq!(ask(ALIVE, omitted.clone()), Ok(1.0));
+    assert_eq!(
+        ask(
+            ALIVE,
+            Parameter {
+                raw: Some(0x471),
+                form: Some(FormId(0x471)),
+                text: None
+            }
+        ),
+        Ok(1.0)
+    );
+    assert!(ask(IN_CHEST, omitted).is_err());
+    assert_eq!(
+        ask(ALIVE, Parameter::default()),
+        Err(UnknownReason::ParameterMissing(0))
+    );
 }
