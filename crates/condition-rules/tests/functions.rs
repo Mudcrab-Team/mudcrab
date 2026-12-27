@@ -565,6 +565,8 @@ fn every_later_function_passes_its_own_fact_through() {
         (70, number(0), none(), 1.0),
         (70, number(1), none(), 0.0),
         (73, form(RECORD), none(), 3.0),
+        // Not in the faction.
+        (73, form(OTHER), none(), -1.0),
         (77, none(), none(), 42.0),
         // The player is asked, not the subject.
         (131, number(1), none(), 1.0),
@@ -599,6 +601,8 @@ fn every_later_function_passes_its_own_fact_through() {
         (576, number(1), form(OTHER), 1.0),
         (579, form(RECORD), none(), 1.0),
         (579, form(OTHER), none(), 0.0),
+        // No shout is named, so any shout counts.
+        (579, number(0), none(), 1.0),
         (597, number(1), none(), 5.0),
         (606, form(RECORD), form(OTHER), 7.0),
         (659, none(), none(), 1.0),
@@ -628,8 +632,6 @@ fn open_cases_are_reported_as_unsettled() {
     empty_alias.flags = Flags::USE_ALIASES;
     for item in [
         empty_alias,
-        // Not in the faction.
-        condition(73, form(OTHER), none()),
         condition(360, number(9), none()),
         condition(567, number(9), none()),
         condition(70, number(2), none()),
