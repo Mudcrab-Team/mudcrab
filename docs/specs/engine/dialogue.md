@@ -9,7 +9,7 @@ of the topic. `crates/condition-rules/src/dialogue.rs` picks the line from the a
 
 Nothing in the game shows a dialogue yet. The console command `Topics` shows the answers:
 
-- `Topics <actor>` lists the topics that the actor offers.
+- `Topics <actor>` lists the greeting, the topics that the actor offers and the farewell.
 - `Topics <actor> <topic>` shows the line that answers the topic and the topics that follow.
 
 Both take identifiers in hexadecimal; the actor is a placed reference.
@@ -27,12 +27,14 @@ the running game.
 | A blocking branch replaces the list. The highest quest priority wins | Dialogue Branch, 23509 |
 | A topic is offered when one of its lines passes. The first line that passes is said | Topic, 26287 |
 | Random lines that pass are collected until `Random End` or a passing line that is not random | Topic Info, 23817 |
+| A greeting (`Hello`) or farewell (`Goodbye`) comes from the lines of all topics of that kind in running quests, the highest quest priority first | Bethesda Tutorial Advanced Dialogue, 7078 |
+| The line of a valid blocking branch is the greeting | Dialogue Branch, 23509 |
 | The prompt of a line replaces the text of its topic | Topic Info, 23817 |
 | A line that shares a response has the text of that line | SharedInfo, 15832 |
 
 The list is sorted by the priority of the topics (Topic/Choice Lists, 16779). The page does not say
 which end comes first: the highest first is unverified. The order of equal topics, and the winner of
-two blocking topics of quests with the same priority, are unverified too.
+two blocking topics or greetings of quests with the same priority, are unverified too.
 
 ## Unknown answers
 
@@ -42,9 +44,11 @@ the line and what is missing. A line that certainly fails is skipped whatever is
 
 ## Not covered
 
-- Speed. The menu of one actor asks thousands of lines and takes about two seconds in a pack with the
-  official add-ons.
-- Greetings (`Hello`), goodbyes and rumors, and the default text of the topics without one.
+- Speed. The menu of one actor asks thousands of lines. In a test build and a pack with the official
+  add-ons, the first menu with its greeting takes about 1.5 seconds and a later one about 0.35. The
+  records and lines that were read stay in memory.
+- When an actor says a greeting, the other lines without a question (`Idle`, combat and more), and the
+  default text of the topics without one.
 - What was said before: `Say Once`, the reset time and the walk-away state.
 - That an exclusive branch keeps the conversation, and that an actor without a name cannot be spoken
   to.

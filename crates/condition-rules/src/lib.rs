@@ -26,7 +26,9 @@ mod report;
 mod verdict;
 
 pub use dialogue::{Choice, LineFlags, choose_line};
-pub use evaluate::{Call, Evaluation, Facts, Scope, Strict, Unknown, UnknownReason, evaluate};
+pub use evaluate::{
+    Call, Evaluation, Facts, Scope, Strict, Unknown, UnknownReason, evaluate, evaluate_until_failed,
+};
 pub use functions::{
     Activity, ConditionFunction, Crimes, Functions, GameState, ItemCount, LifeState, Sex,
     WeatherKind,

@@ -9,10 +9,11 @@ use std::collections::HashMap;
 
 use bevy::prelude::*;
 use condition_rules::{
-    Choice, FormId, Functions, GameState, LineFlags, Scope, Verdict, choose_line, evaluate,
+    Choice, FormId, Functions, GameState, LineFlags, Scope, Verdict, choose_line,
+    evaluate_until_failed,
 };
 
-use crate::conditions::{EngineFacts, Fields, load_lists, load_topic, with_facts};
+use crate::conditions::{EngineFacts, Fields, load_lists, with_facts};
 use crate::console::{AppConsoleExt, ConsoleCommand};
 
 const PLAYER: FormId = FormId(0x14);
@@ -21,6 +22,9 @@ const TOP_LEVEL: u32 = 1;
 const BLOCKING: u32 = 2;
 /// Offset of the priority in `QUST/DNAM`.
 const QUEST_PRIORITY: usize = 2;
+/// The kinds of topic in `DIAL/SNAM` that an actor says without being asked.
+const HELLO: [u8; 4] = *b"HELO";
+const FAREWELL: [u8; 4] = *b"GBYE";
 /// Flags in `INFO/ENAM`.
 const GOODBYE: u16 = 0x1;
 const RANDOM: u16 = 0x2;
@@ -111,10 +115,7 @@ impl<'a> Dialogue<'a> {
         let mut blocking: Vec<(u8, Topic)> = Vec::new();
         let mut maybe_blocking = Vec::new();
         let mut menu = Menu::default();
-        for branch in self.ids(
-            "SELECT form_id FROM records WHERE record_type = 'DLBR'",
-            None,
-        )? {
+        for branch in self.ids("SELECT form_id FROM records WHERE record_type = 'DLBR'", [])? {
             let Some(fields) = self.facts.fields(branch, "DLBR") else {
                 continue;
             };
@@ -155,24 +156,70 @@ impl<'a> Dialogue<'a> {
         Ok(menu)
     }
 
+    /// What the actor says when the player starts the conversation with this menu.
+    pub fn greeting(&self, menu: &Menu) -> Result<Answer, String> {
+        // The line of a blocking topic is the greeting too.
+        Ok(match (menu.maybe_blocking.first(), &menu.blocking) {
+            (Some((_, open)), _) => Answer::Unknown(open.clone()),
+            (None, Some(topic)) => Answer::Lines(topic.lines.clone()),
+            (None, None) => self.unasked(HELLO)?,
+        })
+    }
+
+    /// What the actor says when the player ends the conversation.
+    pub fn farewell(&self) -> Result<Answer, String> {
+        self.unasked(FAREWELL)
+    }
+
+    /// Pick from the lines of all topics of a kind, those of the highest quest priority first.
+    fn unasked(&self, kind: [u8; 4]) -> Result<Answer, String> {
+        let mut topics = Vec::new();
+        // The search in the data only leaves out most of the other topics.
+        for topic in self.ids(
+            "SELECT form_id FROM records WHERE record_type = 'DIAL' AND instr(data, ?1)",
+            [kind.as_slice()],
+        )? {
+            if self.record(topic, "DIAL")?.find(b"SNAM") == Some(kind.as_slice()) {
+                topics.push((self.quest_priority(topic)?, topic));
+            }
+        }
+        // A stable sort: which of two quests with the same priority comes first is not known.
+        topics.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
+        let topics: Vec<_> = topics.into_iter().map(|(_, topic)| topic).collect();
+        self.choose(&topics)
+    }
+
     /// The lines that can answer a topic.
     pub fn answer(&self, topic: u32) -> Result<Answer, String> {
-        let quest = self.record(topic, "DIAL")?.link(b"QNAM");
-        let quest = quest.ok_or_else(|| damaged(topic))?;
-        let (usable, missing) = self.quest_dialogue(quest)?;
-        if usable == Verdict::False {
-            return Ok(Answer::Nothing);
+        self.choose(&[topic])
+    }
+
+    /// The lines that can be said from some topics, whose lines are asked one after another.
+    fn choose(&self, topics: &[u32]) -> Result<Answer, String> {
+        let mut stacks = Vec::new();
+        for topic in topics {
+            let quest = self.record(*topic, "DIAL")?.link(b"QNAM");
+            let quest = quest.ok_or_else(|| damaged(*topic))?;
+            let (usable, missing) = self.quest_dialogue(quest)?;
+            if usable != Verdict::False {
+                stacks.push((quest, usable, missing, self.facts.topic_lines(*topic)?));
+            }
         }
-        let lines = load_topic(self.facts.connection(), topic)?;
+        let lines = stacks.iter().flat_map(|(quest, usable, missing, lines)| {
+            let lines = lines.iter();
+            lines.map(move |line| (line, (*quest, *usable, missing)))
+        });
+        let mut asked = Vec::new();
         let mut fault = None;
-        let mut reason = missing.clone();
-        let choice = choose_line(lines.iter().map_while(|line| {
+        let mut reason = String::new();
+        let choice = choose_line(lines.map_while(|(line, (quest, usable, missing))| {
+            asked.push(line.id);
             let (verdict, open) = self.passes(line.conditions.as_deref(), quest);
             // Most lines fail, and what they are does not matter then.
             if verdict == Verdict::False {
                 return Some((verdict, LineFlags::default()));
             }
-            reason = join(&missing, &open);
+            reason = join(missing, &open);
             let flags = self.flags(line.id);
             let found = flags.map(|flags| (verdict.and(usable), flags));
             found.map_err(|error| fault = Some(error)).ok() // silent-ok: the error is returned below.
@@ -183,10 +230,10 @@ impl<'a> Dialogue<'a> {
         Ok(match choice {
             Choice::Nothing => Answer::Nothing,
             Choice::OneOf(picked) => {
-                Answer::Lines(picked.into_iter().map(|at| lines[at].id).collect())
+                Answer::Lines(picked.into_iter().map(|at| asked[at]).collect())
             }
             Choice::Unknown(at) => Answer::Unknown(Open {
-                line: lines[at].id,
+                line: asked[at],
                 reason,
             }),
         })
@@ -252,7 +299,7 @@ impl<'a> Dialogue<'a> {
             target: Some(PLAYER),
             package: None,
         };
-        let evaluation = evaluate(items, scope, &Functions(&self.facts));
+        let evaluation = evaluate_until_failed(items, scope, &Functions(&self.facts));
         if evaluation.verdict != Verdict::Unknown {
             return (evaluation.verdict, String::new());
         }
@@ -320,10 +367,10 @@ impl<'a> Dialogue<'a> {
             .ok_or_else(|| format!("{id:08X} is no {record_type} that can be read"))
     }
 
-    fn ids(&self, sql: &str, of: Option<u32>) -> Result<Vec<u32>, String> {
+    fn ids(&self, sql: &str, of: impl rusqlite::Params) -> Result<Vec<u32>, String> {
         let read = || {
             let mut statement = self.facts.connection().prepare_cached(sql)?;
-            let rows = statement.query_map(rusqlite::params_from_iter(of), |row| row.get(0))?;
+            let rows = statement.query_map(of, |row| row.get(0))?;
             rows.collect::<rusqlite::Result<Vec<u32>>>()
         };
         read().map_err(|error| {
@@ -385,7 +432,7 @@ fn topics_command() -> ConsoleCommand {
                 }
                 let dialogue = Dialogue::new(facts, speaker);
                 let mut lines = match topic {
-                    None => describe_menu(&dialogue.menu()?),
+                    None => describe(&dialogue)?,
                     Some(topic) => describe_answer(&dialogue, topic)?,
                 };
                 let faults = dialogue.take_faults().into_iter();
@@ -394,6 +441,37 @@ fn topics_command() -> ConsoleCommand {
             })
         },
     )
+}
+
+fn describe(dialogue: &Dialogue<'_>) -> Result<Vec<String>, String> {
+    let menu = dialogue.menu()?;
+    let mut lines = describe_unasked(dialogue, "greeting", dialogue.greeting(&menu)?)?;
+    lines.extend(describe_menu(&menu));
+    lines.extend(describe_unasked(
+        dialogue,
+        "farewell",
+        dialogue.farewell()?,
+    )?);
+    Ok(lines)
+}
+
+fn describe_unasked(
+    dialogue: &Dialogue<'_>,
+    kind: &str,
+    answer: Answer,
+) -> Result<Vec<String>, String> {
+    let picked = match answer {
+        Answer::Nothing => return Ok(vec![format!("{kind}: nothing")]),
+        Answer::Unknown(Open { line, reason }) => {
+            return Ok(vec![format!("{kind} unknown, line {line:08X}: {reason}")]);
+        }
+        Answer::Lines(lines) => lines.into_iter(),
+    };
+    let lines = picked.map(|id| {
+        let responses = dialogue.line(id)?.responses;
+        Ok(format!("{kind} {id:08X}: {}", responses.join(" ")))
+    });
+    lines.collect()
 }
 
 fn describe_menu(menu: &Menu) -> Vec<String> {
@@ -669,6 +747,31 @@ mod tests {
     }
 
     #[test]
+    fn a_greeting_comes_from_the_quest_with_the_highest_priority() {
+        let pack = Pack::new();
+        pack.quest(0x110, 1, 90, vec![]);
+        let hello = |id, quest, line| {
+            let kind = (*b"SNAM", HELLO.to_vec());
+            pack.record(id, "DIAL", vec![(*b"QNAM", link(quest)), kind]);
+            pack.line(line, id, 0, flags(RANDOM));
+        };
+        hello(0x400, RUNNING, 0x402);
+        hello(0x410, 0x110, 0x412);
+        hello(0x420, STOPPED, 0x422);
+        let greeting = || pack.ask(|dialogue| dialogue.greeting(&dialogue.menu()?));
+        // Random lines are collected through the whole stack.
+        assert_eq!(greeting(), Answer::Lines(vec![0x412, 0x402]));
+        assert_eq!(pack.ask(|dialogue| dialogue.farewell()), Answer::Nothing);
+        pack.passes(0x412, false);
+        assert_eq!(greeting(), Answer::Lines(vec![0x402]));
+        pack.branch(0x300, BLOCKING, RUNNING, 50.0);
+        pack.line(0x302, 0x301, 0, vec![]);
+        assert_eq!(greeting(), Answer::Lines(vec![0x302]));
+        pack.condition((0x302, "INFO"), "ENAM", NO_FUNCTION, 0, 1.0);
+        assert!(matches!(greeting(), Answer::Unknown(open) if open.line == 0x302));
+    }
+
+    #[test]
     fn the_lines_of_a_topic_are_asked_in_their_order() {
         let pack = Pack::new();
         pack.branch(0x300, TOP_LEVEL, RUNNING, 50.0);
@@ -757,19 +860,20 @@ mod tests {
         let started = std::time::Instant::now();
         let speaker = u32::from_str_radix(&subject, 16).unwrap();
         let first = dialogue(speaker);
-        println!("{}", describe_menu(&first.menu().unwrap()).join("\n"));
+        println!("{}", describe(&first).unwrap().join("\n"));
         println!("{:?}, errors {:?}", started.elapsed(), first.take_faults());
         let actors = first
             .ids(
                 "SELECT id FROM \"references\" JOIN records ON form_id = id
                  WHERE record_type = 'ACHR' ORDER BY id % 9973 LIMIT ?1",
-                Some(400),
+                [400],
             )
             .unwrap();
         // An actor from a leveled list has no known record.
         let is_known = |actor: &u32| first.facts.base_record(FormId(*actor)).is_some();
         let actors: Vec<_> = actors.into_iter().filter(is_known).take(40).collect();
         let (mut certain, mut offered, mut open, mut blocked) = (0, 0, 0, 0);
+        let mut greeted = [0; 3];
         let mut reasons = HashMap::<String, usize>::new();
         for actor in &actors {
             let dialogue = dialogue(*actor);
@@ -778,6 +882,16 @@ mod tests {
             offered += menu.topics.len();
             blocked += usize::from(menu.blocking.is_some());
             open += menu.maybe.len() + menu.maybe_blocking.len();
+            for answer in [dialogue.greeting(&menu), dialogue.farewell()] {
+                match answer.unwrap() {
+                    Answer::Nothing => greeted[0] += 1,
+                    Answer::Lines(_) => greeted[1] += 1,
+                    Answer::Unknown(open) => {
+                        greeted[2] += 1;
+                        *reasons.entry(open.reason).or_default() += 1;
+                    }
+                }
+            }
             for (_, unknown) in menu.maybe.iter().chain(&menu.maybe_blocking) {
                 *reasons.entry(unknown.reason.clone()).or_default() += 1;
             }
@@ -789,6 +903,7 @@ mod tests {
             actors.len(),
             started.elapsed()
         );
+        println!("greetings and farewells: nothing, known, unknown {greeted:?}");
         let mut reasons: Vec<_> = reasons.into_iter().collect();
         reasons.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
         for (reason, count) in reasons.iter().take(25) {

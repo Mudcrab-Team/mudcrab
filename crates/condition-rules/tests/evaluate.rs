@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use condition_rules::{
     Call, Comparison, ConditionItem, Facts, Flags, FormId, Operator, Parameter, RunOn, Scope,
-    UnknownReason, UnknownReport, Verdict, evaluate,
+    UnknownReason, UnknownReport, Verdict, evaluate, evaluate_until_failed,
 };
 
 /// A function that the fake facts answer with [`Fake::answer`].
@@ -123,6 +123,38 @@ fn an_unknown_is_reported_even_when_the_others_decide() {
 
     let message = passing.strict().expect_err("strict accepts no unknown");
     assert!(message.to_string().contains("function 9999"), "{message}");
+}
+
+#[test]
+fn stopping_at_a_failure_gives_the_same_verdict() {
+    // Each condition passes, fails or has no answer, alone or joined to the next one with "or".
+    let conditions: Vec<_> = [(KNOWN, 1.0), (KNOWN, 0.0), (UNKNOWN, 1.0)]
+        .into_iter()
+        .flat_map(|(function, value)| {
+            [Flags(0), Flags::OR].map(|flags| ConditionItem {
+                flags,
+                comparison: Comparison::Value(value),
+                ..condition(function)
+            })
+        })
+        .collect();
+    let facts = answering(1.0);
+    for number in 0..conditions.len().pow(4) {
+        let list: Vec<_> = (0..4)
+            .map(|place| number / conditions.len().pow(place) % conditions.len())
+            .map(|which| conditions[which].clone())
+            .collect();
+        let all = evaluate(&list, BOTH, &facts);
+        let some = evaluate_until_failed(&list, BOTH, &facts);
+        assert_eq!(some.verdict, all.verdict, "{list:?}");
+        if all.verdict != Verdict::False {
+            assert_eq!(some, all);
+        }
+    }
+    assert_eq!(
+        evaluate_until_failed(&[], BOTH, &facts).verdict,
+        Verdict::True
+    );
 }
 
 #[test]

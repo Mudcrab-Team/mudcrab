@@ -174,6 +174,37 @@ pub fn evaluate(list: &[ConditionItem], scope: Scope, facts: &(impl Facts + ?Siz
     Evaluation { verdict, unknowns }
 }
 
+/// Evaluate a condition list up to the first block that certainly fails.
+///
+/// The verdict is the one of [`evaluate`]. A list that fails has an incomplete report: it is for
+/// callers that ask many lists, most of which fail.
+pub fn evaluate_until_failed(
+    list: &[ConditionItem],
+    scope: Scope,
+    facts: &(impl Facts + ?Sized),
+) -> Evaluation {
+    let mut whole = Evaluation {
+        verdict: Verdict::True,
+        unknowns: Vec::new(),
+    };
+    let mut asked = 0;
+    for block in list.split_inclusive(|item| !item.flags.contains(Flags::OR)) {
+        let Evaluation { verdict, unknowns } = evaluate(block, scope, facts);
+        whole.verdict = whole.verdict.and(verdict);
+        whole
+            .unknowns
+            .extend(unknowns.into_iter().map(|unknown| Unknown {
+                position: asked + unknown.position,
+                ..unknown
+            }));
+        if verdict == Verdict::False {
+            break;
+        }
+        asked += block.len();
+    }
+    whole
+}
+
 /// Answer one condition.
 fn check(
     item: &ConditionItem,

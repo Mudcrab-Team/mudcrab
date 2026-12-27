@@ -44,7 +44,7 @@ const CALENDAR: [u32; 3] = [0x35, 0x36, 0x37];
 /// The `GameDaysPassed` global, which follows the game clock.
 const GAME_DAYS_PASSED: u32 = 0x39;
 /// How many decoded records [`RecordCache`] keeps.
-const CACHED_RECORDS: usize = 512;
+const CACHED_RECORDS: usize = 16_384;
 /// Side of an exterior cell in game units.
 const CELL_SIDE: f64 = 4096.0;
 /// Header flag of a reference that is always loaded.
@@ -162,7 +162,7 @@ pub struct TopicLine {
 }
 
 /// Read the lines of a topic in their order. A topic can have hundreds, so this is one query.
-pub fn load_topic(connection: &Connection, topic: u32) -> Result<Vec<TopicLine>, String> {
+fn load_topic(connection: &Connection, topic: u32) -> Result<Vec<TopicLine>, String> {
     read_topic(connection, topic).map_err(|error| {
         format!(
             "cannot read the lines of {topic:08X} (a pack from an older converter has none): {error}"
@@ -336,6 +336,11 @@ pub struct RecordCache {
     /// The items that a leveled list can give.
     leveled_items: RefCell<HashMap<u32, Rc<HashSet<u32>>>>,
     relationships: RefCell<Option<Relationships>>,
+    /// The types of the records and the authored base records of the references that were asked.
+    types: RefCell<HashMap<u32, String>>,
+    bases: RefCell<HashMap<u32, u32>>,
+    /// The lines of the topics that were asked.
+    topics: RefCell<HashMap<u32, Rc<Vec<TopicLine>>>>,
     /// The match conditions of quest aliases.
     matches: RefCell<HashMap<(u32, u16), MatchConditions>>,
     /// The last records that were read, with their types. Most conditions ask about the same few.
@@ -552,11 +557,17 @@ impl<'a> EngineFacts<'a> {
 
     /// The type of a record. `None` when the pack has no such record.
     pub fn record_type(&self, record: u32) -> Option<String> {
+        if let Some(known) = self.cache.types.borrow().get(&record) {
+            return Some(known.clone());
+        }
         let row = self
             .connection
             .prepare_cached("SELECT record_type FROM records WHERE form_id = ?1")
             .and_then(|mut statement| statement.query_row([record], |row| row.get(0)).optional());
-        self.read(row)
+        let found: String = self.read(row)?;
+        let mut types = self.cache.types.borrow_mut();
+        types.insert(record, found.clone());
+        Some(found)
     }
 
     /// The subrecords of a record of this type.
@@ -601,10 +612,15 @@ impl<'a> EngineFacts<'a> {
         if reference.0 == PLAYER_REFERENCE {
             return Some(PLAYER_BASE);
         }
-        self.column(
+        if let Some(known) = self.cache.bases.borrow().get(&reference.0) {
+            return Some(*known);
+        }
+        let base = self.column(
             "SELECT base_form_id FROM \"references\" WHERE id = ?1",
             reference.0,
-        )
+        )?;
+        self.cache.bases.borrow_mut().insert(reference.0, base);
+        Some(base)
     }
 
     /// The actor record that provides a part of an actor, named by a template flag. `None` when a
@@ -1228,6 +1244,17 @@ impl<'a> EngineFacts<'a> {
             .scripts
             .is_some_and(|scripts| scripts.quests.contains_key(&quest.0));
         (!started).then_some(Fill::Empty)
+    }
+
+    /// The lines of a topic in their order. The pack does not change, so they are read once.
+    pub fn topic_lines(&self, topic: u32) -> Result<Rc<Vec<TopicLine>>, String> {
+        if let Some(known) = self.cache.topics.borrow().get(&topic) {
+            return Ok(Rc::clone(known));
+        }
+        let lines = Rc::new(load_topic(self.connection, topic)?);
+        let mut topics = self.cache.topics.borrow_mut();
+        topics.insert(topic, Rc::clone(&lines));
+        Ok(lines)
     }
 
     /// Whether a reference certainly failed the match conditions of an alias when the game started.
