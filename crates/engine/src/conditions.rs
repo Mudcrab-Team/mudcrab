@@ -321,6 +321,9 @@ type Relationships = HashMap<(u32, u32), Relationship>;
 
 type Givers = HashMap<Gift, Vec<Giver>>;
 
+/// The match conditions of an alias. `None` when it has none that can be read.
+type MatchConditions = Option<Rc<Vec<ConditionItem>>>;
+
 /// What [`EngineFacts`] worked out from the records. It depends on nothing else, so it stays valid
 /// as long as the pack is the same.
 #[derive(Default)]
@@ -334,7 +337,7 @@ pub struct RecordCache {
     leveled_items: RefCell<HashMap<u32, Rc<HashSet<u32>>>>,
     relationships: RefCell<Option<Relationships>>,
     /// The match conditions of quest aliases.
-    matches: RefCell<HashMap<(u32, u16), Option<Rc<Vec<ConditionItem>>>>>,
+    matches: RefCell<HashMap<(u32, u16), MatchConditions>>,
     /// The last records that were read, with their types. Most conditions ask about the same few.
     records: RefCell<HashMap<u32, (String, Fields)>>,
     enable_states: RefCell<EnableStateResolver>,
@@ -1255,7 +1258,7 @@ impl<'a> EngineFacts<'a> {
     }
 
     /// The match conditions of an alias. `None` when it has none that can be read.
-    fn match_conditions(&self, quest: u32, alias: u16) -> Option<Rc<Vec<ConditionItem>>> {
+    fn match_conditions(&self, quest: u32, alias: u16) -> MatchConditions {
         let known = self.cache.matches.borrow().get(&(quest, alias)).cloned();
         known.unwrap_or_else(|| {
             let items = self.read_match_conditions(quest, alias).map(Rc::new);
