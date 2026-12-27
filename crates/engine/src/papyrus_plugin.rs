@@ -19,6 +19,7 @@ use crate::{
     door_crossing::{
         DOOR_BLOCKER_SLACK, DOOR_REACH, DoorCrossing, no_door_crossing, ray_hits_door,
     },
+    line_scripts::LineSaid,
     papyrus_host::{
         Effect, HostConfig, PLAYER_REFERENCE, PapyrusHost, SLICE_SCRIPTS, SqliteForms, WorldState,
     },
@@ -101,9 +102,16 @@ impl Plugin for PapyrusScriptsPlugin {
 
 /// Add the host and its systems to `app`. Split from [`PapyrusScriptsPlugin::build`] so tests
 /// install exactly the systems the plugin installs.
-pub(crate) fn install(app: &mut App, host: PapyrusHost) {
+pub fn install(app: &mut App, host: PapyrusHost) {
     app.insert_non_send(PapyrusHostResource(host))
         .init_resource::<ReferenceEntities>()
+        .add_message::<LineSaid>()
+        .add_systems(
+            Update,
+            run_line_scripts
+                .after(crate::conversation::ConversationReplySet)
+                .after(begin_script_frame),
+        )
         .add_systems(
             Update,
             (
@@ -237,6 +245,19 @@ fn activate_scripted_reference(
         target: "papyrus",
         "activated {form:08X}: {handled} script(s) handled OnActivate"
     );
+}
+
+/// Run the scripts of the lines that an actor said. The answers after them wait for that.
+fn run_line_scripts(host: NonSend<PapyrusHostResource>, mut lines: MessageReader<LineSaid>) {
+    for LineSaid { speaker, script } in lines.read() {
+        match host.0.run_line(*speaker, script) {
+            Ok(count) => debug!(
+                target: "papyrus",
+                "line {:08X}: {count} of {} functions ran", script.line, script.functions.len()
+            ),
+            Err(error) => warn!(target: "papyrus", "{error}"),
+        }
+    }
 }
 
 /// Advance script time by the frame time.

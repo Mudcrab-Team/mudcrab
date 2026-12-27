@@ -71,8 +71,9 @@
     "papyrus": {
       "layer": 0,
       "owner": "papyrus",
-      "modules": ["papyrus_host", "papyrus_runtime", "papyrus_plugin"],
+      "modules": ["line_scripts", "papyrus_host", "papyrus_runtime", "papyrus_plugin"],
       "paths": [
+        "crates/engine/src/line_scripts.rs",
         "crates/engine/src/papyrus_host.rs",
         "crates/engine/src/papyrus_runtime.rs",
         "crates/engine/src/papyrus_plugin.rs"

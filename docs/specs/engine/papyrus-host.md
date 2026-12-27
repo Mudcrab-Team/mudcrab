@@ -80,6 +80,11 @@ until its natives exist.
 the player presses E on it. A missing handler is skipped. A reference that spawns again after its
 cell reloaded gets `OnCellAttach` and `OnLoad` again and keeps its state.
 
+**Dialogue lines.** When an actor says a line in a [conversation](dialogue.md), the functions of its
+script run with the speaker as their argument, whatever the allowlist says. The script object exists
+only for that. A command that no native answers logs and gives `None`, and the rest of the function
+goes on.
+
 **Time.** `Utility.Wait` and `RegisterForUpdate` run on a scheduler driven by the frame clock. Each
 entry into script code is a coroutine, so a wait suspends one script and nothing else.
 
@@ -91,12 +96,16 @@ entry into script code is a coroutine, so a wait suspends one script and nothing
 | ObjectReference | `Disable`, `Enable`, `IsDisabled` | script state, plus an effect the plugin applies |
 | ObjectReference | `Lock` | records the lock state; no lock system yet |
 | ObjectReference | `GetLinkedRef` | reads `reference_linked_refs` |
-| ObjectReference | `AddItem`, `GetItemCount` | what the reference has in a new game ([conditions](conditions.md)), plus what scripts added. An unknown start counts as 0 and is logged once |
+| ObjectReference | `AddItem`, `RemoveItem`, `GetItemCount` | what the reference has in a new game ([conditions](conditions.md)), plus what scripts added and removed. An unknown start counts as 0 and is logged once. Form lists are not taken apart |
 | ObjectReference | `PlayAnimation` | returns false and logs once: no animation graph yet |
 | ObjectReference | `AddToMap` | records the marker; no map yet |
 | Actor | `IsInFaction`, `SetFactionRank`, `RemoveFromFaction` | ranks scripts set, then the factions of the actor record. An unknown membership is false. `RemoveFromFaction` does not clear a crime faction |
-| ReferenceAlias | `GetReference` | the current alias fill, or `None`, also when the fill is unknown |
-| Quest | `Start`, `IsRunning`, `IsStageDone`, `GetCurrentStageID`, `SetCurrentStageID`, `CompleteQuest` | in-memory quest state on top of the start of a new game ([quests](quests.md)). `GetCurrentStageID` gives the highest stage that is done. A quest whose start is unknown counts as not running |
+| Actor | `SetRelationshipRank`, `GetRelationshipRank` | the rank that scripts set for the two references, then the one of their actor records |
+| GlobalVariable | `GetValue`, `SetValue` | what scripts set, then the record. The clock cannot be set, and a constant global is not refused |
+| ReferenceAlias | `ForceRefTo` | the reference fills the alias. Nobody evaluates packages |
+| ReferenceAlias | `GetReference` | the current alias fill, or `None`, also when the fill is unknown. A placed actor is an `Actor` |
+| TopicInfo | `GetOwningQuest` | the quest of the topic that the line belongs to |
+| Quest | `Start`, `Stop`, `IsRunning`, `IsStageDone`, `GetCurrentStageID`, `SetCurrentStageID`, `CompleteQuest` | in-memory quest state on top of the start of a new game ([quests](quests.md)). `GetCurrentStageID` gives the highest stage that is done. A quest whose start is unknown counts as not running |
 | Form, Alias, ActiveMagicEffect | `RegisterForUpdate`, `RegisterForSingleUpdate`, `UnregisterForUpdate` | the scheduler |
 | Utility | `Wait`, `WaitMenuMode` | suspend the calling script |
 | Debug | `Trace`, `Notification` | log lines |

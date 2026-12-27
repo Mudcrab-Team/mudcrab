@@ -38,6 +38,7 @@ pub mod hdr_probe;
 pub mod indirect_metrics;
 pub mod light_dynamics;
 pub mod lights;
+pub mod line_scripts;
 mod live_console;
 mod matched_route;
 pub mod mesh_preparation_retry;

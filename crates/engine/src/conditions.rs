@@ -489,6 +489,11 @@ impl<'a> EngineFacts<'a> {
         self
     }
 
+    /// Whether scripts run, and can change what comes next.
+    pub fn has_scripts(&self) -> bool {
+        self.scripts.is_some()
+    }
+
     /// What the actors said so far.
     pub fn memory(&self) -> &RefCell<DialogueMemory> {
         &self.memory
@@ -1480,6 +1485,11 @@ impl<'a> EngineFacts<'a> {
     }
 }
 
+/// Whether a global variable belongs to the clock of the game.
+pub fn is_clock(global: u32) -> bool {
+    global == GAME_HOUR || global == GAME_DAYS_PASSED || CALENDAR.contains(&global)
+}
+
 /// The number in the precision that conditions compare with.
 fn single(number: f64) -> f32 {
     number as f32
@@ -1904,8 +1914,10 @@ impl GameState for EngineFacts<'_> {
         if CALENDAR.contains(&global.0) && self.days != Some(0.0) {
             return None;
         }
-        // No script can change a global yet, so the authored value is the current one.
-        self.authored_global(global.0)
+        let set = self
+            .scripts
+            .and_then(|scripts| scripts.globals.get(&global.0));
+        set.copied().or_else(|| self.authored_global(global.0))
     }
 
     fn hour(&self) -> Option<f32> {
@@ -2315,6 +2327,13 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn relationship_rank(&self, reference: FormId, other: FormId) -> Option<i8> {
+        let pair = WorldState::pair(reference.0, other.0);
+        if let Some(rank) = self
+            .scripts
+            .and_then(|state| state.relationships.get(&pair))
+        {
+            return Some(*rank);
+        }
         let Some(relationship) = self.relationship(reference, other)? else {
             // retail-default: <https://en.uesp.net/wiki/Skyrim:Disposition>: the rank is 0 at first.
             return Some(0);
@@ -3256,6 +3275,12 @@ mod tests {
         assert_eq!(facts.relationship_rank(child, woman), Some(3));
         assert_eq!(facts.relationship_rank(woman, child), Some(3));
         assert_eq!(facts.relationship_rank(woman, follower), Some(0));
+        let mut scripts = WorldState::default();
+        scripts.relationships.insert((769, 770), 4);
+        scripts.globals.insert(0x197, 6.0);
+        let changed = EngineFacts::new(&connection, Some(&scripts), None);
+        assert_eq!(changed.relationship_rank(woman, follower), Some(4));
+        assert_eq!(changed.global_value(FormId(0x197)), Some(6.0));
         let related =
             |other, kind: Option<u32>| facts.has_association(woman, other, kind.map(FormId));
         assert_eq!(related(child, None), Some(true));

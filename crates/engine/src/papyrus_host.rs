@@ -12,7 +12,8 @@
 //!   gives `None`. [`PapyrusHost::unbound_natives`] ranks them by call count.
 //! - Every entry into script code gets a fresh instruction budget.
 
-use crate::conditions::{EngineFacts, RecordCache};
+use crate::conditions::{EngineFacts, RecordCache, is_clock};
+use crate::line_scripts::LineScript;
 use crate::papyrus_runtime::{
     self as runtime, DEFAULT_CALL_BUDGET, DEFAULT_FRAME_BUDGET, DEFAULT_MEMORY_LIMIT,
     ExecutionBudget,
@@ -114,6 +115,10 @@ pub struct WorldState {
     /// Faction rank per (actor reference, faction form). `None` when a script removed the actor.
     /// An absent entry leaves the membership of the actor record in force.
     pub factions: HashMap<(u32, u32), Option<i64>>,
+    /// The rank between two actor references that a script set, the lower id first.
+    pub relationships: HashMap<(u32, u32), i8>,
+    /// The global variables that scripts set. The clock keeps its own.
+    pub globals: HashMap<u32, f32>,
     /// The quests that scripts changed. The others are as a new game starts them.
     pub quests: HashMap<u32, QuestState>,
     pub map_markers: BTreeSet<u32>,
@@ -125,6 +130,11 @@ pub struct WorldState {
 }
 
 impl WorldState {
+    /// The key of two actors in [`Self::relationships`].
+    pub fn pair(one: u32, other: u32) -> (u32, u32) {
+        (one.min(other), one.max(other))
+    }
+
     /// Whether the scripts of a reference or a quest were attached.
     pub fn has_attached(&self, form: u32) -> bool {
         self.attached.contains(&form)
@@ -239,6 +249,18 @@ pub trait FormSource {
     /// The rank that the actor record gives a reference in a faction. `Some(None)` when the faction
     /// is not in its list, and `None` when the source cannot tell.
     fn faction_rank(&self, _reference: u32, _faction: u32) -> Option<Option<i8>> {
+        None
+    }
+    /// The rank between two actor references in a new game. `None` when the source cannot tell.
+    fn relationship_rank(&self, _one: u32, _other: u32) -> Option<i8> {
+        None
+    }
+    /// The value of a global variable in a new game. `None` when the source cannot tell.
+    fn global_value(&self, _global: u32) -> Option<f32> {
+        None
+    }
+    /// The quest that a dialogue line belongs to.
+    fn owning_quest(&self, _line: u32) -> Option<u32> {
         None
     }
     /// Rows this source could not read since the last call. The host logs each one.
@@ -496,55 +518,75 @@ impl PapyrusHost {
         }
         report.first_attach = true;
         self.world().attach([form_id]);
-        let instantiate: Function = match self.runtime.get("instantiate") {
-            Ok(function) => function,
-            Err(_) => return report,
-        };
         for name in order {
-            let object: Value =
-                match instantiate.call((self.runtime.clone(), name.clone(), form_id)) {
-                    Ok(object) => object,
-                    Err(error) => {
-                        report.skipped.push((name, error.to_string()));
-                        continue;
-                    }
-                };
-            let Value::Table(object) = object else {
-                report
-                    .skipped
-                    .push((name, "no converted script with this name".into()));
-                continue;
-            };
-            // silent-ok: a script without __name fails the inherits check below, which reports it.
-            let class_name: String = object.get("__name").unwrap_or_default();
-            // A script of another base type (a quest script in a reference's VMAD) must not
-            // attach (#577): it would run events against the wrong kind of form.
-            let inherits: bool = self
-                .runtime
-                .get::<Function>("inherits")
-                .and_then(|f| f.call((self.runtime.clone(), class_name, required_class)))
-                .unwrap_or(false);
-            if !inherits {
-                self.detach(form_id, &object);
-                let reason = format!("script does not extend {required_class}");
-                self.note(
-                    "error",
-                    format!("script {name} not attached to {form_id:08X}: {reason}"),
-                );
-                report.skipped.push((name, reason));
-                continue;
-            }
             let props = properties
                 .get(&name.to_lowercase())
                 .cloned()
                 .unwrap_or_default(); // silent-ok: no rows means the script declares no properties.
-            self.seed_properties(&object, form_id, &name, &props);
-            report.attached.push(name);
+            match self.new_object(form_id, &name, &props, required_class) {
+                Ok(_) => report.attached.push(name),
+                Err(reason) => report.skipped.push((name, reason)),
+            }
         }
         for event in events {
             self.send_to_form(form_id, event, &[]);
         }
         report
+    }
+
+    /// Make the object of a script on a form, with its properties. The error says why not.
+    fn new_object(
+        &self,
+        form_id: u32,
+        name: &str,
+        props: &[ScriptProperty],
+        required_class: &str,
+    ) -> Result<Table, String> {
+        let make = || {
+            let instantiate: Function = self.runtime.get("instantiate")?;
+            instantiate.call::<Option<Table>>((self.runtime.clone(), name, form_id))
+        };
+        let object = make().map_err(|error| error.to_string())?;
+        let object = object.ok_or("no converted script with this name")?;
+        // silent-ok: a script without __name fails the inherits check below, which reports it.
+        let class_name: String = object.get("__name").unwrap_or_default();
+        // A script of another base type (a quest script in a reference's VMAD) must not
+        // attach (#577): it would run events against the wrong kind of form.
+        // silent-ok: a check that fails counts as another base type, which is reported.
+        if !self.inherits(&class_name, required_class).unwrap_or(false) {
+            self.detach(form_id, &object);
+            let reason = format!("script does not extend {required_class}");
+            self.note(
+                "error",
+                format!("script {name} not attached to {form_id:08X}: {reason}"),
+            );
+            return Err(reason);
+        }
+        self.seed_properties(&object, form_id, name, props);
+        Ok(object)
+    }
+
+    /// Run the functions of a dialogue line that an actor says. The script object lasts only for
+    /// that (Creation Kit wiki, Topic Info Fragments, revision 26063). Returns how many ran.
+    pub fn run_line(&self, speaker: u32, line: &LineScript) -> Result<usize, String> {
+        self.budget.reset();
+        let (id, name) = (line.line, line.script.as_str());
+        let props = self.forms.script_properties(id, name);
+        self.note_row_faults(id, name, &props);
+        let object = self.new_object(id, name, &props, "TopicInfo");
+        let object = object.map_err(|error| format!("script {name} of line {id:08X}: {error}"))?;
+        let args = self.event_args(&line.functions.join(", "), &[EventArg::Reference(speaker)]);
+        let ran = args.map(|args| {
+            let functions = line.functions.iter();
+            functions
+                .filter(|function| self.send_to_object(id, &object, function, &args))
+                .count()
+        });
+        self.detach(id, &object);
+        for fault in self.forms.take_faults() {
+            self.note("error", fault);
+        }
+        ran.ok_or_else(|| format!("script {name} of line {id:08X} got no speaker"))
     }
 
     /// Remove a rejected script object from the form's list.
@@ -928,55 +970,48 @@ impl PapyrusHost {
         let Ok(list) = objects.get::<Table>(form_id) else {
             return 0;
         };
-        let Ok(send): mlua::Result<Function> = self.runtime.get("send_event") else {
+        let Some(args) = self.event_args(event, args) else {
             return 0;
         };
+        let objects: Vec<Table> = list.sequence_values::<Table>().flatten().collect();
+        objects
+            .iter()
+            .filter(|object| self.send_to_object(form_id, object, event, &args))
+            .count()
+    }
+
+    /// The arguments of an event. `None`, with a log line, when one cannot be built.
+    fn event_args(&self, event: &str, args: &[EventArg]) -> Option<Vec<Value>> {
         // Building arguments runs Lua (`proxy`), so the budget must be whole first.
         self.budget.reset();
-        let mut lua_args = Vec::new();
-        for arg in args {
-            match arg.to_lua(self) {
-                Ok(value) => lua_args.push(value),
-                Err(error) => {
-                    self.note_once(
-                        "error",
-                        format!("event {event}: argument could not be built: {error}"),
-                    );
-                    return 0;
-                }
-            }
-        }
-        let mut handled = 0;
-        let objects: Vec<Table> = list.sequence_values::<Table>().flatten().collect();
-        for object in objects {
-            self.budget.reset();
+        let args: mlua::Result<_> = args.iter().map(|arg| arg.to_lua(self)).collect();
+        args.map_err(|error| {
+            self.note_once(
+                "error",
+                format!("event {event}: argument could not be built: {error}"),
+            );
+        })
+        .ok() // silent-ok: logged above.
+    }
+
+    /// Send an event to one script object. Returns whether it has a handler.
+    fn send_to_object(&self, form_id: u32, object: &Table, event: &str, args: &[Value]) -> bool {
+        self.budget.reset();
+        let send = || {
+            let send: Function = self.runtime.get("send_event")?;
             let mut call_args = MultiValue::new();
             call_args.push_back(Value::Table(self.runtime.clone()));
-            call_args.push_back(Value::Table(object));
+            call_args.push_back(Value::Table(object.clone()));
             // `create_string` fails when the VM is at its memory limit. That is a script
             // problem, never an engine panic: log it and skip this object.
-            match self.lua.create_string(event) {
-                Ok(name) => call_args.push_back(Value::String(name)),
-                Err(error) => {
-                    self.note(
-                        "error",
-                        format!("event {event} on {form_id:08X} skipped: {error}"),
-                    );
-                    continue;
-                }
-            }
-            for value in &lua_args {
-                call_args.push_back(value.clone());
-            }
-            match send.call::<bool>(call_args) {
-                Ok(true) => handled += 1,
-                Ok(false) => {}
-                Err(error) => {
-                    self.note_once("error", format!("event {event} on {form_id:08X}: {error}"))
-                }
-            }
-        }
-        handled
+            call_args.push_back(Value::String(self.lua.create_string(event)?));
+            call_args.extend(args.iter().cloned());
+            send.call::<bool>(call_args)
+        };
+        send().unwrap_or_else(|error| {
+            self.note_once("error", format!("event {event} on {form_id:08X}: {error}"));
+            false
+        })
     }
 
     /// The player activated `reference`.
@@ -1031,11 +1066,7 @@ impl EventArg {
     fn to_lua(self, host: &PapyrusHost) -> mlua::Result<Value> {
         match self {
             EventArg::Reference(id) => {
-                let class = if id == PLAYER_REFERENCE {
-                    "Actor"
-                } else {
-                    "ObjectReference"
-                };
+                let class = reference_class(&*host.forms, id);
                 let proxy: Function = host.runtime.get("proxy")?;
                 proxy.call((host.runtime.clone(), id, class))
             }
@@ -1067,6 +1098,17 @@ pub fn class_for_record(record_type: &str) -> &'static str {
         "LCTN" => "Location",
         "CELL" => "Cell",
         _ => "Form",
+    }
+}
+
+/// The converted class of a placed reference. One without a record counts as an object.
+fn reference_class(forms: &dyn FormSource, reference: u32) -> &'static str {
+    if reference == PLAYER_REFERENCE {
+        return "Actor";
+    }
+    match forms.record_type(reference).as_deref() {
+        Some("ACHR") => "Actor",
+        _ => "ObjectReference",
     }
 }
 
@@ -1285,6 +1327,38 @@ fn bind_natives(
         lua,
         runtime,
         "ObjectReference",
+        "RemoveItem",
+        move |_, target, args| {
+            let container = form_of(target)?;
+            let Some(item) = form_arg(args.first()) else {
+                return Err(mlua::Error::runtime("RemoveItem needs an item form"));
+            };
+            let wanted = match args.get(1) {
+                None | Some(Value::Nil) => 1,
+                count => int_arg(count).ok_or_else(|| {
+                    mlua::Error::runtime("the count of RemoveItem is not a number")
+                })?,
+            };
+            let mut world = state.borrow_mut();
+            let added = world.items.entry((container, item)).or_insert(0);
+            // A reference cannot lose more than it has. When the start is unknown, only what
+            // scripts added is sure to be there.
+            let start = source.start_items(container, item).map(i64::from);
+            let has = start.map_or(*added, |start| start + *added);
+            let removed = wanted.clamp(0, has.max(0));
+            *added -= removed;
+            if let Some(receiver) = form_arg(args.get(3)) {
+                *world.items.entry((receiver, item)).or_insert(0) += removed;
+            }
+            Ok(Value::Nil)
+        },
+    )?;
+    let state = world.clone();
+    let source = forms.clone();
+    native(
+        lua,
+        runtime,
+        "ObjectReference",
         "GetItemCount",
         move |_, target, args| {
             let container = form_of(target)?;
@@ -1383,7 +1457,110 @@ fn bind_natives(
         },
     )?;
 
+    let state = world.clone();
+    native(
+        lua,
+        runtime,
+        "Actor",
+        "SetRelationshipRank",
+        move |_, target, args| {
+            let actor = form_of(target)?;
+            let rank = int_arg(args.get(1)).and_then(|rank| i8::try_from(rank).ok()); // silent-ok: reported below.
+            let (Some(other), Some(rank @ -4..=4)) = (form_arg(args.first()), rank) else {
+                return Err(mlua::Error::runtime(
+                    "SetRelationshipRank needs an actor and a rank from -4 to 4",
+                ));
+            };
+            let pair = WorldState::pair(actor, other);
+            state.borrow_mut().relationships.insert(pair, rank);
+            Ok(Value::Nil)
+        },
+    )?;
+    let state = world.clone();
+    let source = forms.clone();
+    native(
+        lua,
+        runtime,
+        "Actor",
+        "GetRelationshipRank",
+        move |_, target, args| {
+            let actor = form_of(target)?;
+            let Some(other) = form_arg(args.first()) else {
+                return Err(mlua::Error::runtime("GetRelationshipRank needs an actor"));
+            };
+            let pair = WorldState::pair(actor, other);
+            let set = state.borrow().relationships.get(&pair).copied();
+            let rank = set.or_else(|| source.relationship_rank(actor, other));
+            let rank = rank.ok_or_else(|| {
+                mlua::Error::runtime(format!(
+                    "the relationship of {actor:08X} and {other:08X} is not known"
+                ))
+            })?;
+            Ok(Value::Number(f64::from(rank)))
+        },
+    )?;
+
+    // GlobalVariable
+    let state = world.clone();
+    let source = forms.clone();
+    native(
+        lua,
+        runtime,
+        "GlobalVariable",
+        "GetValue",
+        move |_, target, _| {
+            let global = form_of(target)?;
+            let set = state.borrow().globals.get(&global).copied();
+            let value = set.or_else(|| source.global_value(global));
+            let value = value.ok_or_else(|| {
+                mlua::Error::runtime(format!("the value of global {global:08X} is not known"))
+            })?;
+            Ok(Value::Number(f64::from(value)))
+        },
+    )?;
+    let state = world.clone();
+    native(
+        lua,
+        runtime,
+        "GlobalVariable",
+        "SetValue",
+        move |_, target, args| {
+            let global = form_of(target)?;
+            let value = match args.first() {
+                Some(Value::Number(value)) => *value,
+                Some(Value::Integer(value)) => f64::from(*value),
+                _ => return Err(mlua::Error::runtime("SetValue needs a number")),
+            };
+            if is_clock(global) {
+                log_once(
+                    &runtime_of(target)?,
+                    "host::SetClock",
+                    "GlobalVariable.SetValue cannot move the clock yet",
+                );
+                return Ok(Value::Nil);
+            }
+            state.borrow_mut().globals.insert(global, value as f32);
+            Ok(Value::Nil)
+        },
+    )?;
+
     // ReferenceAlias
+    let state = world.clone();
+    native(
+        lua,
+        runtime,
+        "ReferenceAlias",
+        "ForceRefTo",
+        move |_, target, args| {
+            let quest = form_of(target)?;
+            let alias = target.get::<Option<u16>>("__alias_id")?;
+            let (Some(alias), Some(reference)) = (alias, form_arg(args.first())) else {
+                return Err(mlua::Error::runtime("ForceRefTo needs a reference"));
+            };
+            state.borrow_mut().aliases.insert((quest, alias), reference);
+            Ok(Value::Nil)
+        },
+    )?;
     let state = world.clone();
     let source = forms.clone();
     native(
@@ -1398,9 +1575,25 @@ fn bind_natives(
                 .ok()
                 .and_then(|alias| alias_reference(&state.borrow(), &*source, quest, alias));
             match bound {
-                Some(reference) => proxy(lua, &runtime_of(target)?, reference, "ObjectReference"),
+                Some(reference) => {
+                    let class = reference_class(&*source, reference);
+                    proxy(lua, &runtime_of(target)?, reference, class)
+                }
                 None => Ok(Value::Nil),
             }
+        },
+    )?;
+
+    // TopicInfo
+    let source = forms.clone();
+    native(
+        lua,
+        runtime,
+        "TopicInfo",
+        "GetOwningQuest",
+        move |lua, target, _| match source.owning_quest(form_of(target)?) {
+            Some(quest) => proxy(lua, &runtime_of(target)?, quest, "Quest"),
+            None => Ok(Value::Nil),
         },
     )?;
 
@@ -1474,6 +1667,15 @@ fn bind_natives(
         let quest = form_of(target)?;
         start_quest(&mut state.borrow_mut(), &*source, quest);
         Ok(Value::Boolean(true))
+    })?;
+    let state = world.clone();
+    let source = forms.clone();
+    native(lua, runtime, "Quest", "Stop", move |_, target, _| {
+        let quest = form_of(target)?;
+        let mut state = state.borrow_mut();
+        let now = quest_now(&state, &*source, quest);
+        state.quests.entry(quest).or_insert(now).running = false;
+        Ok(Value::Nil)
     })?;
     native(lua, runtime, "Quest", "IsRunning", move |_, target, _| {
         let quest = form_of(target)?;
@@ -1913,6 +2115,19 @@ impl FormSource for SqliteForms {
         self.ask(|facts| GameState::faction_rank(facts, FormId(reference), FormId(faction)))
     }
 
+    fn relationship_rank(&self, one: u32, other: u32) -> Option<i8> {
+        self.ask(|facts| GameState::relationship_rank(facts, FormId(one), FormId(other)))
+    }
+
+    fn global_value(&self, global: u32) -> Option<f32> {
+        self.ask(|facts| GameState::global_value(facts, FormId(global)))
+    }
+
+    fn owning_quest(&self, line: u32) -> Option<u32> {
+        let topic = self.one_u32("SELECT topic_id FROM info_topics WHERE info_id = ?1", line)?;
+        self.ask(|facts| facts.fields(topic, "DIAL")?.link(b"QNAM"))
+    }
+
     fn base_form(&self, reference: u32) -> Option<u32> {
         self.one_u32(
             "SELECT base_form_id FROM \"references\" WHERE id = ?1",
@@ -2022,6 +2237,9 @@ impl ScriptDefaults {
 /// A map of in-memory forms for tests and tools.
 #[derive(Default)]
 pub struct MemoryForms {
+    pub globals: HashMap<u32, f32>,
+    /// The quest of each dialogue line.
+    pub line_quests: HashMap<u32, u32>,
     pub scripts: BTreeMap<u32, Vec<(String, Vec<ScriptProperty>)>>,
     pub bases: HashMap<u32, u32>,
     pub records: HashMap<u32, String>,
@@ -2033,6 +2251,18 @@ pub struct MemoryForms {
 }
 
 impl FormSource for MemoryForms {
+    fn global_value(&self, global: u32) -> Option<f32> {
+        self.globals.get(&global).copied()
+    }
+
+    fn relationship_rank(&self, _one: u32, _other: u32) -> Option<i8> {
+        Some(0)
+    }
+
+    fn owning_quest(&self, line: u32) -> Option<u32> {
+        self.line_quests.get(&line).copied()
+    }
+
     fn quest_start(&self, quest: u32) -> Option<Rc<QuestStart>> {
         self.quest_starts.get(&quest).cloned()
     }
@@ -2086,6 +2316,132 @@ mod tests {
     const QUEST: u32 = 0x2000;
     const MARKER: u32 = 0x3000;
     const CONTROL_QUEST: u32 = 0x4000;
+
+    #[test]
+    fn the_functions_of_a_line_run_with_its_quest_and_speaker() {
+        let scripts = fixture_dir();
+        let mut forms = MemoryForms::default();
+        forms.line_quests.insert(0x302, QUEST);
+        forms.records.insert(REFERENCE, "ACHR".into());
+        // Lines do not need the allowlist.
+        let config = HostConfig::new(scripts.path()).allow_only(&[]);
+        let host = PapyrusHost::new(config, Rc::new(forms)).unwrap();
+        let mut line = LineScript {
+            line: 0x302,
+            script: "TIF_Test".into(),
+            functions: vec!["Fragment_1".into(), "Fragment_0".into()],
+        };
+        assert_eq!(host.run_line(REFERENCE, &line), Ok(2));
+        assert!(host.world().quests[&QUEST].stages_done.contains(&20));
+        // The speaker is an actor and not only an object.
+        let faction = (REFERENCE, REFERENCE);
+        assert_eq!(host.world().factions[&faction], Some(3));
+        // Nothing keeps the script object.
+        assert!(host.object(0x302).is_none());
+        line.script = "TIF_Missing".into();
+        assert!(host.run_line(REFERENCE, &line).is_err());
+    }
+
+    #[test]
+    fn scripts_change_globals_relationships_items_and_aliases() {
+        const GLOBAL: u32 = 0x500;
+        const OTHER: u32 = 0x501;
+        const CHEST: u32 = 0x502;
+        let scripts = fixture_dir();
+        let mut forms = MemoryForms::default();
+        forms.globals.insert(GLOBAL, 2.0);
+        forms.items.insert((REFERENCE, MARKER), 5);
+        let host = host_with(scripts.path(), forms, true);
+        let runtime = host.runtime().clone();
+        let object = |form: u32, class: &str| -> Table {
+            let proxy: Function = runtime.get("proxy").unwrap();
+            proxy.call((runtime.clone(), form, class)).unwrap()
+        };
+        let call = |target: &Table, name: &str, args: &[Value]| -> Value {
+            let native: Function = runtime.get("native").unwrap();
+            let args = host.lua().create_sequence_from(args).unwrap();
+            let call = (runtime.clone(), target.clone(), name, args);
+            native.call(call).unwrap()
+        };
+        let global = object(GLOBAL, "GlobalVariable");
+        assert_eq!(call(&global, "GetValue", &[]), Value::Number(2.0));
+        call(&global, "SetValue", &[Value::Number(3.5)]);
+        assert_eq!(call(&global, "GetValue", &[]), Value::Number(3.5));
+
+        let actor = object(REFERENCE, "Actor");
+        let other = Value::Table(object(OTHER, "Actor"));
+        call(&actor, "SetRelationshipRank", &[other, Value::Number(-2.0)]);
+        assert_eq!(host.world().relationships[&(OTHER, REFERENCE)], -2);
+
+        let item = Value::Table(object(MARKER, "Form"));
+        let chest = Value::Table(object(CHEST, "ObjectReference"));
+        let silent = Value::Boolean(true);
+        let seven = Value::Number(7.0);
+        call(&actor, "RemoveItem", &[item.clone(), seven, silent, chest]);
+        assert_eq!(host.world().items[&(CHEST, MARKER)], 5);
+        assert_eq!(call(&actor, "GetItemCount", &[item]), Value::Number(0.0));
+
+        let alias = host.alias_object(QUEST, 4, "ReferenceAlias").unwrap();
+        call(&alias.unwrap(), "ForceRefTo", &[Value::Table(actor)]);
+        assert_eq!(host.world().aliases[&(QUEST, 4)], REFERENCE);
+    }
+
+    /// Run the functions of every line of a pack, and rank the commands that are missing.
+    #[test]
+    #[ignore = "needs MUDCRAB_CONDITION_PACK and MUDCRAB_CONDITION_SCRIPTS"]
+    fn measure_the_scripts_of_all_lines() {
+        let pack = std::env::var("MUDCRAB_CONDITION_PACK").unwrap();
+        let scripts = std::env::var("MUDCRAB_CONDITION_SCRIPTS").unwrap();
+        let pack = Path::new(&pack);
+        let connection = rusqlite::Connection::open(pack).unwrap();
+        let facts = EngineFacts::new(&connection, None, None);
+        let mut lines = connection
+            .prepare("SELECT form_id FROM records WHERE record_type = 'INFO'")
+            .unwrap();
+        let lines = lines.query_map([], |row| row.get::<_, u32>(0)).unwrap();
+        let forms = Rc::new(SqliteForms::open(pack).unwrap());
+        let mut config = HostConfig::new(scripts);
+        config.memory_limit = 4 << 30;
+        let host = PapyrusHost::new(config, forms).unwrap();
+        let (mut whole, mut partly, mut failed) = (0, 0, 0);
+        let mut missing: BTreeMap<String, u32> = BTreeMap::new();
+        for line in lines.map(Result::unwrap) {
+            let fields = facts.fields(line, "INFO").unwrap();
+            let Some(data) = fields.find(b"VMAD") else {
+                continue;
+            };
+            let Some(script) = crate::line_scripts::line_script(line, data).unwrap() else {
+                continue;
+            };
+            host.begin_frame();
+            *host.world() = WorldState::default();
+            for table in ["unbound", "fault_counts", "notes"] {
+                let fresh = host.lua().create_table().unwrap();
+                host.runtime().set(table, fresh).unwrap();
+            }
+            host.log.borrow_mut().clear();
+            if host.run_line(PLAYER_REFERENCE, &script).is_err() {
+                failed += 1;
+                continue;
+            }
+            let problems = host.log_lines().into_iter();
+            let problems: Vec<_> = problems
+                .filter(|line| line.level == "error" || line.level == "warn")
+                .collect();
+            if problems.is_empty() {
+                whole += 1;
+            } else {
+                partly += 1;
+                *missing.entry(problems[0].message.clone()).or_default() += 1;
+            }
+        }
+        println!("whole {whole}, partly {partly}, not at all {failed}");
+        let mut missing: Vec<_> = missing.into_iter().collect();
+        missing.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        for (message, count) in missing.iter().take(60) {
+            println!("{count:5} {message}");
+        }
+    }
 
     fn class(name: &str, parent: &str, auto_state: &str, body: &str) -> String {
         format!(
@@ -2150,6 +2506,7 @@ return Script
                     ("GetLinkedRef", 1),
                     ("PlayAnimation", 1),
                     ("AddItem", 3),
+                    ("RemoveItem", 4),
                     ("GetItemCount", 1),
                     ("AddToMap", 1),
                 ],
@@ -2235,6 +2592,25 @@ return Script
             ),
         );
         write("game", natives("Game", "", &[("GetPlayer", 0)]));
+        let global = [("GetValue", 0), ("SetValue", 1)];
+        write("globalvariable", natives("GlobalVariable", "Form", &global));
+        write(
+            "topicinfo",
+            natives("TopicInfo", "Form", &[("GetOwningQuest", 0)]),
+        );
+        // What a line does most often: set a stage of its quest.
+        write(
+            "tif_test",
+            class(
+                "TIF_Test",
+                "TopicInfo",
+                "",
+                "Script[\"Fragment_1\"] = function(self, p0) local __rt = self.__runtime \
+                 __rt:call_method(__rt:call_method(self, \"GetOwningQuest\", {}), \"SetCurrentStageID\", {20}) end\n\
+                 Script[\"Fragment_0\"] = function(self, p0) local __rt = self.__runtime \
+                 __rt:call_method(p0, \"SetFactionRank\", {p0, 3}) end",
+            ),
+        );
         write("utility", natives("Utility", "", &[("Wait", 1)]));
         // Mixed-case parent names and lowercase method names, as in the converted pack.
         write(

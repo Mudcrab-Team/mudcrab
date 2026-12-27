@@ -18,6 +18,7 @@ use condition_rules::{
 use crate::conditions::{EngineFacts, Fields, load_lists, with_facts};
 use crate::console::{AppConsoleExt, ConsoleCommand};
 use crate::dialogue_memory::DialogueMemory;
+use crate::line_scripts::{LineScript, line_script};
 
 const PLAYER: FormId = FormId(0x14);
 /// Flags in `DLBR/DNAM`. A branch without them is only reached from other lines.
@@ -112,6 +113,11 @@ pub struct Step {
     pub walk_away: Option<u32>,
     /// The conversation is over.
     pub ends: bool,
+    /// What runs because of these sentences.
+    pub scripts: Vec<LineScript>,
+    /// The line after which the conversation goes on when the scripts ran, because they can change
+    /// what comes next.
+    pub goes_on: Option<u32>,
     /// What is missing to be certain, and why nothing was said.
     pub notes: Vec<String>,
 }
@@ -298,8 +304,8 @@ impl<'a> Dialogue<'a> {
         }
         let mut menu = self.menu()?;
         let mut step = match &menu.blocking {
-            Some(topic) => self.tell(&topic.lines)?,
-            None => self.tell_answer(self.greeting(&menu)?)?,
+            Some(topic) => self.tell(&topic.lines, true)?,
+            None => self.tell_answer(self.greeting(&menu)?, true)?,
         };
         // A topic whose line cannot be said again is no choice.
         if let Some(topic) = &menu.blocking
@@ -313,8 +319,23 @@ impl<'a> Dialogue<'a> {
 
     /// The player chooses a topic.
     pub fn say(&self, topic: u32) -> Result<Step, String> {
-        let mut step = self.tell_answer(self.answer(topic)?)?;
-        if !step.ends && step.choices.is_empty() {
+        let step = self.tell_answer(self.answer(topic)?, true)?;
+        self.with_topics(step)
+    }
+
+    /// The scripts of a line ran.
+    pub fn go_on(&self, line: u32) -> Result<Step, String> {
+        let mut step = Step::default();
+        let next = self.follow(line, &mut step)?;
+        if let Some(next) = next {
+            self.tell_from(next, true, &mut step)?;
+        }
+        self.with_topics(step)
+    }
+
+    /// Offer the topics of the menu when the lines leave no choice.
+    fn with_topics(&self, mut step: Step) -> Result<Step, String> {
+        if !step.ends && step.goes_on.is_none() && step.choices.is_empty() {
             self.offer(&self.menu()?, &mut step);
         }
         Ok(self.finished(step))
@@ -330,7 +351,7 @@ impl<'a> Dialogue<'a> {
             choices: Vec::new(),
             walk_away: None,
             ends: true,
-            ..self.tell_answer(answer)?
+            ..self.tell_answer(answer, false)?
         }))
     }
 
@@ -389,7 +410,7 @@ impl<'a> Dialogue<'a> {
     /// Offer the topics of the menu after a line without choices. Without any topic the
     /// conversation is over.
     fn offer(&self, menu: &Menu, step: &mut Step) {
-        if step.ends || !step.choices.is_empty() {
+        if step.ends || step.goes_on.is_some() || !step.choices.is_empty() {
             return;
         }
         let topics = match &menu.blocking {
@@ -403,10 +424,10 @@ impl<'a> Dialogue<'a> {
             .extend(maybe.map(|(topic, open)| note(*topic, open)));
     }
 
-    fn tell_answer(&self, answer: Answer) -> Result<Step, String> {
+    fn tell_answer(&self, answer: Answer, stops: bool) -> Result<Step, String> {
         match answer {
             Answer::Nothing => Ok(Step::default()),
-            Answer::Lines(lines) => self.tell(&lines),
+            Answer::Lines(lines) => self.tell(&lines, stops),
             Answer::Unknown(Open { line, reason }) => Ok(Step {
                 notes: vec![format!("line {line:08X}: {reason}")],
                 ..Step::default()
@@ -414,37 +435,67 @@ impl<'a> Dialogue<'a> {
         }
     }
 
+    fn pick(&self, lines: &[u32]) -> Result<u32, String> {
+        let picked = self.facts.pick(lines);
+        picked.ok_or_else(|| "no line can be picked".into())
+    }
+
     /// Say one of these lines and those that follow without a choice.
-    fn tell(&self, lines: &[u32]) -> Result<Step, String> {
-        let pick = |lines: &[u32]| self.facts.pick(lines).ok_or("no line can be picked");
+    fn tell(&self, lines: &[u32], stops: bool) -> Result<Step, String> {
         let mut step = Step::default();
+        self.tell_from(self.pick(lines)?, stops, &mut step)?;
+        Ok(step)
+    }
+
+    /// Say a line and those that follow without a choice. With `stops`, a line with scripts is the
+    /// last one until they ran.
+    fn tell_from(&self, first: u32, stops: bool, step: &mut Step) -> Result<(), String> {
         let mut told = HashSet::new();
-        let mut next = pick(lines)?;
-        while told.insert(next) {
-            let line = self.line(next)?;
-            self.remember(next)?;
+        let mut next = Some(first);
+        while let Some(id) = next.filter(|id| told.insert(*id)) {
+            let line = self.line(id)?;
+            self.remember(id)?;
             step.said.extend(line.responses);
+            let mut has_script = false;
+            if self.facts.has_scripts()
+                && let Some(data) = self.record(id, "INFO")?.find(b"VMAD")
+            {
+                match line_script(id, data) {
+                    Ok(script) => {
+                        has_script = script.is_some();
+                        step.scripts.extend(script);
+                    }
+                    Err(error) => step.notes.push(error),
+                }
+            }
             if line.goodbye {
                 step.ends = true;
                 break;
             }
-            let links = line
-                .links
-                .iter()
-                .take(if line.continues { 1 } else { line.links.len() });
-            for topic in links {
-                match self.answer(*topic)? {
-                    Answer::Nothing => {}
-                    Answer::Unknown(open) => step.notes.push(note(*topic, &open)),
-                    Answer::Lines(lines) if line.continues => next = pick(&lines)?,
-                    Answer::Lines(lines) => {
-                        step.choices.push(choice(&self.topic(*topic, lines)?));
-                    }
-                }
+            if has_script && stops {
+                step.goes_on = Some(id);
+                break;
             }
-            step.walk_away = line.walk_away.filter(|_| !step.choices.is_empty());
+            next = self.follow(id, step)?;
         }
-        Ok(step)
+        Ok(())
+    }
+
+    /// What comes after a line: the choices, or the line that follows without one.
+    fn follow(&self, line: u32, step: &mut Step) -> Result<Option<u32>, String> {
+        let line = self.line(line)?;
+        let mut next = None;
+        let count = if line.continues { 1 } else { line.links.len() };
+        for topic in line.links.iter().take(count) {
+            match self.answer(*topic)? {
+                Answer::Nothing => {}
+                Answer::Unknown(open) => step.notes.push(note(*topic, &open)),
+                Answer::Lines(lines) if line.continues => next = Some(self.pick(&lines)?),
+                Answer::Lines(lines) => step.choices.push(choice(&self.topic(*topic, lines)?)),
+            }
+        }
+        step.walk_away = line.walk_away.filter(|_| !step.choices.is_empty());
+        Ok(next)
     }
 
     /// The menu entry of a topic with known lines.
@@ -1226,6 +1277,38 @@ mod tests {
         let mut start = || outcome(&at(&pack, &mut memory, None, |talk| talk.start()));
         assert_eq!(start(), ("312".into(), vec![0x301], false));
         assert_eq!(start(), (String::new(), vec![0x301], false));
+    }
+
+    #[test]
+    fn a_line_with_scripts_waits_for_them() {
+        use crate::line_scripts::test_script_data;
+        let pack = Pack::new();
+        pack.branch(0x300, TOP_LEVEL, RUNNING, 50.0);
+        let scripts = (*b"VMAD", test_script_data("TIF", ["Begin", "End"]));
+        let fields = spoken(
+            0x302,
+            INVISIBLE_CONTINUE,
+            vec![(*b"TCLT", link(0x311)), scripts],
+        );
+        pack.line(0x302, 0x301, 0, fields);
+        pack.branch(0x310, 0, RUNNING, 50.0);
+        pack.line(0x312, 0x311, 0, spoken(0x312, 0, vec![]));
+        let world = crate::papyrus_host::WorldState::default();
+        let ask = |scripts, ask: fn(&Dialogue<'_>) -> Result<Step, String>| {
+            let facts = EngineFacts::new(&pack.0, scripts, None);
+            ask(&Dialogue::new(facts, FormId(ACTOR))).unwrap()
+        };
+        let step = ask(Some(&world), |dialogue| dialogue.say(0x301));
+        assert_eq!((step.said, step.goes_on), (vec!["302".into()], Some(0x302)));
+        assert_eq!(step.scripts.len(), 1);
+        assert!(step.choices.is_empty() && !step.ends);
+        let step = ask(Some(&world), |dialogue| dialogue.go_on(0x302));
+        assert_eq!(outcome(&step), ("312".into(), vec![0x301], false));
+        assert!(step.scripts.is_empty() && step.goes_on.is_none());
+        // Nothing to wait for when no scripts run.
+        let step = ask(None, |dialogue| dialogue.say(0x301));
+        assert_eq!(step.said, ["302", "312"]);
+        assert!(step.scripts.is_empty() && step.goes_on.is_none());
     }
 
     #[test]

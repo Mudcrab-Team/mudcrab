@@ -20,6 +20,7 @@ use crate::dialogue_memory::DialogueMemory;
 use crate::door_crossing::{
     DOOR_BLOCKER_SLACK, DOOR_REACH, DoorCrossing, no_door_crossing, ray_hits_door,
 };
+use crate::line_scripts::LineSaid;
 use crate::physics::{PlayerBody, PlayerInput};
 use crate::settings_ui::SettingsMenuState;
 use crate::world::components::{ExpectedModelBounds, FormId, StreamingCamera};
@@ -44,6 +45,8 @@ const CHOSEN: Color = Color::srgba(0.28, 0.38, 0.5, 0.6);
 enum Ask {
     Start,
     Say(u32),
+    /// Go on after the scripts of a line.
+    GoOn(u32),
     /// Leave, maybe from choices with a topic for that.
     Leave(Option<u32>),
 }
@@ -59,6 +62,7 @@ struct Question {
 /// What came back from the thread.
 struct Reply {
     number: u64,
+    speaker: u32,
     answer: Result<Told, String>,
 }
 
@@ -111,7 +115,7 @@ impl Worker {
 fn work(questions: &Receiver<Question>, answers: &Sender<Reply>) {
     let mut opened: Option<(PathBuf, FactSources)> = None;
     for question in questions {
-        let number = question.number;
+        let (number, speaker) = (question.number, question.speaker.0);
         // The same pack stays open, with everything that was read from it.
         if opened
             .as_ref()
@@ -121,7 +125,12 @@ fn work(questions: &Receiver<Question>, answers: &Sender<Reply>) {
                 Ok(sources) => Some((question.pack.clone(), sources)),
                 Err(error) => {
                     let answer = Err(error);
-                    if answers.send(Reply { number, answer }).is_err() {
+                    let reply = Reply {
+                        number,
+                        speaker,
+                        answer,
+                    };
+                    if answers.send(reply).is_err() {
                         return;
                     }
                     continue;
@@ -132,7 +141,12 @@ fn work(questions: &Receiver<Question>, answers: &Sender<Reply>) {
             continue;
         };
         let answer = answer(sources, &question);
-        if answers.send(Reply { number, answer }).is_err() {
+        let reply = Reply {
+            number,
+            speaker,
+            answer,
+        };
+        if answers.send(reply).is_err() {
             return;
         }
     }
@@ -144,6 +158,7 @@ fn answer(sources: &FactSources, question: &Question) -> Result<Told, String> {
     let mut step = match question.ask {
         Ask::Start => dialogue.start(),
         Ask::Say(topic) => dialogue.say(topic),
+        Ask::GoOn(line) => dialogue.go_on(line),
         Ask::Leave(walk_away) => dialogue.leave(walk_away),
     }?;
     step.notes.extend(dialogue.take_faults());
@@ -161,6 +176,8 @@ struct Talk {
     speaker: u32,
     name: Option<String>,
     said: Vec<String>,
+    /// The next words belong to the same answer.
+    goes_on: bool,
     /// `None` while the answer is worked out.
     choices: Option<Vec<(u32, String)>>,
     walk_away: Option<u32>,
@@ -205,6 +222,7 @@ impl Conversation {
             speaker,
             name: None,
             said: Vec::new(),
+            goes_on: false,
             choices: None,
             walk_away: None,
             marked: 0,
@@ -245,7 +263,13 @@ impl Conversation {
         }
     }
 
-    fn receive(&mut self, name: Option<String>, step: Step) {
+    fn receive(&mut self, name: Option<String>, mut step: Step) {
+        if let Some(talk) = &mut self.talk
+            && talk.goes_on
+        {
+            let before = std::mem::take(&mut talk.said);
+            step.said.splice(0..0, before);
+        }
         if step.ends {
             if self.talk.take().is_some() {
                 self.closing = true;
@@ -261,7 +285,10 @@ impl Conversation {
         } else if let Some(talk) = &mut self.talk {
             talk.name = name;
             talk.said = step.said;
-            talk.choices = Some(step.choices);
+            talk.goes_on = step.goes_on.is_some();
+            // The scripts of the line come first.
+            talk.choices = step.goes_on.is_none().then_some(step.choices);
+            self.question = step.goes_on.map(|line| (talk.speaker, Ask::GoOn(line)));
             talk.walk_away = step.walk_away;
             talk.marked = 0;
             talk.first = 0;
@@ -272,6 +299,10 @@ impl Conversation {
 /// The keys of a conversation, before those of the menus.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ConversationInputSet;
+
+/// Where the answers arrive, with the scripts of the lines.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConversationReplySet;
 
 /// Where E starts a conversation. What else E does comes after it.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
@@ -284,6 +315,7 @@ impl Plugin for ConversationPlugin {
         app.init_resource::<Conversation>()
             .init_resource::<Worker>()
             .init_resource::<DialogueMemory>()
+            .add_message::<LineSaid>()
             .add_systems(Startup, spawn_panel)
             .add_systems(
                 PreUpdate,
@@ -298,7 +330,7 @@ impl Plugin for ConversationPlugin {
                     end_without_speaker,
                     click_choices,
                     send_question,
-                    receive_replies,
+                    receive_replies.in_set(ConversationReplySet),
                     fade_last_words,
                     draw_panel.run_if(resource_changed::<Conversation>),
                 )
@@ -446,17 +478,22 @@ fn receive_replies(
     mut worker: ResMut<Worker>,
     mut conversation: ResMut<Conversation>,
     mut memory: ResMut<DialogueMemory>,
+    mut scripts: MessageWriter<LineSaid>,
 ) {
     while let Some(reply) = worker.reply() {
         match reply {
             Ok(reply) if reply.number != conversation.asked => {}
             Ok(Reply {
-                answer: Ok(told), ..
+                answer: Ok(mut told),
+                speaker,
+                ..
             }) => {
                 for note in &told.step.notes {
                     info!(target: "dialogue", "not certain: {note}");
                 }
                 *memory = told.memory;
+                let said = std::mem::take(&mut told.step.scripts).into_iter();
+                scripts.write_batch(said.map(|script| LineSaid::new(speaker, script)));
                 conversation.receive(told.name, told.step);
             }
             Ok(Reply {
@@ -811,6 +848,67 @@ mod tests {
         game.app.update();
         assert!(!game.conversation().blocks_gameplay());
         assert!(game.captured());
+    }
+
+    #[test]
+    fn the_scripts_of_a_line_run_before_the_next_topics() {
+        use crate::line_scripts::test_script_data;
+        use crate::papyrus_host::{HostConfig, MemoryForms, PapyrusHost};
+        use crate::papyrus_plugin::{install, script_state};
+        let mut game = Game::new(2);
+        let folder = game._pack.path().to_owned();
+        let class = |name: &str, parent: &str, body: &str| {
+            let text = format!(
+                "local Script = {{}}\nScript.__index = Script\nScript.__name = \"{name}\"\n\
+                 Script.__parent = \"{parent}\"\nfunction Script.new(runtime) \
+                 return setmetatable({{ __runtime = runtime }}, Script) end\n{body}\nreturn Script\n"
+            );
+            let file = format!("{}.luau", name.to_lowercase());
+            std::fs::write(folder.join(file), text).unwrap();
+        };
+        class("Form", "", "");
+        class("ObjectReference", "Form", "");
+        class("Quest", "Form", "");
+        class("TopicInfo", "Form", "");
+        let set = |function: &str, stage: u32| {
+            format!(
+                "Script.{function} = function(self) local rt = self.__runtime \
+                 rt:native(rt:native(self, \"GetOwningQuest\", {{}}), \"SetCurrentStageID\", {{{stage}}}) end\n"
+            )
+        };
+        let body = [set("First", 10), set("Last", 20)].concat();
+        class("TIF_Test", "TopicInfo", &body);
+
+        // The first line has the script.
+        let database = Connection::open(folder.join("skyrim_world.db")).unwrap();
+        let fields = [
+            (*b"ENAM", vec![0; 4]),
+            (*b"VMAD", test_script_data("TIF_Test", ["First", "Last"])),
+            (*b"NAM1", b"Line 0\0".to_vec()),
+        ];
+        let subrecords = fields.map(|(tag, data)| ArchivedSubRecord { tag, data });
+        let record = ArchivedRecordData {
+            subrecords: subrecords.into(),
+        };
+        let data = rkyv::to_bytes::<rkyv::rancor::Error>(&record).unwrap();
+        let sql = "UPDATE records SET data = ?1 WHERE form_id = 4098";
+        assert_eq!(database.execute(sql, [data.as_slice()]), Ok(1));
+
+        let mut forms = MemoryForms::default();
+        forms.line_quests.insert(0x1002, 0x100);
+        let host = PapyrusHost::new(HostConfig::new(&folder), std::rc::Rc::new(forms)).unwrap();
+        install(&mut game.app, host);
+        game.person(100.0);
+        game.press(KeyCode::KeyE);
+        game.choices();
+        game.press(KeyCode::KeyE);
+        assert_eq!(game.choices(), ["Topic 0", "Topic 1"]);
+        let talk = game.conversation().talk.as_ref().unwrap();
+        assert_eq!(talk.said, ["Line 0"]);
+        assert!(!talk.goes_on);
+        let state = script_state(game.app.world()).unwrap();
+        let stages: Vec<_> = state.quests[&0x100].stages_done.iter().copied().collect();
+        assert_eq!((stages, state.quests[&0x100].stage), (vec![10, 20], 20));
     }
 
     #[test]

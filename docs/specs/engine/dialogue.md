@@ -72,6 +72,13 @@ A condition without an answer makes a line unknown, and an unknown line before t
 makes the topic unknown: another line could be said instead. Such a topic is listed as "maybe" with
 the line and what is missing, and the conversation leaves it out and writes it to the log. A line that certainly fails is skipped whatever is missing around it.
 
+## The scripts of a line
+
+A line can have a function for its begin and one for its end (Creation Kit wiki, Topic Info Fragments,
+revision 26063). Most of them set a stage of the quest, which decides what can be said next. So with
+[scripts on](papyrus-host.md), the actor says a line, its functions run, and only then the thread works
+out the topics or the line that follows.
+
 ## Not covered
 
 - Speed. The menu of one actor asks thousands of lines. In a test build and a pack with the official
@@ -81,4 +88,6 @@ the line and what is missing, and the conversation leaves it out and writes it t
   default text of the topics without one.
 - What was said lasts as long as the run, because the engine saves no game yet.
 - That the actor turns to the player and stops what it does.
-- Voice files, lip movement, and the scripts of a line.
+- Voice files and lip movement.
+- Without voice, the function for the begin of a line and the one for its end run one after the other,
+  when the line appears. The conversation does not wait for a script that waits.
