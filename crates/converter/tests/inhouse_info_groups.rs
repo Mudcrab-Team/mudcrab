@@ -506,16 +506,16 @@ async fn grouped_info_metadata_exports_and_broken_owners_still_publish_neighbors
         }
     }
     // Lines whose topic is deleted, missing or of another type have no row.
-    let topics: Vec<(u32, u32)> = database
-        .prepare("SELECT info_id, topic_id FROM info_topics ORDER BY info_id")
+    let topics: Vec<(u32, u32, u32)> = database
+        .prepare("SELECT info_id, topic_id, position FROM info_topics ORDER BY info_id")
         .unwrap()
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(
         topics,
-        [(0x0200_4605, 0x0100_4500), (0x0200_4606, 0x0100_4500)]
+        [(0x0200_4605, 0x0100_4500, 0), (0x0200_4606, 0x0100_4500, 1)]
     );
     let source: (u32, Vec<u8>) = database
         .query_row(

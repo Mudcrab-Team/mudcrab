@@ -265,6 +265,15 @@
       "enforce_api": false,
       "allowed_deps": ["*"]
     },
+    "dialogue": {
+      "layer": 2,
+      "owner": "dialogue",
+      "modules": ["dialogue"],
+      "paths": ["crates/engine/src/dialogue.rs"],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
     "quests": {
       "layer": 2,
       "owner": "quests",

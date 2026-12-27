@@ -19,6 +19,7 @@ pub mod conditions;
 pub mod config;
 pub mod console;
 mod console_selection;
+pub mod dialogue;
 pub mod door_crossing;
 pub mod doors;
 pub mod emittance;

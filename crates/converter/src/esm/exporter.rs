@@ -460,7 +460,7 @@ struct ExportOptions<'a> {
     subset_sources: Option<(&'a HashMap<u32, DecodedRecord>, &'a LoadOrder)>,
     damaged_placement_cells: Option<&'a HashSet<u32>>,
     /// Decoded records that know the topic of each `INFO`; `None` for the legacy reader.
-    topic_sources: Option<&'a HashMap<u32, DecodedRecord>>,
+    topic_sources: Option<&'a ReadResult>,
 }
 
 /// Export selected records without changing existing provenance. Grass records
@@ -671,7 +671,7 @@ pub(crate) fn export_inhouse_to_db(
             room_link_sources: Some(RoomLinkSources::Typed(context.decoded)),
             subset_sources: None,
             damaged_placement_cells: None,
-            topic_sources: Some(&context.decoded.records),
+            topic_sources: Some(context.decoded),
         },
     )
 }
@@ -874,6 +874,10 @@ fn export_records(
     if conn.is_autocommit() {
         conn.pragma_update(None, "foreign_keys", "ON")?;
     }
+    // silent-ok: the legacy reader knows no topics, so no line has a place.
+    let line_places = topic_sources
+        .map(crate::esm::info_topics::places)
+        .unwrap_or_default();
     let tx = conn.unchecked_transaction()?;
     // Only a full load-order export writes these; a subset export keeps the stored ones.
     let mut omissions = ProjectionOmissions::default();
@@ -1176,11 +1180,8 @@ fn export_records(
                 &mut omissions,
             )?;
         }
-        let topic = topic_sources
-            .and_then(|sources| sources.get(&form_id))
-            .and_then(|source| source.topic_form_id);
-        if let Some(topic) = topic {
-            crate::esm::info_topics::insert(&tx, form_id, topic)?;
+        if let Some(place) = line_places.get(&form_id) {
+            crate::esm::info_topics::insert(&tx, form_id, *place)?;
         }
 
         match type_str {
@@ -2519,7 +2520,7 @@ mod tests {
             INSERT INTO perk_entry_points(perk_id,effect_index,entry_point,function,condition_tab_count) VALUES (5,0,0,3,0);
             INSERT INTO record_conditions(owner_id,owner_kind,parent_index,position,operator,flags,function_index,param1_raw,param2_raw,run_on,param3) VALUES (5,'PERK',0,0,0,0,0,0,0,0,0);
             INSERT INTO condition_lists(owner_id,owner_kind,parent_index,complete) VALUES (6,'QUST',0,1);
-            INSERT INTO info_topics(info_id,topic_id) VALUES (7,8);
+            INSERT INTO info_topics(info_id,topic_id,position) VALUES (7,8,0);
             CREATE TABLE caller_owned(value INTEGER);
             INSERT INTO caller_owned VALUES (3);",
         )

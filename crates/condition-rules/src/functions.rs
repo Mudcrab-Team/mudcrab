@@ -684,6 +684,13 @@ pub trait GameState {
         None
     }
 
+    /// Whether a reference is in an alias of a quest. This can be known without knowing what fills the
+    /// alias: an alias for one actor never holds another one.
+    fn is_in_alias(&self, quest: FormId, alias: i32, reference: FormId) -> Option<bool> {
+        let filled = self.alias_reference(quest, alias)?;
+        Some(filled == Some(reference))
+    }
+
     /// The value of a script variable of a quest. The name is passed on exactly as authored.
     fn quest_variable(&self, _quest: FormId, _name: &str) -> Option<f32> {
         None
@@ -1294,11 +1301,8 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             ConditionFunction::GetIsAliasRef => {
                 let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;
                 let subject = subject(call)?;
-                let filled = fact(
-                    game.alias_reference(quest, number(call, 0)?),
-                    "the reference in the quest alias",
-                )?;
-                Ok(truth(filled == Some(subject)))
+                let is_in_alias = game.is_in_alias(quest, number(call, 0)?, subject);
+                fact(is_in_alias, "the reference in the quest alias").map(truth)
             }
             ConditionFunction::GetVMQuestVariable => {
                 let name = parameter(call, 1)

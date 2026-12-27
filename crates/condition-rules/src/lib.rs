@@ -11,17 +11,21 @@
 //! that the most frequent gaps can be closed first. [`Evaluation::strict`] turns any gap into an
 //! error, for tests.
 //!
+//! [`choose_line`] uses the verdicts to find the line that an actor says about a topic.
+//!
 //! Issues: Mudcrab-Team/mudcrab#580 and Mudcrab-Team/mudcrab#648.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs, clippy::wildcard_enum_match_arm)]
 
+mod dialogue;
 mod evaluate;
 mod functions;
 mod item;
 mod report;
 mod verdict;
 
+pub use dialogue::{Choice, LineFlags, choose_line};
 pub use evaluate::{Call, Evaluation, Facts, Scope, Strict, Unknown, UnknownReason, evaluate};
 pub use functions::{
     Activity, ConditionFunction, Crimes, Functions, GameState, ItemCount, LifeState, Sex,

@@ -105,12 +105,14 @@ pub enum Gift {
 pub struct QuestStart {
     with_game: bool,
     /// Whether every alias that the quest needs is known to be filled.
-    needs_met: bool,
+    unmet: Vec<Option<u16>>,
     stages: BTreeSet<i64>,
     aliases: BTreeMap<u16, Fill>,
     /// Stages with an item that completes the quest, and whether that item has conditions.
     ending: Vec<(i64, bool)>,
     gifts: Vec<(u16, Gift, Holder)>,
+    /// Who can be in each alias, if the quest runs. `None` for no placed reference.
+    holders: BTreeMap<u16, Option<Holder>>,
 }
 
 /// An alias while its subrecords are read.
@@ -170,7 +172,6 @@ impl QuestStart {
             .any(|field| field.tag == *b"ENAM" && field.data.iter().any(|byte| *byte != 0));
         let mut start = Self {
             with_game: !has_event && u16::from_le_bytes([low, high]) & START_GAME_ENABLED != 0,
-            needs_met: true,
             ..Self::default()
         };
         let mut stage = None;
@@ -386,6 +387,7 @@ impl QuestStart {
                 Some(Fill::Unknown | Fill::OneOfSeveral) | None => alias.possible_holder(),
                 Some(Fill::Empty | Fill::Location(_) | Fill::Created) => None,
             };
+            self.holders.insert(id, holder);
             if let Some(holder) = holder {
                 let gifts = alias.gifts.iter().map(|gift| (id, *gift, holder));
                 self.gifts.extend(gifts);
@@ -401,6 +403,12 @@ impl QuestStart {
         }
     }
 
+    /// Who can be in an alias, whether the quest runs or not. The outer `None` when the quest has no
+    /// such alias, the inner one when no placed reference can be in it.
+    pub fn holder(&self, alias: u16) -> Option<Option<Holder>> {
+        self.holders.get(&alias).copied()
+    }
+
     /// What the aliases give, with the alias and who may get it.
     pub fn gifts(&self) -> &[(u16, Gift, Holder)] {
         &self.gifts
@@ -413,7 +421,9 @@ impl QuestStart {
             match &field.tag {
                 b"ALST" | b"ALLS" => {
                     id = alias_id(&field.data);
-                    self.needs_met &= id.is_some();
+                    if id.is_none() {
+                        self.unmet.push(None);
+                    }
                 }
                 b"FNAM" => {
                     // `FNAM` of an objective comes before the aliases.
@@ -425,12 +435,19 @@ impl QuestStart {
                         self.aliases.get(&id),
                         None | Some(Fill::Empty | Fill::Unknown)
                     );
-                    self.needs_met &= optional || filled;
+                    if !(optional || filled) {
+                        self.unmet.push(Some(id));
+                    }
                 }
                 b"ALED" => id = None,
                 _ => {}
             }
         }
+    }
+
+    /// The aliases that must be filled but may be empty. `None` for one without a number.
+    pub fn unmet(&self) -> &[Option<u16>] {
+        &self.unmet
     }
 
     /// Whether the quest starts with a new game.
@@ -444,7 +461,7 @@ impl QuestStart {
         if !self.with_game {
             return Some(QuestState::default());
         }
-        self.needs_met.then(|| {
+        self.unmet.is_empty().then(|| {
             let mut state = QuestState::default();
             self.begin(&mut state);
             state

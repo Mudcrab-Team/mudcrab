@@ -2525,8 +2525,10 @@ CREATE TABLE IF NOT EXISTS condition_lists (
 
 CREATE TABLE IF NOT EXISTS info_topics (
     info_id INTEGER PRIMARY KEY,   -- INFO record
-    topic_id INTEGER NOT NULL      -- DIAL record whose group holds the INFO
+    topic_id INTEGER NOT NULL,     -- DIAL record whose group holds the INFO
+    position INTEGER NOT NULL      -- place of the INFO in its topic, from 0
 );
+CREATE INDEX IF NOT EXISTS info_topics_by_topic ON info_topics(topic_id, position);
 ```
 
 A record other than `PERK` can hold several condition lists, for example one per quest stage. Each
@@ -2543,7 +2545,14 @@ record. A link without a live target of an allowed type is `NULL`, as for perks,
 
 `info_topics` names the topic of each dialogue line. The plugin stores this only as the group that
 the `INFO` record is in, so `records` cannot tell it. The topic names its quest in `DIAL/QNAM`. A
-line without a live `DIAL` topic has no row. The legacy reader does not keep the groups and leaves
+line without a live `DIAL` topic has no row.
+
+`position` is the order in which the game goes through the lines. The lines come in the order of the
+plugins that added them, and in each plugin in file order. A line with `INFO/PNAM` goes right after
+the line that `PNAM` names, or to the front when it names none. A line that is changed by a later
+plugin keeps its place, with the `PNAM` of the winning version. In the vanilla plugins the file order
+and `PNAM` agree in 1,089 of the 1,100 topics of a single plugin where every line has a `PNAM`; where
+they differ, `PNAM` is followed. How the game merges the lines of several plugins is unverified. The legacy reader does not keep the groups and leaves
 the table empty.
 
 Top-level `PERK` `CTDA` conditions (even on perks with zero effects) and effects (`PRKE`..`PRKF`)

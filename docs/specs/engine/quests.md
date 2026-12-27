@@ -34,7 +34,7 @@ The aliases are filled in the order of the record (Quest Alias Tab, 26283).
 | Fill | Result |
 | --- | --- |
 | `ALFR`, a reference | That reference |
-| `ALUA`, a unique actor | Its placed reference, when there is exactly one and it has a persist location (`XLCN`) |
+| `ALUA`, a unique actor | Its placed reference, when there is exactly one and it is persistent or has a persist location (`XLCN`) (Persistence (Creation Kit), 24039). The record of the player is the player |
 | `ALFL`, a location | That location |
 | None | Empty |
 | `ALFI` of another alias | What that alias got. The last one wins |

@@ -1,7 +1,7 @@
 //! Condition lists of the converted pack, answered from what the engine knows.
 //!
 //! [`load_lists`] reads the lists of a record, [`EngineFacts`] answers the condition functions and
-//! two console commands show the result. Nothing in the game uses the answers yet.
+//! two console commands show the result. [`crate::dialogue`] uses the answers.
 //!
 //! [`EngineFacts`] answers from the records of the pack, the state that scripts changed and the
 //! game clock. The engine has no combat, dialogue, scenes or AI yet, so an actor does nothing. What
@@ -43,8 +43,12 @@ const GAME_HOUR: u32 = 0x38;
 const CALENDAR: [u32; 3] = [0x35, 0x36, 0x37];
 /// The `GameDaysPassed` global, which follows the game clock.
 const GAME_DAYS_PASSED: u32 = 0x39;
+/// How many decoded records [`RecordCache`] keeps.
+const CACHED_RECORDS: usize = 512;
 /// Side of an exterior cell in game units.
 const CELL_SIDE: f64 = 4096.0;
+/// Header flag of a reference that is always loaded.
+const PERSISTENT: u32 = 0x400;
 /// Header flag of a placed actor that starts dead. Other references use it for something else.
 const STARTS_DEAD: u32 = 0x200;
 /// `NPC_/ACBS` flag of a female actor.
@@ -199,22 +203,23 @@ fn read_item(row: &Row<'_>) -> rusqlite::Result<ConditionItem> {
 }
 
 /// The subrecords of one record.
-struct Fields(Vec<shared::records::ArchivedSubRecord>);
+#[derive(Clone)]
+pub struct Fields(Rc<Vec<shared::records::ArchivedSubRecord>>);
 
 impl Fields {
     /// Every subrecord with this tag.
-    fn all(&self, tag: &[u8; 4]) -> impl DoubleEndedIterator<Item = &[u8]> {
+    pub fn all(&self, tag: &[u8; 4]) -> impl DoubleEndedIterator<Item = &[u8]> {
         let fields = self.0.iter().filter(move |field| field.tag == *tag);
         fields.map(|field| field.data.as_slice())
     }
 
     /// The first subrecord with this tag.
-    fn find(&self, tag: &[u8; 4]) -> Option<&[u8]> {
+    pub fn find(&self, tag: &[u8; 4]) -> Option<&[u8]> {
         self.all(tag).next()
     }
 
     /// The record that a subrecord names. A link of 0 names none.
-    fn link(&self, tag: &[u8; 4]) -> Option<u32> {
+    pub fn link(&self, tag: &[u8; 4]) -> Option<u32> {
         linked(self.find(tag)?)
     }
 
@@ -274,6 +279,8 @@ pub struct RecordCache {
     /// The items that a leveled list can give.
     leveled_items: RefCell<HashMap<u32, Rc<HashSet<u32>>>>,
     relationships: RefCell<Option<Relationships>>,
+    /// The last records that were read, with their types. Most conditions ask about the same few.
+    records: RefCell<HashMap<u32, (String, Fields)>>,
     enable_states: RefCell<EnableStateResolver>,
 }
 
@@ -336,6 +343,8 @@ pub struct EngineFacts<'a> {
     days: Option<f64>,
     player: Option<PlayerPlace>,
     weather: Option<u32>,
+    /// The actor that the player talks to.
+    speaker: Option<FormId>,
     /// State of the random numbers. `None` without a source of them.
     random: Cell<Option<u64>>,
     script_defaults: Option<&'a ScriptDefaults>,
@@ -358,6 +367,7 @@ impl<'a> EngineFacts<'a> {
             days: None,
             player: None,
             weather: None,
+            speaker: None,
             random: Cell::default(),
             script_defaults: None,
             cache: Rc::default(),
@@ -399,6 +409,17 @@ impl<'a> EngineFacts<'a> {
     pub fn with_script_defaults(mut self, defaults: &'a ScriptDefaults) -> Self {
         self.script_defaults = Some(defaults);
         self
+    }
+
+    /// The actor is in a conversation with the player.
+    pub fn with_conversation(mut self, speaker: FormId) -> Self {
+        self.speaker = Some(speaker);
+        self
+    }
+
+    /// The pack that the answers come from.
+    pub fn connection(&self) -> &Connection {
+        self.connection
     }
 
     /// The errors since the last call.
@@ -467,7 +488,8 @@ impl<'a> EngineFacts<'a> {
         (from_space == to_space).then_some([to_x - from_x, to_y - from_y, to_z - from_z])
     }
 
-    fn record_type(&self, record: u32) -> Option<String> {
+    /// The type of a record. `None` when the pack has no such record.
+    pub fn record_type(&self, record: u32) -> Option<String> {
         let row = self
             .connection
             .prepare_cached("SELECT record_type FROM records WHERE form_id = ?1")
@@ -476,7 +498,20 @@ impl<'a> EngineFacts<'a> {
     }
 
     /// The subrecords of a record of this type.
-    fn fields(&self, record: u32, record_type: &str) -> Option<Fields> {
+    pub fn fields(&self, record: u32, record_type: &str) -> Option<Fields> {
+        if let Some((known_type, fields)) = self.cache.records.borrow().get(&record) {
+            return (known_type == record_type).then(|| fields.clone());
+        }
+        let fields = self.read_fields(record, record_type)?;
+        let mut records = self.cache.records.borrow_mut();
+        if records.len() >= CACHED_RECORDS {
+            records.clear();
+        }
+        records.insert(record, (record_type.to_owned(), fields.clone()));
+        Some(fields)
+    }
+
+    fn read_fields(&self, record: u32, record_type: &str) -> Option<Fields> {
         let row = self
             .connection
             .prepare_cached("SELECT data FROM records WHERE form_id = ?1 AND record_type = ?2")
@@ -490,7 +525,7 @@ impl<'a> EngineFacts<'a> {
         aligned.extend_from_slice(&data);
         match rkyv::from_bytes::<shared::records::ArchivedRecordData, rkyv::rancor::Error>(&aligned)
         {
-            Ok(record) => Some(Fields(record.subrecords)),
+            Ok(record) => Some(Fields(Rc::new(record.subrecords))),
             Err(error) => {
                 let fault = format!("{record_type} {record:08X} cannot be decoded: {error}");
                 self.faults.borrow_mut().push(fault);
@@ -594,15 +629,24 @@ impl<'a> EngineFacts<'a> {
     /// The reference for an alias, when it is certain that it can fill the alias in a new game.
     fn alias_candidate(&self, candidate: Candidate, flags: AliasFlags) -> Option<u32> {
         let reference = match candidate {
-            Candidate::Reference(PLAYER_REFERENCE) => return Some(PLAYER_REFERENCE),
+            // The pack does not list the player among the placed references.
+            Candidate::Reference(PLAYER_REFERENCE) | Candidate::UniqueActor(PLAYER_BASE) => {
+                return Some(PLAYER_REFERENCE);
+            }
             Candidate::Reference(reference) => {
                 return self.can_fill(reference, true, flags).then_some(reference);
             }
             Candidate::UniqueActor(actor) => {
                 let reference = self.placed_actor(actor)?;
-                // Creation Kit wiki, Quest Alias Tab (revision 26283): the reference needs a
-                // persist location.
-                self.fields(reference, "ACHR")?.link(b"XLCN")?;
+                // Creation Kit wiki, Persistence (Creation Kit) (revision 24039): the reference has
+                // to be persistent, or needs a persist location.
+                let flags = self.column(
+                    "SELECT header_flags FROM \"references\" WHERE id = ?1",
+                    reference,
+                )?;
+                if flags & PERSISTENT == 0 {
+                    self.fields(reference, "ACHR")?.link(b"XLCN")?;
+                }
                 reference
             }
             // Which one the game takes when there are more is not known.
@@ -944,7 +988,7 @@ impl<'a> EngineFacts<'a> {
         for entry in actor.all(b"PRKR") {
             let perk = u32::from_le_bytes(*entry.first_chunk::<4>()?);
             let mut gives_ability = false;
-            for field in &self.fields(perk, "PERK")?.0 {
+            for field in self.fields(perk, "PERK")?.0.iter() {
                 match &field.tag {
                     // 0 for a quest, 1 for an ability, 2 for an entry point.
                     b"PRKE" => gives_ability = field.data.first() == Some(&1),
@@ -1334,6 +1378,21 @@ impl GameState for EngineFacts<'_> {
         start.completed_by(&state.stages_done)
     }
 
+    fn is_in_alias(&self, quest: FormId, alias: i32, reference: FormId) -> Option<bool> {
+        if let Some(filled) = self.alias_reference(quest, alias) {
+            return Some(filled == Some(reference));
+        }
+        // The quest can be in doubt, but not who it wants.
+        let alias = u16::try_from(alias).ok()?; // silent-ok: no alias has such a number.
+        let could_be = match self.quest_start(quest.0)?.holder(alias)? {
+            None => false,
+            Some(Holder::Reference(holder)) => holder == reference.0,
+            Some(Holder::Actor(actor)) => self.authored_base(reference)? == actor,
+            Some(Holder::Anyone) => true,
+        };
+        (!could_be).then_some(false)
+    }
+
     fn alias_reference(&self, quest: FormId, alias: i32) -> Option<Option<FormId>> {
         let filled = self.scripts.and_then(|scripts| {
             let alias = u16::try_from(alias).ok()?; // silent-ok: no alias has such a number.
@@ -1683,9 +1742,10 @@ impl GameState for EngineFacts<'_> {
         self.is_actor(reference)?.then_some(0)
     }
 
-    // The engine has no dialogue yet. Something that is no actor never talks.
+    // Something that is no actor never talks.
     fn is_talking_to_player(&self, reference: FormId) -> Option<bool> {
-        self.is_actor(reference).map(|_| false)
+        let speaks = self.speaker == Some(reference);
+        self.is_actor(reference).map(|is_actor| is_actor && speaks)
     }
 
     // The engine plays no scenes yet.
@@ -2185,49 +2245,59 @@ fn evaluate_command() -> ConsoleCommand {
         "answer the condition lists of a record; the subject is the player unless named",
         |world, args| {
             let (owner, mut scope) = parse_evaluate_args(args)?;
-            let player = player_place(world);
-            let connection = open_database(world)?;
-            let lists = load_lists(&connection, owner)?;
-            if lists.is_empty() {
-                return Err(format!("{owner:08X} has no condition lists"));
-            }
-            let clock = world.get_resource::<GameClock>().copied();
-            let hour = clock.map(|clock| clock.hour());
-            let defaults = open_script_defaults(world)?;
-            let scripts = crate::papyrus_plugin::script_state(world);
-            let weather = world
-                .get_resource::<crate::color_pipeline::SceneGradeSource>()
-                .and_then(|source| source.weather.as_ref())
-                .map(|weather| weather.form_id);
-            // Every call of the command draws new numbers.
-            let since_start = std::time::UNIX_EPOCH.elapsed();
-            let seed = since_start.map_or(0, |time| u64::from(time.subsec_nanos()));
-            let mut facts = EngineFacts::new(&connection, scripts.as_deref(), hour)
-                .with_days(clock.map(|clock| clock.days()))
-                .with_player(player)
-                .with_weather(weather)
-                .with_random_numbers(seed);
-            if let Some(defaults) = &defaults {
-                facts = facts.with_script_defaults(defaults);
-            }
-            // Aliases and script variables in the conditions are the ones of this quest.
-            if scope.quest.is_none() {
-                scope.quest = facts.owning_quest(owner, &lists[0].owner_kind);
-            }
-            scope.package = (lists[0].owner_kind == "PACK").then_some(FormId(owner));
-            let mut lines: Vec<_> = lists
-                .iter()
-                .flat_map(|list| describe(owner, list, scope, &facts))
-                .collect();
-            lines.extend(
-                facts
-                    .take_faults()
-                    .into_iter()
-                    .map(|fault| format!("error: {fault}")),
-            );
-            Ok(lines.join("\n"))
+            with_facts(world, |facts| {
+                let lists = load_lists(facts.connection(), owner)?;
+                if lists.is_empty() {
+                    return Err(format!("{owner:08X} has no condition lists"));
+                }
+                // Aliases and script variables in the conditions are the ones of this quest.
+                if scope.quest.is_none() {
+                    scope.quest = facts.owning_quest(owner, &lists[0].owner_kind);
+                }
+                scope.package = (lists[0].owner_kind == "PACK").then_some(FormId(owner));
+                let mut lines: Vec<_> = lists
+                    .iter()
+                    .flat_map(|list| describe(owner, list, scope, &facts))
+                    .collect();
+                lines.extend(
+                    facts
+                        .take_faults()
+                        .into_iter()
+                        .map(|fault| format!("error: {fault}")),
+                );
+                Ok(lines.join("\n"))
+            })
         },
     )
+}
+
+/// Answer a question from the pack and the state of the running game. Every call draws new random
+/// numbers.
+pub fn with_facts<T>(
+    world: &mut World,
+    ask: impl FnOnce(EngineFacts<'_>) -> Result<T, String>,
+) -> Result<T, String> {
+    let player = player_place(world);
+    let connection = open_database(world)?;
+    let clock = world.get_resource::<GameClock>().copied();
+    let hour = clock.map(|clock| clock.hour());
+    let defaults = open_script_defaults(world)?;
+    let scripts = crate::papyrus_plugin::script_state(world);
+    let weather = world
+        .get_resource::<crate::color_pipeline::SceneGradeSource>()
+        .and_then(|source| source.weather.as_ref())
+        .map(|weather| weather.form_id);
+    let since_start = std::time::UNIX_EPOCH.elapsed();
+    let seed = since_start.map_or(0, |time| u64::from(time.subsec_nanos()));
+    let mut facts = EngineFacts::new(&connection, scripts.as_deref(), hour)
+        .with_days(clock.map(|clock| clock.days()))
+        .with_player(player)
+        .with_weather(weather)
+        .with_random_numbers(seed);
+    if let Some(defaults) = &defaults {
+        facts = facts.with_script_defaults(defaults);
+    }
+    ask(facts)
 }
 
 /// Read the record and the references of `EvaluateConditions`.
@@ -2601,10 +2671,39 @@ mod tests {
         assert_eq!(facts.quest_stage(doubtful), None);
         assert_eq!(facts.is_quest_completed(doubtful), Some(false));
         assert_eq!(facts.alias_reference(doubtful, 0), None);
+        // The first alias gets a new object, and the player is not the actor of the second.
+        let player = FormId(PLAYER_REFERENCE);
+        assert_eq!(facts.is_in_alias(doubtful, 0, player), Some(false));
+        assert_eq!(facts.is_in_alias(running, 1, player), Some(false));
+        assert_eq!(facts.is_in_alias(running, 1, FormId(OUTSIDE)), None);
+        assert_eq!(facts.is_in_alias(running, 0, FormId(INSIDE)), Some(true));
 
         // The record is no quest.
         assert_eq!(facts.is_quest_running(FormId(NORD)), None);
         assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_player_and_a_persistent_actor_fill_their_aliases() {
+        let connection = pack_with_quests();
+        let mut fields = vec![(*b"DNAM", vec![1; 12])];
+        fields.extend(alias(0, 0, Some((*b"ALUA", PLAYER_BASE))));
+        fields.extend(alias(1, 0, Some((*b"ALUA", COPY))));
+        insert(&connection, 0x143, "QUST", fields);
+        // Without a persist location.
+        connection
+            .execute("DELETE FROM records WHERE form_id = ?1", [INSIDE])
+            .unwrap();
+        insert(&connection, INSIDE, "ACHR", vec![]);
+        let filled = |alias| {
+            let facts = EngineFacts::new(&connection, None, None);
+            facts.alias_reference(FormId(0x143), alias)
+        };
+        assert_eq!(filled(1), None);
+        let sql = "UPDATE \"references\" SET header_flags = header_flags | ?1 WHERE id = ?2";
+        connection.execute(sql, [PERSISTENT, INSIDE]).unwrap();
+        assert_eq!(filled(1), Some(Some(FormId(INSIDE))));
+        assert_eq!(filled(0), Some(Some(FormId(PLAYER_REFERENCE))));
     }
 
     #[test]
@@ -3841,6 +3940,14 @@ mod tests {
             with_game.len(),
             known.count()
         );
+        for quest in &quests {
+            if let Some(start) = facts.quest_start(*quest)
+                && start.starts_with_game()
+                && start.new_game().is_none()
+            {
+                println!("quest {quest:08X} needs {:?}", start.unmet());
+            }
+        }
         println!("{} errors", facts.take_faults().len());
         println!("{:?}", coverage(&connection).unwrap().covered);
     }

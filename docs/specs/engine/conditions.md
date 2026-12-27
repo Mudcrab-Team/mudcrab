@@ -5,8 +5,8 @@ Issues: Mudcrab-Team/mudcrab#580 and Mudcrab-Team/mudcrab#648.
 `crates/condition-rules` evaluates a condition list and holds the rules of the condition functions.
 `crates/engine/src/conditions.rs` reads the lists from the pack
 ([database schema, section 22](../converters/db-schema.md)) and answers the functions from what the
-engine knows. Nothing in the game uses the answers yet: this is the port that quests, dialogue and
-packages will use.
+engine knows. [Dialogue](dialogue.md) uses the answers, but nothing in the game shows them yet. Quests
+and packages will use the same port.
 
 A list is true, false or unknown. A condition without an answer is never taken as 0. None of the
 rules has been compared with the running game.
@@ -58,6 +58,7 @@ rules has been compared with the running game.
 | Random number | A generator with a seed from the caller |
 | Dead | The flag "starts dead" of the placed actor. The player is alive |
 | Quest stage, quest running, quest completed, quest alias | Script state, then the start of a new game ([quests](quests.md)) |
+| Not in an alias (GetIsAliasRef) | Also the authored fill: an alias for one actor or reference never holds another, whether the quest runs or not |
 | Script variable of a quest or a reference | The property in the record, then the value in the converted script. A reference comes before its base record |
 
 These cases have no answer:
