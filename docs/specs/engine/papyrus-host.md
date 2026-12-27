@@ -151,7 +151,8 @@ These points are unverified: the repository holds no captured source that record
   the vanilla pack, 13 of the 18 Removed rows have a base value for the same property.
 - The database has no VMAD script status, so a removed script still attaches (#1050).
 - Several scripts on one form all attach and run their own events, but a native or another script
-  that looks the form up gets only the first script object.
+  that looks the form up gets only the first script object. Quests are the exception (section 1,
+  "Quest scripts").
 - One E press goes to the nearest scripted reference the ray hits, and a load door or a carryable
   object can react to the same press. A scripted reference with no model bounds cannot be hit by
   the ray (the door path uses a fallback box; this path fails closed).

@@ -20,7 +20,7 @@ use crate::papyrus_runtime::{
 };
 use crate::quests::{Fill, QuestStart};
 use crate::world::enable_state::INITIALLY_DISABLED;
-use condition_rules::{FormId, Functions, GameState, Scope, Verdict, evaluate_until_failed};
+use condition_rules::{FormId, GameState, Scope, Verdict};
 use mlua::{Function, IntoLua, Lua, MultiValue, Table, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -2140,14 +2140,10 @@ impl SqliteForms {
             quest: Some(FormId(quest)),
             ..Scope::default()
         };
-        let verdict = list.items.as_ref().map(|items| {
-            let evaluation = evaluate_until_failed(items, scope, &Functions(facts));
-            evaluation.verdict
-        });
-        match verdict {
-            Some(Verdict::True) => true,
-            Some(Verdict::False) => false,
-            Some(Verdict::Unknown) | None => {
+        match list.verdict(scope, facts) {
+            Verdict::True => true,
+            Verdict::False => false,
+            Verdict::Unknown => {
                 self.faults.borrow_mut().push(format!(
                     "the conditions of stage {} of quest {quest:08X} cannot be answered; {} does not run",
                     function.stage, function.function
@@ -2384,10 +2380,8 @@ impl FormSource for SqliteForms {
                 };
                 let passes = |function: &StageFunction| {
                     let entry = entries.get(function.entry);
-                    let list = lists.iter().find(|list| {
-                        let after = list.after.as_ref();
-                        after.is_some_and(|(tag, number)| tag == "QSDT" && Some(number) == entry)
-                    });
+                    let list = entry
+                        .and_then(|entry| lists.iter().find(|list| list.is_of_log_entry(*entry)));
                     self.stage_entry_passes(facts, quest, function, list)
                 };
                 functions.retain(passes);

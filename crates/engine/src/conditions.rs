@@ -17,7 +17,7 @@ use bevy::prelude::*;
 use condition_rules::{
     Activity, Call, Comparison, ConditionFunction, ConditionItem, Crimes, Flags, FormId, Functions,
     GameState, ItemCount, LifeState, Operator, Parameter, RunOn, Scope, Sex, UnknownReason,
-    Verdict, WeatherKind, evaluate,
+    Verdict, WeatherKind, evaluate, evaluate_until_failed,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use shared::coordinates::runtime_to_creation_vector;
@@ -111,6 +111,22 @@ pub struct ConditionList {
     pub after: Option<(String, u32)>,
     /// The conditions. `None` when the converter could not decode all of them.
     pub items: Option<Vec<ConditionItem>>,
+}
+
+impl ConditionList {
+    /// The conditions of the log entry of a quest stage. Its number is the one in the whole record.
+    pub fn is_of_log_entry(&self, entry: u32) -> bool {
+        let after = self.after.as_ref();
+        after.is_some_and(|(tag, number)| tag == "QSDT" && *number == entry)
+    }
+
+    /// Whether the conditions pass.
+    pub fn verdict(&self, scope: Scope, facts: &EngineFacts<'_>) -> Verdict {
+        match &self.items {
+            Some(items) => evaluate_until_failed(items, scope, &Functions(facts)).verdict,
+            None => Verdict::Unknown,
+        }
+    }
 }
 
 /// Read the condition lists of a record. The conditions of perk effects are not included, because
