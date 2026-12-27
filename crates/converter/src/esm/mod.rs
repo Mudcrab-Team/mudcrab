@@ -1799,8 +1799,11 @@ fn remap_record_form_ids(
             record_ctda += 1;
             // Empty for any other length; the projection reports those.
             for desc in gameplay_common::condition_link_slots(data) {
-                let word = desc.offset..desc.offset + 4;
-                let value = u32::from_le_bytes(data[word.clone()].try_into().unwrap());
+                let slot = data.get_mut(desc.offset..);
+                let Some(word) = slot.and_then(|rest| rest.first_chunk_mut::<4>()) else {
+                    continue;
+                };
+                let value = u32::from_le_bytes(*word);
                 let resolved = remap_with_validation(value, true).unwrap_or_else(|error| {
                     warnings.skipped_optional(
                         plugin_name,
@@ -1818,7 +1821,7 @@ fn remap_record_form_ids(
                     }
                     0
                 });
-                data[word].copy_from_slice(&resolved.to_le_bytes());
+                *word = resolved.to_le_bytes();
             }
             continue;
         }
