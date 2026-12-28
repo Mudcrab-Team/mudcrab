@@ -475,3 +475,10 @@ opponent or the combat group. For large captures, set `MUDCRAB_CONDITION_SCENARI
 to a private UTF-8 text file containing the same whitespace-separated inputs.
 The runner accepts only one source and labels the scenario in its output. Omit both
 variables for the fixed starting state. Never combine counts from different scenarios.
+
+When a scenario and live providers coexist, an opponent, reference alias, location
+alias or package reference overrides only the matching live binding. An explicit
+`none` for an alias or package slot clears that slot for the evaluation. A missing
+slot still consults the live provider before script and record fallbacks. The pack
+measurement groups missing subjects by owner kind and run-on source so an empty
+quest slot can be distinguished from a missing package or linked reference.

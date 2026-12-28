@@ -1503,6 +1503,67 @@ fn activity_parser_rejects_ambiguous_keys_invalid_slots_and_nonfinite_values() {
 }
 
 #[test]
+fn partial_scenarios_preserve_live_bindings_and_explicit_empty_slots() {
+    let sources = sources();
+    let mut live = RuntimeConditions::default();
+    let context = live.inputs_mut().activity_mut();
+    let a = FormId(INSIDE);
+    let b = FormId(OUTSIDE);
+    let quest = FormId(0x333);
+    let package = FormId(0x444);
+    context.opponents.insert(a, b);
+    context.opponents.insert(b, a);
+    for slot in [1_u16, 2] {
+        context.aliases.insert((quest, slot), Some(a));
+        context.location_aliases.insert((quest, slot), Some(b));
+        context
+            .package_refs
+            .insert((package, u32::from(slot)), Some(a));
+    }
+    let scenario = scenario::console_scenario(&[
+        "alias.333.2=none",
+        "location-alias.333.2=none",
+        "package-ref.444.2=none",
+        "combat.201=14",
+        "alias.334.1=none",
+    ])
+    .unwrap()
+    .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None)
+        .with_providers(&live)
+        .with_scenario(scenario);
+    let scope = Scope {
+        subject: Some(a),
+        quest: Some(quest),
+        package: Some(package),
+        ..Scope::default()
+    };
+    let resolve = |run_on, slot, subject| {
+        let mut test = item(46);
+        test.run_on = run_on;
+        test.run_on_argument = slot;
+        facts.run_on(Call {
+            item: &test,
+            scope: Scope { subject, ..scope },
+        })
+    };
+    assert_eq!(resolve(RunOn::CombatTarget, 0, Some(a)), Ok(Some(b)));
+    assert_eq!(
+        resolve(RunOn::CombatTarget, 0, Some(b)),
+        Ok(Some(FormId(PLAYER_REFERENCE)))
+    );
+    assert!(resolve(RunOn::CombatTarget, 0, None).is_err());
+    assert_eq!(facts.activity(a, Activity::InCombat), Some(1.0));
+    for source in [RunOn::QuestAlias, RunOn::PackageData] {
+        assert_eq!(resolve(source, 1, Some(a)), Ok(Some(a)));
+        assert_eq!(resolve(source, 2, Some(a)), Ok(None));
+        assert!(resolve(source, 3, Some(a)).is_err());
+    }
+    assert_eq!(facts.alias_location(quest, 1), Some(Some(b)));
+    assert_eq!(facts.alias_location(quest, 2), Some(None));
+}
+
+#[test]
 fn reference_bindings_distinguish_empty_aliases_from_missing_inputs() {
     use condition_rules::Facts;
     let sources = sources();

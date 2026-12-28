@@ -1979,6 +1979,25 @@ pub fn single(number: f64) -> f32 {
     number as f32
 }
 
+impl EngineFacts<'_> {
+    // A scenario supplies individual bindings. An explicitly empty binding masks a live
+    // one, but a measurement for a different key must not hide an entire resource.
+    fn binding<T>(&self, read: impl Fn(&ActivityContext) -> Option<T>) -> Option<T> {
+        self.scenario
+            .as_ref()
+            .and_then(|s| s.inputs.activity())
+            .and_then(&read)
+            .or_else(|| read(self.providers?.inputs.activity()?))
+    }
+
+    fn opponent(&self, actor: FormId) -> Option<FormId> {
+        self.scenario
+            .as_ref()
+            .and_then(|s| s.opponents.get(&actor).copied())
+            .or_else(|| self.binding(|c| c.opponents.get(&actor).copied()))
+    }
+}
+
 impl GameState for EngineFacts<'_> {
     fn runtime_function(&self, query: RuntimeQuery<'_>) -> Result<f32, UnknownReason> {
         if let Some(scenario) = &self.scenario
@@ -2138,9 +2157,7 @@ impl GameState for EngineFacts<'_> {
 
     fn alias_reference(&self, quest: FormId, alias: i32) -> Option<Option<FormId>> {
         if let Ok(index) = u16::try_from(alias)
-            && let Some(&value) = self
-                .activity_context()
-                .and_then(|c| c.aliases.get(&(quest, index)))
+            && let Some(value) = self.binding(|c| c.aliases.get(&(quest, index)).copied())
         {
             return Some(value);
         }
@@ -2160,9 +2177,7 @@ impl GameState for EngineFacts<'_> {
 
     fn alias_location(&self, quest: FormId, alias: i32) -> Option<Option<FormId>> {
         if let Ok(index) = u16::try_from(alias)
-            && let Some(&value) = self
-                .activity_context()
-                .and_then(|c| c.location_aliases.get(&(quest, index)))
+            && let Some(value) = self.binding(|c| c.location_aliases.get(&(quest, index)).copied())
         {
             return Some(value);
         }
@@ -2412,9 +2427,8 @@ impl GameState for EngineFacts<'_> {
 
     fn package_reference(&self, scope: Scope, input: i32) -> Option<Option<FormId>> {
         if let Ok(index) = u32::try_from(input)
-            && let Some(&value) = self
-                .activity_context()
-                .and_then(|c| c.package_refs.get(&(scope.package?, index)))
+            && let Some(value) =
+                self.binding(|c| c.package_refs.get(&(scope.package?, index)).copied())
         {
             return Some(value);
         }
@@ -2574,14 +2588,7 @@ impl GameState for EngineFacts<'_> {
     // Apart from conversations, nothing in the engine makes an actor act yet. The player moves, but
     // not through this module.
     fn activity(&self, reference: FormId, activity: Activity) -> Option<f32> {
-        if self
-            .scenario
-            .as_ref()
-            .is_some_and(|state| state.opponents.contains_key(&reference))
-            || self
-                .activity_context()
-                .is_some_and(|ctx| ctx.opponents.contains_key(&reference))
-        {
+        if self.opponent(reference).is_some() {
             match activity {
                 Activity::InCombat | Activity::CombatState => return Some(1.0),
                 // A specific opponent does not determine a group or satisfy every target filter.
@@ -3176,12 +3183,10 @@ impl GameState for EngineFacts<'_> {
     fn run_on(&self, call: Call<'_>) -> Result<Option<FormId>, UnknownReason> {
         let unknown = Err(UnknownReason::RunOn(call.item.run_on));
         match call.item.run_on {
-            RunOn::CombatTarget => self
-                .scenario
-                .as_ref()
-                .and_then(|state| state.opponents.get(&call.scope.subject?))
-                .or_else(|| self.activity_context()?.opponents.get(&call.scope.subject?))
-                .copied()
+            RunOn::CombatTarget => call
+                .scope
+                .subject
+                .and_then(|actor| self.opponent(actor))
                 .map_or(unknown, |id| Ok(Some(id))),
             RunOn::EventData => {
                 let index = call.item.run_on_argument;
@@ -5237,6 +5242,7 @@ mod tests {
         }
         let (mut yes, mut no, mut unknown, mut conditions) = (0, 0, 0, 0);
         let mut report = UnknownReport::default();
+        let mut missing_subjects = std::collections::BTreeMap::new();
         for owner in owners {
             for list in load_lists(&connection, owner).unwrap() {
                 let Some(items) = list.items else {
@@ -5256,8 +5262,18 @@ mod tests {
                     Verdict::False => no += 1,
                     Verdict::Unknown => unknown += 1,
                 }
+                for gap in &evaluation.unknowns {
+                    if gap.reason == UnknownReason::NoSubject {
+                        let run_on = items[gap.position].run_on;
+                        let key = format!("{} {run_on:?}", list.owner_kind);
+                        *missing_subjects.entry(key).or_insert(0usize) += 1;
+                    }
+                }
                 report.record(&evaluation);
             }
+        }
+        for (source, count) in missing_subjects {
+            println!("missing subject by owner and run-on {source} {count}");
         }
         let ranked = report.ranked();
         let gaps: u64 = ranked.iter().map(|(_, count)| count).sum();
