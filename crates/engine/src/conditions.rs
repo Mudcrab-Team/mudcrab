@@ -2152,6 +2152,13 @@ impl GameState for EngineFacts<'_> {
     // Nothing in the engine puts something into a hand or equips a spell or a shout yet. The
     // default outfit is worn, so clothes are only excluded for someone who has none of them.
     fn is_equipped(&self, reference: FormId, item: FormId) -> Option<bool> {
+        if let Some(&value) = self
+            .scenario
+            .as_ref()
+            .and_then(|s| s.equipped.get(&(reference, item)))
+        {
+            return Some(value);
+        }
         if self.is_actor(reference)? && self.record_type(item.0)? == "ARMO" {
             let count = self.item_count(reference, item)?;
             return (count == ItemCount::default()).then_some(false);
@@ -2438,6 +2445,13 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn item_count(&self, reference: FormId, item: FormId) -> Option<ItemCount> {
+        if let Some(&value) = self
+            .scenario
+            .as_ref()
+            .and_then(|s| s.inventory.get(&(reference, item)))
+        {
+            return Some(value);
+        }
         let start = i64::from(self.start_items(reference, item)?);
         let key = (reference.0, item.0);
         let added = self
@@ -2651,6 +2665,13 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn distance(&self, from: FormId, to: FormId) -> Option<f32> {
+        if let Some(&value) = self
+            .scenario
+            .as_ref()
+            .and_then(|s| s.distances.get(&(from, to)))
+        {
+            return (value.is_finite() && value >= 0.0).then_some(value);
+        }
         let squares = self.offset(from, to)?.map(|side| side * side);
         Some(squares.iter().sum::<f32>().sqrt())
     }
@@ -2680,8 +2701,15 @@ impl GameState for EngineFacts<'_> {
         set.or_else(|| self.authored_actor_value(reference, value))
     }
 
-    // Nobody wears or drinks anything.
+    // Without an observation the fallback excludes worn and consumed modifiers.
     fn actor_value(&self, reference: FormId, value: i32) -> Option<f32> {
+        if let Some(&value) = self
+            .scenario
+            .as_ref()
+            .and_then(|s| s.current_values.get(&(reference, value)))
+        {
+            return value.is_finite().then_some(value);
+        }
         let base = self.base_actor_value(reference, value)?;
         let changed = self.has_effect(reference, |effect| self.changes_value(effect, value))?;
         let added = self

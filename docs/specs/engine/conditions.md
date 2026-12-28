@@ -333,6 +333,25 @@ can precede another query in the same batch. A direct disease observation suppli
 spell identities. If a complete list of sources disagrees with it, the result is unknown.
 Other actors retain their own live inputs.
 
+### Reference and inventory observations
+
+| Example | Scope |
+| --- | --- |
+| `range.200.201=31.25` | GetDistance from reference 200 to 201 in game units. Camera distance remains independent. |
+| `av.200.Health=17.5` | Current modified value. Names use the engine's actor value table. The base value is unchanged. |
+| `intimidatable.200=0` | Whether the player can intimidate this actor. |
+| `inventory.200.170=3,1` | Three carried copies and one worn copy of one item. |
+| `equipped.200.170=1` | Direct GetEquipped result for one item. |
+
+IDs are hexadecimal. Supply separate counts only when both quantities are
+known. A total alone cannot establish how many copies are worn. The existing
+rules still leave worn-item counting unsettled and expand form lists before
+looking up each member. Omitted measurements retain the usual lookup.
+
+Creation Kit wiki revisions used here include GetDistance (10653), GetActorValue
+(23311), GetIntimidateSuccess (23188), GetItemCount (10930) and GetEquipped
+(24024). The latter documents a left-hand limitation.
+
 ### Quest observations
 
 Use `stage.abc=30 done.abc.10=0 done.abc.30=1 running.abc=0` to supply

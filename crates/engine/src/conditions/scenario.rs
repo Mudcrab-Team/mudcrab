@@ -76,6 +76,14 @@ pub struct CameraObservation {
 /// State for a single condition invocation. Actor keys refer to placed references.
 #[derive(Clone, Debug, Default)]
 pub struct ConditionScenario {
+    /// Reference distances in game units, keyed by the calling reference and its target.
+    pub distances: HashMap<(FormId, FormId), f32>,
+    /// Current modified values keyed by actor and actor value number.
+    pub current_values: HashMap<(FormId, i32), f32>,
+    /// Counts with carried and worn quantities reported separately.
+    pub inventory: HashMap<(FormId, FormId), super::ItemCount>,
+    /// Direct GetEquipped results for individual items.
+    pub equipped: HashMap<(FormId, FormId), bool>,
     /// Highest stage reported for each observed quest.
     pub stages: HashMap<FormId, u16>,
     /// Explicit completion flags, including skipped stages.
@@ -327,6 +335,49 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
         };
         let parts: Vec<_> = key.split('.').collect();
         let repeated = match parts.as_slice() {
+            ["range", from, to] => {
+                let distance: f32 = value.parse().map_err(|_| bad())?;
+                if !distance.is_finite() || distance < 0.0 {
+                    return Err(bad());
+                }
+                state
+                    .distances
+                    .insert((id(from)?, id(to)?), distance)
+                    .is_some()
+            }
+            ["av", who, name] => {
+                let number = super::actor_value_number(name).ok_or_else(bad)?;
+                let current: f32 = value.parse().map_err(|_| bad())?;
+                if !current.is_finite() {
+                    return Err(bad());
+                }
+                state
+                    .current_values
+                    .insert((id(who)?, number), current)
+                    .is_some()
+            }
+            ["inventory", who, item] => {
+                let (carried, worn) = value.split_once(',').ok_or_else(bad)?;
+                let count = super::ItemCount {
+                    carried: carried.parse().map_err(|_| bad())?,
+                    worn: worn.parse().map_err(|_| bad())?,
+                };
+                state
+                    .inventory
+                    .insert((id(who)?, id(item)?), count)
+                    .is_some()
+            }
+            ["equipped", who, item] => state
+                .equipped
+                .insert((id(who)?, id(item)?), flag()?)
+                .is_some(),
+            ["intimidatable", who] => state
+                .actors
+                .entry(id(who)?)
+                .or_default()
+                .intimidatable
+                .replace(flag()?)
+                .is_some(),
             ["stage", quest] => state
                 .stages
                 .insert(id(quest)?, value.parse().map_err(|_| bad())?)

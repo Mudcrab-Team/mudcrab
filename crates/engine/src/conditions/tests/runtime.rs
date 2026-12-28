@@ -710,6 +710,7 @@ fn a_scenario_keeps_directed_facts_distinct_and_preserves_missing_data() {
     let a = FormId(INSIDE);
     let b = FormId(OUTSIDE);
     let mut state = scenario::console_scenario(&[
+        "intimidatable.200=0",
         "attack-desire.200.201=2.5",
         "hostile.200.201=0",
         "action.200=0",
@@ -725,7 +726,6 @@ fn a_scenario_keeps_directed_facts_distinct_and_preserves_missing_data() {
     actor.previous_hands = [Some(3), None];
     actor.crime_faction = Some(FormId(81));
     actor.clothing = Some(25.5);
-    actor.intimidatable = Some(false);
     state.actors.entry(b).or_default().crime_faction = Some(FormId(81));
     state
         .clearance
@@ -1100,4 +1100,68 @@ fn invalid_duplicate_or_inconsistent_quest_observations_fail() {
     ] {
         assert!(scenario::console_scenario(&args).is_err(), "{args:?}");
     }
+}
+
+#[test]
+fn scenario_measurements_override_only_the_requested_field_and_reference() {
+    let sources = sources();
+    let state = scenario::console_scenario(&[
+        "range.200.201=31.25",
+        "av.200.Health=17.5",
+        "inventory.200.170=3,1",
+        "equipped.200.170=1",
+        "inventory.200.f=0,0",
+        "equipped.201.170=0",
+    ])
+    .unwrap()
+    .unwrap();
+    let a = FormId(INSIDE);
+    let b = FormId(OUTSIDE);
+    let armor = FormId(0x170);
+    let base = EngineFacts::new(&sources.connection, None, None);
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(state);
+    assert_eq!(facts.distance(a, b), Some(31.25));
+    assert_eq!(facts.distance(b, a), base.distance(b, a));
+    assert_eq!(facts.actor_value(a, 24), Some(17.5));
+    assert_eq!(facts.base_actor_value(a, 24), base.base_actor_value(a, 24));
+    assert_eq!(facts.actor_value(b, 24), base.actor_value(b, 24));
+    assert_eq!(
+        facts.item_count(a, armor),
+        Some(ItemCount {
+            carried: 3,
+            worn: 1
+        })
+    );
+    assert_eq!(facts.item_count(a, FormId(15)), Some(ItemCount::default()));
+    assert_eq!(facts.item_count(b, armor), base.item_count(b, armor));
+    assert_eq!(facts.is_equipped(a, armor), Some(true));
+    assert_eq!(facts.is_equipped(b, armor), Some(false));
+}
+
+#[test]
+fn malformed_or_repeated_measurements_fail() {
+    for bad in [
+        "range.1.2=-1",
+        "range.1.2=inf",
+        "range.0.1=2",
+        "av.1.Unknown=1",
+        "av.1.Health=NaN",
+        "inventory.1.2=0",
+        "inventory.1.2=1,-1",
+        "inventory.1.2=4294967296,0",
+        "equipped.1.2=2",
+        "intimidatable.1=3",
+    ] {
+        assert!(scenario::console_scenario(&[bad]).is_err(), "{bad}");
+    }
+    for arg in [
+        "range.1.2=0",
+        "av.1.Health=1",
+        "inventory.1.2=0,0",
+        "equipped.1.2=0",
+        "intimidatable.1=1",
+    ] {
+        assert!(scenario::console_scenario(&[arg, arg]).is_err(), "{arg}");
+    }
+    assert!(scenario::console_scenario(&["av.1.Health=1", "av.01.health=2"]).is_err());
 }
