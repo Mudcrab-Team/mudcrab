@@ -2522,8 +2522,11 @@ impl GameState for EngineFacts<'_> {
         Some(false)
     }
 
-    // Nothing in the engine kills an actor yet.
+    // Creation Kit wiki GetDead (revision 10625). Fall back to the initial state.
     fn is_dead(&self, reference: FormId) -> Option<bool> {
+        if let Some(&dead) = self.scenario.as_ref().and_then(|s| s.dead.get(&reference)) {
+            return Some(dead);
+        }
         if reference.0 == PLAYER_REFERENCE {
             return Some(false);
         }
@@ -2567,6 +2570,9 @@ impl GameState for EngineFacts<'_> {
             .scenario
             .as_ref()
             .is_some_and(|state| state.opponents.contains_key(&reference))
+            || self
+                .activity_context()
+                .is_some_and(|ctx| ctx.opponents.contains_key(&reference))
         {
             match activity {
                 Activity::InCombat | Activity::CombatState => return Some(1.0),
@@ -2738,6 +2744,13 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn base_actor_value(&self, reference: FormId, value: i32) -> Option<f32> {
+        if let Some(&base) = self
+            .scenario
+            .as_ref()
+            .and_then(|s| s.base_values.get(&(reference, value)))
+        {
+            return base.is_finite().then_some(base);
+        }
         let set = self
             .scripts
             .and_then(|scripts| scripts.actor_base(reference.0, value));

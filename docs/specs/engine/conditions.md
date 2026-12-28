@@ -339,6 +339,8 @@ Other actors retain their own live inputs.
 | `loaded.200=1` | Explicit HasLoaded3D flag for this reference. A player flag can be supplied independently of streamed models. |
 | `relation.200.201=3` | GetFactionRelation from the first actor to the second. Codes 0 through 3 mean neutral, enemy, ally and friend respectively. |
 | `range.200.201=31.25` | GetDistance from reference 200 to 201 in game units. Camera distance remains independent. |
+| `dead.200=0` | GetDead for this actor, overriding the initial state. |
+| `base-av.200.Health=80` | GetBaseActorValue before modifiers. A separate current reading takes precedence for GetActorValue. |
 | `av.200.Health=17.5` | Current modified value. Names use the engine's actor value table. The base value is unchanged. |
 | `intimidatable.200=0` | Whether the player can intimidate this actor. |
 | `inventory.200.170=3,1` | Three carried copies and one worn copy of one item. |

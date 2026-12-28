@@ -1169,6 +1169,49 @@ fn malformed_or_repeated_measurements_fail() {
 }
 
 #[test]
+fn observed_actor_state_is_local_and_separates_modified_values() {
+    let sources = sources();
+    let mut state = scenario::console_scenario(&[
+        "dead.14=1",
+        "dead.200=0",
+        "base-av.200.Health=80",
+        "av.200.Health=35",
+    ])
+    .unwrap()
+    .unwrap();
+    let a = FormId(INSIDE);
+    let b = FormId(OUTSIDE);
+    state.inputs.activity_mut().opponents.insert(a, b);
+    let baseline = EngineFacts::new(&sources.connection, None, None);
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(state);
+    assert_eq!(facts.is_dead(FormId(PLAYER_REFERENCE)), Some(true));
+    assert_eq!(facts.is_dead(a), Some(false));
+    assert_eq!(facts.is_dead(b), baseline.is_dead(b));
+    assert_eq!(facts.base_actor_value(a, 24), Some(80.0));
+    assert_eq!(facts.actor_value(a, 24), Some(35.0));
+    assert_eq!(
+        facts.base_actor_value(b, 24),
+        baseline.base_actor_value(b, 24)
+    );
+    assert_eq!(facts.activity(a, Activity::InCombat), Some(1.0));
+    assert_eq!(
+        facts.activity(b, Activity::InCombat),
+        baseline.activity(b, Activity::InCombat)
+    );
+    for bad in [
+        "dead.200=2",
+        "dead.0=0",
+        "base-av.200.Health=NaN",
+        "base-av.200.Unknown=1",
+    ] {
+        assert!(scenario::console_scenario(&[bad]).is_err());
+    }
+    for key in ["dead.200=0", "base-av.200.Health=80"] {
+        assert!(scenario::console_scenario(&[key, key]).is_err());
+    }
+}
+
+#[test]
 fn explicit_loaded_flags_and_relation_codes_are_scoped() {
     let sources = sources();
     let state = scenario::console_scenario(&[

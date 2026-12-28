@@ -82,6 +82,10 @@ pub struct ConditionScenario {
     pub loaded_models: HashMap<FormId, bool>,
     /// Reference distances in game units, keyed by the calling reference and its target.
     pub distances: HashMap<(FormId, FormId), f32>,
+    /// Direct GetDead readings keyed by actor reference.
+    pub dead: HashMap<FormId, bool>,
+    /// Base values before modifiers, keyed by actor and actor value number.
+    pub base_values: HashMap<(FormId, i32), f32>,
     /// Current modified values keyed by actor and actor value number.
     pub current_values: HashMap<(FormId, i32), f32>,
     /// Counts with carried and worn quantities reported separately.
@@ -402,6 +406,7 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
                 };
                 state.inputs.insert_graph_value(id(who)?, name, reading)
             }
+            ["dead", reference] => state.dead.insert(id(reference)?, flag()?).is_some(),
             ["loaded", reference] => state
                 .loaded_models
                 .insert(id(reference)?, flag()?)
@@ -427,16 +432,18 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
                     .insert((id(from)?, id(to)?), distance)
                     .is_some()
             }
-            ["av", who, name] => {
+            [kind @ ("av" | "base-av"), who, name] => {
                 let number = super::actor_value_number(name).ok_or_else(bad)?;
                 let current: f32 = value.parse().map_err(|_| bad())?;
                 if !current.is_finite() {
                     return Err(bad());
                 }
-                state
-                    .current_values
-                    .insert((id(who)?, number), current)
-                    .is_some()
+                let values = if *kind == "base-av" {
+                    &mut state.base_values
+                } else {
+                    &mut state.current_values
+                };
+                values.insert((id(who)?, number), current).is_some()
             }
             ["inventory", who, item] => {
                 let (carried, worn) = value.split_once(',').ok_or_else(bad)?;
