@@ -1503,6 +1503,144 @@ fn activity_parser_rejects_ambiguous_keys_invalid_slots_and_nonfinite_values() {
 }
 
 #[test]
+fn empty_run_on_identity_still_uses_the_comparison_and_requires_a_known_slot() {
+    let sources = sources();
+    let mut live = RuntimeConditions::default();
+    let c = live.inputs_mut().activity_mut();
+    let actor = FormId(INSIDE);
+    let other = FormId(OUTSIDE);
+    c.opponents.insert(actor, other);
+    c.links.insert((actor, None), Some(other));
+    c.links.insert((actor, Some(other)), Some(other));
+    let scenario = scenario::console_scenario(&[
+        "combat.200=none",
+        "alias.333.1=none",
+        "package-ref.444.1=none",
+        "link.200=none",
+    ])
+    .unwrap()
+    .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None)
+        .with_providers(&live)
+        .with_scenario(scenario);
+    assert_eq!(
+        facts.linked_reference(actor, Some(other)),
+        Some(Some(other))
+    );
+    let scope = Scope {
+        subject: Some(actor),
+        quest: Some(FormId(0x333)),
+        package: Some(FormId(0x444)),
+        ..Scope::default()
+    };
+    let ask = |test: &ConditionItem, scope| {
+        evaluate(std::slice::from_ref(test), scope, &Functions(&facts)).strict()
+    };
+    for run_on in [
+        RunOn::CombatTarget,
+        RunOn::LinkedReference,
+        RunOn::QuestAlias,
+        RunOn::PackageData,
+    ] {
+        for id in [72, 136] {
+            let mut test = item(id);
+            test.run_on = run_on;
+            test.run_on_argument = 1;
+            assert!(ask(&test, scope).is_err());
+            test.parameters[0].form = Some(other);
+            assert!(ask(&test, scope).unwrap());
+            test.comparison = Comparison::Value(1.0);
+            assert!(!ask(&test, scope).unwrap());
+            test.run_on_argument = 9;
+            if run_on != RunOn::LinkedReference {
+                assert!(
+                    ask(
+                        &test,
+                        Scope {
+                            subject: Some(other),
+                            ..scope
+                        }
+                    )
+                    .is_err()
+                );
+            }
+            test.run_on = RunOn::Subject;
+            assert!(ask(&test, Scope::default()).is_err());
+        }
+    }
+    let mut test = item(136);
+    test.run_on = RunOn::CombatTarget;
+    test.flags = Flags::USE_ALIASES;
+    test.parameters[0].raw = Some(1);
+    assert!(ask(&test, scope).is_err());
+    for pair in [
+        ["combat.200=201", "combat.200=none"],
+        ["combat.200=none", "combat.200=201"],
+        ["link.200=201", "link.200=none"],
+    ] {
+        assert!(scenario::console_scenario(&pair).is_err());
+    }
+}
+
+#[test]
+fn event_members_survive_partial_scenarios_without_crossing_quest_boundaries() {
+    let sources = sources();
+    let mut live = RuntimeConditions::default();
+    let context = live.inputs_mut().activity_mut();
+    let quest = Some(FormId(QUEST));
+    let actor = FormId(INSIDE);
+    context
+        .story
+        .insert((quest, 1), StoryMember::Reference(actor));
+    context.story.insert((quest, 2), StoryMember::Number(7.0));
+    context
+        .story
+        .insert((quest, 3), StoryMember::Reference(actor));
+    context.events.insert(4, actor);
+    let scenario =
+        scenario::console_scenario(&["alias.333.1=none", "story.120.3.number=0", "event.1=201"])
+            .unwrap()
+            .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None)
+        .with_providers(&live)
+        .with_scenario(scenario);
+    let resolve = |quest, index| {
+        let mut test = item(14);
+        test.run_on = RunOn::EventData;
+        test.run_on_argument = index;
+        facts.run_on(Call {
+            item: &test,
+            scope: Scope {
+                quest,
+                ..Scope::default()
+            },
+        })
+    };
+    assert_eq!(resolve(quest, 1), Ok(Some(actor)));
+    assert_eq!(resolve(None, 1), Ok(Some(FormId(OUTSIDE))));
+    assert_eq!(resolve(None, 4), Ok(Some(actor)));
+    assert!(resolve(quest, 4).is_err());
+    assert!(resolve(quest, 3).is_err());
+    assert!(resolve(Some(FormId(0x121)), 1).is_err());
+    let mut test = item(576);
+    test.parameters[0].raw = Some(2 | (2 << 16));
+    let scope = Scope {
+        quest,
+        ..Scope::default()
+    };
+    assert_eq!(facts.scoped_event_data(scope, &test.parameters), Some(7.0));
+    test.parameters[0].raw = Some(2 | (3 << 16));
+    assert_eq!(facts.scoped_event_data(scope, &test.parameters), Some(0.0));
+    test.parameters[0].raw = Some(4 << 16);
+    test.parameters[1].form = Some(FormId(COPY));
+    assert_eq!(
+        facts.scoped_event_data(Scope::default(), &test.parameters),
+        Some(1.0)
+    );
+    assert_eq!(facts.scoped_event_data(scope, &test.parameters), None);
+}
+
+#[test]
 fn partial_scenarios_preserve_live_bindings_and_explicit_empty_slots() {
     let sources = sources();
     let mut live = RuntimeConditions::default();

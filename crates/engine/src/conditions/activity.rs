@@ -88,6 +88,10 @@ pub enum StoryMember {
 pub struct ActivityContext {
     /// Current opponents by actor.
     pub opponents: HashMap<FormId, FormId>,
+    /// Actors observed with no combat target in this snapshot.
+    pub no_opponent: super::HashSet<FormId>,
+    /// Observed links by source and optional keyword. A present empty entry clears the link.
+    pub links: HashMap<(FormId, Option<FormId>), Option<FormId>>,
     /// Reference-valued members of the current story event.
     pub events: HashMap<i32, FormId>,
     /// Event members by owning quest and member number. None denotes an unowned list.
@@ -149,6 +153,9 @@ impl ActivityContext {
     /// Forget all readings involving this reference, including incoming links.
     pub fn remove_reference(&mut self, id: FormId) {
         self.opponents.retain(|a, b| *a != id && *b != id);
+        self.no_opponent.remove(&id);
+        self.links
+            .retain(|(source, _), target| *source != id && *target != Some(id));
         self.events.retain(|_, v| *v != id);
         self.story
             .retain(|_, member| !matches!(member,StoryMember::Reference(r) if *r==id));
@@ -392,6 +399,14 @@ impl ActivityContext {
                     .insert((owner, index.parse().map_err(|_| ())?), member)
                     .is_some()
             }
+            ["link", source] => self
+                .links
+                .insert((id(source)?, None), optional()?)
+                .is_some(),
+            ["link", source, keyword] => self
+                .links
+                .insert((id(source)?, Some(id(keyword)?)), optional()?)
+                .is_some(),
             ["alias", quest, index] => self
                 .aliases
                 .insert((id(quest)?, index.parse().map_err(|_| ())?), optional()?)

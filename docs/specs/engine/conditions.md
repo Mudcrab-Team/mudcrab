@@ -466,6 +466,22 @@ Only a reduction in total unanswered calls counts as additional answers.
 
 ### Story event members
 
+A confirmed empty quest alias, package reference, linked reference or combat
+target cannot supply the concrete reference or base form requested by
+GetIsReference or GetIsID. Mudcrab infers a numeric zero for those identity
+tests from revisions 10921 and 10911. Retail dispatch on an empty subject
+still needs confirmation. The normal comparison follows. An unavailable
+binding, absent ordinary subject or two empty identity operands stay unknown.
+
+Use `combat.200=none` to clear a captured opponent for actor 200. This does
+not supply a replacement target. Use `link.200=201` for a default link and
+`link.200.333=none` to clear just the link with keyword 333. Observed links
+take precedence over authored links. Missing entries preserve the live lookup.
+
+The current event's `event.7=202` shorthand supplies a reference for both
+run-on and GetEventData. A scenario overrides the same owner and member in
+the live snapshot. Unrelated observations preserve the remaining members.
+
 Use `story.120.12630.number=0` for an observed numeric event member retained
 by quest 120 (hexadecimal). The member number is decimal. A separate
 `story.current.12630.number=4` supplies the current event for unowned lists

@@ -2012,11 +2012,41 @@ impl EngineFacts<'_> {
             .or_else(|| read(self.providers?.inputs.activity()?))
     }
 
-    fn opponent(&self, actor: FormId) -> Option<FormId> {
+    fn opponent(&self, actor: FormId) -> Option<Option<FormId>> {
+        let read = |targets: &HashMap<FormId, FormId>, absent: &HashSet<FormId>| {
+            if absent.contains(&actor) {
+                Some(None)
+            } else {
+                targets.get(&actor).copied().map(Some)
+            }
+        };
         self.scenario
             .as_ref()
-            .and_then(|s| s.opponents.get(&actor).copied())
-            .or_else(|| self.binding(|c| c.opponents.get(&actor).copied()))
+            .and_then(|s| read(&s.opponents, &s.no_opponent))
+            .or_else(|| self.binding(|c| read(&c.opponents, &c.no_opponent)))
+    }
+
+    // Both run-on and GetEventData must see the same typed member. An unscoped
+    // reference belongs only to the current event, never a retained quest event.
+    fn story_member(&self, owner: Option<FormId>, index: i32) -> Option<StoryMember> {
+        let typed =
+            |c: &ActivityContext| c.story.get(&(owner, u16::try_from(index).ok()?)).copied();
+        let current = |events: &HashMap<i32, FormId>| {
+            if owner.is_some() {
+                return None;
+            }
+            events.get(&index).copied().map(StoryMember::Reference)
+        };
+        if let Some(s) = &self.scenario
+            && let Some(value) = s
+                .inputs
+                .activity()
+                .and_then(typed)
+                .or_else(|| current(&s.events))
+        {
+            return Some(value);
+        }
+        self.binding(|c| typed(c).or_else(|| current(&c.events)))
     }
 }
 
@@ -2610,7 +2640,7 @@ impl GameState for EngineFacts<'_> {
     // Apart from conversations, nothing in the engine makes an actor act yet. The player moves, but
     // not through this module.
     fn activity(&self, reference: FormId, activity: Activity) -> Option<f32> {
-        if self.opponent(reference).is_some() {
+        if self.opponent(reference).flatten().is_some() {
             match activity {
                 Activity::InCombat | Activity::CombatState => return Some(1.0),
                 // A specific opponent does not determine a group or satisfy every target filter.
@@ -3030,6 +3060,9 @@ impl GameState for EngineFacts<'_> {
         reference: FormId,
         keyword: Option<FormId>,
     ) -> Option<Option<FormId>> {
+        if let Some(link) = self.binding(|c| c.links.get(&(reference, keyword)).copied()) {
+            return Some(link);
+        }
         if reference.0 != PLAYER_REFERENCE {
             self.authored_base(reference)?;
         }
@@ -3196,7 +3229,7 @@ impl GameState for EngineFacts<'_> {
         let [a, b, c, d] = parameters[0].raw?.to_le_bytes();
         let operation = u16::from_le_bytes([a, b]);
         let index = u16::from_le_bytes([c, d]);
-        let member = *self.activity_context()?.story.get(&(scope.quest, index))?;
+        let member = self.story_member(scope.quest, i32::from(index))?;
         if let StoryMember::Number(value) = member {
             return (operation == 2 && value.is_finite()).then_some(value);
         }
@@ -3225,25 +3258,12 @@ impl GameState for EngineFacts<'_> {
                 .scope
                 .subject
                 .and_then(|actor| self.opponent(actor))
-                .map_or(unknown, |id| Ok(Some(id))),
+                .map_or(unknown, Ok),
             RunOn::EventData => {
-                let index = call.item.run_on_argument;
-                if let Ok(member) = u16::try_from(index)
-                    && let Some(value) = self
-                        .activity_context()
-                        .and_then(|c| c.story.get(&(call.scope.quest, member)))
-                {
-                    return match value {
-                        StoryMember::Reference(id) => Ok(Some(*id)),
-                        _ => unknown,
-                    };
+                match self.story_member(call.scope.quest, call.item.run_on_argument) {
+                    Some(StoryMember::Reference(id)) => Ok(Some(id)),
+                    _ => unknown,
                 }
-                self.scenario
-                    .as_ref()
-                    .and_then(|s| s.events.get(&index))
-                    .or_else(|| self.activity_context()?.events.get(&index))
-                    .copied()
-                    .map_or(unknown, |id| Ok(Some(id)))
             }
             RunOn::QuestAlias => {
                 let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;

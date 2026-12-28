@@ -108,6 +108,8 @@ pub struct ConditionScenario {
     pub hour: Option<f64>,
     /// Opponent by subject.
     pub opponents: HashMap<FormId, FormId>,
+    /// Actors observed without an opponent. Missing observations leave live targets intact.
+    pub no_opponent: super::HashSet<FormId>,
     /// Event references by signed run-on argument.
     pub events: HashMap<i32, FormId>,
     /// Directed pairs, keyed by observer then observed actor.
@@ -552,7 +554,15 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
                 }
                 state.clearance.insert(id(who)?, distances).is_some()
             }
-            ["combat", who] => state.opponents.insert(id(who)?, id(value)?).is_some(),
+            ["combat", who] => {
+                let actor = id(who)?;
+                if value == "none" {
+                    state.opponents.contains_key(&actor) || !state.no_opponent.insert(actor)
+                } else {
+                    state.no_opponent.contains(&actor)
+                        || state.opponents.insert(actor, id(value)?).is_some()
+                }
+            }
             ["event", arg] => state
                 .events
                 .insert(arg.parse().map_err(|_| bad())?, id(value)?)

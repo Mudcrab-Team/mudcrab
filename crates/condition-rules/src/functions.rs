@@ -1490,6 +1490,9 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             }
             ConditionFunction::GetIsID => {
                 let expected = record(call, 0)?;
+                if empty_run_on(call) {
+                    return Ok(truth(false));
+                }
                 let base = fact(game.base_record(subject(call)?), "the base record")?;
                 Ok(truth(base == expected))
             }
@@ -1677,6 +1680,11 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                 .map(|rank| rank.map_or(-1.0, f32::from))
             }
             ConditionFunction::GetIsReference => {
+                if empty_run_on(call) {
+                    // Two empty slots have no established identity comparison.
+                    reference(game, call)?;
+                    return Ok(truth(false));
+                }
                 let subject = subject(call)?;
                 match reference(game, call) {
                     // GetIsReference (Creation Kit wiki 10921) tests reference identity.
@@ -2000,6 +2008,17 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
 /// Name a fact that is not available.
 fn fact<T>(answer: Option<T>, name: &'static str) -> Result<T, UnknownReason> {
     answer.ok_or(UnknownReason::Fact(name))
+}
+
+/// These lookups return an error for an unknown binding. Only a successful
+/// lookup of an empty slot reaches dispatch without a subject.
+fn empty_run_on(call: Call<'_>) -> bool {
+    call.scope.subject.is_none()
+        && matches!(
+            call.item.run_on,
+            RunOn::QuestAlias | RunOn::PackageData | RunOn::LinkedReference | RunOn::CombatTarget
+        )
+        && !call.item.flags.contains(Flags::SWAP_SUBJECT_TARGET)
 }
 
 /// The reference that the function is about.
