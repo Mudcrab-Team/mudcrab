@@ -1173,6 +1173,7 @@ fn malformed_or_repeated_measurements_fail() {
 
 #[test]
 fn membership_readings_do_not_replace_ranks_or_other_pairs() {
+    use condition_rules::Facts;
     let sources = sources();
     let scenario = scenario::console_scenario(&["member.201.131=0", "member.200.131=1"])
         .unwrap()
