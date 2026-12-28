@@ -1628,7 +1628,10 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             }
             ConditionFunction::GetLocAliasRefTypeCount(state) => {
                 let kind = record(call, 1)?;
-                let location = alias_location(game, call)?.ok_or(EMPTY_LOCATION_ALIAS)?;
+                // Only references assigned to the alias's editor location qualify.
+                let Some(location) = alias_location(game, call)? else {
+                    return Ok(0.0);
+                };
                 fact(
                     game.reference_count(location, kind, state),
                     "the references of the location",

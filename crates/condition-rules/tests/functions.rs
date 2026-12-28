@@ -1041,7 +1041,11 @@ impl GameState for Camp {
         (location == TOWN && kind == RECORD).then_some(3 + dead)
     }
     fn alias_location(&self, _quest: FormId, alias: i32) -> Option<Option<FormId>> {
-        Some((alias == 1).then_some(TOWN))
+        match alias {
+            1 => Some(Some(TOWN)),
+            2 => Some(None),
+            _ => None,
+        }
     }
 }
 
@@ -1090,8 +1094,24 @@ fn functions_about_an_actor_and_its_camp() {
     assert!(matches!(which, Err(UnknownReason::Unsettled(_))));
     let seated = ask(OTHER, 613, number(1), none());
     assert!(matches!(seated, Err(UnknownReason::Unsettled(_))));
-    let empty = ask(ACTOR, 601, number(2), form(RECORD));
-    assert!(matches!(empty, Err(UnknownReason::Unsettled(_))));
+    for function in [600, 601] {
+        assert_eq!(ask(ACTOR, function, number(2), form(RECORD)), Ok(0.0));
+        assert!(ask(ACTOR, function, number(3), form(RECORD)).is_err());
+        assert!(ask(ACTOR, function, number(1), form(OTHER)).is_err());
+        assert_eq!(
+            ask(ACTOR, function, number(2), none()),
+            Err(UnknownReason::ParameterMissing(1))
+        );
+        let item = condition(function, number(2), form(RECORD));
+        let scope = Scope {
+            quest: None,
+            ..SCOPE
+        };
+        assert_eq!(
+            Functions(&Camp).function(Call { item: &item, scope }),
+            Err(UnknownReason::NoQuest)
+        );
+    }
 }
 
 #[test]

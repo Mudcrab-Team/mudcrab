@@ -254,6 +254,15 @@ A temporary package takes precedence. Missing observations remain unknown. A kno
 absent process or invalid selected code gives -1. No procedure names or internal package
 numbers are inferred from the codes.
 
+### Location alias counts
+
+GetLocAliasRefTypeAliveCount and GetLocAliasRefTypeDeadCount (Creation Kit wiki
+revisions 11003 and 11004) count references assigned to the specified editor
+location. Mudcrab infers zero for a confirmed empty location alias because no
+editor location can match. The wiki does not specify this edge case. An unknown
+alias, a missing quest or reference type, and a filled location with no count
+remain unanswered.
+
 ### Relationship direction
 
 HasParentRelationship (11853) reads the parent role in a Relationship (14849). The first
