@@ -1194,6 +1194,12 @@ pub trait GameState {
         None
     }
 
+    /// Read the event retained by this quest, or the current event for an unowned list.
+    /// Providers with a single event can keep implementing event_data.
+    fn scoped_event_data(&self, _scope: Scope, parameters: &[Parameter; 2]) -> Option<f32> {
+        self.event_data(parameters)
+    }
+
     /// Find the reference for a run-on, as [`Facts::run_on`] describes.
     fn run_on(&self, call: Call<'_>) -> Result<Option<FormId>, UnknownReason> {
         Err(UnknownReason::RunOn(call.item.run_on))
@@ -1810,7 +1816,7 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             ConditionFunction::GetEventData => {
                 number(call, 0)?;
                 fact(
-                    game.event_data(&call.item.parameters),
+                    game.scoped_event_data(call.scope, &call.item.parameters),
                     "the story event data",
                 )
             }

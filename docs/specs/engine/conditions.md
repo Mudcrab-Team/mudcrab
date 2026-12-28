@@ -422,6 +422,26 @@ interaction outcomes from unrelated properties. A missing input can move a
 call from the unimplemented category to a more specific unknown reason.
 Only a reduction in total unanswered calls counts as additional answers.
 
+### Story event members
+
+Use `story.120.12630.number=0` for an observed numeric event member retained
+by quest 120 (hexadecimal). The member number is decimal. A separate
+`story.current.12630.number=4` supplies the current event for unowned lists
+only. The two scopes never borrow members from each other.
+
+A `ref` member can supply a run-on subject. A `form` member such as
+`story.120.12619.form=650` supplies a record directly. GetEventData reads
+the function and member from the low and high words of its first parameter.
+The reader supports identity, list membership, numeric value and keyword
+tests. References use the usual base-record lookup for identity and lists.
+Keyword tests retain reference-specific keywords. Missing members, type
+mismatches and unsupported operations remain unknown.
+
+See Creation Kit wiki GetEventData (10707) and the event structure in the
+converter's conditions.json. A producer supplies the event that actually
+occurred. The evaluator does not generate an event from the comparison
+being tested.
+
 ## Measuring a pack
 
 ```text

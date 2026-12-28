@@ -1460,3 +1460,84 @@ fn reference_bindings_distinguish_empty_aliases_from_missing_inputs() {
         .is_err()
     );
 }
+
+#[test]
+fn story_members_are_typed_and_retained_by_the_owning_quest() {
+    use condition_rules::Facts;
+    let sources = sources();
+    insert(&sources.connection, 0x650, "KYWD", vec![]);
+    insert(
+        &sources.connection,
+        0x651,
+        "MISC",
+        vec![(*b"KWDA", link(0x650))],
+    );
+    insert(
+        &sources.connection,
+        0x652,
+        "FLST",
+        vec![(*b"LNAM", link(0x651))],
+    );
+    let state = scenario::console_scenario(&[
+        "story.120.12630.number=0",
+        "story.121.12630.number=-3.5",
+        "story.current.12630.number=8",
+        "story.120.12623.form=651",
+        "story.120.12614.ref=200",
+    ])
+    .unwrap()
+    .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(state);
+    let quest = Some(FormId(QUEST));
+    let ask = |owner, op: u16, member: u16, arg: Option<u32>| {
+        let mut test = item(576);
+        test.parameters[0].raw = Some(u32::from(op) | (u32::from(member) << 16));
+        test.parameters[1].form = arg.map(FormId);
+        Functions(&facts).function(Call {
+            item: &test,
+            scope: Scope {
+                quest: owner,
+                ..Scope::default()
+            },
+        })
+    };
+    assert_eq!(ask(quest, 2, 12630, None), Ok(0.0));
+    assert_eq!(ask(None, 2, 12630, None), Ok(8.0));
+    assert_eq!(ask(Some(FormId(0x121)), 2, 12630, None), Ok(-3.5));
+    assert!(ask(Some(FormId(0x122)), 2, 12630, None).is_err());
+    for (op, arg, v) in [
+        (0, 0x651, 1.0),
+        (0, 0x650, 0.0),
+        (1, 0x652, 1.0),
+        (3, 0x650, 1.0),
+    ] {
+        assert_eq!(ask(quest, op, 12623, Some(arg)), Ok(v));
+    }
+    assert_eq!(ask(quest, 0, 12614, Some(COPY)), Ok(1.0));
+    assert!(ask(quest, 4, 12623, Some(0x650)).is_err());
+    assert!(ask(quest, 1, 12623, Some(0x651)).is_err());
+    assert!(ask(quest, 3, 12630, Some(0x650)).is_err());
+    assert!(ask(quest, 2, 12623, None).is_err());
+    let mut test = item(14);
+    test.run_on = RunOn::EventData;
+    test.run_on_argument = 12614;
+    let scope = Scope {
+        quest,
+        ..Scope::default()
+    };
+    assert_eq!(
+        facts.run_on(Call { item: &test, scope }),
+        Ok(Some(FormId(INSIDE)))
+    );
+    test.run_on_argument = 12623;
+    assert!(facts.run_on(Call { item: &test, scope }).is_err());
+    for arg in [
+        "story.120.1.form=0",
+        "story.120.1.number=NaN",
+        "story.120.65536.ref=2",
+        "story.120.1.other=2",
+    ] {
+        assert!(scenario::console_scenario(&[arg]).is_err());
+    }
+    assert!(scenario::console_scenario(&["story.120.1.ref=2", "story.120.1.number=2"]).is_err());
+}

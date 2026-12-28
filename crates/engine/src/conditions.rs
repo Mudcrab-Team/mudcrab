@@ -9,7 +9,7 @@
 //! the one that was authored, and the player is where the caller says. See `docs/specs/engine/conditions.md`.
 
 mod activity;
-pub use activity::{ActivityContext, ReferenceActivity};
+pub use activity::{ActivityContext, ReferenceActivity, StoryMember};
 mod inputs;
 mod scenario;
 pub use scenario::{ActorObservation, ActorPair, CameraObservation, ConditionScenario, Relation};
@@ -3125,6 +3125,33 @@ impl GameState for EngineFacts<'_> {
         Some(keywords.contains(&keyword.0))
     }
 
+    fn scoped_event_data(&self, scope: Scope, parameters: &[Parameter; 2]) -> Option<f32> {
+        // The converter's conditions.json puts the function in the low word, the member in the high word.
+        let [a, b, c, d] = parameters[0].raw?.to_le_bytes();
+        let operation = u16::from_le_bytes([a, b]);
+        let index = u16::from_le_bytes([c, d]);
+        let member = *self.activity_context()?.story.get(&(scope.quest, index))?;
+        if let StoryMember::Number(value) = member {
+            return (operation == 2 && value.is_finite()).then_some(value);
+        }
+        let argument = parameters[1].form?;
+        let form = match member {
+            StoryMember::Reference(r) if operation == 3 => r,
+            StoryMember::Reference(r) => self.base_record(r)?,
+            StoryMember::Form(f) => f,
+            StoryMember::Number(_) => return None,
+        };
+        let yes = match operation {
+            0 => form == argument,
+            1 if self.is_record(argument.0, "FLST")? => self.form_list(argument)?.contains(&form),
+            3 if self.is_record(argument.0, "KYWD")? => {
+                self.form_has_keyword(form.0, argument.0)?
+            }
+            _ => return None,
+        };
+        Some(f32::from(u8::from(yes)))
+    }
+
     fn run_on(&self, call: Call<'_>) -> Result<Option<FormId>, UnknownReason> {
         let unknown = Err(UnknownReason::RunOn(call.item.run_on));
         match call.item.run_on {
@@ -3135,17 +3162,25 @@ impl GameState for EngineFacts<'_> {
                 .or_else(|| self.activity_context()?.opponents.get(&call.scope.subject?))
                 .copied()
                 .map_or(unknown, |id| Ok(Some(id))),
-            RunOn::EventData => self
-                .scenario
-                .as_ref()
-                .and_then(|state| state.events.get(&call.item.run_on_argument))
-                .or_else(|| {
-                    self.activity_context()?
-                        .events
-                        .get(&call.item.run_on_argument)
-                })
-                .copied()
-                .map_or(unknown, |id| Ok(Some(id))),
+            RunOn::EventData => {
+                let index = call.item.run_on_argument;
+                if let Ok(member) = u16::try_from(index)
+                    && let Some(value) = self
+                        .activity_context()
+                        .and_then(|c| c.story.get(&(call.scope.quest, member)))
+                {
+                    return match value {
+                        StoryMember::Reference(id) => Ok(Some(*id)),
+                        _ => unknown,
+                    };
+                }
+                self.scenario
+                    .as_ref()
+                    .and_then(|s| s.events.get(&index))
+                    .or_else(|| self.activity_context()?.events.get(&index))
+                    .copied()
+                    .map_or(unknown, |id| Ok(Some(id)))
+            }
             RunOn::QuestAlias => {
                 let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;
                 self.alias_reference(quest, call.item.run_on_argument)

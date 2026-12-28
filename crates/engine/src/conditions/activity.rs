@@ -67,6 +67,17 @@ pub struct ReferenceActivity {
     pub entries: HashMap<u32, bool>,
 }
 
+/// A single typed member of a story event (Creation Kit wiki GetEventData, revision 10707).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StoryMember {
+    /// A reference can also serve as a run-on subject.
+    Reference(FormId),
+    /// A form such as a keyword, location or item.
+    Form(FormId),
+    /// A numeric value, including explicit zero.
+    Number(f32),
+}
+
 /// Facts supplied by a single observation or captured from a runtime resource.
 #[derive(Clone, Debug, Default)]
 pub struct ActivityContext {
@@ -74,6 +85,8 @@ pub struct ActivityContext {
     pub opponents: HashMap<FormId, FormId>,
     /// Reference-valued members of the current story event.
     pub events: HashMap<i32, FormId>,
+    /// Event members by owning quest and member number. None denotes an unowned list.
+    pub story: HashMap<(Option<FormId>, u16), StoryMember>,
     /// Known quest alias fills. An absent key retains the engine lookup.
     pub aliases: HashMap<(FormId, u16), Option<FormId>>,
     /// Known location alias fills, kept distinct from reference aliases.
@@ -132,6 +145,8 @@ impl ActivityContext {
     pub fn remove_reference(&mut self, id: FormId) {
         self.opponents.retain(|a, b| *a != id && *b != id);
         self.events.retain(|_, v| *v != id);
+        self.story
+            .retain(|_, member| !matches!(member,StoryMember::Reference(r) if *r==id));
         self.aliases.retain(|_, v| *v != Some(id));
         self.package_refs.retain(|_, v| *v != Some(id));
         self.references.remove(&id);
@@ -338,6 +353,22 @@ impl ActivityContext {
             (n >= 0.0).then_some(n).ok_or(())
         };
         let repeated = match parts {
+            ["story", owner, index, kind] => {
+                let owner = if *owner == "current" {
+                    None
+                } else {
+                    Some(id(owner)?)
+                };
+                let member = match *kind {
+                    "ref" => StoryMember::Reference(id(value)?),
+                    "form" => StoryMember::Form(id(value)?),
+                    "number" => StoryMember::Number(number()?),
+                    _ => return Err(()),
+                };
+                self.story
+                    .insert((owner, index.parse().map_err(|_| ())?), member)
+                    .is_some()
+            }
             ["alias", quest, index] => self
                 .aliases
                 .insert((id(quest)?, index.parse().map_err(|_| ())?), optional()?)
