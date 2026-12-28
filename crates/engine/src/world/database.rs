@@ -112,6 +112,13 @@ pub struct DoorLinkRow {
     pub destination_name: Option<String>,
 }
 
+impl DoorLinkRow {
+    /// [`Self::destination_name`], for the door component built from this row.
+    pub(crate) fn destination_name(&self) -> Option<String> {
+        self.destination_name.clone()
+    }
+}
+
 /// A `lights` row as the converted database stores it
 /// (`docs/specs/converters/db-schema.md`, §12): one row per `LIGH` record, with or without a model.
 #[derive(Debug, Clone, PartialEq)]

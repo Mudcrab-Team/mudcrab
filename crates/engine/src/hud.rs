@@ -81,9 +81,9 @@ fn prompt_text(door: &LoadDoor) -> String {
     if door.is_automatic() {
         return String::new();
     }
-    match door.destination_name.as_deref() {
-        Some(name) if !name.is_empty() => format!("E  Open\n{name}"),
-        _ => "E  Open".to_owned(),
+    match door.destination_name() {
+        Some(name) => format!("E  Open\n{name}"),
+        None => "E  Open".to_owned(),
     }
 }
 
@@ -97,7 +97,7 @@ fn update_hud(
     mut root: Query<&mut Visibility, With<HudRoot>>,
     mut prompt: Query<&mut Text, With<DoorPrompt>>,
 ) {
-    let enabled = settings.is_none_or(|settings| settings.hud);
+    let enabled = settings.is_none_or(|settings| settings.hud_enabled());
     let visible = enabled && *capture == CursorCapture::Captured && !crossing.is_active();
     for mut visibility in &mut root {
         visibility.set_if_neq(if visible {

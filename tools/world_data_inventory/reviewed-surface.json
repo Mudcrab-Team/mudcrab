@@ -148,6 +148,7 @@
     "crates/engine/src/world/database.rs::query_row::6263c514a152526f::1": null,
     "crates/engine/src/world/database.rs::query_row::6a6f377c4776f1f9::1": "6a3d21847e92c955",
     "crates/engine/src/world/database.rs::query_row::7348bbafac0aa457::1": "c275c623f1874775",
+    "crates/engine/src/world/database.rs::query_row::75e98c10db3be7ac::1": "18d63d150e8bb4b0",
     "crates/engine/src/world/database.rs::query_row::7893cc68ce99edec::1": "a900114cdd068a55",
     "crates/engine/src/world/database.rs::query_row::7ac7aed9b758baca::1": null,
     "crates/engine/src/world/database.rs::query_row::9f18ed841b8d9583::1": "51cf55ddb67e99c3",

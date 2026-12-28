@@ -79,7 +79,7 @@ pub struct DoorCrossingPlugin;
 
 /// Door transitions and their queued scene switches must precede scene environment consumers.
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct DoorCrossingSet;
+pub struct DoorCrossingSet;
 
 impl Plugin for DoorCrossingPlugin {
     fn build(&self, app: &mut App) {
@@ -103,11 +103,11 @@ impl Plugin for DoorCrossingPlugin {
 /// or a crossing is running, because E does nothing then. Automatic doors are included, as E also
 /// works on them. Recomputed every frame before the crossing reads it.
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DoorTarget(Option<Entity>);
+pub struct DoorTarget(Option<Entity>);
 
 impl DoorTarget {
     /// The looked-at door's entity.
-    pub(crate) fn door(self) -> Option<Entity> {
+    pub fn door(self) -> Option<Entity> {
         self.0
     }
 
