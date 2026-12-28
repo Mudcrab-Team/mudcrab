@@ -1172,6 +1172,38 @@ fn malformed_or_repeated_measurements_fail() {
 }
 
 #[test]
+fn membership_readings_do_not_replace_ranks_or_other_pairs() {
+    let sources = sources();
+    let scenario = scenario::console_scenario(&["member.201.131=0", "member.200.131=1"])
+        .unwrap()
+        .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(scenario);
+    let ask = |actor, faction| {
+        let mut test = item(71);
+        test.parameters[0].form = Some(FormId(faction));
+        test.parameters[0].raw = Some(faction);
+        Functions(&facts).function(Call {
+            item: &test,
+            scope: Scope {
+                subject: Some(FormId(actor)),
+                ..Scope::default()
+            },
+        })
+    };
+    assert_eq!(ask(OUTSIDE, TRADERS), Ok(0.0));
+    assert_eq!(ask(INSIDE, TRADERS), Ok(1.0));
+    assert_eq!(ask(OUTSIDE, GUARDS), Ok(1.0));
+    assert_eq!(
+        facts.faction_rank(FormId(OUTSIDE), FormId(TRADERS)),
+        Some(Some(-1))
+    );
+    for bad in ["member.201.0=1", "member.0.131=0", "member.201.131=2"] {
+        assert!(scenario::console_scenario(&[bad]).is_err());
+    }
+    assert!(scenario::console_scenario(&["member.201.131=0", "member.201.131=1"]).is_err());
+}
+
+#[test]
 fn observed_actor_state_is_local_and_separates_modified_values() {
     let sources = sources();
     let mut state = scenario::console_scenario(&[

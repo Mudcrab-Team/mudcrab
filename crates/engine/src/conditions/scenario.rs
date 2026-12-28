@@ -82,6 +82,8 @@ pub struct ConditionScenario {
     pub loaded_models: HashMap<FormId, bool>,
     /// Reference distances in game units, keyed by the calling reference and its target.
     pub distances: HashMap<(FormId, FormId), f32>,
+    /// Direct GetInFaction readings by actor and faction, independent of rank.
+    pub memberships: HashMap<(FormId, FormId), bool>,
     /// Direct GetDead readings keyed by actor reference.
     pub dead: HashMap<FormId, bool>,
     /// Base values before modifiers, keyed by actor and actor value number.
@@ -406,6 +408,10 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
                 };
                 state.inputs.insert_graph_value(id(who)?, name, reading)
             }
+            ["member", actor, faction] => state
+                .memberships
+                .insert((id(actor)?, id(faction)?), flag()?)
+                .is_some(),
             ["dead", reference] => state.dead.insert(id(reference)?, flag()?).is_some(),
             ["loaded", reference] => state
                 .loaded_models

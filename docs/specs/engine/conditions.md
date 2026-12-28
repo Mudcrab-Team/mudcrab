@@ -340,6 +340,7 @@ Other actors retain their own live inputs.
 | `relation.200.201=3` | GetFactionRelation from the first actor to the second. Codes 0 through 3 mean neutral, enemy, ally and friend respectively. |
 | `range.200.201=31.25` | GetDistance from reference 200 to 201 in game units. Camera distance remains independent. |
 | `replaced.200.left=-1 replaced.200.right=3` | GetReplacedItemType for each hand. A reported -1 is distinct from an omitted hand. |
+| `member.200.131=0` | Direct GetInFaction result for this actor and faction. The rank remains independent. Negative ranks without a membership reading are still unsettled. |
 | `dead.200=0` | GetDead for this actor, overriding the initial state. |
 | `base-av.200.Health=80` | GetBaseActorValue before modifiers. A separate current reading takes precedence for GetActorValue. |
 | `av.200.Health=17.5` | Current modified value. Names use the engine's actor value table. The base value is unchanged. |

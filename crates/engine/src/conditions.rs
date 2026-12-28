@@ -2455,6 +2455,14 @@ impl GameState for EngineFacts<'_> {
         self.authored_variable(&[self.authored_base(reference)?, reference.0], name)
     }
 
+    fn observed_membership(&self, reference: FormId, faction: FormId) -> Option<bool> {
+        self.scenario
+            .as_ref()?
+            .memberships
+            .get(&(reference, faction))
+            .copied()
+    }
+
     fn faction_rank(&self, reference: FormId, faction: FormId) -> Option<Option<i8>> {
         let key = (reference.0, faction.0);
         if let Some(rank) = self.scripts.and_then(|scripts| scripts.factions.get(&key)) {

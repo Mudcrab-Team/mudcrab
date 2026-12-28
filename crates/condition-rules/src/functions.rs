@@ -685,6 +685,11 @@ pub trait GameState {
         None
     }
 
+    /// Direct membership reading, independent of the rank stored on an actor.
+    fn observed_membership(&self, _reference: FormId, _faction: FormId) -> Option<bool> {
+        None
+    }
+
     /// The rank of a reference in a faction. `Some(None)` when the faction is not in its list.
     fn faction_rank(&self, _reference: FormId, _faction: FormId) -> Option<Option<i8>> {
         None
@@ -2113,6 +2118,9 @@ fn is_member(
     reference: FormId,
     faction: FormId,
 ) -> Result<f32, UnknownReason> {
+    if let Some(member) = game.observed_membership(reference, faction) {
+        return Ok(truth(member));
+    }
     match fact(game.faction_rank(reference, faction), "the faction rank")? {
         Some(rank) if rank < 0 => Err(UnknownReason::Unsettled(
             "whether a negative rank is membership",
