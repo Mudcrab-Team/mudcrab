@@ -447,6 +447,11 @@ are `dangerous-water`, `protected`, `instant-exit`, `friend-state`, `crash-land`
 `hasty-land`, `bribe-success`, `arresting`, `quick-exit`, `patrol-queued`
 and `fast-travel`.
 
+GetLOS requires an actor target when the caller is a non-player actor (10975).
+Mudcrab infers false for that caller when a quest alias or package slot is
+confirmed empty. An unavailable binding remains unknown. This inference does
+not cover the player, who can test non-actor targets.
+
 The converter's condition table supplies the argument shapes. See the
 Creation Kit wiki GetLOS (10975), IsProtected - ActorBase (25494),
 IsCleared - Location (25411), GetCurrentCastingType (10590) and

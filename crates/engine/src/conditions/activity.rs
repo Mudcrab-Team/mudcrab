@@ -202,16 +202,31 @@ impl ActivityContext {
                     && !query.uses_aliases
                     && !query.uses_package_data
                 {
-                    self.camera_target
-                        .or_else(|| facts.scenario.as_ref()?.camera.target)
-                        .ok_or(UnknownReason::Fact("the camera target"))?
+                    Some(
+                        self.camera_target
+                            .or_else(|| facts.scenario.as_ref()?.camera.target)
+                            .ok_or(UnknownReason::Fact("the camera target"))?,
+                    )
                 } else if query.uses_package_data && !query.uses_aliases {
                     facts
                         .package_reference(query.scope, raw()?.cast_signed())
                         .ok_or(UnknownReason::Fact("the package reference"))?
-                        .ok_or(UnknownReason::Unsettled("an empty package reference"))?
                 } else {
-                    facts.observed_reference(query)?
+                    facts.observed_reference_slot(query)?
+                };
+                let Some(other) = other else {
+                    // GetLOS (10975) requires an actor target for non-player actors.
+                    if query.function == 27 {
+                        let from = subject()?;
+                        if from.0 != super::PLAYER_REFERENCE && facts.is_actor(from) == Some(true) {
+                            return Ok(0.0);
+                        }
+                    }
+                    return Err(UnknownReason::Unsettled(if query.uses_package_data {
+                        "an empty package reference"
+                    } else {
+                        "what an empty alias in a parameter gives"
+                    }));
                 };
                 match query.function {
                     27 => {

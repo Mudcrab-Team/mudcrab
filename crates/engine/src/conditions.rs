@@ -1020,6 +1020,16 @@ impl<'a> EngineFacts<'a> {
     }
 
     fn observed_reference(&self, query: RuntimeQuery<'_>) -> Result<FormId, UnknownReason> {
+        self.observed_reference_slot(query)?
+            .ok_or(UnknownReason::Unsettled(
+                "what an empty alias in a parameter gives",
+            ))
+    }
+
+    fn observed_reference_slot(
+        &self,
+        query: RuntimeQuery<'_>,
+    ) -> Result<Option<FormId>, UnknownReason> {
         let parameter = &query.parameters[0];
         let missing = UnknownReason::ParameterMissing(0);
         let other = if query.uses_package_data {
@@ -1031,11 +1041,8 @@ impl<'a> EngineFacts<'a> {
             let alias = parameter.raw.ok_or(missing)?.cast_signed();
             self.alias_reference(quest, alias)
                 .ok_or(UnknownReason::Fact("the reference in the quest alias"))?
-                .ok_or(UnknownReason::Unsettled(
-                    "what an empty alias in a parameter gives",
-                ))?
         } else {
-            parameter.form.ok_or(missing)?
+            Some(parameter.form.ok_or(missing)?)
         };
         Ok(other)
     }

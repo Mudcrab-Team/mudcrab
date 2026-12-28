@@ -1610,6 +1610,41 @@ fn reference_bindings_distinguish_empty_aliases_from_missing_inputs() {
 }
 
 #[test]
+fn sight_requires_an_actor_target_for_a_non_player_actor() {
+    use condition_rules::Facts;
+    let sources = sources();
+    insert(&sources.connection, OUTSIDE, "ACHR", vec![]);
+    let scenario = scenario::console_scenario(&[
+        "alias.333.2=none",
+        "package-ref.444.2=none",
+        "sight.200.201=1",
+    ])
+    .unwrap()
+    .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(scenario);
+    let ask = |subject: Option<u32>, flags, raw| {
+        let mut test = item(27);
+        test.flags = flags;
+        test.parameters[0].raw = Some(raw);
+        Functions(&facts).function(Call {
+            item: &test,
+            scope: Scope {
+                subject: subject.map(FormId),
+                quest: Some(FormId(0x333)),
+                package: Some(FormId(0x444)),
+                ..Scope::default()
+            },
+        })
+    };
+    for flags in [Flags::USE_ALIASES, Flags::USE_PACKAGE_DATA] {
+        assert_eq!(ask(Some(OUTSIDE), flags, 2), Ok(0.0));
+        assert!(ask(Some(OUTSIDE), flags, 3).is_err());
+        assert!(ask(Some(PLAYER_REFERENCE), flags, 2).is_err());
+        assert!(ask(None, flags, 2).is_err());
+    }
+}
+
+#[test]
 fn story_members_are_typed_and_retained_by_the_owning_quest() {
     use condition_rules::Facts;
     let sources = sources();
