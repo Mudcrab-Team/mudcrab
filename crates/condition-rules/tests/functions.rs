@@ -1104,8 +1104,19 @@ fn package_data_can_name_the_reference() {
         Functions(&Camp).function(Call { item: &item, scope })
     };
     assert_eq!(ask(4, |_, _| {}), Ok(1.0));
+    assert_eq!(ask(5, |_, _| {}), Ok(0.0));
+    assert_eq!(
+        ask(5, |_, scope| scope.subject = None),
+        Err(UnknownReason::NoSubject)
+    );
+    assert!(matches!(ask(6, |_, _| {}), Err(UnknownReason::Fact(_))));
+    let mut distance = condition(1, number(5), Parameter::default());
+    distance.flags = Flags::USE_PACKAGE_DATA;
     assert!(matches!(
-        ask(5, |_, _| {}),
+        Functions(&Camp).function(Call {
+            item: &distance,
+            scope: SCOPE
+        }),
         Err(UnknownReason::Unsettled(_))
     ));
     // The subject is not the actor that runs the package.

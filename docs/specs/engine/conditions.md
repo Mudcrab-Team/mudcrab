@@ -117,6 +117,12 @@ nothing to change for a function without a parameter, or for a parameter that is
 anyway. For `GetWithinDistance` with package data the second parameter is an input as well: all 26
 uses in the measured pack hold a small whole number there, which would make no sense as a distance.
 
+For `GetIsReference` (Creation Kit wiki revision 10921), a present subject cannot
+be identical to a known empty reference slot. The same comparison applies to an
+empty quest alias and to a package input that is known to have no reference
+(`IsNullPackageData`, revision 12460). This is an inference from the documented
+identity test. Missing package data and an absent subject remain unanswered.
+
 For `IsLinkedTo`, Mudcrab follows the reference equality described in the Creation Kit
 wiki (revision 12433). A missing link yields None (`GetLinkedRef`, revision 25191).
 We infer that a known empty reference alias equals a known absent link, and differs

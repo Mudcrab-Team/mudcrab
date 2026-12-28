@@ -1671,8 +1671,9 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             ConditionFunction::GetIsReference => {
                 let subject = subject(call)?;
                 match reference(game, call) {
-                    // The subject is a reference, so it is not the one that is missing.
-                    Err(EMPTY_ALIAS) => Ok(truth(false)),
+                    // GetIsReference (Creation Kit wiki 10921) tests reference identity.
+                    // A present subject cannot equal a known empty reference input.
+                    Err(EMPTY_ALIAS | EMPTY_PACKAGE_REFERENCE) => Ok(truth(false)),
                     other => Ok(truth(subject == other?)),
                 }
             }
@@ -2052,6 +2053,9 @@ const EMPTY_LOCATION_ALIAS: UnknownReason =
 const EMPTY_ALIAS: UnknownReason =
     UnknownReason::Unsettled("what an empty alias in a parameter gives");
 
+const EMPTY_PACKAGE_REFERENCE: UnknownReason =
+    UnknownReason::Unsettled("what package data without a reference gives");
+
 /// The reference that the first parameter names: directly, or by an alias of the quest.
 fn reference(game: &(impl GameState + ?Sized), call: Call<'_>) -> Result<FormId, UnknownReason> {
     let flags = call.item.flags;
@@ -2076,9 +2080,8 @@ fn reference(game: &(impl GameState + ?Sized), call: Call<'_>) -> Result<FormId,
             subject: call.scope.subject.filter(|_| is_owner),
             ..call.scope
         };
-        return fact(game.package_reference(scope, input), "the package data")?.ok_or(
-            UnknownReason::Unsettled("what package data without a reference gives"),
-        );
+        return fact(game.package_reference(scope, input), "the package data")?
+            .ok_or(EMPTY_PACKAGE_REFERENCE);
     }
     let named = parameter(call, 0);
     if named.raw == Some(0) && named.form.is_none() {
