@@ -76,6 +76,12 @@ pub struct CameraObservation {
 /// State for a single condition invocation. Actor keys refer to placed references.
 #[derive(Clone, Debug, Default)]
 pub struct ConditionScenario {
+    /// Highest stage reported for each observed quest.
+    pub stages: HashMap<FormId, u16>,
+    /// Explicit completion flags, including skipped stages.
+    pub stage_flags: HashMap<(FormId, i32), bool>,
+    /// Running status is independent of stage progress.
+    pub running: HashMap<FormId, bool>,
     /// Observed day of the week, zero for Sunday. Independent of the calendar anchor.
     pub weekday: Option<super::Weekday>,
     /// Observed player camera mode, independent of the actor being evaluated.
@@ -321,6 +327,18 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
         };
         let parts: Vec<_> = key.split('.').collect();
         let repeated = match parts.as_slice() {
+            ["stage", quest] => state
+                .stages
+                .insert(id(quest)?, value.parse().map_err(|_| bad())?)
+                .is_some(),
+            ["done", quest, index] => {
+                let index: u16 = index.parse().map_err(|_| bad())?;
+                state
+                    .stage_flags
+                    .insert((id(quest)?, i32::from(index)), flag()?)
+                    .is_some()
+            }
+            ["running", quest] => state.running.insert(id(quest)?, flag()?).is_some(),
             ["first-person"] => state.first_person.replace(flag()?).is_some(),
             ["hour"] => {
                 let hour: f64 = value.parse().map_err(|_| bad())?;
@@ -469,6 +487,14 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
         };
         if repeated {
             return Err(bad());
+        }
+    }
+    for (&(quest, index), &done) in &state.stage_flags {
+        if let Some(&highest) = state.stages.get(&quest) {
+            let highest = i32::from(highest);
+            if (done && index > highest) || (!done && index == highest && highest > 0) {
+                return Err(format!("conflicting stage observations for {quest:?}"));
+            }
         }
     }
     Ok(Some(state))

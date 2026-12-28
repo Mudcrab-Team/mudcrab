@@ -330,6 +330,19 @@ can precede another query in the same batch. A direct disease observation suppli
 spell identities. If a complete list of sources disagrees with it, the result is unknown.
 Other actors retain their own live inputs.
 
+### Quest observations
+
+Use `stage.abc=30 done.abc.10=0 done.abc.30=1 running.abc=0` to supply
+individual facts for hexadecimal quest ID `abc`. Stage numbers are decimal.
+Each fact overrides only its own query. Missing values follow normal quest
+lookup. A skipped stage can be below the highest completed stage. Stage zero
+can mean no stage has run, so supply its completion flag separately. The
+parser rejects duplicate facts, completed stages above the reported highest
+stage and an explicit false flag for a positive highest stage.
+
+See Creation Kit wiki GetStage (revision 11519), GetStageDone (23276),
+ShowQuestStages (15882) and GetQuestRunning (11402).
+
 ## Measuring a pack
 
 ```text

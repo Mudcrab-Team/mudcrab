@@ -2055,16 +2055,29 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn quest_stage(&self, quest: FormId) -> Option<u16> {
+        if let Some(&value) = self.scenario.as_ref().and_then(|s| s.stages.get(&quest)) {
+            return Some(value);
+        }
         // silent-ok: a stage outside the format is no answer.
         u16::try_from(self.quest_state(quest)?.highest_stage()).ok()
     }
 
     fn quest_stage_done(&self, quest: FormId, stage: i32) -> Option<bool> {
+        if let Some(&value) = self
+            .scenario
+            .as_ref()
+            .and_then(|s| s.stage_flags.get(&(quest, stage)))
+        {
+            return Some(value);
+        }
         let state = self.quest_state(quest)?;
         Some(state.stages_done.contains(&i64::from(stage)))
     }
 
     fn is_quest_running(&self, quest: FormId) -> Option<bool> {
+        if let Some(&value) = self.scenario.as_ref().and_then(|s| s.running.get(&quest)) {
+            return Some(value);
+        }
         Some(self.quest_state(quest)?.running)
     }
 

@@ -1016,3 +1016,66 @@ fn observed_actor_fields_are_local_and_missing_values_can_fall_back() {
         assert!(scenario::console_scenario(&[arg, arg]).is_err());
     }
 }
+
+#[test]
+fn quest_observations_are_independent_and_scoped_by_quest_and_stage() {
+    let sources = sources();
+    let observed = scenario::console_scenario(&[
+        "stage.abc=30",
+        "done.abc.30=1",
+        "done.abc.10=0",
+        "running.abc=0",
+        "done.def.0=0",
+        "stage.def=0",
+        "running.def=1",
+        "stage.123=0",
+        "done.123.0=1",
+    ])
+    .unwrap()
+    .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(observed);
+    let ask = |id, quest, stage| {
+        let mut test = item(id);
+        test.parameters[0].form = Some(FormId(quest));
+        test.parameters[1].raw = Some(stage);
+        condition_rules::Facts::function(
+            &Functions(&facts),
+            Call {
+                item: &test,
+                scope: Scope::default(),
+            },
+        )
+    };
+    assert_eq!(ask(58, 0xabc, 0), Ok(30.0));
+    assert_eq!(ask(59, 0xabc, 30), Ok(1.0));
+    assert_eq!(ask(59, 0xabc, 10), Ok(0.0));
+    assert_eq!(ask(56, 0xabc, 0), Ok(0.0));
+    assert_eq!(ask(56, 0xdef, 0), Ok(1.0));
+    assert_eq!(ask(59, 0xdef, 0), Ok(0.0));
+    assert_eq!(ask(59, 0x123, 0), Ok(1.0));
+    assert!(ask(59, 0xabc, 20).is_err());
+    assert!(ask(58, 0x777, 0).is_err());
+}
+
+#[test]
+fn invalid_duplicate_or_inconsistent_quest_observations_fail() {
+    for arg in [
+        "stage.0=1",
+        "stage.1=65536",
+        "done.1.-1=0",
+        "done.1.65536=1",
+        "done.1.2=3",
+        "running.1=true",
+    ] {
+        assert!(scenario::console_scenario(&[arg]).is_err(), "{arg}");
+    }
+    for args in [
+        ["stage.a=2", "stage.0A=2"],
+        ["done.a.3=0", "done.A.03=1"],
+        ["running.a=0", "running.A=0"],
+        ["stage.a=4", "done.a.4=0"],
+        ["done.a.5=1", "stage.a=4"],
+    ] {
+        assert!(scenario::console_scenario(&args).is_err(), "{args:?}");
+    }
+}
