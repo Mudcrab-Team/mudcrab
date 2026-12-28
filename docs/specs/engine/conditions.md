@@ -272,6 +272,9 @@ the reference in event slot 7 as 202.
 EvaluateConditions 38D 200 combat.200=201 detected.201.202=1 event.7=202 speaking.202=0
 ```
 
+Use `attack-desire.FROM.TO=2.5` for a finite numeric GetShouldAttack reading.
+The two actor IDs are ordered. This reading supplies no hostility or detection flag.
+
 The other accepted forms are `hostile.FROM.TO=0`, `action.ACTOR=3`, `last-hostile=ACTOR`
 and `dual.OWNER=1`. Repeated observations and malformed values fail the command.
 No command initiates combat, modifies an actor or writes a save. The event slot supplies

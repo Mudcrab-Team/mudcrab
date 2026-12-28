@@ -710,6 +710,7 @@ fn a_scenario_keeps_directed_facts_distinct_and_preserves_missing_data() {
     let a = FormId(INSIDE);
     let b = FormId(OUTSIDE);
     let mut state = scenario::console_scenario(&[
+        "attack-desire.200.201=2.5",
         "hostile.200.201=0",
         "action.200=0",
         "last-hostile=201",
@@ -718,7 +719,6 @@ fn a_scenario_keeps_directed_facts_distinct_and_preserves_missing_data() {
     .unwrap()
     .unwrap();
     let pair = state.pairs.get_mut(&(a, b)).unwrap();
-    pair.attack_desire = Some(2.5);
     pair.relation = Some(Relation::Friend);
     let actor = state.actors.get_mut(&a).unwrap();
     actor.disease_sources = Some(vec![false, true]);
@@ -778,6 +778,28 @@ fn a_scenario_keeps_directed_facts_distinct_and_preserves_missing_data() {
     }
     assert!(ask(664, a, b, 1).is_err());
     assert!(ask(36, a, b, 0).is_err());
+}
+
+#[test]
+fn attack_desire_preserves_direction_and_rejects_bad_inputs() {
+    for arg in [
+        "attack-desire.1.2=NaN",
+        "attack-desire.1.2=inf",
+        "attack-desire.0.1=1",
+        "attack-desire.1.2=1e100",
+    ] {
+        assert!(scenario::console_scenario(&[arg]).is_err(), "{arg}");
+    }
+    let first = "attack-desire.1.2=0";
+    assert!(scenario::console_scenario(&[first, "attack-desire.01.02=2"]).is_err());
+    let state = scenario::console_scenario(&[first, "attack-desire.2.1=-1"])
+        .unwrap()
+        .unwrap();
+    let a = FormId(1);
+    let b = FormId(2);
+    assert_eq!(state.pairs[&(a, b)].attack_desire, Some(0.0));
+    assert_eq!(state.pairs[&(b, a)].attack_desire, Some(-1.0));
+    assert_eq!(state.pairs[&(a, b)].hostile, None);
 }
 
 #[test]

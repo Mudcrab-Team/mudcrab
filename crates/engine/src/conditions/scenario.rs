@@ -401,6 +401,14 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
                 .events
                 .insert(arg.parse().map_err(|_| bad())?, id(value)?)
                 .is_some(),
+            ["attack-desire", from, to] => {
+                let value: f32 = value.parse().map_err(|_| bad())?;
+                if !value.is_finite() {
+                    return Err(bad());
+                }
+                let pair = state.pairs.entry((id(from)?, id(to)?)).or_default();
+                pair.attack_desire.replace(value).is_some()
+            }
             ["detected" | "hostile", from, to] => {
                 let pair = state.pairs.entry((id(from)?, id(to)?)).or_default();
                 let field = if parts[0] == "detected" {
