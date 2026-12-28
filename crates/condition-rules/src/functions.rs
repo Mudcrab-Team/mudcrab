@@ -1899,12 +1899,15 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                 Ok(truth(fact(linked, "the linked reference")?.is_some()))
             }
             ConditionFunction::IsLinkedTo => {
-                let expected = reference(game, call)?;
+                // Creation Kit wiki IsLinkedTo (12433) compares the two references for
+                // equality. GetLinkedRef (25191) returns None when the link is absent.
+                let expected = match reference(game, call) {
+                    Err(EMPTY_ALIAS) => None,
+                    other => Some(other?),
+                };
                 let keyword = optional_record(call, 1)?;
                 let linked = game.linked_reference(subject(call)?, keyword);
-                Ok(truth(
-                    fact(linked, "the linked reference")? == Some(expected),
-                ))
+                Ok(truth(fact(linked, "the linked reference")? == expected))
             }
             ConditionFunction::LocAliasIsLocation => {
                 let expected = record(call, 1)?;

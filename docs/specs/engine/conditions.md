@@ -117,6 +117,13 @@ nothing to change for a function without a parameter, or for a parameter that is
 anyway. For `GetWithinDistance` with package data the second parameter is an input as well: all 26
 uses in the measured pack hold a small whole number there, which would make no sense as a distance.
 
+For `IsLinkedTo`, Mudcrab follows the reference equality described in the Creation Kit
+wiki (revision 12433). A missing link yields None (`GetLinkedRef`, revision 25191).
+We infer that a known empty reference alias equals a known absent link, and differs
+from a populated link. This case still needs in-game confirmation. An unresolved
+alias, unavailable link lookup or missing subject leaves the comparison unanswered.
+This rule does not apply to distance or location comparisons.
+
 An empty alias is not the location of a reference that has one, and not the subject itself. It is
 open how the game compares it with a reference that has no location either.
 
@@ -405,7 +412,8 @@ accept 0 or 1. Missing observations remain unknown.
 
 Use `none` for a known empty alias, package reference, container or last
 mount. For example, `container.200=none` answers false for a specified
-container. An empty alias used as the target of a query remains unsettled.
+container. Empty aliases follow the rules of the individual query, including
+the reference comparisons described above.
 
 The other reference keys take the form `key.200=value`. Integer codes are
 `emotion`, `shout-variation` and `knocked-state`. A console observation of

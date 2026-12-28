@@ -929,6 +929,54 @@ fn two_missing_locations_are_not_compared() {
 }
 
 #[test]
+fn linked_alias_equality_distinguishes_absent_from_unobserved_references() {
+    for (alias, keyword, expected) in [
+        (0, number(0), 1.0),
+        (0, form(RECORD), 0.0),
+        (1, number(0), 0.0),
+        (1, form(RECORD), 1.0),
+        (2, number(0), 0.0),
+    ] {
+        let mut item = condition(650, number(alias), keyword);
+        item.flags = Flags::USE_ALIASES;
+        assert_eq!(ask_places(ACTOR, &item), Ok(expected));
+    }
+
+    let mut item = condition(650, number(3), form(RECORD));
+    item.flags = Flags::USE_ALIASES;
+    assert!(ask_places(ACTOR, &item).is_err());
+    item.parameters[0] = number(1);
+    let mut game = Game::default();
+    game.aliases.insert(1, None);
+    assert!(
+        Functions(&game)
+            .function(Call {
+                item: &item,
+                scope: SCOPE
+            })
+            .is_err()
+    );
+    for scope in [
+        Scope {
+            subject: None,
+            ..SCOPE
+        },
+        Scope {
+            quest: None,
+            ..SCOPE
+        },
+    ] {
+        assert!(
+            Functions(&Places)
+                .function(Call { item: &item, scope })
+                .is_err()
+        );
+    }
+    item.parameters[1] = Parameter::default();
+    assert!(ask_places(ACTOR, &item).is_err());
+}
+
+#[test]
 fn the_subject_is_not_an_empty_alias() {
     let mut item = condition(136, number(1), Parameter::default());
     item.flags = Flags::USE_ALIASES;
