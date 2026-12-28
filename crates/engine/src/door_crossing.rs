@@ -103,7 +103,19 @@ impl Plugin for DoorCrossingPlugin {
 /// or a crossing is running, because E does nothing then. Automatic doors are included, as E also
 /// works on them. Recomputed every frame before the crossing reads it.
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DoorTarget(pub(crate) Option<Entity>);
+pub(crate) struct DoorTarget(Option<Entity>);
+
+impl DoorTarget {
+    /// The looked-at door's entity.
+    pub(crate) fn door(self) -> Option<Entity> {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(door: Entity) -> Self {
+        Self(Some(door))
+    }
+}
 
 /// The full-screen black node the crossing fades.
 #[derive(Component)]
@@ -321,6 +333,7 @@ impl DoorCrossing {
                 arrival_rotation: [0.0; 3],
             },
             flags: None,
+            destination_name: None,
         };
         let space = ActiveSpace::default();
         let target = landing_for(&door, &space, 0);
@@ -1244,6 +1257,7 @@ mod tests {
             ref_id: 0x10,
             destination,
             flags: None,
+            destination_name: None,
         }
     }
 
@@ -2320,6 +2334,7 @@ mod tests {
                     arrival_rotation: [0.0, 0.0, 0.0],
                 },
                 flags: None,
+                destination_name: None,
             },
             crate::doors::DOOR_FLAG_AUTOMATIC,
         );
