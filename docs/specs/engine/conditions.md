@@ -205,8 +205,7 @@ takes priority over a typed reader. The following numbers are Creation Kit wiki 
   live world the GameClock supplies elapsed midnights. Tools without a clock use the supplied
   midnight count. No starting day is assumed.
 
-The offline pack measurement has none of these inputs. It does not seed inventories, animation
-variables or a calendar to obtain answers.
+The fixed offline pack measurement supplies no inventory, graph or calendar observations.
 
 ## Inventory records and script changes
 
@@ -370,6 +369,58 @@ stage and an explicit false flag for a positive highest stage.
 
 See Creation Kit wiki GetStage (revision 11519), GetStageDone (23276),
 ShowQuestStages (15882) and GetQuestRunning (11402).
+
+### Activity and reference bindings
+
+Use `RuntimeConditions::inputs_mut().activity_mut()` to publish an
+`ActivityContext` for one moment. Its reference map stores `ReferenceActivity`
+by placed ID. Replace the context when the package, camera event or interaction
+changes. Captures share unchanged data and retain their previous state after
+updates. Removing a reference also removes incoming sight, opponent, container,
+mount, event and alias links. An explicit activity scenario selects a separate
+activity snapshot. A registered callback still takes priority.
+
+The following synthetic inputs can be used with `EvaluateConditions` or
+the offline measurement. Reference, package, quest and location IDs are
+hexadecimal. Input numbers, masks and codes are decimal. Boolean fields
+accept 0 or 1. Missing observations remain unknown.
+
+| Example | Meaning |
+| --- | --- |
+| `alias.333.1=201 location-alias.333.2=222` | Reference and location fills for separate quest slots. |
+| `package-ref.444.1=201 within.200.444.75=1` | An input reference and an independent location test for actor 200 on package 444. |
+| `sight.200.201=1 container.200=201` | Sight from the first actor to the second reference and the container holding reference 200. |
+| `cleared.222=0 location-loaded.222=1` | Independent location flags. |
+| `camera=201 visible.201.right=0 visible.201.left=1` | Visibility on each side of this camera target. |
+| `velocity.200.Z=-4 target-offset.200.Z=15` | Individual X, Y or Z readings in the producer's coordinates. |
+| `current-angle.200.Z=-10 target-angle.200.Z=5` | Current and requested pathing angles. |
+| `current-speed.200=4 target-speed.200=9` | Measured and target pathing speeds, both nonnegative. |
+| `last-mount=200 used-type.200=4 ward.200=2 entry.200.65536=1` | Mount identity, form type of the used item, ward code and exact entry mask test. |
+| `spell.200.right=1,2` | Casting and delivery codes of an occupied left, right or voice slot. |
+| `graph-float.200.Rate=0.25 graph-int.200.Index=-1 graph-bool.200.Injured=0` | Named values from an existing snapshot. These inputs never execute game commands. |
+
+Use `none` for a known empty alias, package reference, container or last
+mount. For example, `container.200=none` answers false for a specified
+container. An empty alias used as the target of a query remains unsettled.
+
+The other reference keys take the form `key.200=value`. Integer codes are
+`emotion`, `shout-variation` and `knocked-state`. Finite numeric readings
+are `emotion-value`, `bump-direction` and `activator-height`. Boolean readings
+are `dangerous-water`, `protected`, `instant-exit`, `friend-state`, `crash-land`,
+`hasty-land`, `bribe-success`, `arresting`, `quick-exit`, `patrol-queued`
+and `fast-travel`.
+
+The converter's condition table supplies the argument shapes. See the
+Creation Kit wiki GetLOS (10975), IsProtected - ActorBase (25494),
+IsCleared - Location (25411), GetCurrentCastingType (10590) and
+GetCurrentDeliveryType (10592). The converter's actor and dialogue schemas
+identify protection on an actor base and on a quest alias. A possible alias
+grant prevents inferring false from an unset base flag. For functions with
+only category pages or no documented algorithm, these inputs carry
+observations. They do not calculate pathfinding, visibility, bribery or
+interaction outcomes from unrelated properties. A missing input can move a
+call from the unimplemented category to a more specific unknown reason.
+Only a reduction in total unanswered calls counts as additional answers.
 
 ## Measuring a pack
 

@@ -76,6 +76,8 @@ pub struct CameraObservation {
 /// State for a single condition invocation. Actor keys refer to placed references.
 #[derive(Clone, Debug, Default)]
 pub struct ConditionScenario {
+    /// Optional snapshot of typed activity, spell and named graph readings.
+    pub inputs: super::RuntimeInputs,
     /// Direct HasLoaded3D results, including explicit player observations.
     pub loaded_models: HashMap<FormId, bool>,
     /// Reference distances in game units, keyed by the calling reference and its target.
@@ -145,6 +147,16 @@ impl ConditionScenario {
             Ok(())
         };
         match query.function {
+            447 | 571 | 572 | 675 if self.inputs.has_reading(query) => self.inputs.answer(query),
+            645 if self.inputs.has_reading(query) => {
+                let answer = self.inputs.answer(query)?;
+                if let Some(explicit) = self.actors.get(&subject()?).and_then(|r| r.injured)
+                    && explicit != (answer != 0.0)
+                {
+                    return Err(UnknownReason::Unsettled("conflicting injury observations"));
+                }
+                Ok(answer)
+            }
             // GetDetected (22914), GetShouldAttack (11465), GetFactionRelation (10723),
             // IsHostileToActor (12340), GetInSharedCrimeFaction (22818, tentative).
             45 | 66 | 449 | 719 | 652 => {
@@ -337,6 +349,59 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
         };
         let parts: Vec<_> = key.split('.').collect();
         let repeated = match parts.as_slice() {
+            ["spell", who, source] => {
+                use super::{CastingType, DeliveryType, EquippedSpell, SpellSlot};
+                let who = id(who)?;
+                let (slot, index) = match *source {
+                    "left" => (SpellSlot::Left, 0),
+                    "right" => (SpellSlot::Right, 1),
+                    "voice" => (SpellSlot::Voice, 2),
+                    _ => return Err(bad()),
+                };
+                let (casting, delivery) = value.split_once(',').ok_or_else(bad)?;
+                let casting = match casting {
+                    "0" => CastingType::Constant,
+                    "1" => CastingType::FireAndForget,
+                    "2" => CastingType::Concentration,
+                    _ => return Err(bad()),
+                };
+                let delivery = match delivery {
+                    "0" => DeliveryType::Caster,
+                    "1" => DeliveryType::Contact,
+                    "2" => DeliveryType::Aimed,
+                    "3" => DeliveryType::Actor,
+                    "4" => DeliveryType::Location,
+                    _ => return Err(bad()),
+                };
+                if state.inputs.spell(who, index).is_some() {
+                    return Err(bad());
+                }
+                state.inputs.set_spell(
+                    who,
+                    slot,
+                    Some(EquippedSpell {
+                        casting,
+                        delivery,
+                        keywords: None,
+                    }),
+                );
+                false
+            }
+            ["graph-int" | "graph-bool" | "graph-float", who, name] if !name.is_empty() => {
+                use super::AnimationValue;
+                let reading = match parts[0] {
+                    "graph-int" => AnimationValue::Int(value.parse().map_err(|_| bad())?),
+                    "graph-bool" => AnimationValue::Bool(flag()?),
+                    _ => {
+                        let v: f32 = value.parse().map_err(|_| bad())?;
+                        if !v.is_finite() {
+                            return Err(bad());
+                        }
+                        AnimationValue::Float(v)
+                    }
+                };
+                state.inputs.insert_graph_value(id(who)?, name, reading)
+            }
             ["loaded", reference] => state
                 .loaded_models
                 .insert(id(reference)?, flag()?)
@@ -559,7 +624,14 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
                 .reaction
                 .replace(value.parse().map_err(|_| bad())?)
                 .is_some(),
-            _ => return Err(bad()),
+            _ => {
+                state
+                    .inputs
+                    .activity_mut()
+                    .insert_observation(&parts, value)
+                    .map_err(|()| bad())?;
+                false
+            }
         };
         if repeated {
             return Err(bad());

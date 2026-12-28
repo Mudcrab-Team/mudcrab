@@ -38,6 +38,7 @@ impl AliasFlags {
     const ALLOW_DEAD: u16 = 0x10;
     const ESSENTIAL: u16 = 0x40;
     const ALLOW_DISABLED: u16 = 0x80;
+    const PROTECTED: u16 = 0x400;
     const ALLOW_RESERVED: u16 = 0x200;
 
     fn has(self, flag: u16) -> bool {
@@ -104,6 +105,8 @@ pub enum Gift {
     Spell(u32),
     /// The actor cannot be killed.
     Essential,
+    /// The actor gains protection while holding this alias.
+    Protected,
 }
 
 /// The start of one quest.
@@ -460,6 +463,9 @@ impl QuestStart {
             if let Some(holder) = holder {
                 let gifts = alias.gifts.iter().map(|gift| (id, *gift, holder));
                 self.gifts.extend(gifts);
+                if alias.flags.has(AliasFlags::PROTECTED) {
+                    self.gifts.push((id, Gift::Protected, holder));
+                }
                 if alias.flags.has(AliasFlags::ESSENTIAL) {
                     self.gifts.push((id, Gift::Essential, holder));
                 }
@@ -820,7 +826,7 @@ mod tests {
         ));
         fields.extend(alias(
             1,
-            0x42,
+            0x442,
             &[(b"ALUA", 0x301), (b"CNTO", 3), (b"ALSP", 8)],
         ));
         fields.extend(alias(2, 0x2, &[(b"CTDA", 0), (b"ALFC", 4)]));
@@ -833,6 +839,7 @@ mod tests {
                 (0, Gift::Keyword(2), Holder::Reference(PLACED)),
                 (1, Gift::Item(3), Holder::Actor(0x301)),
                 (1, Gift::Spell(8), Holder::Actor(0x301)),
+                (1, Gift::Protected, Holder::Actor(0x301)),
                 (1, Gift::Essential, Holder::Actor(0x301)),
                 (2, Gift::Faction(4), Holder::Matching),
                 (3, Gift::Item(5), Holder::Anyone),

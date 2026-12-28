@@ -133,6 +133,7 @@ type Graphs = HashMap<FormId, HashMap<String, AnimationValue>>;
 /// differs from a complete, empty inventory. Graphs can be partial.
 #[derive(Debug, Default, Clone)]
 pub struct RuntimeInputs {
+    activity: Option<Arc<super::ActivityContext>>,
     loads: Arc<HashMap<FormId, (f32, f32)>>,
     procedures: Arc<HashMap<FormId, ProcedureState>>,
     spells: Arc<HashMap<(FormId, SpellSlot), EquippedSpell>>,
@@ -143,6 +144,28 @@ pub struct RuntimeInputs {
 }
 
 impl RuntimeInputs {
+    /// Update one snapshot of pathing, interaction and visibility measurements.
+    pub fn activity_mut(&mut self) -> &mut super::ActivityContext {
+        Arc::make_mut(self.activity.get_or_insert_with(Arc::default))
+    }
+
+    pub(super) fn activity(&self) -> Option<&super::ActivityContext> {
+        self.activity.as_deref()
+    }
+
+    pub(super) fn insert_graph_value(
+        &mut self,
+        id: FormId,
+        name: &str,
+        value: AnimationValue,
+    ) -> bool {
+        Arc::make_mut(&mut self.graphs)
+            .entry(id)
+            .or_default()
+            .insert(name.to_owned(), value)
+            .is_some()
+    }
+
     /// Publish current inventory weight and effective carrying capacity together.
     pub fn set_load(&mut self, actor: FormId, load: Option<(f32, f32)>) {
         let loads = Arc::make_mut(&mut self.loads);
@@ -190,6 +213,9 @@ impl RuntimeInputs {
     /// Forget all published reference data when their reference leaves the runtime.
     pub fn remove_reference(&mut self, id: FormId) {
         Arc::make_mut(&mut self.loads).remove(&id);
+        if let Some(context) = &mut self.activity {
+            Arc::make_mut(context).remove_reference(id);
+        }
         Arc::make_mut(&mut self.procedures).remove(&id);
         Arc::make_mut(&mut self.spells).retain(|(actor, _), _| *actor != id);
         Arc::make_mut(&mut self.graphs).remove(&id);
@@ -233,6 +259,25 @@ impl RuntimeInputs {
         None
     }
 
+    /// A partial scenario overrides only the observed slot or variable.
+    pub(super) fn has_reading(&self, query: RuntimeQuery<'_>) -> bool {
+        let Some(id) = query.scope.subject else {
+            return false;
+        };
+        let parameter = &query.parameters[0];
+        match query.function {
+            571 | 572 => parameter
+                .raw
+                .is_some_and(|slot| self.spell(id, slot.cast_signed()).is_some()),
+            645 => self.variable(id, "Injured").is_some(),
+            447 | 675 => parameter
+                .text
+                .as_deref()
+                .is_some_and(|name| self.variable(id, name).is_some()),
+            _ => false,
+        }
+    }
+
     pub(super) fn has_inventory(&self, subject: Option<FormId>) -> bool {
         subject.is_some_and(|id| self.inventories.contains_key(&id))
     }
@@ -264,7 +309,7 @@ impl RuntimeInputs {
                     _ => Ok(-1.0),
                 }
             }
-            571 | 572 if !self.spells.is_empty() => {
+            571 | 572 => {
                 if query.uses_package_data || query.uses_aliases {
                     return Err(UnknownReason::Unsettled("how the casting source is bound"));
                 }
@@ -286,10 +331,7 @@ impl RuntimeInputs {
                 Ok(f32::from(code))
             }
             // GetGraphVariableFloat (23548), GetGraphVariableInt (23107), GetIsInjured (10914).
-            447 | 675 | 645
-                if !self.graphs.is_empty()
-                    || (query.function == 447 && !self.speeds.is_empty()) =>
-            {
+            447 | 675 | 645 => {
                 let id = subject()?;
                 let name = if query.function == 645 {
                     "Injured"

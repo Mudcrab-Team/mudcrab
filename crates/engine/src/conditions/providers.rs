@@ -83,7 +83,10 @@ impl RuntimeConditions {
         match query.function {
             465 if !self.inputs.has_inventory(query.scope.subject) => None,
             261 | 497 => None,
-            _ => Some(self.inputs.answer(query)),
+            _ => match self.inputs.answer(query) {
+                Err(UnknownReason::Function) => None,
+                result => Some(result),
+            },
         }
     }
 }

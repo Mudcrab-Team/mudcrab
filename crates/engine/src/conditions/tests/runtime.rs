@@ -147,6 +147,9 @@ fn converted_parameter_shapes_reach_the_provider_for_each_extension_number() {
             261 =>
                 gap.reason == UnknownReason::Fact("the directed relationship between the actors"),
             465 => gap.reason == UnknownReason::Fact("the inventory keyword count"),
+            447 | 645 | 675 =>
+                gap.reason == UnknownReason::Fact("the requested animation variable and type"),
+            571 | 572 => gap.reason == UnknownReason::Fact("the spell at this casting source"),
             497 => gap.reason == UnknownReason::ParameterMissing(0),
             _ => gap.reason == UnknownReason::Function,
         }));
@@ -1207,4 +1210,253 @@ fn explicit_loaded_flags_and_relation_codes_are_scoped() {
     for arg in ["loaded.14=0", "relation.1.2=0"] {
         assert!(scenario::console_scenario(&[arg, arg]).is_err());
     }
+}
+
+#[test]
+fn typed_scenarios_supply_each_activity_and_slot_with_its_own_parameters() {
+    use condition_rules::Facts;
+    let sources = sources();
+    let scenario = scenario::console_scenario(&[
+        "sight.200.201=1",
+        "used-type.200=4",
+        "cleared.201=0",
+        "within.200.333.75=1",
+        "dangerous-water.200=0",
+        "last-mount=200",
+        "emotion.200=3",
+        "emotion-value.200=55.5",
+        "velocity.200.Z=-3",
+        "graph-float.200.Rate=0.25",
+        "protected.200=1",
+        "camera=201",
+        "visible.201.right=1",
+        "visible.201.left=0",
+        "spell.200.right=2,4",
+        "ward.200=2",
+        "entry.200.65536=1",
+        "target-offset.200.Z=-45",
+        "target-speed.200=99",
+        "target-angle.200.Z=15",
+        "container.200=201",
+        "location-loaded.201=1",
+        "instant-exit.200=1",
+        "friend-state.200=0",
+        "bump-direction.200=-1",
+        "graph-bool.200.Injured=1",
+        "crash-land.200=0",
+        "hasty-land.200=1",
+        "bribe-success.200=1",
+        "arresting.200=0",
+        "graph-int.200.Index=-3",
+        "shout-variation.200=2",
+        "activator-height.200=63.5",
+        "current-speed.200=54",
+        "current-angle.200.Z=-22",
+        "quick-exit.200=0",
+        "knocked-state.200=4",
+        "patrol-queued.200=1",
+        "fast-travel.200=0",
+    ])
+    .unwrap()
+    .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(scenario);
+    let ask = |id, who, raw, package| {
+        let mut test = item(id);
+        test.parameters[0].raw = Some(raw);
+        if matches!(id, 27 | 624 | 250 | 625) {
+            test.parameters[0].form = Some(FormId(OUTSIDE));
+        }
+        if matches!(id, 447 | 675) {
+            test.parameters[0].text = Some(if id == 447 { "Rate" } else { "Index" }.into());
+        }
+        Functions(&facts).function(Call {
+            item: &test,
+            scope: Scope {
+                subject: Some(FormId(who)),
+                package: Some(FormId(package)),
+                ..Scope::default()
+            },
+        })
+    };
+    let cases = [
+        (27, 0, 1.0),
+        (247, 4, 1.0),
+        (250, 0, 0.0),
+        (325, 75, 1.0),
+        (332, 0, 0.0),
+        (339, 0, 1.0),
+        (434, 0, 3.0),
+        (435, 0, 55.5),
+        (446, 90, -3.0),
+        (447, 0, 0.25),
+        (476, 0, 1.0),
+        (522, 0, 1.0),
+        (523, 0, 0.0),
+        (571, 1, 2.0),
+        (572, 1, 4.0),
+        (602, 2, 1.0),
+        (614, 65536, 1.0),
+        (620, 90, -45.0),
+        (621, 0, 99.0),
+        (622, 90, 15.0),
+        (624, 0, 1.0),
+        (625, 0, 1.0),
+        (637, 0, 1.0),
+        (638, 0, 0.0),
+        (642, 0, -1.0),
+        (645, 0, 1.0),
+        (646, 0, 0.0),
+        (647, 0, 1.0),
+        (654, 0, 1.0),
+        (657, 0, 0.0),
+        (675, 0, -3.0),
+        (676, 0, 2.0),
+        (680, 0, 63.5),
+        (683, 0, 54.0),
+        (684, 90, -22.0),
+        (703, 0, 0.0),
+        (725, 0, 4.0),
+        (732, 0, 1.0),
+        (733, 0, 0.0),
+    ];
+    assert_eq!(cases.len(), 39);
+    for (id, raw, expected) in cases {
+        assert_eq!(ask(id, INSIDE, raw, 0x333), Ok(expected), "function {id}");
+    }
+    assert_eq!(ask(602, INSIDE, 1, 0x333), Ok(0.0));
+    assert_eq!(ask(247, INSIDE, 17, 0x333), Ok(0.0));
+    assert_eq!(ask(339, OUTSIDE, 0, 0x333), Ok(0.0));
+    assert!(ask(325, INSIDE, 75, 0x334).is_err());
+    for (id, raw) in [
+        (620, 88),
+        (620, 2),
+        (571, 0),
+        (572, 2),
+        (614, 131072),
+        (325, 14),
+    ] {
+        assert!(ask(id, INSIDE, raw, 0x333).is_err(), "{id}");
+    }
+    for id in [27, 332, 434, 624, 675, 683] {
+        assert!(ask(id, OUTSIDE, 0, 0x333).is_err(), "{id}");
+    }
+    assert_eq!(ask(9999, INSIDE, 0, 0x333), Err(UnknownReason::Function));
+}
+
+#[test]
+fn captured_activity_is_immutable_and_forgets_incoming_links_on_removal() {
+    let sources = sources();
+    let mut world = World::new();
+    let mut runtime = RuntimeConditions::default();
+    let a = FormId(INSIDE);
+    let b = FormId(OUTSIDE);
+    let activity = runtime.inputs_mut().activity_mut();
+    activity.sight.insert((a, b), false);
+    let actor = activity.references.entry(a).or_default();
+    actor.container = Some(Some(b));
+    actor.current_speed = Some(5.0);
+    world.insert_resource(runtime);
+    let first = Moment::now(&mut world);
+    {
+        let mut live = world.resource_mut::<RuntimeConditions>();
+        live.inputs_mut().remove_reference(b);
+        live.register(683, |_| Ok(9.0)).unwrap();
+    }
+    let next = Moment::now(&mut world);
+    for (id, value) in [(27, 0.0), (624, 1.0)] {
+        let mut test = item(id);
+        test.parameters[0].form = Some(b);
+        assert_eq!(read_input(&sources, &first, Some(a), &test), Ok(value));
+        assert!(read_input(&sources, &next, Some(a), &test).is_err());
+    }
+    assert_eq!(read_input(&sources, &first, Some(a), &item(683)), Ok(5.0));
+    assert_eq!(read_input(&sources, &next, Some(a), &item(683)), Ok(9.0));
+    assert_eq!(
+        read_input(&sources, &first, None, &item(683)),
+        Err(UnknownReason::NoSubject)
+    );
+}
+
+#[test]
+fn activity_parser_rejects_ambiguous_keys_invalid_slots_and_nonfinite_values() {
+    for arg in [
+        "velocity.200.A=1",
+        "target-angle.200.Z=inf",
+        "current-speed.200=-1",
+        "last-mount=0",
+        "within.200.0.1=1",
+        "sight.200.201=2",
+        "visible.201.up=1",
+        "container.200=0",
+        "spell.200.left=1,5",
+        "spell.200.left=3,1",
+        "spell.200.none=1,2",
+        "graph-float.200.Speed=NaN",
+        "graph-bool.200.Injured=2",
+        "entry.200.foo=1",
+        "emotion.200=-1",
+        "unknown.200=1",
+    ] {
+        assert!(scenario::console_scenario(&[arg]).is_err(), "{arg}");
+    }
+    for arg in [
+        "container.200=none",
+        "last-mount=none",
+        "target-offset.200.Z=0",
+        "sight.200.201=0",
+        "spell.200.left=0,1",
+        "graph-int.200.Index=-1",
+        "visible.201.left=0",
+        "within.200.333.0=1",
+    ] {
+        assert!(scenario::console_scenario(&[arg]).is_ok(), "{arg}");
+        assert!(scenario::console_scenario(&[arg, arg]).is_err(), "{arg}");
+    }
+    assert!(scenario::console_scenario(&["graph-int.200.X=1", "graph-bool.200.X=0"]).is_err());
+}
+
+#[test]
+fn reference_bindings_distinguish_empty_aliases_from_missing_inputs() {
+    use condition_rules::Facts;
+    let sources = sources();
+    let scenario = scenario::console_scenario(&[
+        "alias.333.1=201",
+        "alias.333.2=none",
+        "location-alias.333.1=222",
+        "cleared.222=1",
+        "package-ref.444.1=201",
+        "sight.200.201=1",
+        "container.200=none",
+    ])
+    .unwrap()
+    .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(scenario);
+    let ask = |id, flags, raw| {
+        let mut test = item(id);
+        test.flags = flags;
+        test.parameters[0].raw = Some(raw);
+        Functions(&facts).function(Call {
+            item: &test,
+            scope: Scope {
+                subject: Some(FormId(INSIDE)),
+                quest: Some(FormId(0x333)),
+                package: Some(FormId(0x444)),
+                ..Scope::default()
+            },
+        })
+    };
+    assert_eq!(ask(27, Flags::USE_ALIASES, 1), Ok(1.0));
+    assert_eq!(ask(27, Flags::USE_PACKAGE_DATA, 1), Ok(1.0));
+    assert_eq!(ask(250, Flags::USE_ALIASES, 1), Ok(1.0));
+    assert_eq!(ask(624, Flags::USE_ALIASES, 1), Ok(0.0));
+    assert!(ask(624, Flags::USE_ALIASES, 2).is_err());
+    assert!(ask(620, Flags::USE_ALIASES, 90).is_err());
+    assert!(
+        ask(
+            27,
+            Flags(Flags::USE_ALIASES.0 | Flags::USE_PACKAGE_DATA.0),
+            1
+        )
+        .is_err()
+    );
 }

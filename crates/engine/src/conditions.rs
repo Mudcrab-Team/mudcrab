@@ -8,6 +8,8 @@
 //! the records leave open has no answer, and the evaluator reports it. The place of a reference is
 //! the one that was authored, and the player is where the caller says. See `docs/specs/engine/conditions.md`.
 
+mod activity;
+pub use activity::{ActivityContext, ReferenceActivity};
 mod inputs;
 mod scenario;
 pub use scenario::{ActorObservation, ActorPair, CameraObservation, ConditionScenario, Relation};
@@ -71,6 +73,7 @@ const ACBS_ESSENTIAL: u32 = 0x2;
 const ACBS_UNIQUE: u32 = 0x20;
 /// The level of the actor is a multiple of the player's level.
 const ACBS_LEVEL_OF_PLAYER: u32 = 0x80;
+const ACBS_PROTECTED: u32 = 0x800;
 const ACBS_GHOST: u32 = 0x2000_0000;
 const ACBS_LEVEL: usize = 8;
 /// Offset of the flags in `RACE/DATA`, and the flag of a race of children.
@@ -1279,7 +1282,10 @@ impl<'a> EngineFacts<'a> {
     }
 
     fn slot_spell(&self, actor: FormId, source: i32) -> Option<&EquippedSpell> {
-        self.providers?.inputs.spell(actor, source)
+        self.scenario
+            .as_ref()
+            .and_then(|s| s.inputs.spell(actor, source))
+            .or_else(|| self.providers?.inputs.spell(actor, source))
     }
 
     /// Read from the pack and script deltas only when no explicit provider owns the call.
@@ -1519,7 +1525,11 @@ impl<'a> EngineFacts<'a> {
                     Gift::Spell(spell) => {
                         gives(*spell) != Some(false) && self.may_be_given(reference, *gift)
                     }
-                    Gift::Faction(_) | Gift::Keyword(_) | Gift::Item(_) | Gift::Essential => false,
+                    Gift::Faction(_)
+                    | Gift::Keyword(_)
+                    | Gift::Item(_)
+                    | Gift::Essential
+                    | Gift::Protected => false,
                 });
             }
             None => open = true,
@@ -1982,10 +1992,15 @@ impl GameState for EngineFacts<'_> {
         if let Some(answer) = self.providers.and_then(|providers| providers.answer(query)) {
             return answer;
         }
-        if query.function == 261 {
-            return self.parent_query(query);
+        match query.function {
+            261 => self.parent_query(query),
+            465 | 497 => self.inventory_query(query),
+            447 | 571 | 572 | 645 | 675 => RuntimeInputs::default().answer(query),
+            _ => match self.activity_context() {
+                Some(context) => context.answer(self, query),
+                None => ActivityContext::default().answer(self, query),
+            },
         }
-        self.inventory_query(query)
     }
 
     fn loaded_3d(&self, reference: FormId) -> Option<bool> {
@@ -2122,6 +2137,13 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn alias_reference(&self, quest: FormId, alias: i32) -> Option<Option<FormId>> {
+        if let Ok(index) = u16::try_from(alias)
+            && let Some(&value) = self
+                .activity_context()
+                .and_then(|c| c.aliases.get(&(quest, index)))
+        {
+            return Some(value);
+        }
         let filled = self.scripts.and_then(|scripts| {
             let alias = u16::try_from(alias).ok()?; // silent-ok: no alias has such a number.
             scripts.aliases.get(&(quest.0, alias))
@@ -2137,6 +2159,13 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn alias_location(&self, quest: FormId, alias: i32) -> Option<Option<FormId>> {
+        if let Ok(index) = u16::try_from(alias)
+            && let Some(&value) = self
+                .activity_context()
+                .and_then(|c| c.location_aliases.get(&(quest, index)))
+        {
+            return Some(value);
+        }
         let set = self.scripts.and_then(|scripts| {
             let alias = u16::try_from(alias).ok()?; // silent-ok: no alias has such a number.
             scripts.location_in_alias(quest.0, alias)
@@ -2382,6 +2411,13 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn package_reference(&self, scope: Scope, input: i32) -> Option<Option<FormId>> {
+        if let Ok(index) = u32::try_from(input)
+            && let Some(&value) = self
+                .activity_context()
+                .and_then(|c| c.package_refs.get(&(scope.package?, index)))
+        {
+            return Some(value);
+        }
         let input = self.package_input(scope.package?, input)?;
         if input.kind != b"SingleRef" {
             return None;
@@ -3096,12 +3132,18 @@ impl GameState for EngineFacts<'_> {
                 .scenario
                 .as_ref()
                 .and_then(|state| state.opponents.get(&call.scope.subject?))
+                .or_else(|| self.activity_context()?.opponents.get(&call.scope.subject?))
                 .copied()
                 .map_or(unknown, |id| Ok(Some(id))),
             RunOn::EventData => self
                 .scenario
                 .as_ref()
                 .and_then(|state| state.events.get(&call.item.run_on_argument))
+                .or_else(|| {
+                    self.activity_context()?
+                        .events
+                        .get(&call.item.run_on_argument)
+                })
                 .copied()
                 .map_or(unknown, |id| Ok(Some(id))),
             RunOn::QuestAlias => {
@@ -4019,7 +4061,7 @@ mod tests {
         let child_race = vec![(*b"DATA", race), (*b"SPLO", link(0x192))];
         insert(&connection, 0x190, "RACE", child_race);
         let mut data = acbs(false, 0);
-        data[..4].copy_from_slice(&(ACBS_ESSENTIAL | ACBS_GHOST).to_le_bytes());
+        data[..4].copy_from_slice(&(ACBS_ESSENTIAL | ACBS_GHOST | ACBS_PROTECTED).to_le_bytes());
         data[ACBS_LEVEL] = 12;
         let child = vec![
             (*b"ACBS", data.clone()),
@@ -4045,6 +4087,8 @@ mod tests {
         assert_eq!(facts.level(child), Some(12));
         assert_eq!(facts.level(follower), None);
         assert_eq!(facts.is_child(child), Some(true));
+        assert_eq!(facts.protected_actor(child), Some(true));
+        assert_eq!(facts.protected_actor(follower), Some(false));
         assert_eq!(facts.is_essential(child), Some(true));
         assert_eq!(facts.is_essential(follower), Some(false));
         assert_eq!(facts.is_ghost(child), Some(true));
