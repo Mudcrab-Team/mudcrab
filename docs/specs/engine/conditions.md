@@ -406,7 +406,9 @@ mount. For example, `container.200=none` answers false for a specified
 container. An empty alias used as the target of a query remains unsettled.
 
 The other reference keys take the form `key.200=value`. Integer codes are
-`emotion`, `shout-variation` and `knocked-state`. Finite numeric readings
+`emotion`, `shout-variation` and `knocked-state`. A console observation of
+`shout-variation.200=-1` returns -1 for that actor. Omit the key when the
+console supplies no reading. Finite numeric readings
 are `emotion-value`, `bump-direction` and `activator-height`. Boolean readings
 are `dangerous-water`, `protected`, `instant-exit`, `friend-state`, `crash-land`,
 `hasty-land`, `bribe-success`, `arresting`, `quick-exit`, `patrol-queued`
@@ -467,5 +469,7 @@ external forecast and does not calculate damage.
 To run a separate scenario measurement, set `MUDCRAB_CONDITION_SCENARIO` to the trailing
 observations accepted by the console, separated by spaces. For example, `combat.200=201`
 describes an active fight for actor 200 with opponent 201. It says nothing about 201's own
-opponent or the combat group. The runner labels the scenario in its output. Omit this
-variable for the fixed starting state. Never combine counts from different scenarios.
+opponent or the combat group. For large captures, set `MUDCRAB_CONDITION_SCENARIO_FILE`
+to a private UTF-8 text file containing the same whitespace-separated inputs.
+The runner accepts only one source and labels the scenario in its output. Omit both
+variables for the fixed starting state. Never combine counts from different scenarios.

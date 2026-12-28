@@ -7,6 +7,11 @@ use super::{
     UnknownReason,
 };
 
+// Keep the previous unsigned range and the observed negative result distinct from no reading.
+fn valid_shout_variation(code: i32) -> bool {
+    (-1..=i32::from(u16::MAX)).contains(&code)
+}
+
 /// Independent readings for one reference. Angles retain the producer's convention.
 /// Axis arrays follow X, Y, Z. No component is implied by the presence of another.
 #[derive(Clone, Debug, Default)]
@@ -33,8 +38,8 @@ pub struct ReferenceActivity {
     pub bribe_success: Option<bool>,
     /// Arresting (657).
     pub arresting: Option<bool>,
-    /// Shout variation (676).
-    pub shout_variation: Option<u16>,
+    /// Shout variation (676), including an explicit -1 from GetCurrentShoutVariation.
+    pub shout_variation: Option<i32>,
     /// Activator height (680).
     pub activator_height: Option<f32>,
     /// Quick exit (703).
@@ -309,7 +314,10 @@ impl ActivityContext {
             647 => actor()?.hasty_land.map(flag),
             654 => actor()?.bribe_success.map(flag),
             657 => actor()?.arresting.map(flag),
-            676 => actor()?.shout_variation.map(f32::from),
+            676 => actor()?
+                .shout_variation
+                .filter(|v| valid_shout_variation(*v))
+                .map(|v| super::single(f64::from(v))),
             680 => actor()?.activator_height,
             703 => actor()?.quick_exit.map(flag),
             725 => actor()?.knocked_state.map(f32::from),
@@ -441,10 +449,13 @@ impl ActivityContext {
                     "hasty-land" => r.hasty_land.replace(flag()?).is_some(),
                     "bribe-success" => r.bribe_success.replace(flag()?).is_some(),
                     "arresting" => r.arresting.replace(flag()?).is_some(),
-                    "shout-variation" => r
-                        .shout_variation
-                        .replace(value.parse().map_err(|_| ())?)
-                        .is_some(),
+                    "shout-variation" => {
+                        let code = value.parse().map_err(|_| ())?;
+                        if !valid_shout_variation(code) {
+                            return Err(());
+                        }
+                        r.shout_variation.replace(code).is_some()
+                    }
                     "activator-height" => r.activator_height.replace(number()?).is_some(),
                     "quick-exit" => r.quick_exit.replace(flag()?).is_some(),
                     "knocked-state" => r

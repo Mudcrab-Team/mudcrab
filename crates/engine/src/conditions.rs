@@ -5208,8 +5208,16 @@ mod tests {
         if let Some(defaults) = &defaults {
             facts = facts.with_script_defaults(defaults);
         }
-        if let Some(raw) = std::env::var_os("MUDCRAB_CONDITION_SCENARIO") {
-            let args: Vec<_> = raw.to_str().unwrap().split_whitespace().collect();
+        let inline = std::env::var_os("MUDCRAB_CONDITION_SCENARIO");
+        let file = std::env::var_os("MUDCRAB_CONDITION_SCENARIO_FILE");
+        let observations = match (inline, file) {
+            (Some(_), Some(_)) => panic!("choose either inline observations or a scenario file"),
+            (Some(raw), None) => Some(raw.into_string().unwrap()),
+            (None, Some(path)) => Some(std::fs::read_to_string(path).unwrap()),
+            (None, None) => None,
+        };
+        if let Some(raw) = observations {
+            let args: Vec<_> = raw.split_whitespace().collect();
             let scenario = scenario::console_scenario(&args)
                 .unwrap()
                 .expect("empty scenario");

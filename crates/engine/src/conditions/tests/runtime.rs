@@ -1292,6 +1292,7 @@ fn typed_scenarios_supply_each_activity_and_slot_with_its_own_parameters() {
         "arresting.200=0",
         "graph-int.200.Index=-3",
         "shout-variation.200=2",
+        "shout-variation.201=-1",
         "activator-height.200=63.5",
         "current-speed.200=54",
         "current-angle.200.Z=-22",
@@ -1366,6 +1367,8 @@ fn typed_scenarios_supply_each_activity_and_slot_with_its_own_parameters() {
     for (id, raw, expected) in cases {
         assert_eq!(ask(id, INSIDE, raw, 0x333), Ok(expected), "function {id}");
     }
+    assert_eq!(ask(676, OUTSIDE, 0, 0x333), Ok(-1.0));
+    assert!(ask(676, PLAYER_REFERENCE, 0, 0x333).is_err());
     assert_eq!(ask(602, INSIDE, 1, 0x333), Ok(0.0));
     assert_eq!(ask(247, INSIDE, 17, 0x333), Ok(0.0));
     assert_eq!(ask(339, OUTSIDE, 0, 0x333), Ok(0.0));
@@ -1438,6 +1441,8 @@ fn activity_parser_rejects_ambiguous_keys_invalid_slots_and_nonfinite_values() {
         "graph-bool.200.Injured=2",
         "entry.200.foo=1",
         "emotion.200=-1",
+        "shout-variation.200=-2",
+        "shout-variation.200=65536",
         "unknown.200=1",
     ] {
         assert!(scenario::console_scenario(&[arg]).is_err(), "{arg}");
