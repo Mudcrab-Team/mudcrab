@@ -337,11 +337,17 @@ Other actors retain their own live inputs.
 
 | Example | Scope |
 | --- | --- |
+| `loaded.200=1` | Explicit HasLoaded3D flag for this reference. A player flag can be supplied independently of streamed models. |
+| `relation.200.201=3` | GetFactionRelation from the first actor to the second. Codes 0 through 3 mean neutral, enemy, ally and friend respectively. |
 | `range.200.201=31.25` | GetDistance from reference 200 to 201 in game units. Camera distance remains independent. |
 | `av.200.Health=17.5` | Current modified value. Names use the engine's actor value table. The base value is unchanged. |
 | `intimidatable.200=0` | Whether the player can intimidate this actor. |
 | `inventory.200.170=3,1` | Three carried copies and one worn copy of one item. |
 | `equipped.200.170=1` | Direct GetEquipped result for one item. |
+
+The relation reading leaves hostility, detection and the reverse direction
+unspecified. See Creation Kit wiki GetFactionRelation (10723) and HasLoaded3D
+(11833).
 
 IDs are hexadecimal. Supply separate counts only when both quantities are
 known. A total alone cannot establish how many copies are worn. The existing

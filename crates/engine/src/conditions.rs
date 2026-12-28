@@ -1989,6 +1989,13 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn loaded_3d(&self, reference: FormId) -> Option<bool> {
+        if let Some(&loaded) = self
+            .scenario
+            .as_ref()
+            .and_then(|s| s.loaded_models.get(&reference))
+        {
+            return Some(loaded);
+        }
         let loaded = self.view?.loaded.as_ref()?;
         // Player bodies are separate from streamed reference models.
         if reference.0 == PLAYER_REFERENCE {

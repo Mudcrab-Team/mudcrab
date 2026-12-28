@@ -16,7 +16,7 @@ pub struct ActorPair {
 }
 
 /// GetFactionRelation (10723).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Relation {
     /// Neutral.
@@ -76,6 +76,8 @@ pub struct CameraObservation {
 /// State for a single condition invocation. Actor keys refer to placed references.
 #[derive(Clone, Debug, Default)]
 pub struct ConditionScenario {
+    /// Direct HasLoaded3D results, including explicit player observations.
+    pub loaded_models: HashMap<FormId, bool>,
     /// Reference distances in game units, keyed by the calling reference and its target.
     pub distances: HashMap<(FormId, FormId), f32>,
     /// Current modified values keyed by actor and actor value number.
@@ -335,6 +337,21 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
         };
         let parts: Vec<_> = key.split('.').collect();
         let repeated = match parts.as_slice() {
+            ["loaded", reference] => state
+                .loaded_models
+                .insert(id(reference)?, flag()?)
+                .is_some(),
+            ["relation", from, to] => {
+                let relation = match value {
+                    "0" => Relation::Neutral,
+                    "1" => Relation::Enemy,
+                    "2" => Relation::Ally,
+                    "3" => Relation::Friend,
+                    _ => return Err(bad()),
+                };
+                let pair = state.pairs.entry((id(from)?, id(to)?)).or_default();
+                pair.relation.replace(relation).is_some()
+            }
             ["range", from, to] => {
                 let distance: f32 = value.parse().map_err(|_| bad())?;
                 if !distance.is_finite() || distance < 0.0 {

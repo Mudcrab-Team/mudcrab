@@ -711,6 +711,7 @@ fn a_scenario_keeps_directed_facts_distinct_and_preserves_missing_data() {
     let b = FormId(OUTSIDE);
     let mut state = scenario::console_scenario(&[
         "intimidatable.200=0",
+        "relation.200.201=3",
         "attack-desire.200.201=2.5",
         "hostile.200.201=0",
         "action.200=0",
@@ -719,8 +720,6 @@ fn a_scenario_keeps_directed_facts_distinct_and_preserves_missing_data() {
     ])
     .unwrap()
     .unwrap();
-    let pair = state.pairs.get_mut(&(a, b)).unwrap();
-    pair.relation = Some(Relation::Friend);
     let actor = state.actors.get_mut(&a).unwrap();
     actor.disease_sources = Some(vec![false, true]);
     actor.previous_hands = [Some(3), None];
@@ -1164,4 +1163,48 @@ fn malformed_or_repeated_measurements_fail() {
         assert!(scenario::console_scenario(&[arg, arg]).is_err(), "{arg}");
     }
     assert!(scenario::console_scenario(&["av.1.Health=1", "av.01.health=2"]).is_err());
+}
+
+#[test]
+fn explicit_loaded_flags_and_relation_codes_are_scoped() {
+    let sources = sources();
+    let state = scenario::console_scenario(&[
+        "loaded.14=1",
+        "loaded.200=0",
+        "relation.200.201=0",
+        "relation.201.200=1",
+        "relation.14.200=2",
+        "relation.200.14=3",
+    ])
+    .unwrap()
+    .unwrap();
+    let a = FormId(INSIDE);
+    let b = FormId(OUTSIDE);
+    let player = FormId(PLAYER_REFERENCE);
+    for (from, to, expected) in [
+        (a, b, Relation::Neutral),
+        (b, a, Relation::Enemy),
+        (player, a, Relation::Ally),
+        (a, player, Relation::Friend),
+    ] {
+        let pair = &state.pairs[&(from, to)];
+        assert_eq!(pair.relation, Some(expected));
+        assert_eq!(pair.hostile, None);
+    }
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(state);
+    assert_eq!(facts.loaded_3d(player), Some(true));
+    assert_eq!(facts.loaded_3d(a), Some(false));
+    assert_eq!(facts.loaded_3d(b), None);
+    for arg in [
+        "loaded.0=1",
+        "loaded.200=2",
+        "relation.200.201=4",
+        "relation.0.1=1",
+        "relation.1.2=-1",
+    ] {
+        assert!(scenario::console_scenario(&[arg]).is_err(), "{arg}");
+    }
+    for arg in ["loaded.14=0", "relation.1.2=0"] {
+        assert!(scenario::console_scenario(&[arg, arg]).is_err());
+    }
 }
