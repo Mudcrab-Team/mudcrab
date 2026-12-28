@@ -466,12 +466,31 @@ Only a reduction in total unanswered calls counts as additional answers.
 
 ### Story event members
 
+Use `package-ref.200.444.1=201` for input 1 of package 444 while actor 200
+runs it. Within a scenario or live snapshot, actor-specific observations
+take precedence over shared package inputs. Both reference resolution and
+null checks use the same binding, including explicit `none`. A caller without
+an identified package owner can use only the shared observation.
+
+When a quest's observed running state differs from its initial state, the
+initial reference and location aliases are stale. An explicit observation or
+script binding still applies. A running flag alone cannot identify the new fill.
+
 A confirmed empty quest alias, package reference, linked reference or combat
 target cannot supply the concrete reference or base form requested by
 GetIsReference or GetIsID. Mudcrab infers a numeric zero for those identity
 tests from revisions 10921 and 10911. Retail dispatch on an empty subject
 still needs confirmation. The normal comparison follows. An unavailable
 binding, absent ordinary subject or two empty identity operands stay unknown.
+
+Mudcrab applies the same inference to positive matches against a specified
+cell, current location, race, sex, faction, keyword, form list or filled
+reference alias. The Creation Kit wiki describes these tests in revisions
+22833, 23300, 10920, 10922, 10869, 11817, 12381 and 10888. It does not
+document dispatch on an empty subject. Revision 10869 also cautions that
+GetInFaction can behave differently in conditions. Keep missing operands,
+unresolved lookups, unsupported sex codes and empty-to-empty alias comparisons
+unknown. No distance, rank, actor state or inventory count follows from absence.
 
 Use `combat.200=none` to clear a captured opponent for actor 200. This does
 not supply a replacement target. Use `link.200=201` for a default link and

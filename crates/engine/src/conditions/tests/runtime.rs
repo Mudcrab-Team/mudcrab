@@ -1503,7 +1503,68 @@ fn activity_parser_rejects_ambiguous_keys_invalid_slots_and_nonfinite_values() {
 }
 
 #[test]
-fn empty_run_on_identity_still_uses_the_comparison_and_requires_a_known_slot() {
+fn changed_quest_activity_does_not_reuse_initial_aliases() {
+    let db = pack_with_quests();
+    let scenario =
+        scenario::console_scenario(&["running.140=0", "running.141=1", "alias.140.2=201"])
+            .unwrap()
+            .unwrap();
+    let facts = EngineFacts::new(&db, None, None).with_scenario(scenario);
+    assert_eq!(facts.alias_reference(FormId(WAITING), 0), None);
+    assert_eq!(facts.alias_reference(FormId(RUNNING), 0), None);
+    assert_eq!(facts.alias_location(FormId(RUNNING), 4), None);
+    assert_eq!(
+        facts.alias_reference(FormId(RUNNING), 2),
+        Some(Some(FormId(OUTSIDE)))
+    );
+}
+
+#[test]
+fn package_reference_and_null_checks_share_the_actors_input() {
+    let sources = sources();
+    let a = FormId(INSIDE);
+    let b = FormId(OUTSIDE);
+    let p = FormId(0x444);
+    let mut live = RuntimeConditions::default();
+    let c = live.inputs_mut().activity_mut();
+    c.actor_package_refs.insert((a, p, 1), Some(b));
+    c.actor_package_refs.insert((b, p, 1), Some(a));
+    c.package_refs.insert((p, 1), Some(p));
+    let scenario =
+        scenario::console_scenario(&["package-ref.200.444.1=none", "package-ref.200.444.2=201"])
+            .unwrap()
+            .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None)
+        .with_providers(&live)
+        .with_scenario(scenario);
+    let scope = |subject| Scope {
+        subject,
+        package: Some(p),
+        ..Scope::default()
+    };
+    let mut test = item(72);
+    test.run_on = RunOn::PackageData;
+    test.run_on_argument = 1;
+    for (actor, expected) in [(Some(a), None), (Some(b), Some(a)), (None, Some(p))] {
+        let scope = scope(actor);
+        assert_eq!(facts.run_on(Call { item: &test, scope }), Ok(expected));
+        assert_eq!(facts.null_package_data(scope, 1), Some(expected.is_none()));
+    }
+    assert_eq!(facts.package_reference(scope(Some(a)), 2), Some(Some(b)));
+    assert_eq!(facts.package_reference(scope(Some(b)), 2), None);
+    assert_eq!(facts.null_package_data(scope(None), 2), None);
+    assert!(
+        scenario::console_scenario(&["package-ref.200.444.1=none", "package-ref.200.444.1=201"])
+            .is_err()
+    );
+    live.inputs_mut().remove_reference(a);
+    let c = live.inputs_mut().activity_mut();
+    assert!(c.actor_package_refs.is_empty());
+    assert_eq!(c.package_refs.get(&(p, 1)), Some(&Some(p)));
+}
+
+#[test]
+fn empty_run_on_matches_still_use_the_comparison_and_require_a_known_slot() {
     let sources = sources();
     let mut live = RuntimeConditions::default();
     let c = live.inputs_mut().activity_mut();
@@ -1515,6 +1576,7 @@ fn empty_run_on_identity_still_uses_the_comparison_and_requires_a_known_slot() {
     let scenario = scenario::console_scenario(&[
         "combat.200=none",
         "alias.333.1=none",
+        "alias.333.2=201",
         "package-ref.444.1=none",
         "link.200=none",
     ])
@@ -1542,7 +1604,7 @@ fn empty_run_on_identity_still_uses_the_comparison_and_requires_a_known_slot() {
         RunOn::QuestAlias,
         RunOn::PackageData,
     ] {
-        for id in [72, 136] {
+        for id in [67, 69, 71, 72, 136, 359, 560] {
             let mut test = item(id);
             test.run_on = run_on;
             test.run_on_argument = 1;
@@ -1568,6 +1630,26 @@ fn empty_run_on_identity_still_uses_the_comparison_and_requires_a_known_slot() {
             assert!(ask(&test, Scope::default()).is_err());
         }
     }
+    let mut sex = item(70);
+    sex.run_on = RunOn::CombatTarget;
+    for value in [0, 1] {
+        sex.parameters[0].raw = Some(value);
+        assert!(ask(&sex, scope).unwrap());
+    }
+    sex.parameters[0].raw = Some(2);
+    assert!(ask(&sex, scope).is_err());
+    let mut alias = item(566);
+    alias.run_on = RunOn::CombatTarget;
+    alias.parameters[0].raw = Some(1);
+    assert!(ask(&alias, scope).is_err());
+    alias.parameters[0].raw = Some(2);
+    assert!(ask(&alias, scope).unwrap());
+    alias.parameters[0].raw = Some(3);
+    assert!(ask(&alias, scope).is_err());
+    let mut distance = item(1);
+    distance.run_on = RunOn::CombatTarget;
+    distance.parameters[0].form = Some(other);
+    assert!(ask(&distance, scope).is_err());
     let mut test = item(136);
     test.run_on = RunOn::CombatTarget;
     test.flags = Flags::USE_ALIASES;

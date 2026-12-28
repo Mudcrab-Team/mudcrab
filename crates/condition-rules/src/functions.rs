@@ -1286,6 +1286,18 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                 )
                 .map(truth)
             }
+            // A resolved empty slot cannot supply an actor or object that matches
+            // a particular form. Still require the comparison operand.
+            ConditionFunction::GetInFaction
+            | ConditionFunction::HasKeyword
+            | ConditionFunction::GetIsRace
+            | ConditionFunction::GetInCell
+            | ConditionFunction::GetInCurrentLoc
+                if empty_run_on(call) =>
+            {
+                record(call, 0)?;
+                Ok(truth(false))
+            }
             ConditionFunction::GetInFaction => is_member(game, subject(call)?, record(call, 0)?),
             // Creation Kit wiki, `WornHasKeyword` (revision 18055).
             ConditionFunction::WornHasKeyword => {
@@ -1514,6 +1526,14 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             .map(truth),
             ConditionFunction::GetIsAliasRef => {
                 let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;
+                if empty_run_on(call) {
+                    fact(
+                        game.alias_reference(quest, number(call, 0)?),
+                        "the reference in the quest alias",
+                    )?
+                    .ok_or(EMPTY_ALIAS)?;
+                    return Ok(truth(false));
+                }
                 let subject = subject(call)?;
                 let is_in_alias = game.is_in_alias(quest, number(call, 0)?, subject);
                 fact(is_in_alias, "the reference in the quest alias").map(truth)
@@ -1662,6 +1682,9 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             }
             ConditionFunction::GetIsSex => {
                 let expected = sex(call)?;
+                if empty_run_on(call) {
+                    return Ok(truth(false));
+                }
                 let actual = fact(game.sex(subject(call)?), "the sex of the subject")?;
                 Ok(truth(actual == expected))
             }
@@ -1974,6 +1997,10 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             ),
             ConditionFunction::IsInList => {
                 let list = record(call, 0)?;
+                if empty_run_on(call) {
+                    expand(game, list)?;
+                    return Ok(truth(false));
+                }
                 let base = fact(game.base_record(subject(call)?), "the base record")?;
                 let list = expand(game, list)?;
                 Ok(truth(list.contains(&base)))

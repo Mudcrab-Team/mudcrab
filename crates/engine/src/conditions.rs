@@ -1692,7 +1692,15 @@ impl<'a> EngineFacts<'a> {
         let alias = u16::try_from(alias).ok()?; // silent-ok: no alias has such a number.
         let start = self.quest_start(quest.0)?;
         let fill = start.alias(alias)?;
-        if start.new_game()?.running {
+        let initial = start.new_game()?.running;
+        if let Some(&running) = self.scenario.as_ref().and_then(|s| s.running.get(&quest))
+            && running != initial
+        {
+            // A start or stop since initialization invalidates the initial binding.
+            // Explicit observations and script fills have already been checked.
+            return None;
+        }
+        if initial {
             return Some(fill);
         }
         // The aliases of a quest that never ran are empty. A script that started it filled them in a
@@ -2010,6 +2018,20 @@ impl EngineFacts<'_> {
             .and_then(|s| s.inputs.activity())
             .and_then(&read)
             .or_else(|| read(self.providers?.inputs.activity()?))
+    }
+
+    fn observed_package_reference(&self, scope: Scope, input: i32) -> Option<Option<FormId>> {
+        let package = scope.package?;
+        let Ok(index) = u32::try_from(input) else {
+            return None;
+        };
+        self.binding(|context| {
+            scope
+                .subject
+                .and_then(|actor| context.actor_package_refs.get(&(actor, package, index)))
+                .or_else(|| context.package_refs.get(&(package, index)))
+                .copied()
+        })
     }
 
     fn opponent(&self, actor: FormId) -> Option<Option<FormId>> {
@@ -2472,6 +2494,9 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn null_package_data(&self, scope: Scope, input: i32) -> Option<bool> {
+        if let Some(value) = self.observed_package_reference(scope, input) {
+            return Some(value.is_none());
+        }
         let data = self.package_input(scope.package?, input)?;
         // Only the linked reference case is available. Object lists need a running package.
         if data.kind != b"SingleRef"
@@ -2483,10 +2508,7 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn package_reference(&self, scope: Scope, input: i32) -> Option<Option<FormId>> {
-        if let Ok(index) = u32::try_from(input)
-            && let Some(value) =
-                self.binding(|c| c.package_refs.get(&(scope.package?, index)).copied())
-        {
+        if let Some(value) = self.observed_package_reference(scope, input) {
             return Some(value);
         }
         let input = self.package_input(scope.package?, input)?;

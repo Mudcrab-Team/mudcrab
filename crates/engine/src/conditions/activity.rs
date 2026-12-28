@@ -102,6 +102,8 @@ pub struct ActivityContext {
     pub location_aliases: HashMap<(FormId, u16), Option<FormId>>,
     /// Reference-valued package inputs, by package and input number.
     pub package_refs: HashMap<(FormId, u32), Option<FormId>>,
+    /// Inputs observed on a particular actor running a shared package.
+    pub actor_package_refs: HashMap<(FormId, FormId, u32), Option<FormId>>,
     /// Each actor or object owns its own readings.
     pub references: HashMap<FormId, ReferenceActivity>,
     /// Line of sight from the observer to the target.
@@ -207,6 +209,8 @@ impl ActivityContext {
             .retain(|_, member| !matches!(member,StoryMember::Reference(r) if *r==id));
         self.aliases.retain(|_, v| *v != Some(id));
         self.package_refs.retain(|_, v| *v != Some(id));
+        self.actor_package_refs
+            .retain(|(actor, _, _), value| *actor != id && *value != Some(id));
         self.references.remove(&id);
         for r in self.references.values_mut() {
             if r.container == Some(Some(id)) {
@@ -460,6 +464,13 @@ impl ActivityContext {
             ["location-alias", quest, index] => self
                 .location_aliases
                 .insert((id(quest)?, index.parse().map_err(|_| ())?), optional()?)
+                .is_some(),
+            ["package-ref", actor, package, index] => self
+                .actor_package_refs
+                .insert(
+                    (id(actor)?, id(package)?, index.parse().map_err(|_| ())?),
+                    optional()?,
+                )
                 .is_some(),
             ["package-ref", package, index] => self
                 .package_refs
