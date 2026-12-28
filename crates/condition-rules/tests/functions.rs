@@ -855,9 +855,31 @@ impl GameState for Places {
             worn: 0,
         })
     }
+    fn has_any_association(&self, actor: FormId, kind: Option<FormId>) -> Option<bool> {
+        Some(actor == ACTOR && kind != Some(RECORD))
+    }
     fn has_association(&self, _: FormId, other: FormId, kind: Option<FormId>) -> Option<bool> {
         Some(other == OTHER && kind.is_none_or(|kind| kind == RECORD))
     }
+}
+
+#[test]
+fn only_a_known_empty_actor_alias_searches_all_associations() {
+    let ask = |id, alias, kind| {
+        let mut item = condition(id, number(alias), kind);
+        item.flags = Flags::USE_ALIASES;
+        ask_places(ACTOR, &item)
+    };
+    assert_eq!(ask(259, 1, Parameter::default()), Ok(1.0));
+    assert_eq!(ask(258, 1, form(RECORD)), Ok(0.0));
+    assert_eq!(ask(258, 1, form(OTHER)), Ok(1.0));
+    assert_eq!(ask(258, 0, form(RECORD)), Ok(1.0));
+    assert_eq!(ask(259, 2, Parameter::default()), Ok(0.0));
+    assert_eq!(
+        ask(258, 1, Parameter::default()),
+        Err(UnknownReason::ParameterMissing(1))
+    );
+    assert!(ask(259, 3, Parameter::default()).is_err());
 }
 
 fn ask_places(subject: FormId, item: &ConditionItem) -> Result<f32, UnknownReason> {

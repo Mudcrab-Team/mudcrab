@@ -994,6 +994,21 @@ impl<'a> EngineFacts<'a> {
         Some(known.pairs.get(&(one.min(two), one.max(two))).copied())
     }
 
+    fn matches_association(
+        &self,
+        relationship: Relationship,
+        kind: Option<FormId>,
+    ) -> Option<bool> {
+        if let Some(kind) = kind {
+            return Some(relationship.association == kind.0);
+        }
+        if relationship.association == 0 {
+            return Some(false);
+        }
+        let association = self.fields(relationship.association, "ASTP")?;
+        Some(association.link(b"DATA").is_some())
+    }
+
     // HasParentRelationship (11853), Relationship (14849). This is a role in the record.
     fn parent_role(&self, actor: FormId, other: FormId) -> Option<bool> {
         let relation = self.relationship(actor, other)?;
@@ -3076,14 +3091,30 @@ impl GameState for EngineFacts<'_> {
         let Some(relationship) = self.relationship(reference, other)? else {
             return Some(false);
         };
-        if let Some(kind) = kind {
-            return Some(relationship.association == kind.0);
+        self.matches_association(relationship, kind)
+    }
+
+    fn has_any_association(&self, reference: FormId, kind: Option<FormId>) -> Option<bool> {
+        let actor = self.authored_base(reference)?;
+        if self.record_type(actor)? != "NPC_" {
+            return None;
         }
-        if relationship.association == 0 {
-            return Some(false);
+        let mut cache = self.cache.relationships.borrow_mut();
+        let records = cache.get_or_insert_with(|| self.read_relationships());
+        if records.incomplete {
+            return None;
         }
-        let association = self.fields(relationship.association, "ASTP")?;
-        Some(association.link(b"DATA").is_some())
+        let mut answer = Some(false);
+        for (&pair, &relationship) in &records.pairs {
+            if counterpart(pair, actor).is_some() {
+                match self.matches_association(relationship, kind) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => answer = None,
+                }
+            }
+        }
+        answer
     }
 
     fn relationship_rank(&self, reference: FormId, other: FormId) -> Option<i8> {
@@ -4182,6 +4213,21 @@ mod tests {
         assert_eq!(related(child, Some(0x195)), Some(true));
         assert_eq!(related(child, Some(0x196)), Some(false));
         assert_eq!(related(follower, None), Some(false));
+        assert_eq!(facts.has_any_association(woman, None), Some(true));
+        assert_eq!(
+            facts.has_any_association(child, Some(FormId(0x195))),
+            Some(true)
+        );
+        assert_eq!(
+            facts.has_any_association(woman, Some(FormId(0x196))),
+            Some(false)
+        );
+        assert_eq!(facts.has_any_association(follower, None), Some(false));
+        *facts.cache.relationships.borrow_mut() = Some(Relationships {
+            incomplete: true,
+            ..Relationships::default()
+        });
+        assert_eq!(facts.has_any_association(woman, None), None);
         assert_eq!(facts.take_faults(), Vec::<String>::new());
     }
 

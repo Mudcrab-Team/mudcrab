@@ -265,6 +265,14 @@ remain unanswered.
 
 ### Relationship direction
 
+For HasAssociationType and HasFamilyRelationship (11796 and 11811), Mudcrab
+infers that a known empty actor alias means anyone, following the optional actor
+in the corresponding Actor methods (25358 and 25361). This mapping between the
+script and condition interfaces still needs live confirmation. Search both roles
+in the authored pairs. A missing alias observation or incomplete relationship
+index leaves the answer open. A supplied actor still selects only that pair.
+
+
 HasParentRelationship (11853) reads the parent role in a Relationship (14849). The first
 actor in the record has that role even if its ID sorts last. This checks the direction of
 the authored pair, which can also describe a hierarchy outside a family. Unresolved actors,

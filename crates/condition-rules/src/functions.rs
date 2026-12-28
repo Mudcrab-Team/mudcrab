@@ -1012,6 +1012,11 @@ pub trait GameState {
         None
     }
 
+    /// Whether the actor has this association with anyone, or any family tie for no kind.
+    fn has_any_association(&self, _reference: FormId, _kind: Option<FormId>) -> Option<bool> {
+        None
+    }
+
     /// Whether the location that a reference is in now has a keyword.
     fn location_has_keyword(&self, _reference: FormId, _keyword: FormId) -> Option<bool> {
         None
@@ -1965,20 +1970,20 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                 let list = expand(game, list)?;
                 Ok(truth(list.contains(&base)))
             }
-            ConditionFunction::HasFamilyRelationship => {
-                let other = reference(game, call)?;
-                yes_no(
-                    game.has_association(subject(call)?, other, None),
-                    "the relationship",
-                )
-            }
-            ConditionFunction::HasAssociationType => {
-                let kind = record(call, 1)?;
-                let other = reference(game, call)?;
-                yes_no(
-                    game.has_association(subject(call)?, other, Some(kind)),
-                    "the relationship",
-                )
+            ConditionFunction::HasFamilyRelationship | ConditionFunction::HasAssociationType => {
+                let kind = if function == ConditionFunction::HasAssociationType {
+                    Some(record(call, 1)?)
+                } else {
+                    None
+                };
+                let actor = subject(call)?;
+                let answer = match reference(game, call) {
+                    Ok(other) => game.has_association(actor, other, kind),
+                    // Infer the optional actor semantics of the corresponding Actor methods.
+                    Err(EMPTY_ALIAS) => game.has_any_association(actor, kind),
+                    Err(reason) => return Err(reason),
+                };
+                yes_no(answer, "the relationship")
             }
         }
     }
