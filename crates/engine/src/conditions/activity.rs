@@ -150,6 +150,52 @@ impl EngineFacts<'_> {
 }
 
 impl ActivityContext {
+    /// Record a target change or a confirmed absence without keeping the previous state.
+    pub fn set_opponent(&mut self, actor: FormId, opponent: Option<FormId>) {
+        if let Some(target) = opponent {
+            self.no_opponent.remove(&actor);
+            self.opponents.insert(actor, target);
+        } else {
+            self.opponents.remove(&actor);
+            self.no_opponent.insert(actor);
+        }
+    }
+
+    /// Replace one complete payload. None selects the current event. Quest snapshots
+    /// persist independently when the next event arrives.
+    pub fn replace_story_event(
+        &mut self,
+        owner: Option<FormId>,
+        members: HashMap<u16, StoryMember>,
+    ) {
+        if owner.is_none() {
+            self.events.clear();
+        }
+        self.story.retain(|(quest, _), _| *quest != owner);
+        self.story.extend(
+            members
+                .into_iter()
+                .map(|(index, member)| ((owner, index), member)),
+        );
+    }
+
+    /// Retain the triggering event when the Story Manager starts a quest (wiki 10707).
+    /// Typed members take precedence over legacy reference slots.
+    pub fn retain_story_event(&mut self, quest: FormId) {
+        let mut members = HashMap::new();
+        for (&slot, &reference) in &self.events {
+            if let Ok(index) = u16::try_from(slot) {
+                members.insert(index, StoryMember::Reference(reference));
+            }
+        }
+        for (&(owner, index), &member) in &self.story {
+            if owner.is_none() {
+                members.insert(index, member);
+            }
+        }
+        self.replace_story_event(Some(quest), members);
+    }
+
     /// Forget all readings involving this reference, including incoming links.
     pub fn remove_reference(&mut self, id: FormId) {
         self.opponents.retain(|a, b| *a != id && *b != id);

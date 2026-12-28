@@ -2029,8 +2029,13 @@ impl EngineFacts<'_> {
     // Both run-on and GetEventData must see the same typed member. An unscoped
     // reference belongs only to the current event, never a retained quest event.
     fn story_member(&self, owner: Option<FormId>, index: i32) -> Option<StoryMember> {
-        let typed =
-            |c: &ActivityContext| c.story.get(&(owner, u16::try_from(index).ok()?)).copied();
+        let typed = |c: &ActivityContext| {
+            // Only the legacy run-on map has signed keys.
+            let Ok(member) = u16::try_from(index) else {
+                return None;
+            };
+            c.story.get(&(owner, member)).copied()
+        };
         let current = |events: &HashMap<i32, FormId>| {
             if owner.is_some() {
                 return None;

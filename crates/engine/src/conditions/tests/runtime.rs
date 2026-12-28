@@ -1583,6 +1583,62 @@ fn empty_run_on_identity_still_uses_the_comparison_and_requires_a_known_slot() {
 }
 
 #[test]
+fn a_quest_keeps_its_triggering_event_across_target_and_event_changes() {
+    let sources = sources();
+    let mut live = RuntimeConditions::default();
+    let actor = FormId(INSIDE);
+    let other = FormId(OUTSIDE);
+    let quest = FormId(QUEST);
+    let c = live.inputs_mut().activity_mut();
+    c.set_opponent(actor, Some(other));
+    c.events.insert(-1, actor);
+    c.events.insert(7, other);
+    c.events.insert(8, other);
+    c.story.insert((None, 8), StoryMember::Number(0.0));
+    c.retain_story_event(quest);
+    let first = live.clone();
+    let c = live.inputs_mut().activity_mut();
+    c.set_opponent(actor, None);
+    c.replace_story_event(None, HashMap::from([(9, StoryMember::Form(actor))]));
+    let facts = EngineFacts::new(&sources.connection, None, None).with_providers(&live);
+    assert_eq!(facts.opponent(actor), Some(None));
+    assert_eq!(facts.story_member(None, 7), None);
+    assert_eq!(
+        facts.story_member(Some(quest), 7),
+        Some(StoryMember::Reference(other))
+    );
+    assert_eq!(
+        facts.story_member(Some(quest), 8),
+        Some(StoryMember::Number(0.0))
+    );
+    assert_eq!(facts.story_member(Some(quest), -1), None);
+    let old = EngineFacts::new(&sources.connection, None, None).with_providers(&first);
+    assert_eq!(old.opponent(actor), Some(Some(other)));
+    assert_eq!(
+        old.story_member(None, -1),
+        Some(StoryMember::Reference(actor))
+    );
+    let c = live.inputs_mut().activity_mut();
+    c.retain_story_event(quest);
+    c.set_opponent(actor, Some(other));
+    c.links.insert((actor, None), Some(other));
+    let facts = EngineFacts::new(&sources.connection, None, None).with_providers(&live);
+    assert_eq!(facts.opponent(actor), Some(Some(other)));
+    assert_eq!(facts.story_member(Some(quest), 7), None);
+    assert_eq!(
+        facts.story_member(Some(quest), 9),
+        Some(StoryMember::Form(actor))
+    );
+    live.inputs_mut().remove_reference(other);
+    let facts = EngineFacts::new(&sources.connection, None, None).with_providers(&live);
+    assert_eq!(facts.opponent(actor), None);
+    assert_eq!(
+        facts.binding(|c| c.links.get(&(actor, None)).copied()),
+        None
+    );
+}
+
+#[test]
 fn event_members_survive_partial_scenarios_without_crossing_quest_boundaries() {
     let sources = sources();
     let mut live = RuntimeConditions::default();

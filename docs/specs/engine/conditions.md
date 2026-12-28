@@ -478,6 +478,12 @@ not supply a replacement target. Use `link.200=201` for a default link and
 `link.200.333=none` to clear just the link with keyword 333. Observed links
 take precedence over authored links. Missing entries preserve the live lookup.
 
+Runtime producers can call `set_opponent` on the activity context when a
+target changes. Call `replace_story_event(None, members)` on event delivery
+and `retain_story_event(quest)` when that event starts a quest. Each new
+payload replaces the old slots for that owner. Later events leave retained
+quest data and earlier captured snapshots intact.
+
 The current event's `event.7=202` shorthand supplies a reference for both
 run-on and GetEventData. A scenario overrides the same owner and member in
 the live snapshot. Unrelated observations preserve the remaining members.
