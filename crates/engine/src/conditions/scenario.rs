@@ -460,6 +460,16 @@ pub(super) fn console_scenario(args: &[&str]) -> Result<Option<ConditionScenario
                 .equipped
                 .insert((id(who)?, id(item)?), flag()?)
                 .is_some(),
+            ["replaced", who, hand] => {
+                let index = match *hand {
+                    "left" => 0,
+                    "right" => 1,
+                    _ => return Err(bad()),
+                };
+                state.actors.entry(id(who)?).or_default().previous_hands[index]
+                    .replace(value.parse().map_err(|_| bad())?)
+                    .is_some()
+            }
             ["intimidatable", who] => state
                 .actors
                 .entry(id(who)?)

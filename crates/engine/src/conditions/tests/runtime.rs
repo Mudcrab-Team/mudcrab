@@ -720,12 +720,13 @@ fn a_scenario_keeps_directed_facts_distinct_and_preserves_missing_data() {
         "action.200=0",
         "last-hostile=201",
         "dual.200=1",
+        "replaced.200.left=3",
+        "replaced.201.right=-1",
     ])
     .unwrap()
     .unwrap();
     let actor = state.actors.get_mut(&a).unwrap();
     actor.disease_sources = Some(vec![false, true]);
-    actor.previous_hands = [Some(3), None];
     actor.crime_faction = Some(FormId(81));
     actor.clothing = Some(25.5);
     state.actors.entry(b).or_default().crime_faction = Some(FormId(81));
@@ -779,6 +780,8 @@ fn a_scenario_keeps_directed_facts_distinct_and_preserves_missing_data() {
         assert!(ask(id, b, a, 0).is_err(), "{id}");
     }
     assert!(ask(664, a, b, 1).is_err());
+    assert_eq!(ask(664, b, a, 1), Ok(-1.0));
+    assert!(ask(664, b, a, 0).is_err());
     assert!(ask(36, a, b, 0).is_err());
 }
 
@@ -1441,6 +1444,8 @@ fn activity_parser_rejects_ambiguous_keys_invalid_slots_and_nonfinite_values() {
         "graph-bool.200.Injured=2",
         "entry.200.foo=1",
         "emotion.200=-1",
+        "replaced.200.voice=1",
+        "replaced.200.right=0.5",
         "shout-variation.200=-2",
         "shout-variation.200=65536",
         "unknown.200=1",
@@ -1448,6 +1453,7 @@ fn activity_parser_rejects_ambiguous_keys_invalid_slots_and_nonfinite_values() {
         assert!(scenario::console_scenario(&[arg]).is_err(), "{arg}");
     }
     for arg in [
+        "replaced.200.left=-1",
         "container.200=none",
         "last-mount=none",
         "target-offset.200.Z=0",
