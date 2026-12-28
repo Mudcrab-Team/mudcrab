@@ -86,11 +86,24 @@ impl Plugin for DoorCrossingPlugin {
         app.init_resource::<DoorCrossing>()
             .init_resource::<CameraSpace>()
             .add_message::<TeleportPlayer>()
+            .init_resource::<DoorTarget>()
             .add_systems(Startup, spawn_fade_overlay)
             // After the streaming chain in `Update`, so the pending counts are this frame's.
-            .add_systems(PostUpdate, drive_door_crossing.in_set(DoorCrossingSet));
+            .add_systems(
+                PostUpdate,
+                (update_door_target, drive_door_crossing)
+                    .chain()
+                    .in_set(DoorCrossingSet),
+            );
     }
 }
+
+/// The load door the player is looking at and could use with E: within [`DOOR_REACH`] of the
+/// camera and not hidden behind a collider. `None` while the game is paused, the cursor is free
+/// or a crossing is running, because E does nothing then. Automatic doors are included, as E also
+/// works on them. Recomputed every frame before the crossing reads it.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DoorTarget(pub(crate) Option<Entity>);
 
 /// The full-screen black node the crossing fades.
 #[derive(Component)]
@@ -853,10 +866,69 @@ fn crossing_feet(walking: bool, body: Option<Vec3>, camera: Vec3, tuning: &Movem
     }
 }
 
+/// Fill [`DoorTarget`]: the nearest door the camera ray hits within reach, unless a collider
+/// hides it.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn update_door_target(
+    capture: Res<CursorCapture>,
+    time: Res<Time<Virtual>>,
+    crossing: Res<DoorCrossing>,
+    camera: Query<&Transform, With<StreamingCamera>>,
+    doors: Query<
+        (
+            Entity,
+            &Transform,
+            Option<&ChildOf>,
+            Option<&ExpectedModelBounds>,
+        ),
+        With<LoadDoor>,
+    >,
+    ancestors: Query<(&Transform, Option<&ChildOf>)>,
+    physics: ReadRapierContext,
+    player: Query<Entity, With<PlayerBody>>,
+    mut target: ResMut<DoorTarget>,
+) {
+    let looked_at = || {
+        if crossing.is_active() || time.is_paused() || *capture != CursorCapture::Captured {
+            return None;
+        }
+        let Ok(view) = camera.single() else {
+            return None;
+        };
+        let direction = view.forward().as_vec3();
+        let (entity, distance) = doors
+            .iter()
+            .filter_map(|(entity, local, parent, bounds)| {
+                let transform = current_door_transform(local, parent, &ancestors);
+                let bounds = bounds.copied().unwrap_or_else(fallback_bounds);
+                ray_hits_door(view.translation, direction, &transform, &bounds, DOOR_REACH)
+                    .map(|distance| (entity, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))?;
+        // The same camera-ray test the tankard grab uses: a door behind a wall is not
+        // reachable. Without a physics world (a run with no colliders) nothing can block.
+        if let Ok(physics) = physics.single() {
+            let filter = match player.single() {
+                Ok(player) => QueryFilter::default().exclude_rigid_body(player),
+                Err(_) => QueryFilter::default(),
+            };
+            let nearest = physics
+                .cast_ray(view.translation, direction, DOOR_REACH, true, filter)
+                .map(|(_, distance)| distance);
+            if door_view_blocked(nearest, distance) {
+                return None;
+            }
+        }
+        Some(entity)
+    };
+    let looked_at = looked_at();
+    target.set_if_neq(DoorTarget(looked_at));
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drive_door_crossing(
     keyboard: Res<ButtonInput<KeyCode>>,
-    capture: Res<CursorCapture>,
+    target: Res<DoorTarget>,
     time: Res<Time<Virtual>>,
     config: Res<crate::config::EngineConfig>,
     tuning: Res<MovementTuning>,
@@ -874,9 +946,8 @@ fn drive_door_crossing(
         )>,
         Query<(&Transform, Option<&ChildOf>)>,
     ),
-    (physics, player, mode): (
-        ReadRapierContext,
-        Query<(Entity, &Transform), With<PlayerBody>>,
+    (player, mode): (
+        Query<&Transform, With<PlayerBody>>,
         Res<crate::physics::MoveMode>,
     ),
     mut crossing: ResMut<DoorCrossing>,
@@ -905,7 +976,7 @@ fn drive_door_crossing(
         };
         let feet = crossing_feet(
             *mode == crate::physics::MoveMode::Walk,
-            player.single().ok().map(|(_, body)| body.translation),
+            player.single().ok().map(|body| body.translation),
             view.translation,
             &tuning,
         );
@@ -918,36 +989,15 @@ fn drive_door_crossing(
         ) {
             Some(door) => door,
             None => {
-                if !keyboard.just_pressed(KeyCode::KeyE) || *capture != CursorCapture::Captured {
+                if !keyboard.just_pressed(KeyCode::KeyE) {
                     return;
                 }
-                let direction = view.forward().as_vec3();
-                let Some((door, distance)) = doors
-                    .iter()
-                    .filter_map(|(door, local, parent, bounds)| {
-                        let transform = current_door_transform(local, parent, &ancestors);
-                        let bounds = bounds.copied().unwrap_or_else(fallback_bounds);
-                        ray_hits_door(view.translation, direction, &transform, &bounds, DOOR_REACH)
-                            .map(|distance| (door, distance))
-                    })
-                    .min_by(|a, b| a.1.total_cmp(&b.1))
-                else {
+                let Some(entity) = target.0 else {
                     return;
                 };
-                // The same camera-ray test the tankard grab uses: a door behind a wall is not
-                // reachable. Without a physics world (a run with no colliders) nothing can block.
-                if let Ok(physics) = physics.single() {
-                    let filter = match player.single() {
-                        Ok((player, _)) => QueryFilter::default().exclude_rigid_body(player),
-                        Err(_) => QueryFilter::default(),
-                    };
-                    let nearest = physics
-                        .cast_ray(view.translation, direction, DOOR_REACH, true, filter)
-                        .map(|(_, distance)| distance);
-                    if door_view_blocked(nearest, distance) {
-                        return;
-                    }
-                }
+                let Ok((door, ..)) = doors.get(entity) else {
+                    return;
+                };
                 door
             }
         };
@@ -1822,6 +1872,75 @@ mod tests {
         // E while it runs does not start another.
         press_e(&mut app);
         assert!(app.world().resource::<DoorCrossing>().is_active());
+    }
+
+    fn target(app: &App) -> Option<Entity> {
+        app.world().resource::<DoorTarget>().0
+    }
+
+    fn door_entity(app: &mut App) -> Entity {
+        let mut query = app.world_mut().query_filtered::<Entity, With<LoadDoor>>();
+        query.single(app.world()).unwrap()
+    }
+
+    #[test]
+    fn the_door_target_follows_the_view_and_clears_when_e_would_do_nothing() {
+        let (mut app, _) = app_with(interior_door());
+        let door = door_entity(&mut app);
+        assert_eq!(target(&app), Some(door));
+
+        move_camera(&mut app, Vec3::new(0.0, 0.0, 400.0));
+        app.update();
+        assert_eq!(target(&app), None, "out of reach");
+        move_camera(&mut app, Vec3::ZERO);
+        app.update();
+        assert_eq!(target(&app), Some(door));
+
+        app.insert_resource(CursorCapture::Released);
+        app.update();
+        assert_eq!(target(&app), None, "cursor free");
+        app.insert_resource(CursorCapture::Captured);
+
+        app.world_mut().resource_mut::<Time<Virtual>>().pause();
+        app.update();
+        assert_eq!(target(&app), None, "paused");
+        app.world_mut().resource_mut::<Time<Virtual>>().unpause();
+        app.update();
+        assert_eq!(target(&app), Some(door));
+
+        press_e(&mut app);
+        app.update();
+        assert_eq!(target(&app), None, "crossing");
+    }
+
+    #[test]
+    fn a_wall_in_front_of_a_door_clears_the_target() {
+        let (mut app, _) = app_with_extra(interior_door(), |app| {
+            app.add_plugins(bevy_rapier3d::prelude::RapierPhysicsPlugin::<()>::default());
+            app.world_mut().spawn((
+                bevy_rapier3d::prelude::Collider::cuboid(100.0, 100.0, 1.0),
+                Transform::from_xyz(0.0, 0.0, -50.0),
+                GlobalTransform::default(),
+            ));
+        });
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(target(&app), None);
+        press_e(&mut app);
+        assert!(!app.world().resource::<DoorCrossing>().is_active());
+        // The same view with the wall gone finds the door, so the wall was what hid it.
+        let wall = app
+            .world_mut()
+            .query_filtered::<Entity, With<bevy_rapier3d::prelude::Collider>>()
+            .single(app.world())
+            .unwrap();
+        app.world_mut().despawn(wall);
+        for _ in 0..3 {
+            app.update();
+        }
+        let door = door_entity(&mut app);
+        assert_eq!(target(&app), Some(door));
     }
 
     fn with_flags(mut door: LoadDoor, flags: u8) -> LoadDoor {

@@ -22325,7 +22325,7 @@
           "path": "crates/engine/src/streaming.rs"
         },
         {
-          "anchor": "Ok((player, _)) => QueryFilter::default().exclude_rigid_body(player),",
+          "anchor": "Ok(player) => QueryFilter::default().exclude_rigid_body(player),",
           "path": "crates/engine/src/door_crossing.rs"
         },
         {
@@ -22357,7 +22357,7 @@
           "path": "crates/engine/src/streaming.rs"
         },
         {
-          "anchor": "Ok((player, _)) => QueryFilter::default().exclude_rigid_body(player),",
+          "anchor": "Ok(player) => QueryFilter::default().exclude_rigid_body(player),",
           "path": "crates/engine/src/door_crossing.rs"
         },
         {
@@ -22389,7 +22389,7 @@
           "path": "crates/engine/src/streaming.rs"
         },
         {
-          "anchor": "Ok((player, _)) => QueryFilter::default().exclude_rigid_body(player),",
+          "anchor": "Ok(player) => QueryFilter::default().exclude_rigid_body(player),",
           "path": "crates/engine/src/door_crossing.rs"
         },
         {
