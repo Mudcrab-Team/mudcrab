@@ -27,9 +27,9 @@ Papyrus identifier; malformed duplicate declarations with conflicting bodies are
 outside this contract. Data strings are preserved, including GotoState arguments
 and GetState results. External dispatch adapters receive the original method name.
 
-The shared helper is `crates/shared/src/papyrus_runtime.luau`. Conversion stages
-that source as `scripts/papyrus_runtime.luau`; the Rust host helpers in
-`crates/engine/src/papyrus_runtime.rs` embed the same source. No production world
+The shared helper is `crates/shared/src/papyrus_runtime.luau`. Packs carry no copy
+of it (#787; older packs keep a stale `scripts/papyrus_runtime.luau` that nothing reads until the
+next rebuild); the Rust host helpers in `crates/engine/src/papyrus_runtime.rs` embed the source. No production world
 event scheduler or VMAD instance binding is provided by these helpers.
 
 ## State dispatch contract
@@ -128,7 +128,7 @@ used for two different runtime contents (the inherited state lookup above and an
 this change), so ABI 4 packs from either side rebuild their scripts on the merged converter. A pack
 at ABI 3 or 4 still loads in the engine, which never reads a pack's ABI or its runtime copy; with
 `--papyrus-scripts` it runs the pack's scripts on the engine's built-in runtime. `--reuse-assets`
-on such a pack rebuilds the scripts only (no mesh or texture work) and rewrites the runtime copy.
+on such a pack rebuilds the scripts only (no mesh or texture work).
 
 ABI 6 emits fixed-length array operations through the runtime helpers. The
 [Papyrus host array contract](../engine/papyrus-host.md) covers property arrays,
