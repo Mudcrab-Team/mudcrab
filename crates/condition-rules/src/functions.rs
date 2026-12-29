@@ -1326,6 +1326,15 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                     f32::from_bits(raw.ok_or(UnknownReason::ParameterMissing(1))?)
                 };
                 let distance = fact(game.distance(subject, other), "the distance")?;
+                // A comparison with NaN or infinity would look like a real answer.
+                let limit = fact(
+                    limit.is_finite().then_some(limit),
+                    "a finite distance limit",
+                )?;
+                let distance = fact(
+                    distance.is_finite().then_some(distance),
+                    "a finite distance",
+                )?;
                 Ok(truth(distance < limit))
             }
             // IsOwner (12478). An omitted owner asks about an unowned reference.

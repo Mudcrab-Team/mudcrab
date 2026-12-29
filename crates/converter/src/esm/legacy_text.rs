@@ -5,8 +5,9 @@
 //! plugin stores Windows-1252 text. The in-house reader replaces both with UTF-8 text in its
 //! canonical records and leaves a field it cannot resolve out of the runtime projections. This
 //! pass does the same for the legacy reader, for the subrecords the in-house schema types as
-//! localized strings without context (`records::localized_field_bank`), with the in-house table
-//! lookup, so both readers publish the same names and the same `records.data` text.
+//! localized strings without context (`records::localized_field_bank`), for the text of quest
+//! objectives and for some `PERK` effects, with the in-house table lookup, so both readers publish the
+//! same names and the same `records.data` text.
 
 use super::{
     inhouse::{
@@ -61,6 +62,7 @@ pub(crate) fn resolve_localized_fields(
         let mut perk_epft: Option<u8> = None;
         let mut current_perk_effect: Option<usize> = None;
         let mut next_perk_effect = 0usize;
+        let mut in_quest_objective = false;
         for (index, (tag, data)) in record.subrecords.iter_mut().enumerate() {
             if record.record_type == *b"PERK" {
                 match tag.as_slice() {
@@ -91,10 +93,19 @@ pub(crate) fn resolve_localized_fields(
             }
             let is_perk_localized_epfd =
                 record.record_type == *b"PERK" && tag.as_slice() == b"EPFD" && perk_epft == Some(7);
+            if record.record_type == *b"QUST" {
+                in_quest_objective = match tag.as_slice() {
+                    b"QOBJ" => true,
+                    b"FNAM" | b"NNAM" | b"QSTA" | b"CTDA" | b"CIS1" | b"CIS2" => in_quest_objective,
+                    _ => false,
+                };
+            }
+            // After the objectives, `NNAM` is the description of the quest and no localized field.
+            let is_objective_text = in_quest_objective && tag.as_slice() == b"NNAM";
             let is_perk_localized_epf2 =
                 record.record_type == *b"PERK" && tag.as_slice() == b"EPF2";
             let Some(bank) = records::localized_field_bank(&record.record_type, tag)
-                .or_else(|| is_perk_localized_epfd.then_some("strings"))
+                .or_else(|| (is_perk_localized_epfd || is_objective_text).then_some("strings"))
             else {
                 continue;
             };

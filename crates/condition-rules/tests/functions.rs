@@ -1255,6 +1255,38 @@ fn functions_about_clothes_places_and_doors() {
     assert!(matches!(place, Err(UnknownReason::Fact(_))));
 }
 
+/// Every distance is the number inside.
+struct Apart(f32);
+
+impl GameState for Apart {
+    fn distance(&self, _from: FormId, _to: FormId) -> Option<f32> {
+        Some(self.0)
+    }
+    fn package_number(&self, _package: FormId, _input: i32) -> Option<f32> {
+        Some(f32::NAN)
+    }
+}
+
+#[test]
+fn a_distance_or_limit_that_is_not_finite_has_no_answer() {
+    let ask = |distance: f32, limit: f32| {
+        let limit = Parameter {
+            raw: Some(limit.to_bits()),
+            ..Parameter::default()
+        };
+        let item = condition(639, form(OTHER), limit);
+        Functions(&Apart(distance)).function(Call {
+            item: &item,
+            scope: SCOPE,
+        })
+    };
+    assert_eq!(ask(10.0, 20.0), Ok(1.0));
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(matches!(ask(10.0, value), Err(UnknownReason::Fact(_))));
+        assert!(matches!(ask(value, 20.0), Err(UnknownReason::Fact(_))));
+    }
+}
+
 #[test]
 fn a_distance_can_come_from_package_data() {
     let mut item = condition(639, number(14), number(10));

@@ -345,6 +345,7 @@ pub(crate) fn inhouse_rejected_conditions(
     canonical: &RawRecord,
     rejected_fields: &[[u8; 4]],
     payload_complete: bool,
+    omitted: Option<&BTreeSet<usize>>,
 ) -> PerkRejectedSections {
     let is_condition = |tag: &[u8]| matches!(tag, b"CTDA" | b"CIS1" | b"CIS2");
     let mut sections = PerkRejectedSections::default();
@@ -353,12 +354,24 @@ pub(crate) fn inhouse_rejected_conditions(
         .iter()
         .any(|(tag, data)| tag.as_slice() == b"CTDA" && has_zero_ctda_link(data));
     let has_rejected_condition = rejected_fields.iter().any(|tag| is_condition(tag));
+    // Opaque fields stay out of the runtime projection, so one between two lists would join them.
+    if omitted.is_some_and(|omitted| {
+        super::condition_lists::removal_joins_lists(&canonical.subrecords, |index| {
+            omitted.contains(&index)
+        })
+    }) {
+        sections.top_level = true;
+        return sections;
+    }
     if rejected_fields.is_empty() && payload_complete && !has_zero_link {
         return sections;
     }
     let (raw, truncated_tag, _) = extract_raw_subrecords(raw_payload);
     let has_any_condition = raw.iter().any(|(tag, _)| is_condition(tag))
-        || canonical.subrecords.iter().any(|(tag, _)| is_condition(tag));
+        || canonical
+            .subrecords
+            .iter()
+            .any(|(tag, _)| is_condition(tag));
     sections.top_level = has_rejected_condition
         || (!rejected_fields.is_empty() && has_any_condition)
         || (!payload_complete
