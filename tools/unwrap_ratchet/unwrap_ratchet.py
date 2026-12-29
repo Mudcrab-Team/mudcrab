@@ -44,8 +44,20 @@ MOD_DECLARATION = re.compile(
 )
 ATTRIBUTE = re.compile(r"#\[([^\]]*)\]")
 RAW_STRING = re.compile(r'(?:b|c)?r(#*)"')
+_MASK_TRIGGER = re.compile(r'//|/\*|["\']')
+_BLOCK_COMMENT_TOKEN = re.compile(r"/\*|\*/")
+_STRING_ESCAPE_OR_QUOTE = re.compile(r'["\\]')
+_BRACKET_TOKEN = re.compile(r"[()\[\]{}]")
+_CFG_OUTER_ATTR = re.compile(r"#\[\s*cfg\s*\(")
+_CFG_INNER_ATTR = re.compile(r"#!\[\s*cfg\s*\(")
 TEST_DIRECTORIES = {"tests", "benches"}
 DEFAULT_BASELINE = Path("tools/unwrap_ratchet/baseline.json")
+
+
+def _blank_chunk(chunk):
+    if "\n" not in chunk:
+        return " " * len(chunk)
+    return "\n".join(" " * len(part) for part in chunk.split("\n"))
 
 
 def identifier_char(text, index):
@@ -67,85 +79,96 @@ def mask_with_comments(text):
     `text`, so a caller can read a marker from a comment. The silent-failure ratchet calls
     this function, so both ratchets agree about what is code.
     """
-    out = list(text)
+    out = []
     comments = []
     n = len(text)
-
-    def blank(start, end):
-        for k in range(start, min(end, n)):
-            if out[k] != "\n":
-                out[k] = " "
-
-    i = 0
-    while i < n:
-        c = text[i]
-        if text.startswith("//", i):
-            end = text.find("\n", i)
+    pos = 0
+    while pos < n:
+        match = _MASK_TRIGGER.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        start = match.start()
+        token = match.group(0)
+        if token == "//":
+            out.append(text[pos:start])
+            end = text.find("\n", start + 2)
             end = n if end < 0 else end
-            comments.append((i, end))
-            blank(i, end)
-            i = end
+            comments.append((start, end))
+            out.append(" " * (end - start))
+            pos = end
             continue
-        if text.startswith("/*", i):
-            depth, j = 0, i
-            while j < n:
-                if text.startswith("/*", j):
+        if token == "/*":
+            out.append(text[pos:start])
+            depth = 1
+            j = start + 2
+            while depth > 0:
+                comment_tok = _BLOCK_COMMENT_TOKEN.search(text, j)
+                if comment_tok is None:
+                    j = n
+                    break
+                if comment_tok.group(0) == "/*":
                     depth += 1
-                    j += 2
-                elif text.startswith("*/", j):
+                else:
                     depth -= 1
-                    j += 2
-                    if depth == 0:
+                j = comment_tok.end()
+            comments.append((start, j))
+            out.append(_blank_chunk(text[start:j]))
+            pos = j
+            continue
+        if token == '"':
+            p = start
+            while p > pos and text[p - 1] == "#":
+                p -= 1
+            raw_start = -1
+            if p > pos and text[p - 1] == "r":
+                r_idx = p - 1
+                if r_idx > pos and text[r_idx - 1] in "bc" and not identifier_char(text, r_idx - 2):
+                    raw_start = r_idx - 1
+                elif not identifier_char(text, r_idx - 1):
+                    raw_start = r_idx
+            if raw_start >= 0:
+                out.append(text[pos:raw_start])
+                closer = '"' + "#" * (start - p)
+                end = text.find(closer, start + 1)
+                end = n if end < 0 else end + len(closer)
+                out.append(_blank_chunk(text[raw_start:end]))
+                pos = end
+                continue
+            out.append(text[pos:start])
+            j = start + 1
+            while True:
+                esc = _STRING_ESCAPE_OR_QUOTE.search(text, j)
+                if esc is None:
+                    j = n
+                    break
+                if esc.group(0) == "\\":
+                    j = esc.end() + 1
+                    if j >= n:
+                        j = n
                         break
                 else:
-                    j += 1
-            comments.append((i, j))
-            blank(i, j)
-            i = j
-            continue
-        raw = RAW_STRING.match(text, i) if c in "bcr" else None
-        if raw and not identifier_char(text, i - 1):
-            closer = '"' + raw.group(1)
-            end = text.find(closer, raw.end())
-            end = n if end < 0 else end + len(closer)
-            blank(i, end)
-            i = end
-            continue
-        if c == '"' or (
-            c in "bc" and text[i + 1 : i + 2] == '"' and not identifier_char(text, i - 1)
-        ):
-            quote = i if c == '"' else i + 1
-            j = quote + 1
-            while j < n:
-                if text[j] == "\\":
-                    j += 2
-                elif text[j] == '"':
-                    j += 1
+                    j = esc.end()
                     break
-                else:
-                    j += 1
-            blank(quote, j)
-            i = j
+            out.append(_blank_chunk(text[start:j]))
+            pos = j
             continue
-        if c == "'" or (
-            c == "b" and text[i + 1 : i + 2] == "'" and not identifier_char(text, i - 1)
-        ):
-            quote = i if c == "'" else i + 1
-            if text[quote + 1 : quote + 2] == "\\":
-                j = quote + 3
-                while j < n and text[j] not in "'\n":
-                    j += 1
-                if j < n and text[j] == "'":
-                    blank(quote, j + 1)
-                    i = j + 1
-                    continue
-            elif text[quote + 2 : quote + 3] == "'" and text[quote + 1 : quote + 2] != "\n":
-                blank(quote, quote + 3)
-                i = quote + 3
+        # `token == "'"`: character literal or lifetime such as `'a`.
+        out.append(text[pos:start])
+        if text[start + 1 : start + 2] == "\\":
+            j = start + 3
+            while j < n and text[j] not in "'\n":
+                j += 1
+            if j < n and text[j] == "'":
+                out.append(" " * (j + 1 - start))
+                pos = j + 1
                 continue
-            i = quote + 1  # a lifetime such as `'a`
+        elif text[start + 2 : start + 3] == "'" and text[start + 1 : start + 2] != "\n":
+            out.append("   ")
+            pos = start + 3
             continue
-        i += 1
+        out.append("'")
+        pos = start + 1
     return "".join(out), comments
 
 
@@ -153,14 +176,14 @@ def matching_bracket(code, start):
     """Index of the bracket that closes the one at `start`, or the end of `code`."""
     pairs = {"(": ")", "[": "]", "{": "}"}
     stack = []
-    for index in range(start, len(code)):
-        char = code[index]
+    for match in _BRACKET_TOKEN.finditer(code, start):
+        char = match.group(0)
         if char in pairs:
             stack.append(pairs[char])
         elif stack and char == stack[-1]:
             stack.pop()
             if not stack:
-                return index
+                return match.start()
     return len(code) - 1
 
 
@@ -212,14 +235,20 @@ def attributes_require_test(attributes):
 def enclosing_open(code, position):
     """Index of the `{` that encloses `position`, or -1 at the top level."""
     depth = 0
-    for index in range(position - 1, -1, -1):
-        char = code[index]
-        if char == "}":
+    end = position
+    while end > 0:
+        open_idx = code.rfind("{", 0, end)
+        if open_idx < 0:
+            return -1
+        close_idx = code.rfind("}", open_idx + 1, end)
+        if close_idx > open_idx:
             depth += 1
-        elif char == "{":
+            end = close_idx
+        else:
             if depth == 0:
-                return index
+                return open_idx
             depth -= 1
+            end = open_idx
     return -1
 
 
@@ -346,14 +375,24 @@ def cfg_test_spans(code):
     `#[test]` function, and every block that starts with a test-only inner attribute.
     """
     spans = []
-    for match in re.finditer(r"#\[\s*cfg\s*\(", code):
+
+    def covered(pos):
+        return any(start <= pos <= end for start, end in spans)
+
+    for match in _CFG_OUTER_ATTR.finditer(code):
+        if covered(match.start()):
+            continue
         close = matching_bracket(code, code.index("[", match.start()))
         if attributes_require_test(code[match.start() : close + 1]):
             spans.append((match.start(), item_end(code, close + 1, match.start())))
     for match in TEST_FUNCTION_ATTRIBUTE.finditer(code):
+        if covered(match.start()):
+            continue
         close = matching_bracket(code, code.index("[", match.start()))
         spans.append((match.start(), item_end(code, close + 1, match.start())))
-    for match in re.finditer(r"#!\[\s*cfg\s*\(", code):
+    for match in _CFG_INNER_ATTR.finditer(code):
+        if covered(match.start()):
+            continue
         close = matching_bracket(code, code.index("[", match.start()))
         if not attributes_require_test(code[match.start() : close + 1]):
             continue
@@ -399,30 +438,29 @@ def child_directory(path, root_files):
     return path.parent / path.stem
 
 
-def production_files(crate_dir):
-    """Source files of modules that are not test-only.
+def production_file_entries(crate_dir):
+    """Sorted `(path, text, code, comments, test_spans)` tuples for non-test-only modules.
 
-    Modules declared under a test-only `cfg` (`#[cfg(test)]`, `#[cfg(all(test, ...))]`),
-    files under `tests/` or `benches/`, files named `tests.rs`, and files that begin with a
-    test-only inner attribute are left out, together with the modules they declare.
+    Walking the module graph already reads, masks and extracts `cfg(test)` spans for every
+    reachable file, so returning the parsed entries lets callers avoid repeating that work.
     """
     src = crate_dir / "src"
     roots = [src / name for name in ("lib.rs", "main.rs") if (src / name).is_file()]
     roots += sorted((src / "bin").glob("*.rs")) if (src / "bin").is_dir() else []
     root_files = {"lib.rs", "main.rs"}
     resolved_roots = {root.resolve() for root in roots}
-    seen, stack = set(), list(roots)
+    entries, stack = {}, list(roots)
     while stack:
         path = stack.pop().resolve()
-        if path in seen or not path.is_file():
+        if path in entries or not path.is_file():
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        code = mask(text)
+        code, comments = mask_with_comments(text)
         if is_test_file(crate_dir, path) or inner_cfg_requires_test(code):
             continue
-        seen.add(path)
         base = path.parent if path in resolved_roots else child_directory(path, root_files)
         test_spans = cfg_test_spans(code)
+        entries[path] = (path, text, code, comments, test_spans)
         inline = []
         for module in INLINE_MODULE.finditer(code):
             opening = module.end() - 1
@@ -444,20 +482,37 @@ def production_files(crate_dir):
                 directory = base.joinpath(*parts)
                 candidates = [directory / f"{name}.rs", directory / name / "mod.rs"]
             stack.extend(candidate for candidate in candidates if candidate.is_file())
-    return sorted(seen)
+    return [entries[path] for path in sorted(entries)]
+
+
+def production_files(crate_dir):
+    """Source files of modules that are not test-only.
+
+    Modules declared under a test-only `cfg` (`#[cfg(test)]`, `#[cfg(all(test, ...))]`),
+    files under `tests/` or `benches/`, files named `tests.rs`, and files that begin with a
+    test-only inner attribute are left out, together with the modules they declare.
+    """
+    return [entry[0] for entry in production_file_entries(crate_dir)]
+
+
+def _count_parsed(code, test_spans):
+    skipped = bytearray(len(code))
+    for start, end in test_spans:
+        skipped[start : end + 1] = b"\x01" * (end + 1 - start)
+    return sum(1 for match in PATTERN.finditer(code) if not skipped[match.start()])
 
 
 def count_file(path):
     text = path.read_text(encoding="utf-8", errors="replace")
     code = mask(text)
-    skipped = bytearray(len(code))
-    for start, end in cfg_test_spans(code):
-        skipped[start : end + 1] = b"\x01" * (end + 1 - start)
-    return sum(1 for match in PATTERN.finditer(code) if not skipped[match.start()])
+    return _count_parsed(code, cfg_test_spans(code))
 
 
 def count_crate(root, crate):
-    return sum(count_file(path) for path in production_files(root / "crates" / crate))
+    return sum(
+        _count_parsed(code, test_spans)
+        for _path, _text, code, _comments, test_spans in production_file_entries(root / "crates" / crate)
+    )
 
 
 def crate_names(root):
