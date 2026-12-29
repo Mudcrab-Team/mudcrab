@@ -1695,6 +1695,11 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             }
             ConditionFunction::GetFactionRank => {
                 let faction = record(call, 0)?;
+                // Creation Kit wiki 10718 gives -1 for a non-actor. Extend that
+                // case only to a confirmed empty binding, never an unknown one.
+                if empty_run_on(call) || game.is_actor(subject(call)?) == Some(false) {
+                    return Ok(-1.0);
+                }
                 fact(
                     game.faction_rank(subject(call)?, faction),
                     "the faction rank",
@@ -1742,6 +1747,10 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                 )
             }
             ConditionFunction::GetInCurrentLocAlias => {
+                if empty_run_on(call) {
+                    alias_location(game, call)?.ok_or(EMPTY_LOCATION_ALIAS)?;
+                    return Ok(truth(false));
+                }
                 let subject = subject(call)?;
                 let Some(location) = alias_location(game, call)? else {
                     return not_in_empty_alias(game.location(subject), "the current location");
@@ -1898,10 +1907,22 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                 Ok(whole_number(u64::from(fact(gold, "the crime gold")?)))
             }
             ConditionFunction::GetInSameCell => {
-                let subject = subject(call)?;
-                let other = reference(game, call)?;
                 let cell = |reference| fact(game.cell(reference), "the current cell");
-                Ok(truth(cell(subject)? == cell(other)?))
+                if empty_run_on(call) {
+                    cell(reference(game, call)?)?;
+                    return Ok(truth(false));
+                }
+                let subject = subject(call)?;
+                match reference(game, call) {
+                    Err(EMPTY_ALIAS | EMPTY_PACKAGE_REFERENCE) => {
+                        cell(subject)?;
+                        Ok(truth(false))
+                    }
+                    other => {
+                        let other = other?;
+                        Ok(truth(cell(subject)? == cell(other)?))
+                    }
+                }
             }
             ConditionFunction::GetTargetHeight => {
                 let subject = subject(call)?;

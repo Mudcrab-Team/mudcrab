@@ -2557,6 +2557,9 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn faction_rank(&self, reference: FormId, faction: FormId) -> Option<Option<i8>> {
+        if let Some(rank) = self.binding(|c| c.faction_ranks.get(&(reference, faction)).copied()) {
+            return Some(Some(rank));
+        }
         let key = (reference.0, faction.0);
         if let Some(rank) = self.scripts.and_then(|scripts| scripts.factions.get(&key)) {
             let Some(rank) = rank else {
@@ -2808,10 +2811,11 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn distance(&self, from: FormId, to: FormId) -> Option<f32> {
-        if let Some(&value) = self
+        if let Some(value) = self
             .scenario
             .as_ref()
-            .and_then(|s| s.distances.get(&(from, to)))
+            .and_then(|s| s.distances.get(&(from, to)).copied())
+            .or_else(|| self.binding(|c| c.distances.get(&(from, to)).copied()))
         {
             return (value.is_finite() && value >= 0.0).then_some(value);
         }

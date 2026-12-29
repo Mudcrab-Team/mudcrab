@@ -1172,6 +1172,104 @@ fn malformed_or_repeated_measurements_fail() {
 }
 
 #[test]
+fn rank_and_place_queries_distinguish_missing_empty_and_filled_bindings() {
+    let sources = sources();
+    insert(&sources.connection, 0x543, "REFR", vec![]);
+    let scenario = scenario::console_scenario(&[
+        "alias.333.1=none",
+        "alias.333.2=200",
+        "location-alias.333.3=222",
+        "location-alias.333.4=none",
+    ])
+    .unwrap()
+    .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(scenario);
+    let scope = Scope {
+        quest: Some(FormId(0x333)),
+        subject: Some(FormId(INSIDE)),
+        ..Scope::default()
+    };
+    let ask = |test: &ConditionItem| {
+        evaluate(std::slice::from_ref(test), scope, &Functions(&facts)).strict()
+    };
+    let mut rank = item(73);
+    rank.comparison = Comparison::Value(-1.0);
+    rank.run_on = RunOn::QuestAlias;
+    rank.run_on_argument = 1;
+    assert!(ask(&rank).is_err());
+    rank.parameters[0].form = Some(FormId(GUARDS));
+    assert!(ask(&rank).unwrap());
+    rank.run_on_argument = 9;
+    assert!(ask(&rank).is_err());
+    rank.run_on = RunOn::Reference;
+    rank.reference = Some(FormId(0x543));
+    assert!(ask(&rank).unwrap());
+    let mut cell = item(32);
+    cell.flags = Flags::USE_ALIASES;
+    cell.parameters[0].raw = Some(1);
+    assert!(ask(&cell).unwrap());
+    cell.run_on = RunOn::QuestAlias;
+    cell.run_on_argument = 1;
+    assert!(ask(&cell).is_err());
+    cell.parameters[0].raw = Some(2);
+    assert!(ask(&cell).unwrap());
+    let mut location = item(360);
+    location.run_on = RunOn::QuestAlias;
+    location.run_on_argument = 1;
+    location.parameters[0].raw = Some(3);
+    assert!(ask(&location).unwrap());
+    location.parameters[0].raw = Some(4);
+    assert!(ask(&location).is_err());
+}
+
+#[test]
+fn measured_ranges_and_faction_ranks_follow_their_snapshot_and_pair() {
+    let sources = sources();
+    let mut live = RuntimeConditions::default();
+    let a = FormId(INSIDE);
+    let b = FormId(OUTSIDE);
+    let faction = FormId(TRADERS);
+    let c = live.inputs_mut().activity_mut();
+    c.distances.insert((a, b), f32::MAX);
+    c.distances.insert((b, a), 0.0);
+    c.faction_ranks.insert((a, faction), 0);
+    c.faction_ranks.insert((b, faction), 4);
+    let first = live.clone();
+    let scenario = scenario::console_scenario(&[
+        "range.201.200=12",
+        "faction-rank.201.131=-1",
+        "member.201.131=1",
+    ])
+    .unwrap()
+    .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None)
+        .with_providers(&live)
+        .with_scenario(scenario);
+    assert_eq!(facts.distance(a, b), Some(f32::MAX));
+    assert_eq!(facts.distance(b, a), Some(12.0));
+    assert_eq!(facts.faction_rank(a, faction), Some(Some(0)));
+    assert_eq!(facts.faction_rank(b, faction), Some(Some(-1)));
+    assert_eq!(facts.observed_membership(b, faction), Some(true));
+    live.inputs_mut().remove_reference(a);
+    let c = live.inputs_mut().activity_mut();
+    assert!(c.distances.is_empty());
+    assert_eq!(c.faction_ranks.len(), 1);
+    c.distances.insert((a, b), f32::INFINITY);
+    let changed = EngineFacts::new(&sources.connection, None, None).with_providers(&live);
+    assert_eq!(changed.distance(a, b), None);
+    let old = EngineFacts::new(&sources.connection, None, None).with_providers(&first);
+    assert_eq!(old.distance(b, a), Some(0.0));
+    assert_eq!(old.faction_rank(b, faction), Some(Some(4)));
+    for bad in [
+        "faction-rank.201.131=128",
+        "faction-rank.0.131=1",
+        "faction-rank.201.131=-129",
+    ] {
+        assert!(scenario::console_scenario(&[bad]).is_err());
+    }
+}
+
+#[test]
 fn membership_readings_do_not_replace_ranks_or_other_pairs() {
     use condition_rules::Facts;
     let sources = sources();

@@ -106,6 +106,10 @@ pub struct ActivityContext {
     pub actor_package_refs: HashMap<(FormId, FormId, u32), Option<FormId>>,
     /// Each actor or object owns its own readings.
     pub references: HashMap<FormId, ReferenceActivity>,
+    /// Measured range in game units for the ordered caller and target.
+    pub distances: HashMap<(FormId, FormId), f32>,
+    /// Signed faction ranks, independent of direct membership observations.
+    pub faction_ranks: HashMap<(FormId, FormId), i8>,
     /// Line of sight from the observer to the target.
     pub sight: HashMap<(FormId, FormId), bool>,
     /// Inside a package location, by subject, owning package and input index.
@@ -217,6 +221,8 @@ impl ActivityContext {
                 r.container = None;
             }
         }
+        self.distances.retain(|(a, b), _| *a != id && *b != id);
+        self.faction_ranks.retain(|(actor, _), _| *actor != id);
         self.sight.retain(|(a, b), _| *a != id && *b != id);
         self.within.retain(|(a, p, _), _| *a != id && *p != id);
         self.visible.remove(&id);
@@ -477,6 +483,10 @@ impl ActivityContext {
                 .insert((id(package)?, index.parse().map_err(|_| ())?), optional()?)
                 .is_some(),
             ["last-mount"] => self.last_mount.replace(optional()?).is_some(),
+            ["faction-rank", actor, faction] => self
+                .faction_ranks
+                .insert((id(actor)?, id(faction)?), value.parse().map_err(|_| ())?)
+                .is_some(),
             ["sight", a, b] => self.sight.insert((id(a)?, id(b)?), flag()?).is_some(),
             ["within", a, p, i] => self
                 .within

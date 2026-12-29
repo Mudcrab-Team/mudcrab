@@ -492,6 +492,18 @@ GetInFaction can behave differently in conditions. Keep missing operands,
 unresolved lookups, unsupported sex codes and empty-to-empty alias comparisons
 unknown. No distance, rank, actor state or inventory count follows from absence.
 
+GetFactionRank (10718) specifies -1 for non-actors. Applying that value to
+a known empty run-on is an inference. A missing ordinary subject or faction
+still gives no answer. GetInSameCell (10871) and GetInCurrentLocAlias (23299)
+infer no match between an empty slot and a resolved cell or location. Two
+missing places have no established comparison.
+
+Runtime snapshots can supply directed distances and signed faction ranks.
+The scenario key `faction-rank.200.131=-1` names a single actor and faction.
+A direct membership observation is independent of a rank. Distances must
+be finite and nonnegative. Even the largest finite float is preserved for
+the measured pair. No range is inferred for another pair or direction.
+
 Use `combat.200=none` to clear a captured opponent for actor 200. This does
 not supply a replacement target. Use `link.200=201` for a default link and
 `link.200.333=none` to clear just the link with keyword 333. Observed links
