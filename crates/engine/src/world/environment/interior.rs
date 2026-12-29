@@ -707,8 +707,10 @@ impl InteriorRender {
     /// (RF-LIGHT-CPU-002, RF-LIGHT-GPU-003) is a later shader item.
     pub(crate) fn ambient_color(&self) -> Color {
         crate::sky::WeatherLighting {
-            sunlight: Color::BLACK,
-            ambient_cube: self.ambient_faces.map(|[r, g, b]| Color::srgb_u8(r, g, b)),
+            sunlight: crate::retail_lighting::RawRecordRgb::BLACK,
+            ambient_cube: self
+                .ambient_faces
+                .map(crate::retail_lighting::RawRecordRgb::from_bytes),
         }
         .mean_ambient()
     }
@@ -719,8 +721,10 @@ impl InteriorRender {
     /// replaced the faces (`with_room_template`).
     pub(crate) fn directional_ambient(&self) -> DirectionalAmbientCube {
         crate::sky::WeatherLighting {
-            sunlight: Color::BLACK,
-            ambient_cube: self.ambient_faces.map(|[r, g, b]| Color::srgb_u8(r, g, b)),
+            sunlight: crate::retail_lighting::RawRecordRgb::BLACK,
+            ambient_cube: self
+                .ambient_faces
+                .map(crate::retail_lighting::RawRecordRgb::from_bytes),
         }
         .directional_ambient()
     }
@@ -2047,7 +2051,9 @@ mod tests {
         app.world_mut()
             .spawn((
                 DirectionalLight {
-                    color: crate::sky::WeatherLighting::default().sunlight,
+                    color: crate::sky::WeatherLighting::default()
+                        .sunlight
+                        .to_color(crate::retail_lighting::LightUnits::Mudcrab),
                     illuminance: crate::lights::SUN_ILLUMINANCE,
                     shadow_maps_enabled: true,
                     ..default()
@@ -2156,8 +2162,8 @@ mod tests {
             [68, 73, 74],
         ];
         let expected = crate::sky::WeatherLighting {
-            sunlight: Color::BLACK,
-            ambient_cube: faces.map(|[r, g, b]| Color::srgb_u8(r, g, b)),
+            sunlight: crate::retail_lighting::RawRecordRgb::BLACK,
+            ambient_cube: faces.map(crate::retail_lighting::RawRecordRgb::from_bytes),
         }
         .mean_ambient();
         assert_eq!(ambient.color, expected);
@@ -2278,7 +2284,12 @@ mod tests {
         enter(&mut app, None);
         app.update();
         let light = sun_light(&app, sun);
-        assert_eq!(light.color, crate::sky::WeatherLighting::default().sunlight);
+        assert_eq!(
+            light.color,
+            crate::sky::WeatherLighting::default()
+                .sunlight
+                .to_color(crate::retail_lighting::LightUnits::Mudcrab)
+        );
         assert_eq!(light.illuminance, crate::lights::SUN_ILLUMINANCE);
         assert!(light.shadow_maps_enabled);
         assert_eq!(
@@ -2576,7 +2587,12 @@ mod tests {
         enter(&mut app, Some(ALVOR));
         app.update();
         let light = sun_light(&app, sun);
-        assert_eq!(light.color, crate::sky::WeatherLighting::default().sunlight);
+        assert_eq!(
+            light.color,
+            crate::sky::WeatherLighting::default()
+                .sunlight
+                .to_color(crate::retail_lighting::LightUnits::Mudcrab)
+        );
         assert_eq!(light.illuminance, crate::lights::SUN_ILLUMINANCE);
         assert!(light.shadow_maps_enabled);
         assert_eq!(
@@ -2613,7 +2629,12 @@ mod tests {
         enter(&mut app, Some(ALVOR));
         app.update();
         let light = sun_light(&app, sun);
-        assert_eq!(light.color, crate::sky::WeatherLighting::default().sunlight);
+        assert_eq!(
+            light.color,
+            crate::sky::WeatherLighting::default()
+                .sunlight
+                .to_color(crate::retail_lighting::LightUnits::Mudcrab)
+        );
         assert_eq!(light.illuminance, crate::lights::SUN_ILLUMINANCE);
         assert!(light.shadow_maps_enabled);
         assert_eq!(app.world().resource::<InteriorFog>().0, None);
@@ -2725,7 +2746,12 @@ mod tests {
             enter(&mut app, cell);
             app.update();
             let light = sun_light(&app, sun);
-            assert_eq!(light.color, crate::sky::WeatherLighting::default().sunlight);
+            assert_eq!(
+                light.color,
+                crate::sky::WeatherLighting::default()
+                    .sunlight
+                    .to_color(crate::retail_lighting::LightUnits::Mudcrab)
+            );
             assert_eq!(light.illuminance, crate::lights::SUN_ILLUMINANCE);
             assert!(light.shadow_maps_enabled);
             assert_eq!(

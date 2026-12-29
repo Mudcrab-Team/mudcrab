@@ -14,7 +14,9 @@
 
 use crate::{
     retail_fog::{RetailFogParams, RetailFogPass, RetailFogPlugin},
-    retail_lighting::{CAMERA_FAR, CAMERA_NEAR, UNIT_EXPOSURE_EV100, raw_bytes, sun_illuminance},
+    retail_lighting::{
+        CAMERA_FAR, CAMERA_NEAR, RawRecordRgb, UNIT_EXPOSURE_EV100, raw_bytes, sun_illuminance,
+    },
     sky::{SkyCamera, SkyPalette, SkyPlugin},
 };
 use bevy::{
@@ -272,8 +274,8 @@ fn spawn_sun(app: &mut App, colour: [u8; 3], sunlight_scale: f32, toward_creatio
 
 fn set_ambient(app: &mut App, faces: [[u8; 3]; 6]) {
     let lighting = crate::sky::WeatherLighting {
-        sunlight: Color::BLACK,
-        ambient_cube: faces.map(|[r, g, b]| Color::srgb_u8(r, g, b)),
+        sunlight: RawRecordRgb::BLACK,
+        ambient_cube: faces.map(RawRecordRgb::from_bytes),
     };
     app.insert_resource(lighting.directional_ambient())
         .insert_resource(GlobalAmbientLight {
@@ -493,8 +495,11 @@ fn check_exterior(scene: &Exterior, what: &str) {
             Transform::IDENTITY.looking_to(travel, Vec3::Z),
         ));
         let lighting = crate::sky::WeatherLighting {
-            sunlight: Color::BLACK,
-            ambient_cube: scene.faces.map(unit).map(|[r, g, b]| Color::srgb(r, g, b)),
+            sunlight: RawRecordRgb::BLACK,
+            ambient_cube: scene
+                .faces
+                .map(unit)
+                .map(|[r, g, b]| RawRecordRgb::from_rgb(r, g, b)),
         };
         app.insert_resource(lighting.directional_ambient())
             .insert_resource(GlobalAmbientLight {
@@ -583,7 +588,7 @@ fn retail_pixel_example_b_exterior() {
 fn retail_pixel_example_d_sky() {
     let mut app = app();
     // The zenith draws the upper row alone, so it takes the example's mix of rows 7 and 0.
-    let upper = Color::srgb(110.0 / 255.0, 145.0 / 255.0, 202.5 / 255.0);
+    let upper = RawRecordRgb::from_rgb(110.0 / 255.0, 145.0 / 255.0, 202.5 / 255.0);
     app.insert_resource(SkyPalette {
         upper,
         ..SkyPalette::SKYRIM_CLEAR_DAY
