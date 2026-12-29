@@ -938,7 +938,6 @@
     "world|actors|foreign_field_reach|Actor.sex": 1,
     "world|actors|foreign_field_reach|ActorSpawnDiagnostic.base_form_id": 2,
     "world|actors|foreign_field_reach|ActorSpawnDiagnostic.reason": 2,
-    "world|doors|non_pub_reach|door_crossing::DoorCrossingSet": 1,
     "world|doors|non_pub_reach|load_door": 3,
     "world|materials_terrain|non_pub_reach|object_materials::ObjectTextureCatalog": 2,
     "world|materials_terrain|non_pub_reach|object_materials::ReferenceTextureSwaps": 1,
@@ -965,5 +964,5 @@
     "world|streaming|non_pub_reach|creation_to_bevy": 2,
     "world|streaming|non_pub_reach|streaming::lod::verify_payload_hash": 2
   },
-  "revision": 9
+  "revision": 10
 }

@@ -376,6 +376,17 @@
       "enforce_api": false,
       "allowed_deps": ["*"]
     },
+    "hud": {
+      "layer": 3,
+      "owner": "engine",
+      "modules": ["hud"],
+      "paths": [
+        "crates/engine/src/hud.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
     "console": {
       "layer": 3,
       "owner": "engine",

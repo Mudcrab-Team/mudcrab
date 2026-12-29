@@ -107,6 +107,16 @@ pub struct DoorLinkRow {
     /// The base `DOOR` record's `FNAM` flags byte, read from `records.data`. `None` when the
     /// database has no `records.data`, the base record is absent, or it does not decode.
     pub base_flags: Option<u8>,
+    /// The destination's name for the door prompt: the worldspace's full name outside, else
+    /// `door_links.destination_name`. `None` when the database has neither.
+    pub destination_name: Option<String>,
+}
+
+impl DoorLinkRow {
+    /// [`Self::destination_name`], for the door component built from this row.
+    pub(crate) fn destination_name(&self) -> Option<String> {
+        self.destination_name.clone()
+    }
 }
 
 /// A `lights` row as the converted database stores it
@@ -2105,6 +2115,7 @@ const DOOR_JOIN: &str = " LEFT JOIN door_links d ON d.ref_id=r.id";
 /// [`DoorLinkRow::base_flags`].
 const DOOR_REFERENCE_FLAGS_ALIAS: &str = "door_reference_flags";
 const DOOR_BASE_DATA_ALIAS: &str = "door_base_data";
+const DOOR_DESTINATION_NAME_ALIAS: &str = "door_destination_name";
 const DOOR_BASE_DATA_COLUMN: &str =
     "CASE WHEN d.ref_id IS NOT NULL AND b.record_type='DOOR' THEN b.data END";
 /// `DOOR.FNAM` is one flags byte (xEdit `wbDefinitionsTES5.pas`, DOOR; CommonLibSSE-NG
@@ -2238,6 +2249,36 @@ fn has_records(connection: &Connection) -> Result<bool> {
         .prepare_cached("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='records'")?
         .query_row([], |row| row.get(0))?;
     Ok(count > 0)
+}
+
+/// The column expression for [`DoorLinkRow::destination_name`]. An exterior link stores the
+/// worldspace's editor id (`Tamriel`), so the worldspace's full name wins where the database has
+/// one.
+fn door_destination_name_column(connection: &Connection) -> Result<&'static str> {
+    let has_column = |table: &str, column: &str| -> Result<bool> {
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+            [table, column],
+            |row| row.get(0),
+        )?)
+    };
+    Ok(
+        match (
+            has_column("door_links", "destination_name")?,
+            has_column("worldspaces", "full_name")?,
+        ) {
+            (true, true) => {
+                "COALESCE((SELECT NULLIF(full_name,'') FROM worldspaces \
+                 WHERE id=d.destination_worldspace_id),d.destination_name)"
+            }
+            (true, false) => "d.destination_name",
+            (false, true) => {
+                "(SELECT NULLIF(full_name,'') FROM worldspaces \
+                 WHERE id=d.destination_worldspace_id)"
+            }
+            (false, false) => "NULL",
+        },
+    )
 }
 
 /// Whether the database carries the `lights` table. A database converted before lights were
@@ -2585,12 +2626,18 @@ impl ReferenceQuery {
         } else {
             "NULL"
         };
+        let door_destination_name = if has_door_links {
+            door_destination_name_column(connection)?
+        } else {
+            "NULL"
+        };
         Ok(Self {
             columns: format!(
                 "{REFERENCE_COLUMNS},{record_column},{light_columns},{override_column},\
                  {door_columns},{emittance_columns},{reference_enable_columns},\
                  {STATIC_FLAGS_COLUMN},{fade_column},{falloff_column},{reference_light_columns},{fade_status_column},{radius_status_column},{flicker_columns},{day_part_columns},\
-                 {door_reference_flags} AS {DOOR_REFERENCE_FLAGS_ALIAS},{door_base_data} AS {DOOR_BASE_DATA_ALIAS}"
+                 {door_reference_flags} AS {DOOR_REFERENCE_FLAGS_ALIAS},{door_base_data} AS {DOOR_BASE_DATA_ALIAS},\
+                 {door_destination_name} AS {DOOR_DESTINATION_NAME_ALIAS}"
             ),
             joins,
             parent_sql: format!("SELECT {enable_columns} FROM \"references\" WHERE id=?1"),
@@ -3110,6 +3157,7 @@ fn map_reference(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ReferenceRow, Ini
                     base_flags: row
                         .get::<_, Option<Vec<u8>>>(DOOR_BASE_DATA_ALIAS)?
                         .and_then(|record| door_flags_from_record(&record)),
+                    destination_name: row.get(DOOR_DESTINATION_NAME_ALIAS)?,
                 })
             } else {
                 bevy::log::debug!(
@@ -5900,6 +5948,7 @@ pub(crate) mod tests {
                         // The fixture has neither reference header flags nor a records table.
                         reference_flags: None,
                         base_flags: None,
+                        destination_name: None,
                     }),
                     "doors={doors}, emittance={emittance}"
                 );
@@ -5939,11 +5988,57 @@ pub(crate) mod tests {
                 arrival_rotation: [0.0, 0.0, 1.5],
                 reference_flags: None,
                 base_flags: None,
+                destination_name: None,
             })
         );
         assert_eq!(door(31).unwrap().destination_worldspace_id, Some(60));
         assert_eq!(door(32).unwrap().destination_cell_id, None);
         assert_eq!(payload.references.len(), 3);
+    }
+
+    #[test]
+    fn a_door_link_names_its_destination() {
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        add_door_links(&connection);
+        connection
+            .execute_batch(
+                "ALTER TABLE door_links ADD COLUMN destination_name TEXT;
+                 UPDATE door_links SET destination_name='Riverwood Trader' WHERE ref_id=30;
+                 UPDATE door_links SET destination_name='Tamriel' WHERE ref_id=31;
+                 CREATE TABLE worldspaces(id INTEGER PRIMARY KEY,full_name TEXT);
+                 INSERT INTO worldspaces VALUES(60,'Skyrim');",
+            )
+            .unwrap();
+        let payload = exterior_payload(&connection);
+        assert_eq!(
+            door_of(&payload, 30).destination_name.as_deref(),
+            Some("Riverwood Trader")
+        );
+        assert_eq!(
+            door_of(&payload, 31).destination_name.as_deref(),
+            Some("Skyrim")
+        );
+        assert_eq!(door_of(&payload, 32).destination_name, None);
+    }
+
+    #[test]
+    fn a_door_link_takes_the_worldspace_name_without_a_link_name_column() {
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        add_door_links(&connection);
+        connection
+            .execute_batch(
+                "CREATE TABLE worldspaces(id INTEGER PRIMARY KEY,full_name TEXT);
+                 INSERT INTO worldspaces VALUES(60,'Skyrim');",
+            )
+            .unwrap();
+        let payload = exterior_payload(&connection);
+        assert_eq!(door_of(&payload, 30).destination_name, None);
+        assert_eq!(
+            door_of(&payload, 31).destination_name.as_deref(),
+            Some("Skyrim")
+        );
     }
 
     /// A `records` table with archived `DOOR` data for base 20, the base of references 30 and 31.
