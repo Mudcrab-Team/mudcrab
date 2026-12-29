@@ -22314,100 +22314,61 @@
       "reason": "Converter accepts layer and engine spawns solid GROUP_WORLD collider; missing: engine never reads havok.collision_layer outside VerifiedContainer, losing per-layer raycast/sound/filter distinctions."
     },
     "NIF.SkyrimLayer.skyl_transparent": {
-      "disposition": "partial",
+      "disposition": "respected",
       "evidence": [
         {
-          "anchor": "ensure!(",
+          "anchor": "collision_layer: bytes[BODY_LAYER],",
           "path": "crates/converter/src/collision.rs"
         },
         {
-          "anchor": "commands.entity(entity).insert((",
+          "anchor": "const SEE_THROUGH_LAYERS: [u8; 3] = [3, 26, 28];",
           "path": "crates/engine/src/streaming.rs"
         },
         {
-          "anchor": "Ok(player) => QueryFilter::default().exclude_rigid_body(player),",
-          "path": "crates/engine/src/door_crossing.rs"
-        },
-        {
-          "anchor": "let nearest = physics",
-          "path": "crates/engine/src/papyrus_plugin.rs"
-        },
-        {
-          "anchor": "pub const GROUP_WORLD: Group = Group::GROUP_1;",
-          "path": "crates/engine/src/physics.rs"
-        },
-        {
-          "anchor": "pub fn world_collision_groups() -> CollisionGroups {",
+          "anchor": "pub fn cast_sight_ray(",
           "path": "crates/engine/src/physics.rs"
         }
       ],
-      "issue": "#1056",
       "owner": "Mudcrab maintainers",
-      "reason": "Converter accepts transparent layer and engine creates solid GROUP_WORLD collider; missing: engine ignores collision_layer, so transparent meshes block activation/LOS raycasts."
+      "reason": "Converter keeps collision_layer and activation, load door and carry rays skip colliders on this layer, while bodies still collide with them."
     },
     "NIF.SkyrimLayer.skyl_transparent_small": {
-      "disposition": "partial",
+      "disposition": "respected",
       "evidence": [
         {
-          "anchor": "ensure!(",
+          "anchor": "collision_layer: bytes[BODY_LAYER],",
           "path": "crates/converter/src/collision.rs"
         },
         {
-          "anchor": "commands.entity(entity).insert((",
+          "anchor": "const SEE_THROUGH_LAYERS: [u8; 3] = [3, 26, 28];",
           "path": "crates/engine/src/streaming.rs"
         },
         {
-          "anchor": "Ok(player) => QueryFilter::default().exclude_rigid_body(player),",
-          "path": "crates/engine/src/door_crossing.rs"
-        },
-        {
-          "anchor": "let nearest = physics",
-          "path": "crates/engine/src/papyrus_plugin.rs"
-        },
-        {
-          "anchor": "pub const GROUP_WORLD: Group = Group::GROUP_1;",
-          "path": "crates/engine/src/physics.rs"
-        },
-        {
-          "anchor": "pub fn world_collision_groups() -> CollisionGroups {",
+          "anchor": "pub fn cast_sight_ray(",
           "path": "crates/engine/src/physics.rs"
         }
       ],
-      "issue": "#1056",
       "owner": "Mudcrab maintainers",
-      "reason": "Converter accepts transparent layer and engine creates solid GROUP_WORLD collider; missing: engine ignores collision_layer, so transparent meshes block activation/LOS raycasts."
+      "reason": "Converter keeps collision_layer and activation, load door and carry rays skip colliders on this layer, while bodies still collide with them."
     },
     "NIF.SkyrimLayer.skyl_transparent_small_anim": {
-      "disposition": "partial",
+      "disposition": "respected",
       "evidence": [
         {
-          "anchor": "ensure!(",
+          "anchor": "collision_layer: bytes[BODY_LAYER],",
           "path": "crates/converter/src/collision.rs"
         },
         {
-          "anchor": "commands.entity(entity).insert((",
+          "anchor": "const SEE_THROUGH_LAYERS: [u8; 3] = [3, 26, 28];",
           "path": "crates/engine/src/streaming.rs"
         },
         {
-          "anchor": "Ok(player) => QueryFilter::default().exclude_rigid_body(player),",
-          "path": "crates/engine/src/door_crossing.rs"
-        },
-        {
-          "anchor": "let nearest = physics",
-          "path": "crates/engine/src/papyrus_plugin.rs"
-        },
-        {
-          "anchor": "pub const GROUP_WORLD: Group = Group::GROUP_1;",
-          "path": "crates/engine/src/physics.rs"
-        },
-        {
-          "anchor": "pub fn world_collision_groups() -> CollisionGroups {",
+          "anchor": "pub fn cast_sight_ray(",
           "path": "crates/engine/src/physics.rs"
         }
       ],
-      "issue": "#1056",
       "owner": "Mudcrab maintainers",
-      "reason": "Converter accepts transparent layer and engine creates solid GROUP_WORLD collider; missing: engine ignores collision_layer, so transparent meshes block activation/LOS raycasts."
+      "reason": "Converter keeps collision_layer and activation, load door and carry rays skip colliders on this layer, while bodies still collide with them."
     },
     "NIF.SkyrimLayer.skyl_trap": {
       "disposition": "system-not-implemented",

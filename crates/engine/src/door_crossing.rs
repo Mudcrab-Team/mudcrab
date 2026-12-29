@@ -53,7 +53,7 @@ use bevy::{
     render::render_asset::RenderAssetBytesPerFrame,
 };
 use bevy_rapier3d::prelude::{
-    KinematicCharacterControllerOutput, QueryFilter, ReadRapierContext, RigidBodyDisabled,
+    KinematicCharacterControllerOutput, ReadRapierContext, RigidBodyDisabled,
 };
 use std::collections::HashSet;
 
@@ -899,6 +899,7 @@ fn update_door_target(
     ancestors: Query<(&Transform, Option<&ChildOf>)>,
     physics: ReadRapierContext,
     player: Query<Entity, With<PlayerBody>>,
+    see_through: Query<(), With<crate::physics::SeeThrough>>,
     mut target: ResMut<DoorTarget>,
 ) {
     let looked_at = || {
@@ -921,13 +922,17 @@ fn update_door_target(
         // The same camera-ray test the tankard grab uses: a door behind a wall is not
         // reachable. Without a physics world (a run with no colliders) nothing can block.
         if let Ok(physics) = physics.single() {
-            let filter = match player.single() {
-                Ok(player) => QueryFilter::default().exclude_rigid_body(player),
-                Err(_) => QueryFilter::default(),
-            };
-            let nearest = physics
-                .cast_ray(view.translation, direction, DOOR_REACH, true, filter)
-                .map(|(_, distance)| distance);
+            // silent-ok: without a player body (free camera) the ray has nothing to exclude
+            let body = player.single().ok();
+            let nearest = crate::physics::cast_sight_ray(
+                &physics,
+                view.translation,
+                direction,
+                DOOR_REACH,
+                body,
+                &see_through,
+            )
+            .map(|(_, distance)| distance);
             if door_view_blocked(nearest, distance) {
                 return None;
             }
@@ -1950,6 +1955,24 @@ mod tests {
             .single(app.world())
             .unwrap();
         app.world_mut().despawn(wall);
+        for _ in 0..3 {
+            app.update();
+        }
+        let door = door_entity(&mut app);
+        assert_eq!(target(&app), Some(door));
+    }
+
+    #[test]
+    fn a_see_through_wall_in_front_of_a_door_keeps_the_target() {
+        let (mut app, _) = app_with_extra(interior_door(), |app| {
+            app.add_plugins(bevy_rapier3d::prelude::RapierPhysicsPlugin::<()>::default());
+            app.world_mut().spawn((
+                bevy_rapier3d::prelude::Collider::cuboid(100.0, 100.0, 1.0),
+                Transform::from_xyz(0.0, 0.0, -50.0),
+                GlobalTransform::default(),
+                crate::physics::SeeThrough,
+            ));
+        });
         for _ in 0..3 {
             app.update();
         }

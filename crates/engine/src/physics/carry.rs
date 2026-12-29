@@ -72,7 +72,7 @@
 
 use super::{
     ControlledCamera, CursorCapture, DebugTankard, DynamicClutter, MoveMode, MovementTuning,
-    PHYSICS_TIMESTEP, PlayerBody,
+    PHYSICS_TIMESTEP, PlayerBody, SeeThrough, cast_sight_ray,
 };
 use crate::{
     console::console_closed, door_crossing::DoorCrossing, world::components::StreamingCamera,
@@ -654,6 +654,7 @@ pub fn carry_step_system(
     player: Query<(Entity, &Transform), With<PlayerBody>>,
     carriable: Query<(), CarriableFilter>,
     mut velocities: Query<&mut Velocity>,
+    see_through: Query<(), With<SeeThrough>>,
     context: ReadRapierContext,
     mut commands: Commands,
 ) {
@@ -687,6 +688,7 @@ pub fn carry_step_system(
                 &movement,
                 &player,
                 &carriable,
+                &see_through,
                 &mut held,
                 &mut commands,
             );
@@ -754,15 +756,15 @@ fn try_grab(
     movement: &MovementTuning,
     player: &Query<(Entity, &Transform), With<PlayerBody>>,
     carriable: &Query<(), CarriableFilter>,
+    see_through: &Query<(), With<SeeThrough>>,
     held: &mut HeldObject,
     commands: &mut Commands,
 ) {
-    let filter = match player.single() {
-        Ok((entity, _)) => QueryFilter::default().exclude_rigid_body(entity),
-        Err(_) => QueryFilter::default(),
-    };
     // The nearest thing on the line of sight decides: a wall in front hides an object behind it.
-    let Some((collider, distance)) = context.cast_ray(eye, forward, tuning.reach, true, filter)
+    // silent-ok: without a player body (free camera) the ray has nothing to exclude
+    let exclude = player.single().ok().map(|(entity, _)| entity);
+    let Some((collider, distance)) =
+        cast_sight_ray(context, eye, forward, tuning.reach, exclude, see_through)
     else {
         held.last_refusal = Some(GrabRefusal::NotCarriable);
         return;
@@ -1528,6 +1530,28 @@ mod tests {
         assert!(run > walk);
         assert!((target_speed(50.0) - run).abs() < 1.0e-3, "light hold");
         assert!((target_speed(90.0) - walk).abs() < 1.0e-3, "heavy hold");
+    }
+
+    #[test]
+    fn a_grab_reaches_through_a_see_through_wall_only() {
+        for see_through in [false, true] {
+            let mut app = carry_app();
+            spawn_box_ahead(&mut app, 5.0, 100.0);
+            let view = eye(&mut app);
+            let mut wall = app.world_mut().spawn((
+                RigidBody::Fixed,
+                Collider::cuboid(40.0, 40.0, 1.0),
+                world_collision_groups(),
+                Transform::from_translation(view.translation + view.forward() * 50.0)
+                    .with_rotation(view.rotation),
+            ));
+            if see_through {
+                wall.insert(SeeThrough);
+            }
+            frames(&mut app, 2);
+            hold_activate(&mut app);
+            assert_eq!(held(&app).is_some(), see_through);
+        }
     }
 
     #[test]
