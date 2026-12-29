@@ -21,14 +21,48 @@ pub(crate) fn insert(tx: &Transaction<'_>, info_id: u32, topic_id: u32) -> Resul
     Ok(())
 }
 
-pub(crate) fn delete_info(tx: &Transaction<'_>, info_id: u32) -> Result<()> {
-    tx.prepare_cached("DELETE FROM info_topics WHERE info_id=?1")?
-        .execute([info_id])?;
-    Ok(())
+/// Create the table that keeps the mappings a subset export takes out of `info_topics`. Only a full
+/// export knows the group of a line, so a mapping that was dropped could not come back.
+pub(crate) fn ensure_withdrawn(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS info_topics_withdrawn AS SELECT * FROM info_topics WHERE 0",
+    )
 }
 
-pub(crate) fn delete_topic(tx: &Transaction<'_>, topic_id: u32) -> Result<()> {
-    tx.prepare_cached("DELETE FROM info_topics WHERE topic_id=?1")?
-        .execute([topic_id])?;
+/// Match the mappings of these records with their current state after a subset export: take out
+/// those whose line or topic is deleted or has another type, and put back those where both exist.
+pub(crate) fn refresh(tx: &Transaction<'_>, changed: &[u32]) -> Result<()> {
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let ids = serde_json::json!(changed).to_string();
+    let named = "(m.info_id IN (SELECT value FROM json_each(?1))
+                  OR m.topic_id IN (SELECT value FROM json_each(?1)))";
+    let live = |column: &str, kind: &str| {
+        format!(
+            "(EXISTS(SELECT 1 FROM records WHERE form_id=m.{column} AND record_type='{kind}')
+              AND NOT EXISTS(
+                  SELECT 1 FROM subset_nonplacement_deletions WHERE form_id=m.{column}))"
+        )
+    };
+    let usable = format!(
+        "({} AND {})",
+        live("info_id", "INFO"),
+        live("topic_id", "DIAL")
+    );
+    for sql in [
+        format!(
+            "INSERT INTO info_topics_withdrawn SELECT * FROM info_topics m
+             WHERE {named} AND NOT {usable}"
+        ),
+        format!("DELETE FROM info_topics AS m WHERE {named} AND NOT {usable}"),
+        format!(
+            "INSERT OR IGNORE INTO info_topics SELECT * FROM info_topics_withdrawn m
+             WHERE {named} AND {usable}"
+        ),
+        format!("DELETE FROM info_topics_withdrawn AS m WHERE {named} AND {usable}"),
+    ] {
+        tx.prepare_cached(&sql)?.execute([&ids])?;
+    }
     Ok(())
 }
