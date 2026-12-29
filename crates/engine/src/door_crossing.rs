@@ -1242,7 +1242,7 @@ mod tests {
             .init_asset::<StandardMaterial>()
             .init_asset::<EffectPaletteMaterial>()
             .insert_resource(RenderAssetBytesPerFrame {
-                max_bytes: crate::config::EngineConfig::default().max_upload_bytes_per_frame(),
+                max_bytes: budgeted_config().max_upload_bytes_per_frame(),
             });
         app.init_resource::<ProfilingState>()
             .init_resource::<StreamingMetrics>()
@@ -1255,7 +1255,7 @@ mod tests {
             .insert_resource(MoveMode::Noclip)
             .insert_resource(CursorCapture::Captured)
             .insert_resource(RenderOrigin(IVec2::new(1, 1)))
-            .insert_resource(crate::config::EngineConfig::default())
+            .insert_resource(budgeted_config())
             .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs_f32(
                 DT,
             )))
@@ -2592,8 +2592,17 @@ mod tests {
         app.world().resource::<RenderAssetBytesPerFrame>().max_bytes
     }
 
+    /// The default configuration with a finite upload budget. The default budget is unlimited
+    /// (`max_upload_mib_per_frame: 0`), so a lifted budget could not be told from a restored one.
+    fn budgeted_config() -> crate::config::EngineConfig {
+        crate::config::EngineConfig {
+            max_upload_mib_per_frame: 16,
+            ..Default::default()
+        }
+    }
+
     fn configured_budget() -> Option<usize> {
-        crate::config::EngineConfig::default().max_upload_bytes_per_frame()
+        budgeted_config().max_upload_bytes_per_frame()
     }
 
     #[test]

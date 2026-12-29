@@ -34,6 +34,8 @@ fn fixture(enabled: bool) -> (App, tempfile::TempDir) {
     .init_asset::<WaterMaterial>()
     .insert_resource(EngineConfig {
         assets_dir: directory.path().into(),
+        adaptive_streaming: false,
+        prioritize_streaming: false,
         max_streaming_backlog: if enabled { 256 } else { 0 },
         streaming_memory_mib: if enabled { 64 } else { 0 },
         ..default()
