@@ -44,6 +44,17 @@ class WorkspaceTests(unittest.TestCase):
     def git(self, *args):
         return workspace.git(self.repo, *args)
 
+    def test_git_status_in_a_build_leaves_the_index_unchanged(self):
+        # The engine build script watches the index and runs `git status`. A rewrite during
+        # the build makes the next `cargo run` recompile the engine (#1146).
+        index = self.repo / ".git" / "index"
+        os.utime(self.repo / "Cargo.toml", (1, 1))  # Stale stat data: git wants to refresh the index.
+        before = index.read_bytes()
+        with patch.dict(os.environ, {"GIT_OPTIONAL_LOCKS": "1"}), \
+                patch.object(self.ws, "build_key", return_value="compatible"):
+            self.assertEqual(self.ws.run_task(["git", "status", "--porcelain"], "campaign", 0), 0)
+        self.assertEqual(index.read_bytes(), before)
+
     def run_cargo(self, args, **kwargs):
         observed = []
         original_run = subprocess.run
