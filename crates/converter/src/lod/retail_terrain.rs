@@ -37,13 +37,16 @@ use color_eyre::{
     Result,
     eyre::{WrapErr, bail, ensure, eyre},
 };
-use shared::lod::{ChunkAnchor, ChunkKey, LodOrigin, LodTier, RETAIL_TERRAIN_MATERIAL_NAME, nodes};
+use shared::lod::{
+    ChunkAnchor, ChunkKey, LodOrigin, LodTier, RETAIL_TERRAIN_MATERIAL_NAME,
+    RETAIL_WATER_MATERIAL_NAME, nodes,
+};
 use std::collections::{BTreeMap, HashMap};
 
 /// `asset.generator` of a chunk written by this module. The terrain GLB validator dispatches on it.
 pub const GENERATOR: &str = "Mudcrab retail terrain LOD import";
 /// Revision of this importer's output. It goes into the LOD manifest.
-pub const IMPORT_VERSION: u32 = 3;
+pub const IMPORT_VERSION: u32 = 4;
 
 /// Exterior cells of 4096 Creation units.
 const CELL_SIZE: f64 = 4096.0;
@@ -407,6 +410,136 @@ fn convert_first_mip(
     TextureConverter::encode_rgba8(width, height, &rgba, encoding, false)
 }
 
+/// One extracted LOD water mesh (either one cell segment on level 4, or a whole-block mesh).
+#[derive(Debug, Clone, Default)]
+struct WaterMesh {
+    positions: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+    seen: HashMap<[u32; 5], u32>,
+}
+
+impl WaterMesh {
+    fn push_triangle(&mut self, points: [([f32; 3], [f32; 2]); 3]) {
+        let [a, b, c] = points.map(|(p, _)| p.map(f64::from));
+        let ab = std::array::from_fn::<_, 3, _>(|i| b[i] - a[i]);
+        let ac = std::array::from_fn::<_, 3, _>(|i| c[i] - a[i]);
+        if (0..3).all(|i| {
+            let j = (i + 1) % 3;
+            let k = (i + 2) % 3;
+            ab[j] * ac[k] == ab[k] * ac[j]
+        }) {
+            return;
+        }
+        for (position, uv) in points {
+            let uv = [uv[0].clamp(0.0, 1.0), uv[1].clamp(0.0, 1.0)];
+            let bits = [
+                position[0].to_bits(),
+                position[1].to_bits(),
+                position[2].to_bits(),
+                uv[0].to_bits(),
+                uv[1].to_bits(),
+            ];
+            let index = *self.seen.entry(bits).or_insert_with(|| {
+                self.positions.push(position);
+                self.uvs.push(uv);
+                (self.positions.len() - 1) as u32
+            });
+            self.indices.push(index);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct WaterExport {
+    segmented: BTreeMap<(i32, i32), WaterMesh>,
+    whole: Option<WaterMesh>,
+}
+
+impl WaterExport {
+    fn is_empty(&self) -> bool {
+        self.segmented.is_empty() && self.whole.is_none()
+    }
+}
+
+/// Extracts `WATER` node shapes of a `.btr` block into per-cell segments (for segmented width-4
+/// shapes, RF-S9-A4-12) and/or a whole-block mesh (for wider tiers or unsegmented shapes,
+/// RF-S9-A4-13). Uses `i = 4 * dx + dy` ordinal mapping from `skyrim_decomp#816`.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    reason = "segment slots are bounded by 16 and vertex positions fit f32"
+)]
+fn extract_water(
+    shapes: &[&TerrainLodShape],
+    level: u32,
+    block_cell: (i32, i32),
+) -> Result<WaterExport> {
+    let mut export = WaterExport::default();
+    for shape in shapes {
+        if let Some(ancestor) = shape.transformed_ancestor {
+            bail!("water shape ancestor block {ancestor} has a non-identity transform");
+        }
+        ensure!(
+            shape.is_axis_aligned_identity_rotation(),
+            "water shape has a rotation; only the identity is understood"
+        );
+        let world_pos = shape.world_positions();
+        let point = |idx: u16| -> Result<([f32; 3], [f32; 2])> {
+            let i = idx as usize;
+            let pos = *world_pos
+                .get(i)
+                .ok_or_else(|| eyre!("water triangle vertex {i} out of bounds"))?;
+            let uv = shape.vertices[i].uv.unwrap_or([0.0, 0.0]);
+            ensure!(
+                pos.iter().all(|v| v.is_finite()) && uv.iter().all(|v| v.is_finite()),
+                "water shape has non-finite vertex data"
+            );
+            Ok(([pos[0] as f32, pos[1] as f32, pos[2] as f32], uv))
+        };
+        if level == 4 && !shape.segments.is_empty() {
+            ensure!(
+                shape.segments.len() <= 16,
+                "level-4 water shape has {} segments; maximum is 16",
+                shape.segments.len()
+            );
+            let mut cursor = 0usize;
+            for (slot, seg) in shape.segments.iter().enumerate() {
+                let count = seg.num_primitives as usize;
+                ensure!(
+                    cursor + count <= shape.triangles.len(),
+                    "water segment {slot} exceeds triangle buffer"
+                );
+                if count > 0 {
+                    let cell = (
+                        block_cell.0 + (slot / 4) as i32,
+                        block_cell.1 + (slot % 4) as i32,
+                    );
+                    let mesh = export.segmented.entry(cell).or_default();
+                    for tri in &shape.triangles[cursor..cursor + count] {
+                        mesh.push_triangle([point(tri[0])?, point(tri[1])?, point(tri[2])?]);
+                    }
+                }
+                cursor += count;
+            }
+        } else {
+            let mesh = export.whole.get_or_insert_with(WaterMesh::default);
+            for tri in &shape.triangles {
+                mesh.push_triangle([point(tri[0])?, point(tri[1])?, point(tri[2])?]);
+            }
+        }
+    }
+    export.segmented.retain(|_, mesh| !mesh.indices.is_empty());
+    if export
+        .whole
+        .as_ref()
+        .is_some_and(|mesh| mesh.indices.is_empty())
+    {
+        export.whole = None;
+    }
+    Ok(export)
+}
+
 /// What one block needs to become a chunk.
 pub struct RetailBlock<'a> {
     pub world: u32,
@@ -415,6 +548,8 @@ pub struct RetailBlock<'a> {
     /// South-west cell of the block, from the file name.
     pub cell: (i32, i32),
     pub land: &'a TerrainLodShape,
+    /// Water shapes under the block's `WATER` node (RF-S9-A4-1).
+    pub water: &'a [&'a TerrainLodShape],
     /// The retail colour map (`<world>.<level>.<x>.<y>.dds`).
     pub colour_dds: &'a [u8],
     /// The retail normal map (`..._n.dds`).
@@ -482,6 +617,7 @@ pub fn compile_block(block: &RetailBlock<'_>) -> Result<(TerrainChunk, BlockStat
     let anchor = ChunkAnchor::new(anchor_axis(rel_x)?, anchor_axis(rel_y)?);
     let key = ChunkKey::new(block.world, tier, anchor);
     let (patches, collapsed_triangles) = cut_land(block.land, block.level)?;
+    let water = extract_water(block.water, block.level, block.cell)?;
     let colour = convert_first_mip(block.colour_dds, TextureEncoding::ColorSrgb, None)
         .wrap_err("the colour map cannot be converted")?;
     let normal = convert_normal_map(block.normal_dds, RETAIL_NORMAL_AXES)?;
@@ -506,20 +642,28 @@ pub fn compile_block(block: &RetailBlock<'_>) -> Result<(TerrainChunk, BlockStat
         None
     };
     let glb = match &whole {
-        Some((mesh, _)) => emit_block_glb(key, mesh, &colour, &normal)?,
-        None => emit_glb(key, block.cell, &cells, &patches, &colour, &normal)?,
+        Some((mesh, _)) => emit_block_glb(key, mesh, &water, &colour, &normal)?,
+        None => emit_glb(key, block.cell, &cells, &patches, &water, &colour, &normal)?,
     };
     let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
     let drawn: Vec<&QuadrantPatch> = match &whole {
         Some((mesh, _)) => vec![mesh],
         None => patches.values().collect(),
     };
-    for patch in &drawn {
-        for position in &patch.positions {
-            for axis in 0..3 {
-                min[axis] = min[axis].min(position[axis]);
-                max[axis] = max[axis].max(position[axis]);
-            }
+    for position in drawn
+        .iter()
+        .flat_map(|patch| patch.positions.iter())
+        .chain(
+            water
+                .segmented
+                .values()
+                .flat_map(|mesh| mesh.positions.iter()),
+        )
+        .chain(water.whole.iter().flat_map(|mesh| mesh.positions.iter()))
+    {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(position[axis]);
+            max[axis] = max[axis].max(position[axis]);
         }
     }
     // Database bounds are world-space; the vertices stay chunk-local.
@@ -572,6 +716,7 @@ fn emit_glb(
     south_west: (i32, i32),
     cells: &[(i32, i32)],
     patches: &BlockPatches,
+    water: &WaterExport,
     colour: &[u8],
     normal: &[u8],
 ) -> Result<Vec<u8>> {
@@ -584,29 +729,49 @@ fn emit_glb(
     );
     let (mut positions, mut uvs, mut indices): (Vec<f32>, Vec<f32>, Vec<u32>) = Default::default();
     let mut ranges = Vec::new(); // vertex start, vertex count, index start, index count, min, max
-    for patch in patches.values() {
-        let (vertex_start, index_start) = (positions.len() / 3, indices.len());
-        let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-        for position in &patch.positions {
-            for axis in 0..3 {
-                min[axis] = min[axis].min(position[axis]);
-                max[axis] = max[axis].max(position[axis]);
+    let mut push_geometry =
+        |mesh_positions: &[[f32; 3]], mesh_uvs: &[[f32; 2]], mesh_indices: &[u32]| {
+            let (vertex_start, index_start) = (positions.len() / 3, indices.len());
+            let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for position in mesh_positions {
+                for axis in 0..3 {
+                    min[axis] = min[axis].min(position[axis]);
+                    max[axis] = max[axis].max(position[axis]);
+                }
+                positions.extend(position);
             }
-            positions.extend(position);
-        }
-        for uv in &patch.uvs {
-            uvs.extend(uv);
-        }
-        indices.extend(&patch.indices);
-        ranges.push((
-            vertex_start,
-            patch.positions.len(),
-            index_start,
-            patch.indices.len(),
-            min,
-            max,
-        ));
+            for uv in mesh_uvs {
+                uvs.extend(uv);
+            }
+            indices.extend(mesh_indices);
+            let range = (
+                vertex_start,
+                mesh_positions.len(),
+                index_start,
+                mesh_indices.len(),
+                min,
+                max,
+            );
+            ranges.push(range);
+            ranges.len() - 1
+        };
+    for patch in patches.values() {
+        push_geometry(&patch.positions, &patch.uvs, &patch.indices);
     }
+    let water_segmented_ranges: Vec<((i32, i32), usize)> = water
+        .segmented
+        .iter()
+        .map(|(&cell, mesh)| {
+            (
+                cell,
+                push_geometry(&mesh.positions, &mesh.uvs, &mesh.indices),
+            )
+        })
+        .collect();
+    let water_whole_range = water
+        .whole
+        .as_ref()
+        .map(|mesh| push_geometry(&mesh.positions, &mesh.uvs, &mesh.indices));
     let (binary, views) = pack_buffers(&positions, &uvs, &indices, colour, normal);
 
     let patch_order: HashMap<(u32, u32, u8), usize> = patches
@@ -680,8 +845,44 @@ fn emit_glb(
         meshes.len() == patches.len(),
         "chunk {key:?} left patches without a cell"
     );
+    let mut push_water_mesh = |name: String, range_index: usize| {
+        let (vertex_start, vertex_count, index_start, index_count, min, max) = ranges[range_index];
+        let base = accessors.len();
+        accessors.push(serde_json::json!({ "bufferView": 0, "byteOffset": vertex_start * 12, "componentType": 5126, "count": vertex_count, "type": "VEC3", "min": min, "max": max }));
+        accessors.push(serde_json::json!({ "bufferView": 1, "byteOffset": vertex_start * 12, "componentType": 5126, "count": vertex_count, "type": "VEC3" }));
+        accessors.push(serde_json::json!({ "bufferView": 2, "byteOffset": vertex_start * 8, "componentType": 5126, "count": vertex_count, "type": "VEC2" }));
+        accessors.push(serde_json::json!({ "bufferView": 3, "byteOffset": vertex_start * 16, "componentType": 5126, "count": vertex_count, "type": "VEC4" }));
+        accessors.push(serde_json::json!({ "bufferView": 4, "byteOffset": index_start * 4, "componentType": 5125, "count": index_count, "type": "SCALAR" }));
+        cell_nodes.push(node_list.len());
+        node_list.push(serde_json::json!({
+            "name": name,
+            "mesh": meshes.len(),
+        }));
+        meshes.push(serde_json::json!({
+            "name": name,
+            "primitives": [{
+                "attributes": { "POSITION": base, "NORMAL": base + 1, "TEXCOORD_0": base + 2, "TANGENT": base + 3 },
+                "indices": base + 4,
+                "material": 1,
+            }],
+        }));
+    };
+    for ((grid_x, grid_y), range_index) in water_segmented_ranges {
+        push_water_mesh(nodes::water_cell(grid_x, grid_y), range_index);
+    }
+    if let Some(range_index) = water_whole_range {
+        push_water_mesh(nodes::water_block().to_owned(), range_index);
+    }
     node_list[0]["children"] = serde_json::json!(cell_nodes);
-    finish_glb(&chunk_name, node_list, meshes, accessors, views, binary)
+    finish_glb(
+        &chunk_name,
+        node_list,
+        meshes,
+        accessors,
+        views,
+        binary,
+        !water.is_empty(),
+    )
 }
 
 /// Packs the seven buffer views every chunk has: 0 positions, 1 normals, 2 UVs, 3 tangents,
@@ -734,7 +935,21 @@ fn finish_glb(
     accessors: Vec<serde_json::Value>,
     views: Vec<serde_json::Value>,
     binary: Vec<u8>,
+    has_water: bool,
 ) -> Result<Vec<u8>> {
+    let mut materials = vec![serde_json::json!({
+        "name": RETAIL_TERRAIN_MATERIAL_NAME,
+        "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 1.0], "baseColorTexture": { "index": 0 }, "metallicFactor": 0.0, "roughnessFactor": 0.92 },
+        "normalTexture": { "index": 1 },
+        "doubleSided": true,
+    })];
+    if has_water {
+        materials.push(serde_json::json!({
+            "name": RETAIL_WATER_MATERIAL_NAME,
+            "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.1 },
+            "doubleSided": true,
+        }));
+    }
     let json = serde_json::json!({
         "asset": { "version": "2.0", "generator": GENERATOR },
         "extensionsUsed": ["KHR_texture_basisu"],
@@ -754,12 +969,7 @@ fn finish_glb(
             { "source": 0, "sampler": 0, "extensions": { "KHR_texture_basisu": { "source": 0 } } },
             { "source": 1, "sampler": 0, "extensions": { "KHR_texture_basisu": { "source": 1 } } },
         ],
-        "materials": [{
-            "name": RETAIL_TERRAIN_MATERIAL_NAME,
-            "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 1.0], "baseColorTexture": { "index": 0 }, "metallicFactor": 0.0, "roughnessFactor": 0.92 },
-            "normalTexture": { "index": 1 },
-            "doubleSided": true,
-        }],
+        "materials": materials,
     });
     let mut json_bytes = serde_json::to_vec(&json)?;
     while !json_bytes.len().is_multiple_of(4) {
@@ -780,52 +990,95 @@ fn finish_glb(
 }
 
 /// Writes the GLB of a block that is drawn whole: node 0 is the scene root with the
-/// Creation-to-glTF axis rotation, and its only child is the `terrain_block` node with one mesh of
-/// one primitive. There are no source-cell, group or quadrant nodes (RF-S9-A3-9, unreviewed
-/// transfer): the runtime never hides part of such a block.
+/// Creation-to-glTF axis rotation, followed by the `terrain_block` node and an optional
+/// `water_block` node when the `.btr` has `WATER` geometry. There are no source-cell, group or
+/// quadrant nodes (RF-S9-A3-9, unreviewed transfer): the runtime never hides part of such a block.
 fn emit_block_glb(
     key: ChunkKey,
     mesh: &QuadrantPatch,
+    water: &WaterExport,
     colour: &[u8],
     normal: &[u8],
 ) -> Result<Vec<u8>> {
     let side = key.tier.side_cells();
-    let positions: Vec<f32> = mesh.positions.iter().flatten().copied().collect();
-    let uvs: Vec<f32> = mesh.uvs.iter().flatten().copied().collect();
-    let (binary, views) = pack_buffers(&positions, &uvs, &mesh.indices, colour, normal);
-    let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for position in &mesh.positions {
-        for axis in 0..3 {
-            min[axis] = min[axis].min(position[axis]);
-            max[axis] = max[axis].max(position[axis]);
+    let mut positions: Vec<f32> = Vec::new();
+    let mut uvs: Vec<f32> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut accessors = Vec::new();
+    let mut push_geometry_range = |mesh_positions: &[[f32; 3]],
+                                   mesh_uvs: &[[f32; 2]],
+                                   mesh_indices: &[u32]| {
+        let (vertex_start, index_start) = (positions.len() / 3, indices.len());
+        let (mut min, mut max) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for position in mesh_positions {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(position[axis]);
+                max[axis] = max[axis].max(position[axis]);
+            }
+            positions.extend(position);
         }
-    }
-    let count = mesh.positions.len();
+        for uv in mesh_uvs {
+            uvs.extend(uv);
+        }
+        indices.extend(mesh_indices);
+        let count = mesh_positions.len();
+        let base = accessors.len();
+        accessors.push(serde_json::json!({ "bufferView": 0, "byteOffset": vertex_start * 12, "componentType": 5126, "count": count, "type": "VEC3", "min": min, "max": max }));
+        accessors.push(serde_json::json!({ "bufferView": 1, "byteOffset": vertex_start * 12, "componentType": 5126, "count": count, "type": "VEC3" }));
+        accessors.push(serde_json::json!({ "bufferView": 2, "byteOffset": vertex_start * 8, "componentType": 5126, "count": count, "type": "VEC2" }));
+        accessors.push(serde_json::json!({ "bufferView": 3, "byteOffset": vertex_start * 16, "componentType": 5126, "count": count, "type": "VEC4" }));
+        accessors.push(serde_json::json!({ "bufferView": 4, "byteOffset": index_start * 4, "componentType": 5125, "count": mesh_indices.len(), "type": "SCALAR" }));
+        base
+    };
+
+    let terrain_base = push_geometry_range(&mesh.positions, &mesh.uvs, &mesh.indices);
     let chunk_name = format!("chunk_{}_{}_{}", side, key.anchor.x, key.anchor.y);
-    let node_list = vec![
+    let mut children = vec![1usize];
+    let mut node_list = vec![
         serde_json::json!({
             "name": chunk_name,
             "matrix": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
-            "children": [1],
+            "children": [],
         }),
         serde_json::json!({ "name": nodes::terrain_block(), "mesh": 0 }),
     ];
-    let accessors = vec![
-        serde_json::json!({ "bufferView": 0, "byteOffset": 0, "componentType": 5126, "count": count, "type": "VEC3", "min": min, "max": max }),
-        serde_json::json!({ "bufferView": 1, "byteOffset": 0, "componentType": 5126, "count": count, "type": "VEC3" }),
-        serde_json::json!({ "bufferView": 2, "byteOffset": 0, "componentType": 5126, "count": count, "type": "VEC2" }),
-        serde_json::json!({ "bufferView": 3, "byteOffset": 0, "componentType": 5126, "count": count, "type": "VEC4" }),
-        serde_json::json!({ "bufferView": 4, "byteOffset": 0, "componentType": 5125, "count": mesh.indices.len(), "type": "SCALAR" }),
-    ];
-    let meshes = vec![serde_json::json!({
+    let mut meshes = vec![serde_json::json!({
         "name": format!("terrain_block_{}_{}_{}", side, key.anchor.x, key.anchor.y),
         "primitives": [{
-            "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TANGENT": 3 },
-            "indices": 4,
+            "attributes": { "POSITION": terrain_base, "NORMAL": terrain_base + 1, "TEXCOORD_0": terrain_base + 2, "TANGENT": terrain_base + 3 },
+            "indices": terrain_base + 4,
             "material": 0,
         }],
     })];
-    finish_glb(&chunk_name, node_list, meshes, accessors, views, binary)
+    let has_water = water.whole.is_some();
+    if let Some(water_mesh) = &water.whole {
+        let water_base =
+            push_geometry_range(&water_mesh.positions, &water_mesh.uvs, &water_mesh.indices);
+        children.push(node_list.len());
+        node_list.push(serde_json::json!({
+            "name": nodes::water_block(),
+            "mesh": meshes.len(),
+        }));
+        meshes.push(serde_json::json!({
+            "name": nodes::water_block(),
+            "primitives": [{
+                "attributes": { "POSITION": water_base, "NORMAL": water_base + 1, "TEXCOORD_0": water_base + 2, "TANGENT": water_base + 3 },
+                "indices": water_base + 4,
+                "material": 1,
+            }],
+        }));
+    }
+    node_list[0]["children"] = serde_json::json!(children);
+    let (binary, views) = pack_buffers(&positions, &uvs, &indices, colour, normal);
+    finish_glb(
+        &chunk_name,
+        node_list,
+        meshes,
+        accessors,
+        views,
+        binary,
+        has_water,
+    )
 }
 
 /// Checks a chunk written by [`compile_block`]: the container, every accessor and view range, every
@@ -915,14 +1168,20 @@ pub(crate) fn validate_glb(json: &serde_json::Value, binary: &[u8]) -> Result<()
         accessors.len() == meshes.len() * 5,
         "retail terrain GLB must have five accessors per mesh"
     );
+    let materials = array("materials")?;
+    ensure!(
+        (1..=2).contains(&materials.len()),
+        "retail terrain GLB must have 1 or 2 materials"
+    );
     for (mesh_index, mesh) in meshes.iter().enumerate() {
         let primitives = mesh["primitives"].as_array().filter(|p| p.len() == 1);
         let primitive = primitives
             .ok_or_else(|| eyre!("mesh {mesh_index} must have one primitive"))?[0]
             .clone();
+        let mat_index = number(&primitive["material"], "mesh material")?;
         ensure!(
-            primitive["material"] == 0,
-            "mesh {mesh_index} must use the terrain material"
+            mat_index < materials.len(),
+            "mesh {mesh_index} references missing material {mat_index}"
         );
         let attributes = primitive["attributes"]
             .as_object()
@@ -1047,25 +1306,106 @@ pub(crate) fn validate_glb(json: &serde_json::Value, binary: &[u8]) -> Result<()
             .collect()
     };
     let root_children = child_list(node_list.first().ok_or_else(|| eyre!("no nodes"))?)?;
-    // A block drawn whole: the root has one child, the `terrain_block` node, with the only mesh.
-    if let [only] = root_children.as_slice()
-        && node_list[*only]["name"] == nodes::terrain_block()
+    let mut has_water_meshes = false;
+    // A block drawn whole: the root has `terrain_block` and at most one optional `water_block`.
+    if root_children
+        .iter()
+        .any(|&child| node_list[child]["name"] == nodes::terrain_block())
     {
-        ensure!(
-            node_list.len() == 2 && meshes.len() == 1,
-            "a whole-block chunk must have exactly one node under the root and one mesh"
-        );
-        ensure!(
-            number(&node_list[*only]["mesh"], "mesh")? == 0
-                && node_list[*only].get("children").is_none(),
-            "the terrain_block node must carry mesh 0 and no children"
-        );
+        let mut terrain_node = None;
+        let mut water_node = None;
+        for &child in &root_children {
+            let name = node_list[child]["name"].as_str().unwrap_or_default();
+            if name == nodes::terrain_block() {
+                ensure!(terrain_node.is_none(), "terrain_block appears twice");
+                terrain_node = Some(child);
+            } else if name == nodes::water_block() {
+                ensure!(water_node.is_none(), "water_block appears twice");
+                water_node = Some(child);
+            } else {
+                bail!("whole-block chunk has unexpected child node {name:?}");
+            }
+        }
+        let terrain_child = terrain_node.ok_or_else(|| eyre!("missing terrain_block node"))?;
+        if let Some(water_child) = water_node {
+            ensure!(
+                node_list.len() == 3 && meshes.len() == 2,
+                "a whole-block chunk with water must have exactly two nodes under the root and two meshes"
+            );
+            ensure!(
+                number(&node_list[terrain_child]["mesh"], "mesh")? == 0
+                    && node_list[terrain_child].get("children").is_none(),
+                "the terrain_block node must carry mesh 0 and no children"
+            );
+            ensure!(
+                meshes[0]["primitives"][0]["material"] == 0,
+                "terrain mesh 0 must use material 0"
+            );
+            ensure!(
+                number(&node_list[water_child]["mesh"], "water mesh")? == 1
+                    && node_list[water_child].get("children").is_none(),
+                "the water_block node must carry mesh 1 and no children"
+            );
+            ensure!(
+                meshes[1]["primitives"][0]["material"] == 1,
+                "water mesh 1 must use material 1"
+            );
+            has_water_meshes = true;
+        } else {
+            ensure!(
+                node_list.len() == 2 && meshes.len() == 1,
+                "a whole-block chunk must have exactly one node under the root and one mesh"
+            );
+            ensure!(
+                number(&node_list[terrain_child]["mesh"], "mesh")? == 0
+                    && node_list[terrain_child].get("children").is_none(),
+                "the terrain_block node must carry mesh 0 and no children"
+            );
+            ensure!(
+                meshes[0]["primitives"][0]["material"] == 0,
+                "terrain mesh 0 must use material 0"
+            );
+        }
     } else {
         let mut seen_cells = std::collections::BTreeSet::new();
+        let mut seen_water_cells = std::collections::BTreeSet::new();
+        let mut seen_water_block = false;
         let mut used_meshes = vec![false; meshes.len()];
         for cell in root_children {
             // silent-ok: a missing node name fails the next parse, which names the node
             let name = node_list[cell]["name"].as_str().unwrap_or_default();
+            if let Some(grid) = nodes::parse_water_cell(name) {
+                ensure!(
+                    seen_water_cells.insert(grid),
+                    "water cell {grid:?} appears twice"
+                );
+                let mesh = number(&node_list[cell]["mesh"], "water mesh")?;
+                ensure!(
+                    mesh < meshes.len() && !std::mem::replace(&mut used_meshes[mesh], true),
+                    "water mesh {mesh} is out of range or used twice"
+                );
+                ensure!(
+                    meshes[mesh]["primitives"][0]["material"] == 1,
+                    "water mesh {mesh} must use material 1"
+                );
+                has_water_meshes = true;
+                continue;
+            }
+            if name == nodes::water_block() {
+                ensure!(!seen_water_block, "water_block appears twice");
+                seen_water_block = true;
+                let mesh = number(&node_list[cell]["mesh"], "water mesh")?;
+                ensure!(
+                    mesh < meshes.len() && !std::mem::replace(&mut used_meshes[mesh], true),
+                    "water mesh {mesh} is out of range or used twice"
+                );
+                ensure!(
+                    meshes[mesh]["primitives"][0]["material"] == 1,
+                    "water mesh {mesh} must use material 1"
+                );
+                has_water_meshes = true;
+                continue;
+            }
             let grid = nodes::parse_source_cell(name)
                 .ok_or_else(|| eyre!("node {cell} is not a source cell"))?;
             ensure!(seen_cells.insert(grid), "cell {grid:?} appears twice");
@@ -1096,6 +1436,10 @@ pub(crate) fn validate_glb(json: &serde_json::Value, binary: &[u8]) -> Result<()
                     mesh < meshes.len() && !std::mem::replace(&mut used_meshes[mesh], true),
                     "mesh {mesh} is out of range or used twice"
                 );
+                ensure!(
+                    meshes[mesh]["primitives"][0]["material"] == 0,
+                    "terrain mesh {mesh} must use material 0"
+                );
             }
         }
         ensure!(
@@ -1103,7 +1447,13 @@ pub(crate) fn validate_glb(json: &serde_json::Value, binary: &[u8]) -> Result<()
             "a mesh is not reachable from a cell"
         );
     }
-    let materials = array("materials")?;
+    if has_water_meshes {
+        ensure!(
+            materials.len() == 2
+                && materials[1]["name"].as_str() == Some(RETAIL_WATER_MATERIAL_NAME),
+            "retail terrain GLB with water must name material 1 {RETAIL_WATER_MATERIAL_NAME}"
+        );
+    }
     let material = materials
         .first()
         .ok_or_else(|| eyre!("retail terrain GLB has no material"))?;
@@ -1347,6 +1697,7 @@ mod tests {
             level: 4,
             cell: (-96, -96),
             land: &shape,
+            water: &[],
             colour_dds: &dds,
             normal_dds: &dds,
         })
@@ -1367,6 +1718,7 @@ mod tests {
             level: 4,
             cell: (-96, -96),
             land: &shape,
+            water: &[],
             colour_dds: &dds,
             normal_dds: &dds,
         })
@@ -1451,6 +1803,7 @@ mod tests {
             level: 4,
             cell: (-96 + 24, -96 + 24),
             land: &shape,
+            water: &[],
             colour_dds: &colour,
             normal_dds: &normal,
         };
@@ -1482,6 +1835,7 @@ mod tests {
                 level,
                 cell: (side, side),
                 land: &shape,
+                water: &[],
                 colour_dds: &dds,
                 normal_dds: &dds,
             })
@@ -1516,6 +1870,7 @@ mod tests {
             level: 32,
             cell: (0, 0),
             land: &shape,
+            water: &[],
             colour_dds: &dds,
             normal_dds: &dds,
         })
@@ -1569,6 +1924,7 @@ mod tests {
             level: 4,
             cell: (-95, -96),
             land: &shape,
+            water: &[],
             colour_dds: &dds,
             normal_dds: &dds,
         };
@@ -1588,6 +1944,7 @@ mod tests {
                 level: 4,
                 cell: (x, 0),
                 land: &shape,
+                water: &[],
                 colour_dds: &[],
                 normal_dds: &[],
             };
@@ -1611,6 +1968,7 @@ mod tests {
             level: 4,
             cell: (0, 0),
             land: &shape,
+            water: &[],
             colour_dds: &dds,
             normal_dds: &dds,
         })
@@ -1662,6 +2020,7 @@ mod tests {
             level: 4,
             cell: (-96, -96),
             land: &shape,
+            water: &[],
             colour_dds: &dds,
             normal_dds: &dds,
         };
@@ -1676,6 +2035,225 @@ mod tests {
         // Positions come first; turn the first vertex x into NaN.
         damaged[binary_start..binary_start + 4].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(crate::lod::terrain::validate_terrain_glb(&damaged).is_err());
+    }
+
+    fn water_quad_shape(
+        level: u32,
+        x0: f32,
+        y0: f32,
+        z: f32,
+        segments: Vec<crate::lod::retail::btr::TerrainLodSegment>,
+        triangles: Vec<[u16; 3]>,
+        extra_verts: Vec<TerrainLodVertex>,
+    ) -> TerrainLodShape {
+        let mut vertices = vec![
+            TerrainLodVertex {
+                position: [x0, y0, z],
+                uv: None,
+                normal: None,
+                color: None,
+            },
+            TerrainLodVertex {
+                position: [x0 + 512.0, y0, z],
+                uv: None,
+                normal: None,
+                color: None,
+            },
+            TerrainLodVertex {
+                position: [x0 + 512.0, y0 + 512.0, z],
+                uv: None,
+                normal: None,
+                color: None,
+            },
+            TerrainLodVertex {
+                position: [x0, y0 + 512.0, z],
+                uv: None,
+                normal: None,
+                color: None,
+            },
+        ];
+        vertices.extend(extra_verts);
+        TerrainLodShape {
+            block_index: 3,
+            name: None,
+            kind: TerrainLodShapeKind::Water,
+            parent_name: Some("WATER".to_owned()),
+            transformed_ancestor: None,
+            block_type: if segments.is_empty() {
+                "BSTriShape"
+            } else {
+                "BSSubIndexTriShape"
+            },
+            translation: [0.0; 3],
+            rotation_columns: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            scale: level as f32,
+            vertices,
+            triangles,
+            segments,
+            shader: None,
+        }
+    }
+
+    #[test]
+    fn level_4_segmented_water_emits_water_cell_nodes_and_validates() {
+        use crate::lod::retail::btr::TerrainLodSegment;
+
+        let shape = land(4, 4, |_, _| 0.0, 0.0);
+        let dds = bgra_dds([128, 250, 120, 255]);
+        // Slot 0 -> (0, 0), slot 5 -> (1, 1); all other 14 slots empty.
+        let mut segments = vec![
+            TerrainLodSegment {
+                flag: 0,
+                value: 0,
+                num_primitives: 0,
+            };
+            16
+        ];
+        segments[0].num_primitives = 2;
+        segments[5].num_primitives = 2;
+        let extra = vec![
+            TerrainLodVertex {
+                position: [1024.0, 1024.0, -50.0],
+                uv: Some([0.0, 0.0]),
+                normal: None,
+                color: None,
+            },
+            TerrainLodVertex {
+                position: [1536.0, 1024.0, -50.0],
+                uv: Some([1.0, 0.0]),
+                normal: None,
+                color: None,
+            },
+            TerrainLodVertex {
+                position: [1536.0, 1536.0, -50.0],
+                uv: Some([1.0, 1.0]),
+                normal: None,
+                color: None,
+            },
+            TerrainLodVertex {
+                position: [1024.0, 1536.0, -50.0],
+                uv: Some([0.0, 1.0]),
+                normal: None,
+                color: None,
+            },
+        ];
+        let water = water_quad_shape(
+            4,
+            0.0,
+            0.0,
+            -50.0,
+            segments,
+            vec![[0, 1, 2], [0, 2, 3], [4, 5, 6], [4, 6, 7]],
+            extra,
+        );
+        let (chunk, _) = compile_block(&RetailBlock {
+            world: 60,
+            origin: LodOrigin::new(0, 0),
+            level: 4,
+            cell: (0, 0),
+            land: &shape,
+            water: &[&water],
+            colour_dds: &dds,
+            normal_dds: &dds,
+        })
+        .unwrap();
+        crate::lod::terrain::validate_terrain_glb(&chunk.glb).unwrap();
+        let glb = gltf::binary::Glb::from_slice(&chunk.glb).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&glb.json).unwrap();
+        let names: Vec<_> = json["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["name"].as_str())
+            .collect();
+        assert!(names.contains(&"water_cell_0_0"));
+        assert!(names.contains(&"water_cell_1_1"));
+        assert!(!names.contains(&"water_block"));
+        assert_eq!(json["materials"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            json["materials"][1]["name"].as_str(),
+            Some(RETAIL_WATER_MATERIAL_NAME)
+        );
+    }
+
+    #[test]
+    fn level_8_water_emits_whole_water_block_node_and_validates() {
+        let shape = land(8, 8, |_, _| 0.0, 0.0);
+        let dds = bgra_dds([128, 250, 120, 255]);
+        let water = water_quad_shape(
+            8,
+            0.0,
+            0.0,
+            -100.0,
+            Vec::new(),
+            vec![[0, 1, 2], [0, 2, 3]],
+            Vec::new(),
+        );
+        let (chunk, _) = compile_block(&RetailBlock {
+            world: 60,
+            origin: LodOrigin::new(0, 0),
+            level: 8,
+            cell: (0, 0),
+            land: &shape,
+            water: &[&water],
+            colour_dds: &dds,
+            normal_dds: &dds,
+        })
+        .unwrap();
+        crate::lod::terrain::validate_terrain_glb(&chunk.glb).unwrap();
+        let glb = gltf::binary::Glb::from_slice(&chunk.glb).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&glb.json).unwrap();
+        let names: Vec<_> = json["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["name"].as_str())
+            .collect();
+        assert!(names.contains(&"water_block"));
+        assert!(!names.iter().any(|n| n.starts_with("water_cell_")));
+        assert_eq!(json["materials"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn level_32_water_emits_terrain_and_water_block_and_validates() {
+        let shape = land(32, 4, |_, _| 0.0, 0.0);
+        let dds = bgra_dds([128, 250, 120, 255]);
+        let water = water_quad_shape(
+            32,
+            0.0,
+            0.0,
+            -200.0,
+            Vec::new(),
+            vec![[0, 1, 2], [0, 2, 3]],
+            Vec::new(),
+        );
+        let (chunk, _) = compile_block(&RetailBlock {
+            world: 60,
+            origin: LodOrigin::new(0, 0),
+            level: 32,
+            cell: (0, 0),
+            land: &shape,
+            water: &[&water],
+            colour_dds: &dds,
+            normal_dds: &dds,
+        })
+        .unwrap();
+        crate::lod::terrain::validate_terrain_glb(&chunk.glb).unwrap();
+        let glb = gltf::binary::Glb::from_slice(&chunk.glb).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&glb.json).unwrap();
+        let names: Vec<_> = json["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|n| n["name"].as_str())
+            .collect();
+        assert!(names.contains(&nodes::terrain_block()));
+        assert!(names.contains(&nodes::water_block()));
+        assert_eq!(json["materials"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            json["materials"][1]["name"].as_str(),
+            Some(RETAIL_WATER_MATERIAL_NAME)
+        );
     }
 }
 
@@ -1994,6 +2572,7 @@ mod real_data {
                 level,
                 cell,
                 land,
+                water: &[],
                 colour_dds: &colour,
                 normal_dds: &normal,
             })

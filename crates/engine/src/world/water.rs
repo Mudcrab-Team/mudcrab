@@ -50,6 +50,11 @@ impl FlatWaterBody {
         self.surface
     }
 
+    /// Exterior grid cell covered by this water body.
+    pub fn grid(&self) -> IVec2 {
+        self.grid
+    }
+
     /// Only the existing complete exterior LAND height field defines a footprint today.
     /// Interior pools, water without LAND and authored nonrectangular water meshes need geometry
     /// that the current cache does not carry; do not invent coverage for them.

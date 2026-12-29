@@ -223,10 +223,32 @@ pub mod nodes {
         let (x, y) = rest.split_once('_')?;
         Some((x.parse().ok()?, y.parse().ok()?))
     }
+
+    /// Node holding one cell's segmented LOD water mesh on a width-4 retail block.
+    /// Placed directly under the chunk root so cells with water and no terrain do not
+    /// trigger `cell_<x>_<y>` terrain invariants.
+    pub fn water_cell(grid_x: i32, grid_y: i32) -> String {
+        format!("water_cell_{grid_x}_{grid_y}")
+    }
+
+    /// Parses a [`water_cell`](water_cell) name back into its cell coordinates.
+    pub fn parse_water_cell(name: &str) -> Option<(i32, i32)> {
+        let rest = name.strip_prefix("water_cell_")?;
+        let (x, y) = rest.split_once('_')?;
+        Some((x.parse().ok()?, y.parse().ok()?))
+    }
+
+    /// Node holding an unsegmented LOD water mesh for a wider block (level 8 or 16,
+    /// or an unsegmented level-4 water shape).
+    pub const fn water_block() -> &'static str {
+        "water_block"
+    }
 }
 
 /// Material name that identifies a chunk using game-supplied sRGB terrain colour.
 pub const RETAIL_TERRAIN_MATERIAL_NAME: &str = "lod_terrain_retail";
+/// Material name that identifies LOD water shapes imported from retail `.btr` `WATER` nodes.
+pub const RETAIL_WATER_MATERIAL_NAME: &str = "lod_water_retail";
 
 /// Canonical chunk payload path inside the published asset set, relative to
 /// the assets root: `lod/<worldspace-id>/<tier>/cell_<ax>_<ay>.glb`. Lowercase hex
@@ -669,5 +691,17 @@ mod tests {
             decode_tree_block(&encoded[..encoded.len() - 4]),
             Err(TreeBlockCodecError::LengthMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn water_cell_node_names_round_trip_and_reject_malformed() {
+        assert_eq!(nodes::water_cell(4, -7), "water_cell_4_-7");
+        assert_eq!(nodes::parse_water_cell("water_cell_4_-7"), Some((4, -7)));
+        assert_eq!(nodes::parse_water_cell("water_cell_0_0"), Some((0, 0)));
+        assert_eq!(nodes::parse_water_cell("cell_4_-7"), None);
+        assert_eq!(nodes::parse_water_cell("water_block"), None);
+        assert_eq!(nodes::parse_water_cell("water_cell_4"), None);
+        assert_eq!(nodes::parse_water_cell("water_cell_4_abc"), None);
+        assert_eq!(nodes::water_block(), "water_block");
     }
 }

@@ -1306,6 +1306,9 @@ struct WaterSettings {
     sky_colours: [Vec4; 16],
     /// x = the dome's linear brightness scale.
     sky_brightness: Vec4,
+    /// x = 1 for retail `.btr` LOD water (RF-S9-A4), y = `bUseWaterReflections`,
+    /// z = `bUseCubeMapReflections`, w = unused.
+    lod_params: Vec4,
 }
 
 impl Default for WaterExtension {
@@ -1335,6 +1338,7 @@ impl Default for WaterExtension {
                 sky_elevations: [Vec4::ZERO; 4],
                 sky_colours: [Vec4::ZERO; 16],
                 sky_brightness: Vec4::ZERO,
+                lod_params: Vec4::ZERO,
             },
             reflection: None,
             flow_normal: None,
@@ -1413,6 +1417,7 @@ impl WaterExtension {
                 sky_elevations: [Vec4::ZERO; 4],
                 sky_colours: [Vec4::ZERO; 16],
                 sky_brightness: Vec4::ZERO,
+                lod_params: Vec4::ZERO,
             },
             bed_depth: None,
             noise_normal_0: None,
@@ -1424,6 +1429,41 @@ impl WaterExtension {
             flow_map_south_east: None,
             multiplier: [1.0; 3],
         }
+    }
+
+    /// Marks this material as LOD water (RF-S9-A4-1, RF-S9-A4-2, RF-S9-A4-5).
+    pub fn with_lod_mode(mut self, reflections: bool, cubemap: bool) -> Self {
+        self.settings.lod_params = Vec4::new(
+            1.0,
+            f32::from(u8::from(reflections)),
+            f32::from(u8::from(cubemap)),
+            0.0,
+        );
+        if !reflections && !cubemap {
+            self.settings.fresnel_reflectivity.z = 0.0;
+        }
+        self
+    }
+
+    /// Builds the LOD water material from `[Water]` INI flags (`bUseWaterReflections`,
+    /// `bUseCubeMapReflections`).
+    ///
+    /// STAND-IN(#1236): uses near-water default colours and factors until the LOD water constants
+    /// are captured.
+    pub fn for_lod(reflection: Option<Handle<Image>>, reflections: bool, cubemap: bool) -> Self {
+        let mut ext = Self {
+            reflection: if reflections { reflection } else { None },
+            ..Self::default()
+        };
+        ext.settings.fresnel_reflectivity = Vec4::new(
+            DEFAULT_WATER_FRESNEL,
+            DEFAULT_WATER_REFLECTIVITY,
+            if reflections || cubemap { 1.0 } else { 0.0 },
+            crate::world::database::DEFAULT_WATER_REFLECTION_MAGNITUDE,
+        );
+        let sky = cubemap.then(|| crate::sky::SkyUniform::new(&crate::sky::SkyPalette::default()));
+        ext.with_sky(sky.as_ref())
+            .with_lod_mode(reflections, cubemap)
     }
 
     /// x = opacity 0..1, y/z = above-water fog near and far, w = fog amount, as the shader reads them.
@@ -1713,6 +1753,10 @@ impl MaterialExtension for WaterExtension {
     fn fragment_shader() -> ShaderRef {
         "embedded://engine/shaders/water.wgsl".into()
     }
+
+    fn enable_prepass() -> bool {
+        false
+    }
 }
 
 /// The wave phase a capture pins, in seconds: `--water-time` when the run sets it, and the capture
@@ -1745,7 +1789,12 @@ fn wanted_water_settings(
         } else {
             0.0
         };
-        wanted.fresnel_reflectivity.z = if settings.water_reflections {
+        wanted.fresnel_reflectivity.z = if current.settings.lod_params.x > 0.5
+            && current.settings.lod_params.y < 0.5
+            && current.settings.lod_params.z < 0.5
+        {
+            0.0
+        } else if settings.water_reflections {
             settings.water_reflection_strength
         } else {
             0.0
@@ -4900,5 +4949,11 @@ mod water_body_tests {
         let open = shade(&extension, 0.0);
         assert_eq!(open, shade(&extension, texel_for_bed(-1.0e6)));
         assert!(open.1 > 0.99);
+    }
+
+    #[test]
+    fn for_lod_initializes_sky_participation_only_when_cubemap_enabled() {
+        assert!(WaterExtension::for_lod(None, true, true).reflects_sky());
+        assert!(!WaterExtension::for_lod(None, true, false).reflects_sky());
     }
 }
