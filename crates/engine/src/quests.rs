@@ -124,6 +124,8 @@ pub struct QuestStart {
     aliases: BTreeMap<u16, Fill>,
     /// Aliases whose fill accepts disabled references (named `ALFR` or `ALLOW_DISABLED`).
     allows_disabled: BTreeSet<u16>,
+    /// The aliases for a location.
+    location_aliases: BTreeSet<u16>,
     /// Stages with an item that completes the quest, and whether that item has conditions.
     ending: Vec<(i64, bool)>,
     gifts: Vec<(u16, Gift, Holder)>,
@@ -323,6 +325,9 @@ impl QuestStart {
         let Some(id) = alias.id else {
             return;
         };
+        if alias.is_location {
+            self.location_aliases.insert(id);
+        }
         let fill = match alias.fills.as_slice() {
             // Nothing fills it, unless an earlier alias was forced into it.
             [] => self.aliases.get(&id).copied().unwrap_or(Fill::Empty), // silent-ok: an alias that nothing filled is empty.
@@ -576,6 +581,14 @@ impl QuestStart {
             Fill::Location(location) => Some((*alias, *location)),
             _ => None,
         })
+    }
+
+    /// The aliases that are known to stay empty, and whether each one is for a location.
+    pub fn empty_aliases(&self) -> impl Iterator<Item = (u16, bool)> + '_ {
+        self.aliases
+            .iter()
+            .filter(|(_, fill)| **fill == Fill::Empty)
+            .map(|(alias, _)| (*alias, self.location_aliases.contains(alias)))
     }
 
     /// The aliases with a known reference, and whether each alias accepts a disabled reference.

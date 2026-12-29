@@ -218,15 +218,16 @@ function Runtime:scripts_of(value)
 end
 
 -- The one other script of the form that has a method. Two of them are a fault, because the
--- type that the calling script means is not known here.
+-- type that the calling script means is not known here. The second result tells of that.
 function Runtime:sibling_with(target, name)
     local found = nil
     for _, script in ipairs(self:scripts_of(target)) do
         local state = script.__state or script.__autoState or ""
-        if script ~= target and self:find_method(script, state, name) ~= nil then
+        if not rawequal(script, target) and self:find_method(script, state, name) ~= nil then
             if found ~= nil then
-                return self:fault("two scripts of one form have " .. name .. ": "
+                self:fault("two scripts of one form have " .. name .. ": "
                     .. tostring(found.__name) .. " and " .. tostring(script.__name))
+                return nil, true
             end
             found = script
         end
@@ -313,9 +314,10 @@ function Runtime:set_property(target, name, value)
     if type(setter) == "function" then
         setter(target, value)
     else
-        local sibling = self:sibling_with(target, "set_" .. name)
+        local sibling, ambiguous = self:sibling_with(target, "set_" .. name)
         if sibling ~= nil then return self:set_property(sibling, name, value) end
-        self:set_field(target, name, value)
+        -- A field here would hide that neither property changed.
+        if not ambiguous then self:set_field(target, name, value) end
     end
 end
 
@@ -453,6 +455,18 @@ function Runtime:fill_variables(object, class)
     end
 end
 
+-- A form can have several scripts and a proxy. For Papyrus they are all the same form.
+local function same_form(one, other)
+    local form_id = rawget(one, "__form_id")
+    return form_id ~= nil and form_id == rawget(other, "__form_id")
+        and rawget(one, "__alias_id") == rawget(other, "__alias_id")
+end
+
+local function compare_by_form(object)
+    local meta = getmetatable(object)
+    if type(meta) == "table" and not table.isfrozen(meta) then rawset(meta, "__eq", same_form) end
+end
+
 -- Create one script object for a form. The object keeps its form id in `__form_id`,
 -- which natives read to find the form in the host's world.
 function Runtime:instantiate(class_name, form_id)
@@ -468,6 +482,7 @@ function Runtime:instantiate(class_name, form_id)
         object = setmetatable({ __runtime = self }, { __index = class })
     end
     rawset(object, "__form_id", form_id)
+    compare_by_form(object)
     local list = self.objects[form_id]
     if list == nil then
         list = {}
@@ -511,6 +526,7 @@ function Runtime:proxy(form_id, class_name)
                 if rawget(proxy, key) == nil then rawset(proxy, key, value) end
             end
             setmetatable(proxy, getmetatable(fresh))
+            compare_by_form(proxy)
         end
         return proxy
     end
@@ -524,6 +540,7 @@ function Runtime:proxy(form_id, class_name)
         proxy = setmetatable({ __runtime = self }, { __index = class })
     end
     rawset(proxy, "__form_id", form_id)
+    compare_by_form(proxy)
     self.proxies[form_id] = proxy
     return proxy
 end

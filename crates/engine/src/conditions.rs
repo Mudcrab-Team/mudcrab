@@ -1766,7 +1766,7 @@ pub fn actor_value_number(name: &str) -> Option<i32> {
     if let Some(number) = name.strip_prefix("variable") {
         // silent-ok: another name that starts like this has no number here.
         let number = number.parse::<i32>().ok()?;
-        return (1..=10).contains(&number).then_some(67 + number);
+        return (1..=10).contains(&number).then(|| 67 + number);
     }
     let position = FIRST.iter().position(|known| *known == name)?;
     i32::try_from(position).ok() // silent-ok: the list is short.
@@ -3797,6 +3797,7 @@ mod tests {
         assert_eq!(number("WaitingForPlayer"), 95);
         assert_eq!(number("health"), 24);
         assert_eq!(actor_value_number("Variable11"), None);
+        assert_eq!(actor_value_number("Variable2147483647"), None);
         for (name, base) in [
             ("Aggression", 1.0),
             ("Confidence", 0.0),

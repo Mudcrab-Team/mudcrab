@@ -975,6 +975,28 @@ fn truncated_top_level_ctda_marks_top_level_rejected() {
     assert!(sections.effect_indices.is_empty());
 }
 
+/// A quest whose payload was cut has no known conditions, also when the rest is too short for a tag.
+#[test]
+fn a_cut_payload_leaves_the_conditions_unknown_unless_another_field_was_cut() {
+    let canonical = super::records::RawRecord {
+        record_type: *b"QUST",
+        flags: 0,
+        form_id: 0x800,
+        subrecords: Vec::new(),
+        cell_form_id: None,
+        worldspace_form_id: None,
+        load_order: 0,
+    };
+    let top_level = |payload: &[u8], complete| {
+        super::perks::inhouse_rejected_conditions(payload, &canonical, &[], complete, None)
+            .top_level
+    };
+    assert!(top_level(b"CTD", false));
+    assert!(top_level(b"CTDA\x20", false));
+    assert!(!top_level(b"FULL\x20", false));
+    assert!(!top_level(b"", true));
+}
+
 #[test]
 fn truncated_trailing_prke_records_omission_without_surviving_effect_block() {
     let mut raw_payload = perks::prefix(5);
