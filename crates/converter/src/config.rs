@@ -239,13 +239,7 @@ impl PipelineConfig {
         if let Some(dir) = &self.cache_dir {
             return dir.clone();
         }
-        let file_name = self
-            .output_dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("modern_assets");
-        self.output_dir
-            .with_file_name(format!("{file_name}.assets-cache"))
+        default_ingestion_cache_dir(&self.output_dir)
     }
 
     /// Checks that the directories and settings can be used for a run.
@@ -351,31 +345,7 @@ impl PipelineConfig {
         }
         check_output_dir(&self.output_dir)?;
         if let Some(staging) = &self.resume_staging {
-            color_eyre::eyre::ensure!(
-                staging.is_dir(),
-                "resume staging directory does not exist: {}",
-                staging.display()
-            );
-            let output_name = self
-                .output_dir
-                .file_name()
-                .and_then(|name| name.to_str())
-                .ok_or_else(|| color_eyre::eyre::eyre!("output directory has no valid name"))?;
-            let staging_name = staging
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or_default();
-            color_eyre::eyre::ensure!(
-                staging_name.starts_with(&format!("{output_name}.staging-")),
-                "resume directory is not a staging directory for {}",
-                self.output_dir.display()
-            );
-            let output_parent = parent_or_cwd(&self.output_dir);
-            let staging_parent = parent_or_cwd(staging);
-            color_eyre::eyre::ensure!(
-                std::fs::canonicalize(output_parent)? == std::fs::canonicalize(staging_parent)?,
-                "resume directory must share the output directory parent"
-            );
+            verify_resumable_staging(&self.output_dir, staging)?;
             // The persistent cache is written after publishing, just before staging is removed,
             // so a cache folder inside the resume folder would be deleted with it.
             let cache = self.ingestion_cache_dir();
@@ -507,31 +477,473 @@ fn resolve_path(path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-/// The staging folder an unfinished conversion into `output` left behind, for
+/// Default persistent ingestion-cache directory beside `output_dir`.
+pub fn default_ingestion_cache_dir(output_dir: &Path) -> PathBuf {
+    let file_name = output_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("modern_assets");
+    output_dir.with_file_name(format!("{file_name}.assets-cache"))
+}
+
+/// Ownership marker file written by the converter inside every staging directory it creates.
+///
+/// A directory name alone does not prove Mudcrab created the folder. Resume discovery,
+/// resume validation, post-publish cleanup, and launcher staging deletion require both
+/// the strict `<output>.staging-<pid>-<stamp>` name and this marker file.
+pub const STAGING_OWNER_FILE: &str = ".mudcrab-staging-owner.json";
+
+const STAGING_OWNER_FORMAT: &str = "mudcrab-conversion-staging-v1";
+const MAX_STAGING_OWNER_BYTES: u64 = 4096;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StagingOwnerMarker {
+    format: String,
+    output_name: String,
+}
+
+/// Why a directory is not a verified Mudcrab staging directory.
+#[derive(Debug)]
+pub enum StagingDirError {
+    /// The path does not exist.
+    NotFound(PathBuf),
+    /// The path is a file or symlink rather than a real directory.
+    NotADirectory(PathBuf),
+    /// The directory name does not match `<output>.staging-<pid>-<stamp>`.
+    InvalidName {
+        path: PathBuf,
+        output: Option<PathBuf>,
+    },
+    /// The directory does not share the output directory's parent folder.
+    DifferentParent { path: PathBuf, output: PathBuf },
+    /// The directory has no [`STAGING_OWNER_FILE`], so Mudcrab cannot prove it created it.
+    MissingOwnerMarker(PathBuf),
+    /// The ownership marker is a symlink, unreadable, malformed, or names another output.
+    InvalidOwnerMarker { path: PathBuf, reason: String },
+    /// Filesystem metadata could not be inspected.
+    Unreadable {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// Deleting a verified staging directory failed.
+    RemoveFailed {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+impl fmt::Display for StagingDirError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(path) => {
+                write!(f, "staging directory does not exist: {}", path.display())
+            }
+            Self::NotADirectory(path) => write!(
+                f,
+                "{} is not a real directory; files and symlinks are refused as staging folders",
+                path.display()
+            ),
+            Self::InvalidName {
+                path,
+                output: Some(output),
+            } => write!(
+                f,
+                "{} is not a Mudcrab staging directory for {} (expected `<output>.staging-<pid>-<stamp>`)",
+                path.display(),
+                output.display()
+            ),
+            Self::InvalidName { path, output: None } => write!(
+                f,
+                "{} does not have a Mudcrab staging directory name (`<output>.staging-<pid>-<stamp>`)",
+                path.display()
+            ),
+            Self::DifferentParent { path, output } => write!(
+                f,
+                "resume directory {} must share the parent folder of {}",
+                path.display(),
+                output.display()
+            ),
+            Self::MissingOwnerMarker(path) => write!(
+                f,
+                "{} has no Mudcrab staging ownership marker ({STAGING_OWNER_FILE}), so Mudcrab cannot prove it created this folder (it may be unrelated or left by an older converter); Mudcrab will not resume or delete it — start a fresh conversion, and remove the folder yourself only after checking its contents",
+                path.display()
+            ),
+            Self::InvalidOwnerMarker { path, reason } => write!(
+                f,
+                "{} has an invalid Mudcrab staging ownership marker ({reason}); Mudcrab will not resume or delete it",
+                path.display()
+            ),
+            Self::Unreadable { path, source } => write!(
+                f,
+                "cannot inspect staging directory {}: {source}",
+                path.display()
+            ),
+            Self::RemoveFailed { path, source } => write!(
+                f,
+                "cannot delete staging directory {}: {source}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for StagingDirError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Unreadable { source, .. } | Self::RemoveFailed { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+/// What [`discover_staging`] found beside an output directory.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StagingDiscovery {
+    /// Newest verified Mudcrab staging directory, if any.
+    pub resumable: Option<PathBuf>,
+    /// Number of older verified Mudcrab staging directories left untouched.
+    pub older_verified: usize,
+    /// Directories matching `<output>.staging-<pid>-<stamp>` without a valid Mudcrab
+    /// ownership marker (for example, staging left by an older converter or an unrelated
+    /// folder with a matching numeric suffix). Never resumed or deleted automatically.
+    pub unverified: Vec<PathBuf>,
+}
+
+/// Parses `<prefix>.staging-<pid>-<stamp>` where `<pid>` is a `u32` of ASCII digits
+/// and `<stamp>` is a `u128` of ASCII digits.
+fn parse_staging_dir_name(name: &str) -> Option<(&str, u32, u128, &str)> {
+    let (prefix, suffix) = name.rsplit_once(".staging-")?;
+    if prefix.is_empty() {
+        return None;
+    }
+    let (pid_str, stamp_str) = suffix.split_once('-')?;
+    if pid_str.is_empty()
+        || stamp_str.is_empty()
+        || !pid_str.bytes().all(|byte| byte.is_ascii_digit())
+        || !stamp_str.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return None;
+    };
+    let Ok(stamp) = stamp_str.parse::<u128>() else {
+        return None;
+    };
+    Some((prefix, pid, stamp, suffix))
+}
+
+/// Whether `expected_prefix` refers to the same staging folder on disk as `staging`
+/// (whose on-disk name is `<actual_prefix>.staging-<suffix>`).
+///
+/// Exact names always match. ASCII case differences match only when the filesystem
+/// resolves `<expected_prefix>.staging-<suffix>` to the same canonical directory as
+/// `staging`, supporting Windows NTFS and case-insensitive macOS APFS without matching
+/// distinct directories on case-sensitive filesystems.
+fn staging_prefix_matches(
+    staging: &Path,
+    actual_prefix: &str,
+    suffix: &str,
+    expected_prefix: &str,
+) -> bool {
+    if actual_prefix == expected_prefix {
+        return true;
+    }
+    if !actual_prefix.eq_ignore_ascii_case(expected_prefix) {
+        return false;
+    }
+    let alternate = staging.with_file_name(format!("{expected_prefix}.staging-{suffix}"));
+    if !std::fs::symlink_metadata(&alternate).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
+    match (
+        std::fs::canonicalize(&alternate),
+        std::fs::canonicalize(staging),
+    ) {
+        (Ok(lhs), Ok(rhs)) => lhs == rhs,
+        _ => false,
+    }
+}
+
+/// Writes the Mudcrab staging ownership marker inside `staging` for `output`.
+///
+/// Uses `create_new` so it never overwrites an existing file or follows a symlink at the
+/// marker path.
+pub fn write_staging_owner_marker(staging: &Path, output: &Path) -> std::io::Result<()> {
+    let Some(output_name) = output.file_name().and_then(|name| name.to_str()) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("output directory {} has no valid name", output.display()),
+        ));
+    };
+    if output_name.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("output directory {} has an empty name", output.display()),
+        ));
+    }
+    let marker = StagingOwnerMarker {
+        format: STAGING_OWNER_FORMAT.to_owned(),
+        output_name: output_name.to_owned(),
+    };
+    let bytes = serde_json::to_vec(&marker).map_err(std::io::Error::other)?;
+    let marker_path = staging.join(STAGING_OWNER_FILE);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker_path)?;
+    std::io::Write::write_all(&mut file, &bytes)?;
+    Ok(())
+}
+
+fn verify_staging_marker(
+    staging: &Path,
+    actual_prefix: &str,
+    suffix: &str,
+    expected_output_name: Option<&str>,
+) -> Result<(), StagingDirError> {
+    let marker_path = staging.join(STAGING_OWNER_FILE);
+    let metadata = match std::fs::symlink_metadata(&marker_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StagingDirError::MissingOwnerMarker(staging.to_path_buf()));
+        }
+        Err(error) => {
+            return Err(StagingDirError::InvalidOwnerMarker {
+                path: staging.to_path_buf(),
+                reason: format!("cannot inspect {STAGING_OWNER_FILE}: {error}"),
+            });
+        }
+    };
+    if !metadata.is_file() {
+        return Err(StagingDirError::InvalidOwnerMarker {
+            path: staging.to_path_buf(),
+            reason: format!("{STAGING_OWNER_FILE} is not a regular file"),
+        });
+    }
+    if metadata.len() > MAX_STAGING_OWNER_BYTES {
+        return Err(StagingDirError::InvalidOwnerMarker {
+            path: staging.to_path_buf(),
+            reason: format!("{STAGING_OWNER_FILE} exceeds {MAX_STAGING_OWNER_BYTES} bytes"),
+        });
+    }
+    let bytes =
+        std::fs::read(&marker_path).map_err(|error| StagingDirError::InvalidOwnerMarker {
+            path: staging.to_path_buf(),
+            reason: format!("cannot read {STAGING_OWNER_FILE}: {error}"),
+        })?;
+    let marker: StagingOwnerMarker =
+        serde_json::from_slice(&bytes).map_err(|error| StagingDirError::InvalidOwnerMarker {
+            path: staging.to_path_buf(),
+            reason: format!("invalid {STAGING_OWNER_FILE}: {error}"),
+        })?;
+    if marker.format != STAGING_OWNER_FORMAT {
+        return Err(StagingDirError::InvalidOwnerMarker {
+            path: staging.to_path_buf(),
+            reason: format!("unsupported staging marker format {:?}", marker.format),
+        });
+    }
+    if marker.output_name.is_empty()
+        || !staging_prefix_matches(staging, actual_prefix, suffix, &marker.output_name)
+    {
+        return Err(StagingDirError::InvalidOwnerMarker {
+            path: staging.to_path_buf(),
+            reason: format!(
+                "{STAGING_OWNER_FILE} names output {:?}, which does not match {}",
+                marker.output_name,
+                staging.display()
+            ),
+        });
+    }
+    if let Some(expected) = expected_output_name
+        && !staging_prefix_matches(staging, actual_prefix, suffix, expected)
+    {
+        return Err(StagingDirError::InvalidOwnerMarker {
+            path: staging.to_path_buf(),
+            reason: format!(
+                "{STAGING_OWNER_FILE} does not match target output {:?}",
+                expected
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Checks that `staging` is a real Mudcrab staging directory (not a symlink) with a
+/// strict `<prefix>.staging-<pid>-<stamp>` name and a valid ownership marker matching
+/// its name.
+pub fn verify_owned_staging_dir(staging: &Path) -> Result<(), StagingDirError> {
+    let metadata = match std::fs::symlink_metadata(staging) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StagingDirError::NotFound(staging.to_path_buf()));
+        }
+        Err(source) => {
+            return Err(StagingDirError::Unreadable {
+                path: staging.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if !metadata.is_dir() {
+        return Err(StagingDirError::NotADirectory(staging.to_path_buf()));
+    }
+    let Some(staging_name) = staging.file_name().and_then(|name| name.to_str()) else {
+        return Err(StagingDirError::InvalidName {
+            path: staging.to_path_buf(),
+            output: None,
+        });
+    };
+    let Some((prefix, _pid, _stamp, suffix)) = parse_staging_dir_name(staging_name) else {
+        return Err(StagingDirError::InvalidName {
+            path: staging.to_path_buf(),
+            output: None,
+        });
+    };
+    verify_staging_marker(staging, prefix, suffix, None)
+}
+
+/// Checks that `staging` is a verified Mudcrab staging directory belonging to `output`:
+/// a real directory in `output`'s parent folder, named `<output>.staging-<pid>-<stamp>`,
+/// containing a valid [`STAGING_OWNER_FILE`] matching `output`.
+pub fn verify_resumable_staging(output: &Path, staging: &Path) -> Result<(), StagingDirError> {
+    let metadata = match std::fs::symlink_metadata(staging) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(StagingDirError::NotFound(staging.to_path_buf()));
+        }
+        Err(source) => {
+            return Err(StagingDirError::Unreadable {
+                path: staging.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if !metadata.is_dir() {
+        return Err(StagingDirError::NotADirectory(staging.to_path_buf()));
+    }
+    let Some(output_name) = output.file_name().and_then(|name| name.to_str()) else {
+        return Err(StagingDirError::InvalidName {
+            path: staging.to_path_buf(),
+            output: Some(output.to_path_buf()),
+        });
+    };
+    let Some(staging_name) = staging.file_name().and_then(|name| name.to_str()) else {
+        return Err(StagingDirError::InvalidName {
+            path: staging.to_path_buf(),
+            output: Some(output.to_path_buf()),
+        });
+    };
+    let Some((prefix, _pid, _stamp, suffix)) = parse_staging_dir_name(staging_name) else {
+        return Err(StagingDirError::InvalidName {
+            path: staging.to_path_buf(),
+            output: Some(output.to_path_buf()),
+        });
+    };
+    let output_parent = parent_or_cwd(output);
+    let staging_parent = parent_or_cwd(staging);
+    let canonical_output_parent =
+        std::fs::canonicalize(output_parent).map_err(|source| StagingDirError::Unreadable {
+            path: output_parent.to_path_buf(),
+            source,
+        })?;
+    let canonical_staging_parent =
+        std::fs::canonicalize(staging_parent).map_err(|source| StagingDirError::Unreadable {
+            path: staging_parent.to_path_buf(),
+            source,
+        })?;
+    if canonical_output_parent != canonical_staging_parent {
+        return Err(StagingDirError::DifferentParent {
+            path: staging.to_path_buf(),
+            output: output.to_path_buf(),
+        });
+    }
+    if !staging_prefix_matches(staging, prefix, suffix, output_name) {
+        return Err(StagingDirError::InvalidName {
+            path: staging.to_path_buf(),
+            output: Some(output.to_path_buf()),
+        });
+    }
+    verify_staging_marker(staging, prefix, suffix, Some(output_name))
+}
+
+/// Removes `staging` only after proving Mudcrab created it via [`verify_owned_staging_dir`].
+///
+/// A folder that is already gone counts as deleted (`Ok(())`). Any existing file, symlink,
+/// lookalike folder, or unmarked older-converter staging folder is refused and left intact.
+pub fn delete_staging_dir(staging: &Path) -> Result<(), StagingDirError> {
+    match verify_owned_staging_dir(staging) {
+        Ok(()) => {}
+        Err(StagingDirError::NotFound(_)) => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    match std::fs::remove_dir_all(staging) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(StagingDirError::RemoveFailed {
+            path: staging.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+/// Scans beside `output` for Mudcrab staging directories.
+///
+/// Only real directories with the strict `<output>.staging-<pid>-<stamp>` name and a valid
+/// [`STAGING_OWNER_FILE`] are returned as `resumable`. Directories matching the strict name
+/// without a valid ownership marker (such as staging from an older converter) are listed in
+/// `unverified` so callers can inform the user without resuming or deleting them.
+pub fn discover_staging(output: &Path) -> StagingDiscovery {
+    let Some(output_name) = output.file_name().and_then(|name| name.to_str()) else {
+        return StagingDiscovery::default();
+    };
+    let Ok(entries) = std::fs::read_dir(parent_or_cwd(output)) else {
+        return StagingDiscovery::default();
+    };
+    let mut verified: Vec<(u128, PathBuf)> = Vec::new();
+    let mut unverified: Vec<(u128, PathBuf)> = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some((prefix, _pid, stamp, suffix)) = parse_staging_dir_name(name_str) else {
+            continue;
+        };
+        let path = entry.path();
+        if !staging_prefix_matches(&path, prefix, suffix, output_name) {
+            continue;
+        }
+        match verify_staging_marker(&path, prefix, suffix, Some(output_name)) {
+            Ok(()) => verified.push((stamp, path)),
+            Err(_) => unverified.push((stamp, path)),
+        }
+    }
+    verified.sort();
+    let resumable = verified.pop().map(|(_, newest)| newest);
+    unverified.sort();
+    unverified.reverse();
+    StagingDiscovery {
+        resumable,
+        older_verified: verified.len(),
+        unverified: unverified.into_iter().map(|(_, path)| path).collect(),
+    }
+}
+
+/// The verified staging folder an unfinished conversion into `output` left behind, for
 /// `--resume-staging` (`PipelineConfig::resume_staging`): the newest
-/// `<output>.staging-<pid>-<stamp>` directory beside `output`, and how many
-/// older staging folders were passed over, which a front end can offer to
-/// delete. It checks only what a resume checks before it starts (the name and
-/// the parent folder); the resume itself re-verifies the files inside. Other
-/// folders the converter keeps beside the output are never returned.
+/// `<output>.staging-<pid>-<stamp>` directory beside `output` that carries a valid
+/// [`STAGING_OWNER_FILE`], and how many older verified staging folders were passed over.
+/// Lookalike directories and unmarked older-converter folders are never returned.
 pub fn find_resumable_staging(output: &Path) -> Option<(PathBuf, usize)> {
-    let prefix = format!("{}.staging-", output.file_name()?.to_str()?);
-    let mut candidates: Vec<(u128, PathBuf)> = std::fs::read_dir(parent_or_cwd(output))
-        .ok()?
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let suffix = name.to_str()?.strip_prefix(&prefix)?;
-            // `<pid>-<stamp>`, the stamp in nanoseconds since the epoch; a
-            // folder named some other way sorts oldest.
-            let stamp = suffix.rsplit('-').next()?.parse().unwrap_or(0);
-            Some((stamp, entry.path()))
-        })
-        .collect();
-    candidates.sort();
-    let (_, newest) = candidates.pop()?;
-    Some((newest, candidates.len()))
+    let found = discover_staging(output);
+    found.resumable.map(|newest| (newest, found.older_verified))
 }
 
 // `Path::parent` returns `Some("")` for bare file names, so empty parents
@@ -777,11 +1189,19 @@ mod tests {
             "modern_assets.staging-7-100",
             "modern_assets.staging-9-300",
             "modern_assets.staging-8-200",
+        ] {
+            let staging = directory.path().join(name);
+            std::fs::create_dir(&staging).unwrap();
+            write_staging_owner_marker(&staging, &output).unwrap();
+        }
+        for name in [
             // Not staging for this output: another output's, the publish pack,
-            // the persistent cache, and a file with a staging name.
+            // the persistent cache, lookalikes, and an unmarked numeric folder.
             "other.staging-1-999",
             "modern_assets.pack-1-999",
             "modern_assets.assets-cache",
+            "modern_assets.staging-backup",
+            "modern_assets.staging-2026-999",
         ] {
             std::fs::create_dir(directory.path().join(name)).unwrap();
         }
@@ -790,6 +1210,16 @@ mod tests {
         assert_eq!(
             find_resumable_staging(&output),
             Some((directory.path().join("modern_assets.staging-9-300"), 2))
+        );
+        let discovered = discover_staging(&output);
+        assert_eq!(
+            discovered.resumable,
+            Some(directory.path().join("modern_assets.staging-9-300"))
+        );
+        assert_eq!(discovered.older_verified, 2);
+        assert_eq!(
+            discovered.unverified,
+            vec![directory.path().join("modern_assets.staging-2026-999")]
         );
     }
 
@@ -801,6 +1231,7 @@ mod tests {
         let output = directory.path().join("modern");
         let staging = directory.path().join("modern.staging-1-1");
         std::fs::create_dir_all(&staging).unwrap();
+        write_staging_owner_marker(&staging, &output).unwrap();
 
         let mut config = PipelineConfig::new(&data, &output);
         config.resume_staging = Some(staging.clone());
@@ -830,6 +1261,7 @@ mod tests {
         let data = staging.join("Data");
         std::fs::create_dir_all(&data).unwrap();
         std::fs::write(data.join("Skyrim.esm"), b"game data").unwrap();
+        write_staging_owner_marker(&staging, &output).unwrap();
 
         let mut config = PipelineConfig::new(&data, &output);
         config.resume_staging = Some(staging.clone());
@@ -982,5 +1414,207 @@ mod tests {
             Path::new("/data")
         );
         assert_eq!(parent_or_cwd(Path::new("/data")), Path::new("/"));
+    }
+
+    #[test]
+    fn default_ingestion_cache_dir_matches_pipeline_config() {
+        for output in [
+            Path::new("modern_assets"),
+            Path::new("/tmp/parent/assets"),
+            Path::new("/tmp/parent/Skyrim.Converted"),
+        ] {
+            assert_eq!(
+                default_ingestion_cache_dir(output),
+                PipelineConfig::new("", output).ingestion_cache_dir()
+            );
+        }
+    }
+
+    #[test]
+    fn unverified_and_lookalike_staging_dirs_are_refused_for_discovery_resume_and_delete() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("Data");
+        std::fs::create_dir(&data).unwrap();
+        let output = directory.path().join("assets");
+
+        let lookalike_names = [
+            "assets.staging-backup",
+            "assets.staging-old",
+            "assets.staging-",
+            "assets.staging-1",
+            "assets.staging-+1-2",
+            "assets.staging-1-2-3",
+        ];
+        let mut sentinels = Vec::new();
+        for name in lookalike_names {
+            let folder = directory.path().join(name);
+            std::fs::create_dir(&folder).unwrap();
+            let sentinel = folder.join("important.txt");
+            std::fs::write(&sentinel, format!("keep {name}")).unwrap();
+            sentinels.push((folder, sentinel, format!("keep {name}")));
+        }
+
+        // Numeric lookalike without a marker and an older-converter staging dir with a journal
+        // and vfs/ but no ownership marker.
+        let numeric_unmarked = directory.path().join("assets.staging-2026-01");
+        std::fs::create_dir(&numeric_unmarked).unwrap();
+        std::fs::write(numeric_unmarked.join("important.txt"), b"keep numeric").unwrap();
+        sentinels.push((
+            numeric_unmarked.clone(),
+            numeric_unmarked.join("important.txt"),
+            "keep numeric".to_owned(),
+        ));
+
+        let legacy_converter = directory
+            .path()
+            .join("assets.staging-4242-1731900000000000000");
+        std::fs::create_dir_all(legacy_converter.join("vfs")).unwrap();
+        std::fs::write(
+            legacy_converter.join(crate::cache::STAGING_JOURNAL_FILE),
+            b"",
+        )
+        .unwrap();
+        std::fs::write(legacy_converter.join("important.txt"), b"keep legacy").unwrap();
+        sentinels.push((
+            legacy_converter.clone(),
+            legacy_converter.join("important.txt"),
+            "keep legacy".to_owned(),
+        ));
+
+        // Corrupt / wrong-output markers must also be refused.
+        let wrong_output_marker = directory.path().join("assets.staging-10-100");
+        std::fs::create_dir(&wrong_output_marker).unwrap();
+        write_staging_owner_marker(&wrong_output_marker, &directory.path().join("other")).unwrap();
+        std::fs::write(wrong_output_marker.join("important.txt"), b"keep wrong").unwrap();
+        sentinels.push((
+            wrong_output_marker.clone(),
+            wrong_output_marker.join("important.txt"),
+            "keep wrong".to_owned(),
+        ));
+
+        let discovered = discover_staging(&output);
+        assert_eq!(discovered.resumable, None);
+        assert_eq!(discovered.older_verified, 0);
+        assert_eq!(
+            discovered.unverified,
+            vec![
+                legacy_converter.clone(),
+                wrong_output_marker,
+                numeric_unmarked,
+            ]
+        );
+        assert_eq!(find_resumable_staging(&output), None);
+
+        for (folder, sentinel, expected) in &sentinels {
+            let mut config = PipelineConfig::new(&data, &output);
+            config.resume_staging = Some(folder.clone());
+            let resume_err = config.validate().unwrap_err().to_string();
+            assert!(!resume_err.is_empty(), "{folder:?}");
+            let delete_err = delete_staging_dir(folder).unwrap_err().to_string();
+            assert!(!delete_err.is_empty(), "{folder:?}");
+            assert_eq!(
+                std::fs::read_to_string(sentinel).unwrap(),
+                *expected,
+                "{folder:?} sentinel was modified or removed"
+            );
+        }
+
+        // Unmarked older-converter staging reports the missing ownership marker clearly.
+        let legacy_err = verify_resumable_staging(&output, &legacy_converter)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            legacy_err.contains(STAGING_OWNER_FILE) && legacy_err.contains("older converter"),
+            "{legacy_err}"
+        );
+
+        // A genuinely owned staging directory is discovered, validated, and deleted cleanly,
+        // leaving every sentinel folder untouched.
+        let owned = directory.path().join("assets.staging-55-999");
+        std::fs::create_dir(&owned).unwrap();
+        write_staging_owner_marker(&owned, &output).unwrap();
+        assert_eq!(find_resumable_staging(&output), Some((owned.clone(), 0)));
+        verify_resumable_staging(&output, &owned).unwrap();
+        delete_staging_dir(&owned).unwrap();
+        assert!(!owned.exists());
+        for (_, sentinel, expected) in &sentinels {
+            assert_eq!(std::fs::read_to_string(sentinel).unwrap(), *expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_staging_directories_and_symlink_markers_are_refused() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let output = directory.path().join("assets");
+        let real_owned = directory.path().join("real-target");
+        std::fs::create_dir(&real_owned).unwrap();
+        write_staging_owner_marker(&real_owned, &output).unwrap();
+        std::fs::write(real_owned.join("important.txt"), b"keep target").unwrap();
+
+        let symlink_staging = directory.path().join("assets.staging-1-1");
+        symlink(&real_owned, &symlink_staging).unwrap();
+        assert_eq!(find_resumable_staging(&output), None);
+        assert!(matches!(
+            verify_resumable_staging(&output, &symlink_staging),
+            Err(StagingDirError::NotADirectory(_))
+        ));
+        assert!(matches!(
+            delete_staging_dir(&symlink_staging),
+            Err(StagingDirError::NotADirectory(_))
+        ));
+        assert!(real_owned.join("important.txt").is_file());
+
+        let dir_with_symlink_marker = directory.path().join("assets.staging-2-2");
+        std::fs::create_dir(&dir_with_symlink_marker).unwrap();
+        std::fs::write(dir_with_symlink_marker.join("important.txt"), b"keep dir").unwrap();
+        symlink(
+            real_owned.join(STAGING_OWNER_FILE),
+            dir_with_symlink_marker.join(STAGING_OWNER_FILE),
+        )
+        .unwrap();
+        assert_eq!(find_resumable_staging(&output), None);
+        assert!(matches!(
+            verify_resumable_staging(&output, &dir_with_symlink_marker),
+            Err(StagingDirError::InvalidOwnerMarker { .. })
+        ));
+        assert!(matches!(
+            delete_staging_dir(&dir_with_symlink_marker),
+            Err(StagingDirError::InvalidOwnerMarker { .. })
+        ));
+        assert!(dir_with_symlink_marker.join("important.txt").is_file());
+    }
+
+    #[test]
+    fn case_mismatched_staging_matches_only_on_case_insensitive_filesystems() {
+        let directory = tempfile::tempdir().unwrap();
+        let capital_output = directory.path().join("Assets");
+        let lower_output = directory.path().join("assets");
+        std::fs::create_dir(&capital_output).unwrap();
+        let case_insensitive = std::fs::symlink_metadata(&lower_output).is_ok();
+
+        let staging = directory.path().join("Assets.staging-7-100");
+        std::fs::create_dir(&staging).unwrap();
+        write_staging_owner_marker(&staging, &capital_output).unwrap();
+
+        assert_eq!(
+            find_resumable_staging(&capital_output),
+            Some((staging.clone(), 0))
+        );
+        if case_insensitive {
+            assert_eq!(
+                find_resumable_staging(&lower_output),
+                Some((staging.clone(), 0))
+            );
+            verify_resumable_staging(&lower_output, &staging).unwrap();
+        } else {
+            assert_eq!(find_resumable_staging(&lower_output), None);
+            assert!(matches!(
+                verify_resumable_staging(&lower_output, &staging),
+                Err(StagingDirError::InvalidName { .. })
+            ));
+        }
     }
 }

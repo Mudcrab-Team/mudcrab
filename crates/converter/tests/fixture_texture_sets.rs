@@ -365,6 +365,7 @@ async fn texture_semantic_migration_rejects_old_staged_mesh_and_texture_proof() 
     config.no_lod = true;
     config.resume_staging = Some(staging.clone());
     fs::create_dir_all(&staging).unwrap();
+    converter::write_staging_owner_marker(&staging, &output).unwrap();
     let mut journal = StagingJournal::open(&staging).unwrap();
     for key in ["meshes/generated.nif", "textures/txst_slot_05.dds"] {
         let entry = &original.entries[key];

@@ -49,7 +49,10 @@ pub use check::{
     CheckCancelled, CheckMode, CheckProblem, CheckReport, check_output, check_output_with_cancel,
 };
 pub use config::{
-    OutputDirError, PipelineConfig, TextureEncoder, check_output_dir, find_resumable_staging,
+    OutputDirError, PipelineConfig, STAGING_OWNER_FILE, StagingDirError, StagingDiscovery,
+    TextureEncoder, check_output_dir, default_ingestion_cache_dir, delete_staging_dir,
+    discover_staging, find_resumable_staging, verify_owned_staging_dir, verify_resumable_staging,
+    write_staging_owner_marker,
 };
 pub use esm::EsmParser;
 pub use integration::IntegrationReport;

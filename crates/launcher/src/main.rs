@@ -91,7 +91,7 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Mudcrab Launcher & Mod Manager".into(),
-                resolution: WindowResolution::new(900, 600),
+                resolution: WindowResolution::new(900, 680),
                 resizable: false,
                 ..default()
             }),
@@ -236,6 +236,7 @@ mod tests {
         let output = root.join("modern_assets");
         let staging = root.join("modern_assets.staging-1-1");
         std::fs::create_dir_all(&staging).unwrap();
+        converter::write_staging_owner_marker(&staging, &output).unwrap();
         let mut app = launcher_app(Some(data.clone()), output);
 
         assert_eq!(
