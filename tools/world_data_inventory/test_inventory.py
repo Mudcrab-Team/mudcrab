@@ -624,6 +624,30 @@ class SourceAndDrift(unittest.TestCase):
             self.assertIn("extraction does not match the reviewed source fingerprint", result.stderr)
             self.assertFalse((Path(directory) / "report").exists())
 
+    def test_scan_queries_handles_comment_separated_calls_and_cfg_test_inside_arg(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "crates/engine/src/edge_cases.rs"
+            source.parent.mkdir(parents=True)
+            source.write_text(
+                'const TEST_ONLY: &str = "SELECT falloff FROM lights";\n'
+                'fn q(db: &Connection) {\n'
+                '    db.prepare /* comment */ ("SELECT radius FROM lights");\n'
+                '    db./* comment */execute("SELECT id FROM lights", []);\n'
+                '    db.prepare({\n'
+                '        #[cfg(test)]\n'
+                '        fn helper() { println!("{TEST_ONLY}"); }\n'
+                '        "SELECT 1"\n'
+                '    });\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            queries = inv.scan_queries(root)
+            self.assertEqual([q["method"] for q in queries], ["prepare", "execute", "prepare"])
+            self.assertEqual(queries[0]["sql"], "SELECT radius FROM lights")
+            self.assertEqual(queries[1]["sql"], "SELECT id FROM lights")
+            self.assertEqual(queries[2]["constants"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

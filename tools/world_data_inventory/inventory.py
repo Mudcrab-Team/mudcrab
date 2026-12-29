@@ -40,7 +40,7 @@ RAW_STRING = re.compile(r'r(#+)?"')
 CHARACTER = re.compile(r"'(?:\\.|[^'\\\n])'")
 WORD = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
 _METHOD_CALL_RE = re.compile(
-    r"\.\s*(?:prepare|prepare_cached|query_row|query_row_and_then|execute|execute_batch)\s*\("
+    r"\b(?:prepare|prepare_cached|query_row|query_row_and_then|execute|execute_batch)\b"
 )
 _INTERP_NAME = re.compile(r"\{([A-Za-z_][A-Za-z_0-9]*)\}")
 _RUST_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
@@ -363,6 +363,16 @@ def _skip_cfg_test_item(source, pos):
     return n
 
 
+def _match_cfg_test_attr(source, pos):
+    """If tokens at `pos` (just after `#`) are `[cfg(test)]`, return end offset; else None."""
+    cur = pos
+    for want in ("[", "cfg", "(", "test", ")", "]"):
+        t, cur = _next_rust_token(source, cur)
+        if t is None or t[1] != want:
+            return None
+    return cur
+
+
 def _scan_file_queries(source, rel):
     """Scan one Rust file for production SQLite method calls without tokenizing unrelated code."""
     from bisect import bisect_right
@@ -396,16 +406,8 @@ def _scan_file_queries(source, rel):
             pos = end + 1 + len(hashes)
             continue
         if tok == "#":
-            # Check for #[cfg(test)] using the exact token sequence.
-            expected = ("[", "cfg", "(", "test", ")", "]")
-            cur = m.end()
-            matched = True
-            for want in expected:
-                t, cur = _next_rust_token(source, cur)
-                if t is None or t[1] != want:
-                    matched = False
-                    break
-            pos = _skip_cfg_test_item(source, cur) if matched else m.end()
+            after = _match_cfg_test_attr(source, m.end())
+            pos = _skip_cfg_test_item(source, after) if after is not None else m.end()
             continue
         if tok == "const":
             cur = m.end()
@@ -439,8 +441,13 @@ def _scan_file_queries(source, rel):
             if t is None:
                 end_pos = n
                 break
-            kind, word, t_start, _ = t
+            kind, word, t_start, t_end = t
             if kind == "code":
+                if word == "#":
+                    after = _match_cfg_test_attr(source, t_end)
+                    if after is not None:
+                        cur = _skip_cfg_test_item(source, after)
+                        continue
                 if not stack and word in (",", ")"):
                     end_pos = t_start
                     break
