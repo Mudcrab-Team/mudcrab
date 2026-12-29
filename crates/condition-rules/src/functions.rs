@@ -1872,10 +1872,8 @@ fn reference(game: &(impl GameState + ?Sized), call: Call<'_>) -> Result<FormId,
     }
     let named = parameter(call, 0);
     if named.raw == Some(0) && named.form.is_none() {
-        // Creation Kit wiki, `GetRelativeAngle` (revision 11445): an empty reference is the target.
-        return call.scope.target.ok_or(UnknownReason::Unsettled(
-            "what an empty reference gives without a target",
-        ));
+        // The Creation Kit wiki tells this only for `GetRelativeAngle` (revision 11445).
+        return Err(UnknownReason::Unsettled("what an empty reference gives"));
     }
     record(call, 0)
 }
