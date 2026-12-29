@@ -343,7 +343,16 @@ fn damaged_plugins(generated: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         ],
     );
     payload.extend(group(7, 0x4500, &damaged));
-    payload.extend(group(7, 0x4500, &info(0x0100_4606, "Usable neighbor")));
+    // It says that it is the first line of its topic.
+    let neighbor = native::named(
+        b"INFO",
+        0x0100_4606,
+        &[
+            native::subrecord(b"PNAM", &0u32.to_le_bytes()),
+            native::subrecord(b"NAM1", &native::text("Usable neighbor")),
+        ],
+    );
+    payload.extend(group(7, 0x4500, &neighbor));
     let patch = native::plugin(generated, &["Topics.esm"], 0, &payload);
     let deletion = native::plugin(
         generated,
@@ -515,7 +524,7 @@ async fn grouped_info_metadata_exports_and_broken_owners_still_publish_neighbors
         .unwrap();
     assert_eq!(
         topics,
-        [(0x0200_4605, 0x0100_4500, 0), (0x0200_4606, 0x0100_4500, 1)]
+        [(0x0200_4605, 0x0100_4500, 1), (0x0200_4606, 0x0100_4500, 0)]
     );
     let source: (u32, Vec<u8>) = database
         .query_row(

@@ -221,9 +221,7 @@ fn extensions_observe_resolved_scope_and_leave_comparisons_to_the_evaluator() {
     let mut test = item(9999);
     test.run_on = RunOn::Reference;
     test.reference = Some(FormId(OUTSIDE));
-    test.flags = Flags(
-        Flags::USE_ALIASES.0 | Flags::USE_PACKAGE_DATA.0 | Flags::USE_GLOBAL.0,
-    );
+    test.flags = Flags(Flags::USE_ALIASES.0 | Flags::USE_PACKAGE_DATA.0 | Flags::USE_GLOBAL.0);
     test.comparison = Comparison::Global(FormId(GLOBAL));
     test.operator = Operator::Greater;
     assert_eq!(ask(test.clone()).strict(), Ok(true));
@@ -936,6 +934,48 @@ fn a_supplied_combat_target_changes_only_the_observed_actors_activity() {
         facts.activity(FormId(INSIDE), Activity::CombatTargetKeyword),
         None
     );
+}
+
+#[test]
+fn a_fight_without_a_named_opponent_leaves_its_target_and_group_open() {
+    let sources = sources();
+    insert(&sources.connection, OUTSIDE, "ACHR", vec![]);
+    let scenario = scenario::console_scenario(&[
+        "in-combat.200=1",
+        "combat-state.201=2",
+        "in-combat.14=1",
+        "combat.14=none",
+    ])
+    .unwrap()
+    .unwrap();
+    let idle = EngineFacts::new(&sources.connection, None, None);
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(scenario);
+    let of_fight = [
+        Activity::CombatTarget,
+        Activity::CombatTargetKeyword,
+        Activity::CombatGroupMembers,
+    ];
+    for activity in of_fight {
+        for actor in [INSIDE, OUTSIDE] {
+            assert_eq!(facts.activity(FormId(actor), activity), None);
+            assert_eq!(idle.activity(FormId(actor), activity), Some(0.0));
+        }
+    }
+    let player = FormId(PLAYER_REFERENCE);
+    let of_player = of_fight.map(|activity| facts.activity(player, activity));
+    assert_eq!(of_player, [Some(0.0), None, None]);
+}
+
+#[test]
+fn a_dead_actor_has_an_unknown_killer() {
+    let sources = sources();
+    let scenario = scenario::console_scenario(&["dead.200=1"])
+        .unwrap()
+        .unwrap();
+    let idle = EngineFacts::new(&sources.connection, None, None);
+    let facts = EngineFacts::new(&sources.connection, None, None).with_scenario(scenario);
+    let ask = |facts: &EngineFacts<'_>| facts.activity(FormId(INSIDE), Activity::Killer);
+    assert_eq!((ask(&idle), ask(&facts)), (Some(0.0), None));
 }
 
 #[test]
@@ -1682,6 +1722,48 @@ fn typed_scenarios_supply_each_activity_and_slot_with_its_own_parameters() {
         assert!(ask(id, OUTSIDE, 0, 0x333).is_err(), "{id}");
     }
     assert_eq!(ask(9999, INSIDE, 0, 0x333), Err(UnknownReason::Function));
+}
+
+#[test]
+fn a_scenario_hides_only_the_live_readings_that_it_replaces() {
+    use condition_rules::Facts;
+    let sources = sources();
+    let [a, b] = [INSIDE, OUTSIDE].map(FormId);
+    let mut runtime = RuntimeConditions::default();
+    let live = runtime.inputs_mut().activity_mut();
+    live.camera_target = Some(b);
+    live.last_mount = Some(Some(a));
+    live.events.insert(2, b);
+    live.visible.insert(a, [Some(true), None]);
+    live.visible.insert(b, [Some(false), Some(true)]);
+    let actor = live.references.entry(a).or_default();
+    actor.current_speed = Some(5.0);
+    actor.velocity = [Some(1.0), Some(2.0), None];
+    let ask = |args: &[&str], id, raw| {
+        let scenario = scenario::console_scenario(args).unwrap().unwrap();
+        let facts = EngineFacts::new(&sources.connection, None, None)
+            .with_providers(&runtime)
+            .with_scenario(scenario);
+        let mut test = item(id);
+        test.parameters[0].raw = Some(raw);
+        let subject = Some(a);
+        Functions(&facts).function(Call {
+            item: &test,
+            scope: Scope {
+                subject,
+                ..Scope::default()
+            },
+        })
+    };
+    let other = ["protected.200=1", "velocity.200.X=9"];
+    assert_eq!(ask(&other, 683, 0), Ok(5.0));
+    assert_eq!(ask(&other, 446, 88), Ok(9.0));
+    assert_eq!(ask(&other, 446, 89), Ok(2.0));
+    assert_eq!(ask(&other, 339, 0), Ok(1.0));
+    assert_eq!(ask(&["last-mount=none"], 339, 0), Ok(0.0));
+    // The camera of the scenario goes before the live one.
+    assert_eq!(ask(&other, 522, 0), Ok(0.0));
+    assert_eq!(ask(&["camera=200"], 522, 0), Ok(1.0));
 }
 
 #[test]

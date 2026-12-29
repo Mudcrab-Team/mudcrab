@@ -1105,11 +1105,23 @@ class Workspace:
         if hook.is_symlink() or (hook.exists() and marker not in hook.read_text(encoding="utf-8").splitlines()):
             raise ValueError(f"Existing checkout hook preserved; chain shared setup manually: {hook}")
         hook.parent.mkdir(exist_ok=True)
-        # On Windows `python3` is often a placeholder that only opens the Microsoft Store.
-        python = Path(sys.executable).as_posix() if os.name == "nt" else "python3"
-        command = shlex.join([python, str(self.root / "bin/workspace.py"), "--root", str(self.root), "setup"])
+        arguments = shlex.join([str(self.root / "bin/workspace.py"), "--root", str(self.root), "setup"])
+        if os.name == "nt":
+            # `python3` is often a placeholder that only opens the Microsoft Store, and the
+            # interpreter of this run can be a virtual environment that is removed later. So the
+            # hook looks for a working Python 3 each time.
+            names = shlex.join([Path(sys.executable).as_posix(), "python3", "python", "py"])
+            command = (f"for python in {names}; do\n"
+                       "  if \"$python\" -c 'import sys; sys.exit(sys.version_info[0] != 3)' >/dev/null 2>&1; then\n"
+                       f"    exec \"$python\" {arguments}\n"
+                       "  fi\n"
+                       "done\n"
+                       "echo 'workspace: no Python 3 found; shared setup skipped' >&2\n"
+                       "exit 1")
+        else:
+            command = f"exec python3 {arguments}"
         temporary = hook.with_suffix(".tmp")
-        temporary.write_bytes(f"#!/bin/sh\n{marker}\nexec {command}\n".encode("utf-8"))
+        temporary.write_bytes(f"#!/bin/sh\n{marker}\n{command}\n".encode("utf-8"))
         temporary.chmod(0o755)
         temporary.replace(hook)
 

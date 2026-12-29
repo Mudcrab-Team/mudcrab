@@ -213,7 +213,9 @@ takes priority over a typed reader. The following numbers are Creation Kit wiki 
   Animation Variables (23193). It does not measure displacement.
 * `set_inventory` takes a complete snapshot for one actor or container. GetKeywordItemCount
   (10963) sums the sizes of matching stacks. An empty inventory gives zero. Omit incomplete
-  inventories. Use `remove_reference` when the graph and inventory are no longer current.
+  inventories. For a graph that is no longer current, call `set_graph` with an empty map. An
+  inventory has no removal of its own: call `remove_reference`, which forgets every reading of
+  the reference, and publish the ones that are still current again.
 * `set_calendar` anchors GetDayOfWeek (10623) to the weekday at the start of the clock. In a
   live world the GameClock supplies elapsed midnights. Tools without a clock use the supplied
   midnight count. No starting day is assumed.
@@ -307,7 +309,8 @@ The two actor IDs are ordered. This reading supplies no hostility or detection f
 The other accepted forms are `hostile.FROM.TO=0`, `action.ACTOR=3`, `last-hostile=ACTOR`
 and `dual.OWNER=1`. Repeated observations and malformed values fail the command.
 No command initiates combat, modifies an actor or writes a save. The event slot supplies
-a run-on reference only. It does not invent numeric story event data.
+a run-on reference. In a condition list without an owning quest it is also that member of
+GetEventData. It does not invent numeric story event data.
 
 A caller can attach a `ConditionScenario` with `EngineFacts::with_scenario`. Supply
 observations for one evaluation context only, especially for effects and camera paths.
@@ -514,7 +517,9 @@ specified reference and location reference type. A missing player placement
 does not establish a negative tag reading. See Creation Kit revisions 10911,
 10922, 23300, 25120 and 23134. Refresh session-only IDs after loading a save.
 
-Combat participation, combat state and target identity are independent.
+Combat participation, combat state and target identity each have a reading. An
+opponent alone also answers IsInCombat and GetCombatState with 1. An explicit
+`in-combat` or `combat-state` goes before that.
 For example, `in-combat.14=1 combat-state.14=1 combat.14=none` represents
 a player in combat with no selected opponent. GetCombatState accepts 0
 (inactive), 1 (in combat) and 2 (searching). For IsInCombat with a nonzero

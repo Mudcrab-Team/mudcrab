@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use rusqlite::{Result, Transaction};
 
+use super::records::RawRecord;
 use crate::records::ReadResult;
 
 /// Tables owned by this module. A complete snapshot drops and recreates them.
@@ -21,8 +22,12 @@ CREATE TABLE IF NOT EXISTS info_topics (
 CREATE INDEX IF NOT EXISTS idx_info_topics_topic ON info_topics(topic_id, position);
 ";
 
-/// The topic of each line, and the position of the line in it.
-pub(crate) fn places(decoded: &ReadResult) -> HashMap<u32, (u32, usize)> {
+/// The topic of each line, and the position of the line in it. The fields of the lines are in `master`:
+/// by now the decoded records have given theirs away.
+pub(crate) fn places(
+    decoded: &ReadResult,
+    master: &HashMap<u32, RawRecord>,
+) -> HashMap<u32, (u32, usize)> {
     // A plugin that changes a line does not move it, so the first version gives the place.
     let mut first = HashMap::new();
     for entry in &decoded.history {
@@ -43,12 +48,11 @@ pub(crate) fn places(decoded: &ReadResult) -> HashMap<u32, (u32, usize)> {
         let own = (record.load_order, record.source_record_offset);
         // silent-ok: a line without a history has only this version.
         let place = first.get(line).copied().unwrap_or(own);
-        let previous = record
-            .fields
-            .iter()
-            .find(|field| field.signature == *b"PNAM")
+        let previous = master
+            .get(line)
+            .and_then(|record| record.subrecords.iter().find(|(tag, _)| tag == b"PNAM"))
             // silent-ok: a link of another size names no line.
-            .and_then(|field| field.canonical_bytes.as_slice().try_into().ok())
+            .and_then(|(_, data)| data.as_slice().try_into().ok())
             .map(u32::from_le_bytes);
         topics
             .entry(topic)
@@ -100,16 +104,14 @@ fn in_order(lines: Vec<(u32, Option<u32>)>) -> Vec<u32> {
             *tail = Some(node);
         }
     };
-    let splice_after = |prev: usize,
-                        node: usize,
-                        tail: &mut Option<usize>,
-                        next: &mut [Option<usize>]| {
-        next[node] = next[prev];
-        next[prev] = Some(node);
-        if *tail == Some(prev) {
-            *tail = Some(node);
-        }
-    };
+    let splice_after =
+        |prev: usize, node: usize, tail: &mut Option<usize>, next: &mut [Option<usize>]| {
+            next[node] = next[prev];
+            next[prev] = Some(node);
+            if *tail == Some(prev) {
+                *tail = Some(node);
+            }
+        };
 
     for (i, &(line, previous)) in lines.iter().enumerate() {
         match previous {
@@ -196,15 +198,49 @@ pub(crate) fn insert(
     Ok(())
 }
 
-pub(crate) fn delete_info(tx: &Transaction<'_>, info_id: u32) -> Result<()> {
-    tx.prepare_cached("DELETE FROM info_topics WHERE info_id=?1")?
-        .execute([info_id])?;
-    Ok(())
+/// Create the table that keeps the mappings a subset export takes out of `info_topics`. Only a full
+/// export knows the group of a line, so a mapping that was dropped could not come back.
+pub(crate) fn ensure_withdrawn(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS info_topics_withdrawn AS SELECT * FROM info_topics WHERE 0",
+    )
 }
 
-pub(crate) fn delete_topic(tx: &Transaction<'_>, topic_id: u32) -> Result<()> {
-    tx.prepare_cached("DELETE FROM info_topics WHERE topic_id=?1")?
-        .execute([topic_id])?;
+/// Match the mappings of these records with their current state after a subset export: take out
+/// those whose line or topic is deleted or has another type, and put back those where both exist.
+pub(crate) fn refresh(tx: &Transaction<'_>, changed: &[u32]) -> Result<()> {
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let ids = serde_json::json!(changed).to_string();
+    let named = "(m.info_id IN (SELECT value FROM json_each(?1))
+                  OR m.topic_id IN (SELECT value FROM json_each(?1)))";
+    let live = |column: &str, kind: &str| {
+        format!(
+            "(EXISTS(SELECT 1 FROM records WHERE form_id=m.{column} AND record_type='{kind}')
+              AND NOT EXISTS(
+                  SELECT 1 FROM subset_nonplacement_deletions WHERE form_id=m.{column}))"
+        )
+    };
+    let usable = format!(
+        "({} AND {})",
+        live("info_id", "INFO"),
+        live("topic_id", "DIAL")
+    );
+    for sql in [
+        format!(
+            "INSERT INTO info_topics_withdrawn SELECT * FROM info_topics m
+             WHERE {named} AND NOT {usable}"
+        ),
+        format!("DELETE FROM info_topics AS m WHERE {named} AND NOT {usable}"),
+        format!(
+            "INSERT OR IGNORE INTO info_topics SELECT * FROM info_topics_withdrawn m
+             WHERE {named} AND {usable}"
+        ),
+        format!("DELETE FROM info_topics_withdrawn AS m WHERE {named} AND {usable}"),
+    ] {
+        tx.prepare_cached(&sql)?.execute([&ids])?;
+    }
     Ok(())
 }
 

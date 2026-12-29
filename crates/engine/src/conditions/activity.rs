@@ -3,8 +3,8 @@
 //! mechanics the producer supplies the measured quantity, never a guessed formula.
 
 use super::{
-    ACBS_PROTECTED, EngineFacts, FormId, GameState, Gift, HashMap, RuntimeQuery, USE_BASE_DATA,
-    UnknownReason,
+    ACBS_PROTECTED, EngineFacts, FormId, GameState, Gift, HashMap, RuntimeQuery, Scope,
+    USE_BASE_DATA, UnknownReason,
 };
 
 // Keep the previous unsigned range and the observed negative result distinct from no reading.
@@ -160,11 +160,18 @@ fn axis(raw: u32) -> Option<usize> {
 }
 
 impl EngineFacts<'_> {
-    pub(super) fn activity_context(&self) -> Option<&ActivityContext> {
-        self.scenario
-            .as_ref()
-            .and_then(|s| s.inputs.activity())
-            .or_else(|| self.providers?.inputs.activity())
+    /// One reading of a reference.
+    fn reading<T>(&self, id: FormId, read: impl Fn(&ReferenceActivity) -> Option<T>) -> Option<T> {
+        self.binding(|c| c.references.get(&id).and_then(&read))
+    }
+
+    /// The target of the camera: from the scenario in either of its forms, then the live one.
+    fn camera_target(&self) -> Option<FormId> {
+        let given = self.scenario.as_ref();
+        given
+            .and_then(|s| s.inputs.activity()?.camera_target)
+            .or_else(|| given?.camera.target)
+            .or_else(|| self.providers?.inputs.activity()?.camera_target)
     }
 
     pub(super) fn protected_actor(&self, id: FormId) -> Option<bool> {
@@ -261,12 +268,12 @@ impl ActivityContext {
             self.last_mount = None;
         }
     }
+}
 
-    pub(super) fn answer(
-        &self,
-        facts: &EngineFacts<'_>,
-        query: RuntimeQuery<'_>,
-    ) -> Result<f32, UnknownReason> {
+impl EngineFacts<'_> {
+    /// Every reading is looked up for itself, so that a scenario with one of them does not hide the
+    /// live ones.
+    pub(super) fn activity_answer(&self, query: RuntimeQuery<'_>) -> Result<f32, UnknownReason> {
         let p = &query.parameters[0];
         let subject = || query.scope.subject.ok_or(UnknownReason::NoSubject);
         let missing = UnknownReason::ParameterMissing(0);
@@ -279,11 +286,6 @@ impl ActivityContext {
             }
             raw()
         };
-        let actor = || {
-            self.references
-                .get(&subject()?)
-                .ok_or(UnknownReason::Fact("the reference activity"))
-        };
         let answer = match query.function {
             27 | 624 | 522 | 523 => {
                 let camera = matches!(query.function, 522 | 523);
@@ -294,22 +296,24 @@ impl ActivityContext {
                     && !query.uses_package_data
                 {
                     Some(
-                        self.camera_target
-                            .or_else(|| facts.scenario.as_ref()?.camera.target)
+                        self.camera_target()
                             .ok_or(UnknownReason::Fact("the camera target"))?,
                     )
                 } else if query.uses_package_data && !query.uses_aliases {
-                    facts
-                        .package_reference(query.scope, raw()?.cast_signed())
+                    let scope = Scope {
+                        subject: query.scope.subject.filter(|_| query.subject_runs_package),
+                        ..query.scope
+                    };
+                    self.package_reference(scope, raw()?.cast_signed())
                         .ok_or(UnknownReason::Fact("the package reference"))?
                 } else {
-                    facts.observed_reference_slot(query)?
+                    self.observed_reference_slot(query)?
                 };
                 let Some(other) = other else {
                     // GetLOS (10975) requires an actor target for non-player actors.
                     if query.function == 27 {
                         let from = subject()?;
-                        if from.0 != super::PLAYER_REFERENCE && facts.is_actor(from) == Some(true) {
+                        if from.0 != super::PLAYER_REFERENCE && self.is_actor(from) == Some(true) {
                             return Ok(0.0);
                         }
                     }
@@ -323,23 +327,24 @@ impl ActivityContext {
                     27 => {
                         // GetLOS (10975). Only the player can test a non-actor target.
                         let from = subject()?;
-                        if facts.is_actor(from) == Some(false) {
+                        if self.is_actor(from) == Some(false) {
                             return Err(UnknownReason::Unsettled("line of sight from a non-actor"));
                         }
                         if from.0 != super::PLAYER_REFERENCE
-                            && facts.is_actor(from) == Some(true)
-                            && facts.is_actor(other) == Some(false)
+                            && self.is_actor(from) == Some(true)
+                            && self.is_actor(other) == Some(false)
                         {
                             Some(0.0)
                         } else {
-                            self.sight.get(&(from, other)).copied().map(flag)
+                            self.binding(|c| c.sight.get(&(from, other)).copied())
+                                .map(flag)
                         }
                     }
-                    624 => actor()?.container.map(|owner| flag(owner == Some(other))),
+                    624 => self
+                        .reading(subject()?, |r| r.container)
+                        .map(|owner| flag(owner == Some(other))),
                     _ => self
-                        .visible
-                        .get(&other)
-                        .and_then(|sides| sides[usize::from(query.function - 522)])
+                        .binding(|c| c.visible.get(&other)?[usize::from(query.function - 522)])
                         .map(flag),
                 }
             }
@@ -348,22 +353,24 @@ impl ActivityContext {
                     return Err(UnknownReason::Unsettled("a package location argument"));
                 }
                 let location = if query.uses_aliases {
-                    facts
-                        .alias_location(
-                            query.scope.quest.ok_or(UnknownReason::NoQuest)?,
-                            raw()?.cast_signed(),
-                        )
-                        .ok_or(UnknownReason::Fact("the location alias"))?
-                        .ok_or(UnknownReason::Unsettled("an empty location alias"))?
+                    self.alias_location(
+                        query.scope.quest.ok_or(UnknownReason::NoQuest)?,
+                        raw()?.cast_signed(),
+                    )
+                    .ok_or(UnknownReason::Fact("the location alias"))?
+                    .ok_or(UnknownReason::Unsettled("an empty location alias"))?
                 } else {
                     p.form.ok_or(missing)?
                 };
-                let table = if query.function == 250 {
-                    &self.cleared
-                } else {
-                    &self.loaded
-                };
-                table.get(&location).copied().map(flag)
+                self.binding(|c| {
+                    let table = if query.function == 250 {
+                        &c.cleared
+                    } else {
+                        &c.loaded
+                    };
+                    table.get(&location).copied()
+                })
+                .map(flag)
             }
             325 => {
                 if query.uses_aliases {
@@ -373,64 +380,67 @@ impl ActivityContext {
                     .scope
                     .package
                     .ok_or(UnknownReason::Fact("the owning package"))?;
-                self.within
-                    .get(&(subject()?, package, raw()?))
-                    .copied()
-                    .map(flag)
+                let key = (subject()?, package, raw()?);
+                self.binding(|c| c.within.get(&key).copied()).map(flag)
             }
             339 => {
                 let id = subject()?;
-                self.last_mount.map(|mount| flag(mount == Some(id)))
+                self.binding(|c| c.last_mount)
+                    .map(|mount| flag(mount == Some(id)))
             }
             247 | 602 | 614 => {
                 let code = direct()?;
-                let r = actor()?;
+                let id = subject()?;
                 match query.function {
-                    247 => r.used_type.map(|v| flag(v == code)),
-                    602 => r.ward.map(|v| flag(v == code)),
-                    _ => r.entries.get(&code).copied().map(flag),
+                    247 => self.reading(id, |r| r.used_type).map(|v| flag(v == code)),
+                    602 => self.reading(id, |r| r.ward).map(|v| flag(v == code)),
+                    _ => self
+                        .reading(id, |r| r.entries.get(&code).copied())
+                        .map(flag),
                 }
             }
             446 | 620 | 622 | 684 => {
                 let i = axis(direct()?)
                     .ok_or(UnknownReason::Unsettled("which axis the parameter names"))?;
-                let r = actor()?;
+                let id = subject()?;
                 match query.function {
-                    446 => r.velocity[i],
-                    620 => r.target_offset[i],
-                    622 => r.target_angle[i],
-                    _ => r.current_angle[i],
+                    446 => self.reading(id, |r| r.velocity[i]),
+                    620 => self.reading(id, |r| r.target_offset[i]),
+                    622 => self.reading(id, |r| r.target_angle[i]),
+                    _ => self.reading(id, |r| r.current_angle[i]),
                 }
             }
             476 => {
                 let id = subject()?;
-                self.references
-                    .get(&id)
-                    .and_then(|r| r.protected)
-                    .or_else(|| facts.protected_actor(id))
+                self.reading(id, |r| r.protected)
+                    .or_else(|| self.protected_actor(id))
                     .map(flag)
             }
-            332 => actor()?.dangerous_water.map(flag),
-            434 => actor()?.emotion.map(f32::from),
-            435 => actor()?.emotion_value,
-            637 => actor()?.instant_exit.map(flag),
-            638 => actor()?.friend_state.map(flag),
-            642 => actor()?.bump_direction,
-            646 => actor()?.crash_land.map(flag),
-            647 => actor()?.hasty_land.map(flag),
-            654 => actor()?.bribe_success.map(flag),
-            657 => actor()?.arresting.map(flag),
-            676 => actor()?
-                .shout_variation
+            332 => self.reading(subject()?, |r| r.dangerous_water).map(flag),
+            434 => self.reading(subject()?, |r| r.emotion).map(f32::from),
+            435 => self.reading(subject()?, |r| r.emotion_value),
+            637 => self.reading(subject()?, |r| r.instant_exit).map(flag),
+            638 => self.reading(subject()?, |r| r.friend_state).map(flag),
+            642 => self.reading(subject()?, |r| r.bump_direction),
+            646 => self.reading(subject()?, |r| r.crash_land).map(flag),
+            647 => self.reading(subject()?, |r| r.hasty_land).map(flag),
+            654 => self.reading(subject()?, |r| r.bribe_success).map(flag),
+            657 => self.reading(subject()?, |r| r.arresting).map(flag),
+            676 => self
+                .reading(subject()?, |r| r.shout_variation)
                 .filter(|v| valid_shout_variation(*v))
                 .map(|v| super::single(f64::from(v))),
-            680 => actor()?.activator_height,
-            703 => actor()?.quick_exit.map(flag),
-            725 => actor()?.knocked_state.map(f32::from),
-            732 => actor()?.patrol_queued.map(flag),
-            733 => actor()?.fast_travel.map(flag),
-            621 => actor()?.target_speed.filter(|v| *v >= 0.0),
-            683 => actor()?.current_speed.filter(|v| *v >= 0.0),
+            680 => self.reading(subject()?, |r| r.activator_height),
+            703 => self.reading(subject()?, |r| r.quick_exit).map(flag),
+            725 => self.reading(subject()?, |r| r.knocked_state).map(f32::from),
+            732 => self.reading(subject()?, |r| r.patrol_queued).map(flag),
+            733 => self.reading(subject()?, |r| r.fast_travel).map(flag),
+            621 => self
+                .reading(subject()?, |r| r.target_speed)
+                .filter(|v| *v >= 0.0),
+            683 => self
+                .reading(subject()?, |r| r.current_speed)
+                .filter(|v| *v >= 0.0),
             _ => return Err(UnknownReason::Function),
         };
         answer
@@ -438,6 +448,7 @@ impl ActivityContext {
             .ok_or(UnknownReason::Fact("the requested activity measurement"))
     }
 }
+
 impl ActivityContext {
     pub(super) fn insert_observation(&mut self, parts: &[&str], value: &str) -> Result<(), ()> {
         let id = |s: &str| {

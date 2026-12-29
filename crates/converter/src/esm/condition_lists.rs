@@ -8,7 +8,8 @@
 
 use super::{
     gameplay_common::{
-        CONDITION_REFERENCE_TARGETS, Links, condition_param_targets, insert_conditions, sql_index,
+        ConditionEntry, Links, cleared_link_category, condition_link_slots, condition_param_kinds,
+        condition_param_targets, insert_conditions, sql_index,
     },
     perks::{PerkRejectedSections, collect_conditions},
     projection_omissions::{OmissionCategory, ProjectionOmissions},
@@ -59,7 +60,9 @@ fn condition_runs(subrecords: &[Subrecord]) -> Vec<ConditionRun<'_>> {
     let mut cursor = 0;
     while cursor < subrecords.len() {
         if subrecords[cursor].0.as_slice() != b"CTDA" {
-            *tag_counts.entry(subrecords[cursor].0.as_slice()).or_insert(0) += 1;
+            *tag_counts
+                .entry(subrecords[cursor].0.as_slice())
+                .or_insert(0) += 1;
             cursor += 1;
             continue;
         }
@@ -67,7 +70,8 @@ fn condition_runs(subrecords: &[Subrecord]) -> Vec<ConditionRun<'_>> {
         let first_condition = ctda_count;
         let after = start.checked_sub(1).map(|prev| {
             let tag = subrecords[prev].0.as_slice();
-            let same = tag_counts.get(tag).copied().unwrap_or(1) - 1;
+            // Every subrecord in front of the run was counted.
+            let same = tag_counts[tag] - 1;
             (String::from_utf8_lossy(tag).into_owned(), same)
         });
         while cursor < subrecords.len() && is_condition_tag(&subrecords[cursor].0) {
@@ -87,121 +91,302 @@ fn condition_runs(subrecords: &[Subrecord]) -> Vec<ConditionRun<'_>> {
     runs
 }
 
-/// Revalidate stored non-`PERK` condition links whose targets were deleted or changed record type
-/// during a subset export.
+/// Authored condition targets that a subset export could not resolve or had to clear. The stored
+/// condition holds NULL then, so this is the only place that still names the target.
+const SUBSET_LINKS_SQL: &str = "
+CREATE TABLE IF NOT EXISTS condition_subset_links (
+    owner_id INTEGER NOT NULL,
+    owner_kind TEXT NOT NULL,
+    parent_index INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    slot TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    target_id INTEGER NOT NULL,
+    PRIMARY KEY (owner_id, owner_kind, parent_index, position, slot)
+)";
+
+/// Create the table for authored targets. Only a subset export needs it.
+pub(crate) fn ensure_subset_links(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(SUBSET_LINKS_SQL)
+}
+
+/// Place of one stored condition.
+struct ConditionKey<'a> {
+    owner_id: u32,
+    owner_kind: &'a str,
+    parent_index: i64,
+    position: i64,
+}
+
+/// Write the target of one link slot; `None` clears it.
+fn set_link(
+    tx: &Transaction<'_>,
+    key: &ConditionKey<'_>,
+    slot: &str,
+    target: Option<u32>,
+) -> Result<()> {
+    let columns = match slot {
+        "comparison_global" => "comparison_global_id=?5",
+        "param1" => "param1_raw=?5, param1_form_id=?5",
+        "param2" => "param2_raw=?5, param2_form_id=?5",
+        "reference" => "reference_id=?5",
+        other => {
+            return Err(rusqlite::Error::InvalidParameterName(format!(
+                "condition link slot {other}"
+            )));
+        }
+    };
+    tx.prepare_cached(&format!(
+        "UPDATE record_conditions SET {columns}
+         WHERE owner_id=?1 AND owner_kind=?2 AND parent_index=?3 AND position=?4"
+    ))?
+    .execute(params![
+        key.owner_id,
+        key.owner_kind,
+        key.parent_index,
+        key.position,
+        target
+    ])?;
+    Ok(())
+}
+
+/// Keep the authored target of a link that is NULL now.
+fn remember_link(
+    tx: &Transaction<'_>,
+    key: &ConditionKey<'_>,
+    slot: &str,
+    kind: &str,
+    target: u32,
+) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO condition_subset_links(
+            owner_id, owner_kind, parent_index, position, slot, kind, target_id
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?
+    .execute(params![
+        key.owner_id,
+        key.owner_kind,
+        key.parent_index,
+        key.position,
+        slot,
+        kind,
+        target
+    ])?;
+    Ok(())
+}
+
+/// Revalidate stored non-`PERK` condition links after a subset export: clear those whose target was
+/// deleted or changed to a wrong record type, and restore those whose target is available again.
 pub(crate) fn refresh_incoming(
     tx: &Transaction<'_>,
     links: &Links<'_>,
     changed_targets: &[u32],
+    omissions: &mut ProjectionOmissions,
 ) -> Result<()> {
     if changed_targets.is_empty() {
         return Ok(());
     }
     let changed_set: HashSet<u32> = changed_targets.iter().copied().collect();
     let targets_json = serde_json::json!(changed_targets).to_string();
-    let rows: Vec<(
-        u32,
-        String,
-        i64,
-        i64,
-        u8,
-        u16,
-        Option<u32>,
-        Option<u32>,
-        Option<u32>,
-        Option<u32>,
-        Option<u32>,
-    )> = {
+    clear_incoming(tx, links, &changed_set, &targets_json, omissions)?;
+    restore_incoming(tx, links, &targets_json)
+}
+
+fn clear_incoming(
+    tx: &Transaction<'_>,
+    links: &Links<'_>,
+    changed: &HashSet<u32>,
+    targets_json: &str,
+    omissions: &mut ProjectionOmissions,
+) -> Result<()> {
+    struct Row {
+        owner_id: u32,
+        owner_kind: String,
+        parent_index: i64,
+        position: i64,
+        flags: u8,
+        function_index: u16,
+        param1_raw: Option<u32>,
+        targets: [Option<u32>; 4],
+    }
+    let rows: Vec<Row> = {
+        // The kind of the second parameter can depend on the first one, also after that was cleared.
         let mut stmt = tx.prepare_cached(
             "SELECT owner_id, owner_kind, parent_index, position, flags, function_index,
-                    comparison_global_id, param1_raw, param1_form_id, param2_form_id, reference_id
-             FROM record_conditions
+                    coalesce(param1_raw, (
+                        SELECT target_id FROM condition_subset_links l
+                        WHERE l.owner_id=c.owner_id AND l.owner_kind=c.owner_kind
+                          AND l.parent_index=c.parent_index AND l.position=c.position
+                          AND l.slot='param1')),
+                    comparison_global_id, param1_form_id, param2_form_id, reference_id
+             FROM record_conditions c
              WHERE owner_kind NOT IN ('PERK', 'PERK_EFFECT')
                AND (comparison_global_id IN (SELECT value FROM json_each(?1))
                  OR param1_form_id IN (SELECT value FROM json_each(?1))
                  OR param2_form_id IN (SELECT value FROM json_each(?1))
                  OR reference_id IN (SELECT value FROM json_each(?1)))",
         )?;
-        let mapped = stmt.query_map([&targets_json], |row| {
+        let mapped = stmt.query_map([targets_json], |row| {
+            Ok(Row {
+                owner_id: row.get(0)?,
+                owner_kind: row.get(1)?,
+                parent_index: row.get(2)?,
+                position: row.get(3)?,
+                flags: row.get(4)?,
+                function_index: row.get(5)?,
+                param1_raw: row.get(6)?,
+                targets: [row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?],
+            })
+        })?;
+        mapped.collect::<Result<_>>()?
+    };
+    for row in rows {
+        let mut ctda = [0u8; 16];
+        ctda[0] = row.flags;
+        ctda[8..10].copy_from_slice(&row.function_index.to_le_bytes());
+        if let Some(raw) = row.param1_raw {
+            ctda[12..16].copy_from_slice(&raw.to_le_bytes());
+        }
+        let (first_kind, second_kind) = parameter_kinds(&ctda);
+        let key = ConditionKey {
+            owner_id: row.owner_id,
+            owner_kind: &row.owner_kind,
+            parent_index: row.parent_index,
+            position: row.position,
+        };
+        for ((slot, kind), target) in link_slots(first_kind, second_kind)
+            .into_iter()
+            .zip(row.targets)
+        {
+            if let Some(id) = target
+                && changed.contains(&id)
+                && let Some(allowed) = condition_param_targets(kind)
+                && links.resolve(Some(id), allowed).is_none()
+            {
+                remember_link(tx, &key, slot, kind, id)?;
+                set_link(tx, &key, slot, None)?;
+                // silent-ok: only the text of the entry; the entry itself is always recorded.
+                let reason = links.mismatch_reason(id, allowed).unwrap_or_default();
+                omissions.record(
+                    cleared_link_category(&row.owner_kind),
+                    row.owner_id,
+                    format!(
+                        "{} {:08X} CTDA[{}] {slot} target {id:08X} {reason}",
+                        row.owner_kind, row.owner_id, row.position
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every link slot of a condition with the parameter kind that lists its allowed record types.
+fn link_slots<'a>(first_kind: &'a str, second_kind: &'a str) -> [(&'static str, &'a str); 4] {
+    [
+        ("comparison_global", "global"),
+        ("param1", first_kind),
+        ("param2", second_kind),
+        ("reference", "object_reference"),
+    ]
+}
+
+fn restore_incoming(tx: &Transaction<'_>, links: &Links<'_>, targets_json: &str) -> Result<()> {
+    type Row = (u32, String, i64, i64, String, String, u32);
+    let rows: Vec<Row> = tx
+        .prepare_cached(
+            "SELECT owner_id, owner_kind, parent_index, position, slot, kind, target_id
+             FROM condition_subset_links
+             WHERE target_id IN (SELECT value FROM json_each(?1))",
+        )?
+        .query_map([targets_json], |row| {
             Ok((
                 row.get(0)?,
                 row.get(1)?,
                 row.get(2)?,
                 row.get(3)?,
-                row.get::<_, u8>(4)?,
-                row.get::<_, u16>(5)?,
+                row.get(4)?,
+                row.get(5)?,
                 row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-                row.get(9)?,
-                row.get(10)?,
             ))
-        })?;
-        mapped.collect::<Result<Vec<_>>>()?
-    };
-    let mut clear_global = tx.prepare_cached(
-        "UPDATE record_conditions SET comparison_global_id=NULL
-         WHERE owner_id=?1 AND owner_kind=?2 AND parent_index=?3 AND position=?4",
-    )?;
-    let mut clear_param1 = tx.prepare_cached(
-        "UPDATE record_conditions SET param1_raw=NULL, param1_form_id=NULL
-         WHERE owner_id=?1 AND owner_kind=?2 AND parent_index=?3 AND position=?4",
-    )?;
-    let mut clear_param2 = tx.prepare_cached(
-        "UPDATE record_conditions SET param2_raw=NULL, param2_form_id=NULL
-         WHERE owner_id=?1 AND owner_kind=?2 AND parent_index=?3 AND position=?4",
-    )?;
-    let mut clear_ref = tx.prepare_cached(
-        "UPDATE record_conditions SET reference_id=NULL
-         WHERE owner_id=?1 AND owner_kind=?2 AND parent_index=?3 AND position=?4",
-    )?;
-    for (
-        owner_id,
-        owner_kind,
-        parent_index,
-        position,
-        flags,
-        function_index,
-        comparison_global_id,
-        param1_raw,
-        param1_form_id,
-        param2_form_id,
-        reference_id,
-    ) in rows
-    {
-        let mut ctda = [0u8; 16];
-        ctda[0] = flags;
-        ctda[8..10].copy_from_slice(&function_index.to_le_bytes());
-        ctda[12..16].copy_from_slice(&param1_raw.unwrap_or(0).to_le_bytes());
-        let (first_kind, second_kind) = parameter_kinds(&ctda);
-        if let Some(id) = comparison_global_id
-            && changed_set.contains(&id)
-            && links.resolve(Some(id), &[b"GLOB"]).is_none()
+        })?
+        .collect::<Result<_>>()?;
+    for (owner_id, owner_kind, parent_index, position, slot, kind, target) in rows {
+        if condition_param_targets(&kind)
+            .and_then(|allowed| links.resolve(Some(target), allowed))
+            .is_none()
         {
-            clear_global.execute(params![owner_id, &owner_kind, parent_index, position])?;
+            continue;
         }
-        if let Some(id) = param1_form_id
-            && changed_set.contains(&id)
-            && condition_param_targets(first_kind)
-                .is_some_and(|targets| links.resolve(Some(id), targets).is_none())
-        {
-            clear_param1.execute(params![owner_id, &owner_kind, parent_index, position])?;
-        }
-        if let Some(id) = param2_form_id
-            && changed_set.contains(&id)
-            && condition_param_targets(second_kind)
-                .is_some_and(|targets| links.resolve(Some(id), targets).is_none())
-        {
-            clear_param2.execute(params![owner_id, &owner_kind, parent_index, position])?;
-        }
-        if let Some(id) = reference_id
-            && changed_set.contains(&id)
-            && links.resolve(Some(id), CONDITION_REFERENCE_TARGETS).is_none()
-        {
-            clear_ref.execute(params![owner_id, &owner_kind, parent_index, position])?;
+        let key = ConditionKey {
+            owner_id,
+            owner_kind: &owner_kind,
+            parent_index,
+            position,
+        };
+        set_link(tx, &key, &slot, Some(target))?;
+        tx.prepare_cached(
+            "DELETE FROM condition_subset_links
+             WHERE owner_id=?1 AND owner_kind=?2 AND parent_index=?3 AND position=?4 AND slot=?5",
+        )?
+        .execute(params![owner_id, owner_kind, parent_index, position, slot])?;
+    }
+    Ok(())
+}
+
+/// Remember every authored target of these conditions that does not resolve.
+fn remember_unresolved(
+    tx: &Transaction<'_>,
+    links: &Links<'_>,
+    owner_id: u32,
+    owner_kind: &str,
+    parent_index: i64,
+    entries: &[ConditionEntry<'_>],
+) -> Result<()> {
+    for (position, entry) in entries.iter().enumerate() {
+        let key = ConditionKey {
+            owner_id,
+            owner_kind,
+            parent_index,
+            position: sql_index(position)?,
+        };
+        let (first_kind, second_kind) = condition_param_kinds(entry.ctda);
+        let kinds = link_slots(first_kind, second_kind);
+        for link in condition_link_slots(entry.ctda) {
+            let mut word = [0; 4];
+            word.copy_from_slice(&entry.ctda[link.offset..link.offset + 4]);
+            let target = u32::from_le_bytes(word);
+            if target != 0
+                && links.resolve(Some(target), link.targets).is_none()
+                && let Some((slot, kind)) = kinds.iter().find(|(slot, _)| *slot == link.label)
+            {
+                remember_link(tx, &key, slot, kind, target)?;
+            }
         }
     }
     Ok(())
+}
+
+/// Whether leaving out the subrecords that `removed` names puts two condition lists next to each
+/// other, so that they would look like one.
+pub(crate) fn removal_joins_lists(
+    subrecords: &[Subrecord],
+    removed: impl Fn(usize) -> bool,
+) -> bool {
+    let mut after_condition = false;
+    let mut gap = false;
+    for (index, (tag, _)) in subrecords.iter().enumerate() {
+        if removed(index) {
+            gap |= !is_condition_tag(tag);
+            continue;
+        }
+        if gap && after_condition && tag.as_slice() == b"CTDA" {
+            return true;
+        }
+        after_condition = is_condition_tag(tag);
+        gap = false;
+    }
+    false
 }
 
 /// Remove the stored lists of a record. `PERK` rows belong to the perk writer and stay.
@@ -212,6 +397,8 @@ pub(crate) fn delete_record(tx: &Transaction<'_>, owner_id: u32) -> Result<()> {
     )?
     .execute([owner_id])?;
     tx.prepare_cached("DELETE FROM condition_lists WHERE owner_id=?1")?
+        .execute([owner_id])?;
+    tx.prepare_cached("DELETE FROM condition_subset_links WHERE owner_id=?1")?
         .execute([owner_id])?;
     Ok(())
 }
@@ -281,6 +468,9 @@ pub(crate) fn insert_record(
             &entries,
             omissions,
         )?;
+        if links.stored.is_some() {
+            remember_unresolved(tx, links, owner_id, &owner_kind, parent_index, &entries)?;
+        }
         insert_list(tx, owner_id, &owner_kind, parent_index, after, true)?;
     }
     Ok(())
@@ -359,18 +549,12 @@ mod tests {
         conn.execute_batch(CONDITION_LIST_TABLES_SQL).unwrap();
         let mut omissions = ProjectionOmissions::default();
         let tx = conn.transaction().unwrap();
+        ensure_subset_links(&tx).unwrap();
         // Twice, as a repeated subset export does: the second run replaces the first.
         for _ in 0..2 {
             omissions = ProjectionOmissions::default();
             delete_record(&tx, quest.form_id).unwrap();
-            insert_record(
-                &tx,
-                &Links::new(&master),
-                quest,
-                rejected,
-                &mut omissions,
-            )
-            .unwrap();
+            insert_record(&tx, &Links::new(&master), quest, rejected, &mut omissions).unwrap();
         }
         tx.commit().unwrap();
         let lists = conn
@@ -483,6 +667,31 @@ mod tests {
             [None, Some(i64::from(FACTION)), None]
         );
         assert_eq!(omissions.categories["condition_cleared_link"].count, 2);
+    }
+
+    #[test]
+    fn a_removed_field_joins_only_the_lists_on_both_sides_of_it() {
+        let condition = || in_faction(FACTION);
+        let gap = || field(b"ZZZZ", &[]);
+        for (subrecords, removed, joined) in [
+            (vec![condition(), gap(), condition()], 1, true),
+            (vec![gap(), condition(), condition()], 0, false),
+            (
+                vec![condition(), gap(), field(b"QSDT", &[0]), condition()],
+                1,
+                false,
+            ),
+            (
+                vec![condition(), field(b"CIS1", b"a\0"), condition()],
+                1,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                removal_joins_lists(&subrecords, |index| index == removed),
+                joined
+            );
+        }
     }
 
     #[test]
