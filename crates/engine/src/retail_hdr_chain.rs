@@ -33,12 +33,110 @@ impl Default for FrameTimer {
     }
 }
 
-impl FrameTimer {
+/// Shared retail frame clock (`RF-TIME-001`, `RF-CAM-007`). One producer updates it once per
+/// frame in `First` after [`bevy::time::TimeSystems`] and [`crate::focus_pause::release_focus_pause`];
+/// the camera clock, HDR eye adaptation, and flickering lights read the finished `step`.
+#[derive(bevy::prelude::Resource, Clone, Debug, PartialEq)]
+pub struct RetailFrameClock {
+    timer: FrameTimer,
+    step: f32,
+}
+
+impl Default for RetailFrameClock {
+    fn default() -> Self {
+        Self {
+            timer: FrameTimer::default(),
+            step: HISTORY_PREFILL,
+        }
+    }
+}
+
+impl RetailFrameClock {
+    /// Advances the shared frame clock once with `seconds` and stores the resulting unscaled step
+    /// `T` in seconds.
+    pub fn advance(&mut self, seconds: f32, config: &super::retail_hdr::RetailHdrConfig) -> f32 {
+        self.step = self.timer.unscaled_step(seconds, config);
+        self.step
+    }
+
+    /// Returns the unscaled frame step `T` in seconds computed for the current frame.
+    pub fn unscaled_step(&self) -> f32 {
+        self.step
+    }
+
+    /// Reads the shared timer for HDR / light adaptation, applying pause and slow-time scaling.
     pub fn adaptation_time(
-        &mut self,
-        seconds: f32,
+        &self,
         multiplier: f32,
         paused: bool,
+        config: &super::retail_hdr::RetailHdrConfig,
+    ) -> f32 {
+        if paused {
+            config.menu_adapt_timer
+        } else {
+            self.step * multiplier
+        }
+    }
+}
+
+/// Plugin that owns [`RetailFrameClock`] and its single `First` producer system.
+pub struct RetailFrameClockPlugin;
+
+impl bevy::prelude::Plugin for RetailFrameClockPlugin {
+    fn build(&self, app: &mut bevy::prelude::App) {
+        use bevy::prelude::IntoScheduleConfigs as _;
+        app.init_resource::<RetailFrameClock>().add_systems(
+            bevy::prelude::First,
+            advance_retail_frame_clock
+                .after(bevy::time::TimeSystems)
+                .after(crate::focus_pause::release_focus_pause),
+        );
+    }
+}
+
+/// Registers [`RetailFrameClockPlugin`] once when added by `PhysicsPlugin`, `LightsPlugin`, or
+/// `RetailHdrPlugin`.
+pub fn register_retail_frame_clock(app: &mut bevy::prelude::App) {
+    if !app.is_plugin_added::<RetailFrameClockPlugin>() {
+        app.add_plugins(RetailFrameClockPlugin);
+    }
+}
+
+/// Records the current frame's real delta into [`RetailFrameClock`], skipping unfocused frames and
+/// the returning frame whose real delta spans unfocused background time.
+pub fn advance_retail_frame_clock(
+    real: Option<bevy::prelude::Res<bevy::prelude::Time<bevy::time::Real>>>,
+    time: bevy::prelude::Res<bevy::prelude::Time>,
+    config: Option<bevy::prelude::Res<crate::config::EngineConfig>>,
+    focus_pause: Option<bevy::prelude::Res<crate::focus_pause::FocusPause>>,
+    mut clock: bevy::prelude::ResMut<RetailFrameClock>,
+) {
+    if focus_pause
+        .as_deref()
+        .is_some_and(crate::focus_pause::FocusPause::blocks_frame_clock)
+    {
+        return;
+    }
+    let raw_seconds = real
+        .as_deref()
+        .map(bevy::prelude::Time::delta_secs)
+        .filter(|&dt| dt > 0.0)
+        .unwrap_or_else(|| time.delta_secs());
+    let hdr_config = config
+        .as_deref()
+        .map_or_else(super::retail_hdr::RetailHdrConfig::default, |cfg| {
+            cfg.retail_hdr
+        });
+    clock.advance(raw_seconds, &hdr_config);
+}
+
+impl FrameTimer {
+    /// Records `seconds` into the history ring and returns the unscaled frame step `T` in seconds
+    /// (`1 / iFPSClamp`, trimmed mean when `bCompensateUnstableFrameTime` is set, or the clamped
+    /// raw sample).
+    pub fn unscaled_step(
+        &mut self,
+        seconds: f32,
         config: &super::retail_hdr::RetailHdrConfig,
     ) -> f32 {
         let capacity = config
@@ -50,14 +148,24 @@ impl FrameTimer {
             self.next = 0;
         }
         self.record(seconds);
-        if paused {
-            return config.menu_adapt_timer;
-        }
-        let step = match config.fps_clamp {
+        match config.fps_clamp {
             1..=199 => 1.0 / f32::from(config.fps_clamp),
             _ if config.compensate_unstable_frame_time => self.trimmed_mean(),
             _ => frame_sample(seconds),
-        };
+        }
+    }
+
+    pub fn adaptation_time(
+        &mut self,
+        seconds: f32,
+        multiplier: f32,
+        paused: bool,
+        config: &super::retail_hdr::RetailHdrConfig,
+    ) -> f32 {
+        let step = self.unscaled_step(seconds, config);
+        if paused {
+            return config.menu_adapt_timer;
+        }
         step * multiplier
     }
 

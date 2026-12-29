@@ -6,9 +6,11 @@ use bevy::{prelude::*, time::TimeSystems, window::PrimaryWindow};
 /// Small focus-reason adapter for the existing menu pause owners.
 /// A future shared pause authority can consume `active` directly.
 #[derive(Resource, Default)]
-pub(crate) struct FocusPause {
+pub struct FocusPause {
     /// Whether primary-window focus currently owns an independent pause reason.
     pub(crate) active: bool,
+    /// True on the frame focus returns, whose real delta still spans unfocused wall time.
+    returning: bool,
     /// Pause that existed before focus was lost, restored on refocus.
     previous_pause: bool,
 }
@@ -21,6 +23,11 @@ impl FocusPause {
         } else {
             time.is_paused()
         }
+    }
+
+    /// True while unfocused or on the returning frame whose real delta spans unfocused time.
+    pub fn blocks_frame_clock(&self) -> bool {
+        self.active || self.returning
     }
 }
 
@@ -94,7 +101,7 @@ fn acquire_focus_pause(
 }
 
 /// Release only focus after the clock has consumed the returning frame with zero virtual delta.
-fn release_focus_pause(
+pub fn release_focus_pause(
     windows: Query<&Window, With<PrimaryWindow>>,
     config: Option<Res<EngineConfig>>,
     console: Option<Res<ConsoleState>>,
@@ -104,9 +111,12 @@ fn release_focus_pause(
 ) {
     if reason.active && !wants_pause(&windows, config.as_deref()) {
         reason.active = false;
+        reason.returning = true;
         if !reason.previous_pause && !menu_open(console.as_deref(), menu.as_deref()) {
             time.unpause();
         }
+    } else {
+        reason.returning = false;
     }
 }
 

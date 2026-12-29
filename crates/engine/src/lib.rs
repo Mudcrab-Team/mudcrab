@@ -24,7 +24,7 @@ pub mod emittance;
 pub mod exit_reason;
 pub mod extensions;
 pub mod fingerprint;
-mod focus_pause;
+pub mod focus_pause;
 pub mod frame_budget;
 pub mod frame_sequence;
 pub mod grass;

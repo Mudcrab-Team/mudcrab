@@ -15,7 +15,7 @@ use crate::{
     color_pipeline::{SceneGradeSource, SceneGradeTarget},
     config::EngineConfig,
     console::{AppConsoleExt, ConsoleCommand},
-    retail_hdr_chain::{FrameTimer, bloom_radius, bloom_taps},
+    retail_hdr_chain::{FrameTimer, RetailFrameClock, bloom_radius, bloom_taps},
     retail_image_space::{
         ImageSpaceEffects, RetailImageSpaceInputs, RoomImageSpace, process_frame,
     },
@@ -905,19 +905,19 @@ pub(crate) fn drive_retail_hdr(
     virtual_time: Option<Res<Time<Virtual>>>,
     rendering: Option<Res<crate::settings::RenderingSettings>>,
     inputs: Option<Res<RetailImageSpaceInputs>>,
-    mut timer: Local<FrameTimer>,
+    clock: Option<Res<RetailFrameClock>>,
+    mut fallback_timer: Local<FrameTimer>,
     mut cameras: Query<&mut RetailHdr>,
 ) {
     // A world without the engine's configuration (a test) takes the compiled retail values.
     let mut config = config_resource
         .as_deref()
         .map_or_else(RetailHdrConfig::default, |config| config.retail_hdr);
-    let seconds = timer.adaptation_time(
-        time.delta_secs(),
-        // STAND-IN(#362): fixtures without virtual time run at normal speed.
-        virtual_time.as_deref().map_or(1.0, Time::relative_speed),
-        virtual_time.as_deref().is_some_and(Time::is_paused),
-        &config,
+    let multiplier = virtual_time.as_deref().map_or(1.0, Time::relative_speed);
+    let paused = virtual_time.as_deref().is_some_and(Time::is_paused);
+    let seconds = clock.as_deref().map_or_else(
+        || fallback_timer.adaptation_time(time.delta_secs(), multiplier, paused, &config),
+        |clock| clock.adaptation_time(multiplier, paused, &config),
     );
     if cameras.is_empty() {
         return;
@@ -1022,6 +1022,7 @@ impl Plugin for RetailHdrPlugin {
         embedded_asset!(app, "shaders/retail_hdr_tonemap.wgsl");
         embedded_asset!(app, "shaders/retail_hdr_saturate.wgsl");
         bevy::shader::load_shader_library!(app, "shaders/retail_hdr.wgsl");
+        crate::retail_hdr_chain::register_retail_frame_clock(app);
         app.add_plugins((
             ExtractComponentPlugin::<RetailHdr>::default(),
             UniformComponentPlugin::<RetailHdr>::default(),
@@ -1039,6 +1040,12 @@ impl Plugin for RetailHdrPlugin {
         );
         crate::retail_hdr_render::build(app);
     }
+}
+
+/// Registers `drive_retail_hdr` in `PostUpdate` for headless tests without a render device.
+#[cfg(test)]
+pub fn add_headless_retail_hdr(app: &mut App) {
+    app.add_systems(PostUpdate, drive_retail_hdr);
 }
 
 #[cfg(test)]
