@@ -2062,7 +2062,13 @@ fn subject_runs_package(item: &ConditionItem) -> bool {
     match item.run_on {
         RunOn::Subject => !item.flags.contains(Flags::SWAP_SUBJECT_TARGET),
         RunOn::Target => item.flags.contains(Flags::SWAP_SUBJECT_TARGET),
-        _ => false,
+        RunOn::Reference
+        | RunOn::CombatTarget
+        | RunOn::LinkedReference
+        | RunOn::QuestAlias
+        | RunOn::PackageData
+        | RunOn::EventData
+        | RunOn::Unrecognized(_) => false,
     }
 }
 
