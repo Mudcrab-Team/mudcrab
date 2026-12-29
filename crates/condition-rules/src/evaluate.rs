@@ -186,6 +186,14 @@ fn check(
         Comparison::Global(global) => facts.global(global).ok_or(UnknownReason::Global(global))?,
         Comparison::Missing => return Err(UnknownReason::ComparisonMissing),
     };
+    // A script can store NaN or infinity in a global. NaN differs from every number, so comparing it
+    // would give a definite answer that nobody wrote.
+    if !answer.is_finite() {
+        return Err(UnknownReason::Fact("a finite answer"));
+    }
+    if !expected.is_finite() {
+        return Err(UnknownReason::Fact("a finite comparison value"));
+    }
     item.operator
         .compare(answer, expected)
         .map_err(UnknownReason::Operator)
@@ -202,7 +210,10 @@ fn resolve_scope(
     facts: &(impl Facts + ?Sized),
 ) -> Result<Scope, UnknownReason> {
     if item.flags.contains(Flags::SWAP_SUBJECT_TARGET)
-        && !matches!(item.run_on, RunOn::Subject | RunOn::Target)
+        && !matches!(
+            item.run_on,
+            RunOn::Subject | RunOn::Target | RunOn::Unrecognized(_)
+        )
     {
         return Err(UnknownReason::Unsettled(
             "whether the swap applies before or after run-on",
