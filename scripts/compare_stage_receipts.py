@@ -27,8 +27,63 @@ STAGE3_ABSOLUTE = 1.0 / 255.0
 STAGE4_BYTES = 2.0
 POSE_KEYS = ("worldspace_id", "interior_cell_id", "position", "yaw", "pitch")
 PROBE_KEYS = ("world_position", "patch_px")
+# Angular rounding bound for yaw/pitch (extractors may round angles to 4 decimal places).
+ANGLE_ABS_TOL = 1e-4
 # Channel counts each stage may carry: stage 3 is RGB or RGBA (alpha is not compared), stage 4 RGB.
 STAGE_CHANNELS = {"hdr_pre_tonemap": (3, 4), "output": (3,)}
+
+
+def _as_finite_float(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _f32_ulp(a, b):
+    """Spacing of one binary32 ULP at max(|a|, |b|), with a tiny floor near zero."""
+    mag = max(abs(a), abs(b))
+    if mag == 0.0:
+        return 1e-6
+    _, exp = math.frexp(mag)
+    return max(math.ldexp(1.0, exp - 24), 1e-6)
+
+
+def identity_matches(key, reference_value, candidate_value):
+    """Compare a pose or probe identity field, allowing f32 serialization rounding on floats."""
+    if key in ("worldspace_id", "interior_cell_id", "patch_px"):
+        return reference_value == candidate_value
+    if key == "yaw":
+        a, b = _as_finite_float(reference_value), _as_finite_float(candidate_value)
+        if a is None or b is None:
+            return False
+        diff = a - b
+        if not math.isfinite(diff):
+            return False
+        delta = abs(math.remainder(diff, 360.0))
+        return delta <= max(_f32_ulp(a, b), ANGLE_ABS_TOL)
+    if key == "pitch":
+        a, b = _as_finite_float(reference_value), _as_finite_float(candidate_value)
+        if a is None or b is None:
+            return False
+        return abs(a - b) <= max(_f32_ulp(a, b), ANGLE_ABS_TOL)
+    if key in ("position", "world_position"):
+        if not (
+            isinstance(reference_value, list)
+            and isinstance(candidate_value, list)
+            and len(reference_value) == 3
+            and len(candidate_value) == 3
+        ):
+            return False
+        for raw_a, raw_b in zip(reference_value, candidate_value):
+            a, b = _as_finite_float(raw_a), _as_finite_float(raw_b)
+            if a is None or b is None or abs(a - b) > _f32_ulp(a, b):
+                return False
+        return True
+    return reference_value == candidate_value
 
 
 def stage3_ok(reference, candidate, relative, absolute):
@@ -63,7 +118,7 @@ def compare(reference, candidate, relative, tolerance, absolute=STAGE3_ABSOLUTE)
                                            ("the candidate", candidate["pose"])) if key not in posed]
         if absent:
             failures.append(f"pose {key}: missing from {' and '.join(absent)}")
-        elif reference["pose"][key] != candidate["pose"][key]:
+        elif not identity_matches(key, reference["pose"][key], candidate["pose"][key]):
             failures.append(f"pose {key}: {reference['pose'][key]} != {candidate['pose'][key]}")
     by_name = {probe["name"]: probe for probe in candidate["probes"]}
     for probe in reference["probes"]:
@@ -80,7 +135,7 @@ def compare(reference, candidate, relative, tolerance, absolute=STAGE3_ABSOLUTE)
                 identity.append(f"{probe['name']} {key}: missing from the reference")
             elif key not in other:
                 identity.append(f"{probe['name']} {key}: missing from the candidate")
-            elif probe[key] != other[key]:
+            elif not identity_matches(key, probe[key], other[key]):
                 identity.append(f"{probe['name']} {key}: {probe[key]} != {other[key]}, "
                                 f"a different measurement")
         if identity:

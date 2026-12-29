@@ -188,6 +188,60 @@ class CompareStageReceiptsTests(unittest.TestCase):
         self.assertIn("sunlit-thatch: missing from the candidate", failures)
         self.assertIn("renamed: not in the reference", failures)
 
+    def test_f32_serialization_rounding_in_pose_and_world_position_matches(self):
+        candidate = receipt()
+        candidate["pose"]["position"] = [21750.0, -44530.0, 140.00001525878906]
+        candidate["probes"][0]["world_position"] = [23089.599609375, -44485.0, 301.20001220703125]
+        failures, skipped, passed = run(receipt(), candidate)
+        self.assertEqual(failures, [])
+        self.assertEqual(skipped, [])
+        self.assertEqual(passed, ["sunlit-thatch hdr_pre_tonemap", "sunlit-thatch output"])
+
+        # Equivalent yaw across 0 / 360 boundary and exact ANGLE_ABS_TOL boundary match.
+        for ref_yaw, cand_yaw in ((360.0, 0.0), (0.0, 0.0001), (359.9999, 0.0)):
+            north_ref, north_cand = receipt(), receipt()
+            north_ref["pose"]["yaw"] = ref_yaw
+            north_cand["pose"]["yaw"] = cand_yaw
+            self.assertEqual(run(north_ref, north_cand)[0], [])
+
+    def test_small_real_pose_or_probe_shifts_and_non_finite_identity_still_fail(self):
+        moved_pose = receipt()
+        moved_pose["pose"]["position"] = [21750.0, -44530.0, 136.5]
+        self.assertIn("pose position:", run(receipt(), moved_pose)[0][0])
+
+        # Multi-ULP f32 shift (-44530.0 vs -44529.96, ~10 ULPs) is rejected.
+        ten_ulp = receipt()
+        ten_ulp["pose"]["position"] = [21750.0, -44529.96, 140.0]
+        self.assertIn("pose position:", run(receipt(), ten_ulp)[0][0])
+
+        moved_probe = receipt()
+        moved_probe["probes"][0]["world_position"] = [23089.7, -44485.0, 301.2]
+        self.assertIn("sunlit-thatch world_position:", run(receipt(), moved_probe)[0][0])
+
+        # Non-3D coordinate arrays are rejected even when lengths and elements match.
+        short_ref, short_cand = receipt(), receipt()
+        short_ref["pose"]["position"] = [1.0]
+        short_cand["pose"]["position"] = [1.0]
+        self.assertIn("pose position:", run(short_ref, short_cand)[0][0])
+
+        # Oversized JSON integer (10**309) and yaw subtraction overflow produce normal mismatches.
+        huge = receipt()
+        huge["pose"]["position"] = [10**309, -44530.0, 140.0]
+        self.assertIn("pose position:", run(receipt(), huge)[0][0])
+
+        yaw_ref, yaw_cand = receipt(), receipt()
+        yaw_ref["pose"]["yaw"] = 1e308
+        yaw_cand["pose"]["yaw"] = -1e308
+        self.assertIn("pose yaw:", run(yaw_ref, yaw_cand)[0][0])
+
+        nan_probe = receipt()
+        nan_probe["probes"][0]["world_position"] = [float("nan"), -44485.0, 301.2]
+        self.assertIn("sunlit-thatch world_position:", run(receipt(), nan_probe)[0][0])
+
+        bool_pose = receipt()
+        bool_pose["pose"]["yaw"] = True
+        self.assertIn("pose yaw:", run(receipt(), bool_pose)[0][0])
+
     def test_the_command_exits_one_on_a_truncated_candidate(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
