@@ -1,0 +1,2109 @@
+# Mudcrab Changelog
+
+All notable changes to Mudcrab will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-27
+
+### Added
+- Report per-worldspace terrain LOD coverage by @TaylorTurnerIT in [#1187](https://github.com/Mudcrab-Team/mudcrab/pull/1187)
+- Opt-in Tracy profiling feature by @realfakenerd in [#586](https://github.com/Mudcrab-Team/mudcrab/pull/586)
+- Measure and compact tier-4 object LOD vertices by @TaylorTurnerIT in [#1201](https://github.com/Mudcrab-Team/mudcrab/pull/1201)
+- Stream and render retail DistantTree LOD by @TaylorTurnerIT in [#1200](https://github.com/Mudcrab-Team/mudcrab/pull/1200)
+- Fade the sun shadow, no LOD shadows, receiver-only fog by @TaylorTurnerIT in [#794](https://github.com/Mudcrab-Team/mudcrab/pull/794)
+- Close SPEC-1 near-lighting gaps under the skyrim profile by @TaylorTurnerIT in [#1103](https://github.com/Mudcrab-Team/mudcrab/pull/1103)
+- Implement Skyrim HDR output by @TaylorTurnerIT in [#1110](https://github.com/Mudcrab-Team/mudcrab/pull/1110)
+- Take actor movement speed from retail records by @TaylorTurnerIT in [#1104](https://github.com/Mudcrab-Team/mudcrab/pull/1104)
+- Light the skyrim profile with retail's unitless sum by @TaylorTurnerIT in [#1022](https://github.com/Mudcrab-Team/mudcrab/pull/1022)
+- Fog the opaque scene with the retail fog composite by @TaylorTurnerIT in [#1004](https://github.com/Mudcrab-Team/mudcrab/pull/1004)
+- Point-light distance dimmer, flicker and pulse by @TaylorTurnerIT in [#1003](https://github.com/Mudcrab-Team/mudcrab/pull/1003)
+- Shade placed point lights with retail's falloff and unit, on by default by @TaylorTurnerIT in [#986](https://github.com/Mudcrab-Team/mudcrab/pull/986)
+- Retail field of view and near plane from the INI by @TaylorTurnerIT in [#959](https://github.com/Mudcrab-Team/mudcrab/pull/959)
+- Blend near land toward the LOD atlas by @TaylorTurnerIT in [#942](https://github.com/Mudcrab-Team/mudcrab/pull/942)
+- Shade object LOD with normal atlases by @TaylorTurnerIT in [#943](https://github.com/Mudcrab-Team/mudcrab/pull/943)
+- Apply land noise to Skyrim terrain LOD by @TaylorTurnerIT in [#941](https://github.com/Mudcrab-Team/mudcrab/pull/941)
+- Reconcile retail and pack LOD counts by @TaylorTurnerIT in [#936](https://github.com/Mudcrab-Team/mudcrab/pull/936)
+- Stream full models for large exterior references by @TaylorTurnerIT in [#914](https://github.com/Mudcrab-Team/mudcrab/pull/914)
+- Import retail terrain LOD instead of self-built by @TaylorTurnerIT in [#906](https://github.com/Mudcrab-Team/mudcrab/pull/906)
+- Compile retail level-16 object LOD chunks by @TaylorTurnerIT in [#778](https://github.com/Mudcrab-Team/mudcrab/pull/778)
+- Run the first converted Papyrus scripts by @TaylorTurnerIT in [#703](https://github.com/Mudcrab-Team/mudcrab/pull/703)
+- Cull interior meshes hidden by authored occluders by @TaylorTurnerIT in [#762](https://github.com/Mudcrab-Team/mudcrab/pull/762)
+- Cull interior meshes hidden by authored occluders by @aivv73
+- Resolve authored room joins and native ownership by @aivv73
+- Traverse unbounded space and portal-shared geometry by @aivv73
+- Test meshes against portal visibility volumes by @aivv73
+- Enable interior room culling by default by @aivv73
+- Record room culling's main-view mesh counts in capture receipts by @BimingtonBill
+- Register room-and-portal culling for the main camera by @BimingtonBill
+- Read the interior room graph and add the --room-culling setting by @BimingtonBill
+- Export interior room graph and room membership by @BimingtonBill
+- Honor authored room joins and object assignment by @TaylorTurnerIT in [#745](https://github.com/Mudcrab-Team/mudcrab/pull/745)
+- Cull meshes through portal visibility volumes by @TaylorTurnerIT in [#744](https://github.com/Mudcrab-Team/mudcrab/pull/744)
+- Publish optional PC control files by @eclepso in [#741](https://github.com/Mudcrab-Team/mudcrab/pull/741)
+- Add saved mouse sensitivity slider by @eclepso in [#742](https://github.com/Mudcrab-Team/mudcrab/pull/742)
+- Define FormKey identity contract without output changes by @eclepso in [#552](https://github.com/Mudcrab-Team/mudcrab/pull/552)
+- Land the grass stack (#282, #539, #540, #541, #611, #612) by @eclepso in [#612](https://github.com/Mudcrab-Team/mudcrab/pull/612)
+- Capture and verify native Skyrim jump evidence by @aivv73 in [#757](https://github.com/Mudcrab-Team/mudcrab/pull/757)
+- Prove retail NPC scale with Kani by @TaylorTurnerIT in [#804](https://github.com/Mudcrab-Team/mudcrab/pull/804)
+- Add the shared storage tool with guarded build cleanup by @TaylorTurnerIT in [#797](https://github.com/Mudcrab-Team/mudcrab/pull/797)
+- Audit every texture slot of a pack against a baseline by @TaylorTurnerIT in [#783](https://github.com/Mudcrab-Team/mudcrab/pull/783)
+- Inventory world-data schema and query evidence by @TaylorTurnerIT in [#496](https://github.com/Mudcrab-Team/mudcrab/pull/496)
+- Stream object LOD chunks behind an integrity gate by @TaylorTurnerIT in [#771](https://github.com/Mudcrab-Team/mudcrab/pull/771)
+- Read retail LOD files: bto, btt, lst, atlas by @TaylorTurnerIT in [#766](https://github.com/Mudcrab-Team/mudcrab/pull/766)
+- Read object LOD chunks and the retail object rule by @TaylorTurnerIT in [#768](https://github.com/Mudcrab-Team/mudcrab/pull/768)
+- Enable interior room culling by default by @aivv73 in [#743](https://github.com/Mudcrab-Team/mudcrab/pull/743)
+- Expose default-on room culling in graphics settings by @aivv73
+- Draw water like retail, with flow and underwater fog by @awarebayes in [#299](https://github.com/Mudcrab-Team/mudcrab/pull/299)
+- Resolve authored room joins and native ownership by @aivv73
+- Traverse unbounded space and portal-shared geometry by @aivv73
+- Test meshes against portal visibility volumes by @aivv73
+- Cull interior rooms by default by @aivv73
+- Read the published WTHR data block into Weather by @TaylorTurnerIT in [#739](https://github.com/Mudcrab-Team/mudcrab/pull/739)
+- Add --accept-frame-pass-bar for the frame budget by @TaylorTurnerIT in [#732](https://github.com/Mudcrab-Team/mudcrab/pull/732)
+- Inspect one interior cell with world-inspect --cell by @TaylorTurnerIT in [#731](https://github.com/Mudcrab-Team/mudcrab/pull/731)
+- Add --version to launcher, engine, converter, world-inspect by @TaylorTurnerIT in [#729](https://github.com/Mudcrab-Team/mudcrab/pull/729)
+- Ship THIRD_PARTY.md and LEGAL.md in every payload by @TaylorTurnerIT in [#728](https://github.com/Mudcrab-Team/mudcrab/pull/728)
+- Add a macOS perf harness and a background capture window by @awarebayes in [#535](https://github.com/Mudcrab-Team/mudcrab/pull/535)
+- Carry movable objects on a spring in WALK by @TaylorTurnerIT in [#689](https://github.com/Mudcrab-Team/mudcrab/pull/689)
+- Apply STAT MODS alternate textures to placed instances by @TaylorTurnerIT in [#508](https://github.com/Mudcrab-Team/mudcrab/pull/508)
+- Rebuild only stale asset kinds in a metadata rebuild by @TaylorTurnerIT in [#697](https://github.com/Mudcrab-Team/mudcrab/pull/697)
+- Add dataset capabilities for cluster and derived output by @BimingtonBill in [#427](https://github.com/Mudcrab-Team/mudcrab/pull/427)
+- Export model inspector captures as PNG, GIF, video by @TaylorTurnerIT in [#518](https://github.com/Mudcrab-Team/mudcrab/pull/518)
+- Add a managed interactive model inspector by @TaylorTurnerIT in [#510](https://github.com/Mudcrab-Team/mudcrab/pull/510)
+- Draw the default outfit on spawned NPCs by @TaylorTurnerIT in [#651](https://github.com/Mudcrab-Team/mudcrab/pull/651)
+- Add actor idle inspection gallery by @TaylorTurnerIT in [#515](https://github.com/Mudcrab-Team/mudcrab/pull/515)
+- Play authored creature idle clips by @TaylorTurnerIT in [#514](https://github.com/Mudcrab-Team/mudcrab/pull/514)
+- Raw UNORM colour texels under the skyrim profile by @awarebayes in [#419](https://github.com/Mudcrab-Team/mudcrab/pull/419)
+- Publish authored actor idle clips by @TaylorTurnerIT in [#513](https://github.com/Mudcrab-Team/mudcrab/pull/513)
+- Validate cluster timing receipts by @aivv73 in [#543](https://github.com/Mudcrab-Team/mudcrab/pull/543)
+- Define authored actor idle contracts by @TaylorTurnerIT in [#512](https://github.com/Mudcrab-Team/mudcrab/pull/512)
+- Select console objects and show reference IDs by @TaylorTurnerIT in [#494](https://github.com/Mudcrab-Team/mudcrab/pull/494)
+- Share flat-water coverage queries by @TaylorTurnerIT in [#499](https://github.com/Mudcrab-Team/mudcrab/pull/499)
+- Visual profile setting and stage 3 probe receipts by @awarebayes in [#414](https://github.com/Mudcrab-Team/mudcrab/pull/414)
+- Apply NPC body weight with a thin morph target by @TaylorTurnerIT
+- Integrate armature skin sets and hair MSAA edges by @TaylorTurnerIT
+- Integrate NPC skin tones and NIF hair tint by @TaylorTurnerIT
+- Integrate actor skin material and FaceGen tint by @TaylorTurnerIT
+- Preview textured actors with smooth model-space normals by @TaylorTurnerIT
+- Spawn catalog actors with safe gait exports by @TaylorTurnerIT
+- Integrate Havok idle clips with safe derived outputs by @TaylorTurnerIT
+- Integrate actor body composition with safe optional outputs by @TaylorTurnerIT
+- Publish an actor model catalog by @awarebayes
+- Add actor model catalog fixtures by @awarebayes
+- Resolve skeletons by joint coverage and allow self-contained rigs by @awarebayes
+- Bind mixed rigs' local joints to the mesh's own node hierarchy by @awarebayes
+- Fail when a declared skin cannot bind by @awarebayes
+- Build legacy-skinned NIF fixtures by @awarebayes
+- Parse and export legacy NIF skin instances by @awarebayes
+- Add mesh output contracts with an empty list by @awarebayes
+- Apply settings grade overrides through shared resolver by @TaylorTurnerIT
+- Add persisted grading controls to settings by @TaylorTurnerIT
+- Add color grading controls to the settings menu by @TaylorTurnerIT
+- Add experimental clear-day cinematic color grade by @TaylorTurnerIT
+- Ship approved grading with record-driven experiments by @TaylorTurnerIT
+- Default to the approved sRGB grade and snowy fog by @TaylorTurnerIT
+- Add live grading session controls by @TaylorTurnerIT
+- Preserve visual presets and add Skyrim snapshot grading by @TaylorTurnerIT
+- Add Fiji Skyrim comparison session tooling by @TaylorTurnerIT
+- Add experimental clear-day cinematic color grade by @TaylorTurnerIT
+- Add local bug-report bundles and GitHub handoff by @TaylorTurnerIT
+- Add travel and check route scenarios to the baseline by @BimingtonBill
+- Follow a route file and report frame times against a budget by @BimingtonBill
+- Group and restyle the settings menu by @TaylorTurnerIT
+- Add native settings and controls menu by @TaylorTurnerIT
+- Add adaptive pacing, memory reservations, and backpressure by @TaylorTurnerIT
+- Prioritize streaming demand and bound shared scene jobs by @TaylorTurnerIT
+- Light the world with the clear weather's sun and ambient by @TaylorTurnerIT
+- Decode quests dialogue and shared conditions by @Eclipsemelody
+- Add the phase 2 engine baseline command by @BimingtonBill
+- Report scene counts and CPU time by schedule and span by @BimingtonBill
+- Record a fingerprint, per-pass GPU time and GPU memory by @BimingtonBill
+- Report frame times inside the loading windows by @BimingtonBill
+- Time each main schedule and count asset arrivals per frame by @BimingtonBill
+- Measure time to a loaded world, loading lag at speed and per-stage commit costs by @BimingtonBill
+- Export portable conventional and complete cluster controls by @TaylorTurnerIT
+- Add shared object contracts and offline cluster comparison by @TaylorTurnerIT
+- Build merged terrain per exterior cell during conversion (opt-in) by @BimingtonBill
+- Draw each exterior cell's terrain as one merged mesh when the database has it by @BimingtonBill
+- Build merged terrain per exterior cell during conversion (opt-in) by @BimingtonBill
+- Tell the main world when the render world has drawn a terrain surface by @BimingtonBill
+- Give TACT, ADDN, APPA and ARTO bases a statics row by @TaylorTurnerIT
+- Publish display names from both record readers by @TaylorTurnerIT
+- Publish cell environment, weather and image-space data with a reader by @TaylorTurnerIT
+- Publish reference links, activate parents, locks and owners by @TaylorTurnerIT
+- Publish the rest of a light's DATA, sound and lens by @TaylorTurnerIT
+- Add reader-diff and characterize reader divergence by @TaylorTurnerIT
+- Convert sphere and cylinder collision shapes and more physical layers by @BimingtonBill
+- Extract rigid-body dynamics into the collision extras by @BimingtonBill
+- Read localized string tables in the selected language by @Ggargur
+- Drive exact matched terrain routes and record capture frames by @TaylorTurnerIT
+- Draw greyscale-to-palette effects through their palette by @awarebayes
+- Go through load doors (reads door links when the database has them) by @BimingtonBill in [#128](https://github.com/Mudcrab-Team/mudcrab/pull/128)
+- Dynamic clutter bodies from authored rigid-body data by @BimingtonBill in [#125](https://github.com/Mudcrab-Team/mudcrab/pull/125)
+- Add bounded frame traces for streaming diagnostics by @TaylorTurnerIT in [#206](https://github.com/Mudcrab-Team/mudcrab/pull/206)
+- Add schema-driven in-house record reader by @eclepso in [#204](https://github.com/Mudcrab-Team/mudcrab/pull/204)
+- Interior room graph tables (#188 converter half) by @BimingtonBill in [#223](https://github.com/Mudcrab-Team/mudcrab/pull/223)
+- Add the CenterOnExterior and CenterOnCell console commands by @BimingtonBill in [#124](https://github.com/Mudcrab-Team/mudcrab/pull/124)
+- Measure world load time and frame times while loading by @BimingtonBill in [#122](https://github.com/Mudcrab-Team/mudcrab/pull/122)
+- Developer console with Skyrim's console commands and autofill by @BimingtonBill in [#123](https://github.com/Mudcrab-Team/mudcrab/pull/123)
+- MO2 support, failed-asset repair and legacy asset fixes by @MonoPT in [#154](https://github.com/Mudcrab-Team/mudcrab/pull/154)
+- Initial native terrain LOD and verified asset reuse by @TaylorTurnerIT in [#105](https://github.com/Mudcrab-Team/mudcrab/pull/105)
+- Extract rigid-body dynamics into the collision data by @BimingtonBill in [#118](https://github.com/Mudcrab-Team/mudcrab/pull/118)
+- Export grass data for generation by @eclepso in [#152](https://github.com/Mudcrab-Team/mudcrab/pull/152)
+- Optional GPU texture encoder (texture stage 13x faster) by @mauwpix in [#119](https://github.com/Mudcrab-Team/mudcrab/pull/119)
+- --shots renders exact camera poses to PNG by @BimingtonBill in [#98](https://github.com/Mudcrab-Team/mudcrab/pull/98)
+- --help, and refuse unknown or malformed options by @BimingtonBill in [#94](https://github.com/Mudcrab-Team/mudcrab/pull/94)
+- Spawn trees/flora/containers; cure white pines via cutout vertex-alpha normalization (schema 15) by @TaylorTurnerIT in [#27](https://github.com/Mudcrab-Team/mudcrab/pull/27)
+- Add ESM plugin writer and generated worldspace by @HazielMagallanes
+- Generate NIF meshes in the Data layout by @HazielMagallanes
+- Add NIF static-shape writer by @HazielMagallanes
+- Add Data layout generator and gen CLI by @HazielMagallanes
+- Add dds, pex, bsa and ba2 fixture writers by @HazielMagallanes
+- Scaffold deterministic fixture generator crate by @HazielMagallanes
+- Gate phase 2 release closure by @MacLove13
+- Complete robust Skyrim asset conversion by @MacLove13
+- Enforce phase 2 release gates by @MacLove13
+- Harden streaming lifecycle by @MacLove13
+- Enable and verify GPU occlusion culling by @MacLove13
+- Validate hierarchical transforms and bounds by @MacLove13
+- Validate terrain and water fidelity by @MacLove13
+- Enforce strict material readiness by @MacLove13
+- Close semantic KTX2 conversion by @MacLove13
+- Publish validated glTF materials by @MacLove13
+- Add validated NIF material contract by @MacLove13
+- Close canonical texture resolution by @MacLove13
+- Add visual asset diagnostics by @MacLove13
+- Preserve Skyrim static scene transforms by @MacLove13
+- Cache archive ingestion by @MacLove13
+- Support modern BA2 archives by @MacLove13
+- feat(github): configure YAML issue templates by @realfakenerd
+- Add CLFM color form record implementation by @realfakenerd
+- Add VMAD subrecord parser and integrate into ACHR record by @realfakenerd
+- Implement TREE and ACHR ESM record parsers, OBND/MODL extractors, and TES4 enhancements by @realfakenerd
+- Update SQLite schema and parser for improved DB design by @realfakenerd
+- Implement ESM binary parser, NIF mesh exporter with mesh-tools 0.4, color-eyre error handling, and split launcher UI/handlers by @realfakenerd
+- Initialize OpenSkyrim 3-crate workspace and technical specifications by @realfakenerd
+
+### Changed
+- Remove the five back-edges into app by @TaylorTurnerIT in [#1170](https://github.com/Mudcrab-Team/mudcrab/pull/1170)
+- Deny redundant and implicit clones by @TaylorTurnerIT in [#1018](https://github.com/Mudcrab-Team/mudcrab/pull/1018)
+- Cover redundant FIFO portal clips and document close doorways by @aivv73
+- Preserve fallback room visibility and settle control shots independently by @aivv73
+- Merge main and retain both NIF mesh output contracts by @aivv73
+- Document the evidence and limits of the portal admission rule by @aivv73
+- Show both Katariah owner room maps and the doorway endpoints by @aivv73
+- Carry the converter silent-failure fix into portal traversal by @aivv73
+- Cite the matched Katariah named-floor capture receipts by @aivv73
+- Carry the subset placement inventory classification into portal traversal by @aivv73
+- Distinguish inactive switch selectors from out-of-range child slots by @aivv73
+- Preserve portal endpoint checks while reporting unusable occluders by @aivv73
+- Integrate authored-link migration and room-culling review fixes by @aivv73
+- Report incomplete portal graphs and invalid switch selectors by @aivv73
+- Match switch-selector expectations to the enclosing fixture radius by @aivv73
+- Record the enclosing drawable sphere in the portal fixture by @aivv73
+- Carry placement history and fixture bounds fixes into portal traversal by @aivv73
+- Carry capture, placement and room graph review fixes into portal traversal by @aivv73
+- Carry the animated native sphere regression into portal traversal by @aivv73
+- Carry archive inventory repair validation into portal traversal by @aivv73
+- Carry legacy model-bound handling into portal traversal by @aivv73
+- Verify cross-cell import receipts with single-target provenance by @aivv73
+- Sync the room query inventory into portal traversal by @aivv73
+- Carry composed-body regression coverage and schema clarification into traversal by @aivv73
+- Synchronize the interior occlusion base by @aivv73
+- Format merged portal and scene readers by @aivv73
+- Merge the consolidated staging regression by @aivv73
+- Merge capture, decoder and occluder fixes into portal traversal by @aivv73
+- Integrate checked indices and switch selectors by @aivv73
+- Check switch selectors and block indices by @aivv73
+- Check converter indices and fixture comparisons by @aivv73
+- Merge all-files archive source selection from the occluder base by @aivv73
+- Merge deleted model bounds and extension ownership fixes from the occluder base by @aivv73
+- Merge runtime source selection and archive scope fixes from the occluder base by @aivv73
+- Merge reference reader and archive retry fixes from the occluder base by @aivv73
+- Merge archive staging and reference recovery fixes from the occluder base by @aivv73
+- Merge placement and capture review fixes from the occluder base by @aivv73
+- Synchronize with the merged visibility-volume base by @aivv73
+- Verify that deleted occluder targets retain only untrusted edges by @aivv73
+- Carry placement import recovery into traversal by @aivv73
+- Carry canonical-only link handling through traversal exports by @aivv73
+- Carry review fixes into traversal while preserving authored partner checks by @aivv73
+- Carry decoder field recovery coverage into portal traversal by @aivv73
+- Make traversal and drawable sphere fallbacks explicit by @aivv73
+- Trace the camera and portal order comparisons to their captured build by @aivv73
+- Carry placement-layer restoration controls into traversal by @aivv73
+- Carry reviewed converter fixes into retail portal traversal by @aivv73
+- Carry official reader control and schema notes into traversal by @aivv73
+- Bring reviewed placement, archive and assignment fixes into traversal by @aivv73
+- Carry the inventory provenance migration through the room-culling stack by @aivv73
+- Carry converter link and recovery fixes into retail traversal by @aivv73
+- Carry occluder scale omission reporting into retail portal traversal by @aivv73
+- Carry converter review fixes into retail portal traversal by @aivv73
+- Merge the reviewed placement recovery from #762 into #813 by @aivv73
+- Verify the Katariah portal route with retail cell reloads by @aivv73
+- Merge main after the placement recovery update by @aivv73
+- Carry placement recovery into retail portal traversal by @aivv73
+- Verify Skyrim’s projected-eye test against the Katariah room map by @aivv73
+- Merge commit '2d941a14c095118d0206fd9196a91537115dd0dd' into HEAD by @aivv73
+- Merge the native material enclosure check with retail scene selection by @aivv73
+- Merge commit '0581c428f873c522460689b7b72686b277d30d68' into HEAD by @aivv73
+- Merge commit 'ec86de5b' into HEAD by @aivv73
+- Merge commit '25c21f68e2229b62345ed58681d0c24a1618d662' into HEAD by @aivv73
+- Merge commit '6bc421024fdff290ec06fb64ebbdb3102227d911' into HEAD by @aivv73
+- Merge commit '85d1d2ef118cee08c6530961214a1e3616d0fdbe' into HEAD by @aivv73
+- Keep complete authored occluder payloads eligible for verified links by @aivv73
+- Merge commit 'b1e8dcc3adb505b2647ea7a6615f1e260bb1847c' into HEAD by @aivv73
+- Merge commit '3eae7ff246998b8a7c96b2e61328eef5d68be0a5' into HEAD by @aivv73
+- Merge commit 'ae5a5b1a1b6187a110b092552f35b69a02080fa1' into HEAD by @aivv73
+- Merge commit 'ab7b6e3ffee209f77d226113f6a79d8c379cc635' into HEAD by @aivv73
+- Merge commit '7f87a31475ccb66e7ea22ec12eac06ae59746f1b' into HEAD by @aivv73
+- Merge commit 'e737cf39b54c3bd6f618b75822a1ff74a4d3a43d' into HEAD by @aivv73
+- Merge commit 'c239d2ed23200b1c93d826d00fa45dfa2b76ed4e' into HEAD by @aivv73
+- Match the capture manifest to the verified drawable output by @aivv73
+- Merge commit 'ee6050b29db8b97c8e8e8c4c77e500194cbb65f0' into HEAD by @aivv73
+- Merge commit 'ba570a0079b2fad69aabd99e8684f96bc238a8b8' into HEAD by @aivv73
+- Merge commit 'cfc7be16' into HEAD by @aivv73
+- Check drawable sphere vertices before narrowing by @aivv73
+- Merge commit '5fbb5252d344e5755d616f72c0924b43728c0973' into HEAD by @aivv73
+- Merge commit 'd06762023c6b1953e2e8a4c385d78c835068054a' into HEAD by @aivv73
+- Merge commit 'fb51b3317add4715dc935b6bae856d1c1746b844' into HEAD by @aivv73
+- Carry the PERK condition fixture correction forward by @aivv73
+- Merge commit '1f90e85ca991d077645e234c8bce83709e398ef1' into HEAD by @aivv73
+- Adapt the retail capture rig control to the staged asset set by @aivv73
+- Merge commit 'aae8c52ca2bee19d5fbe846a614dbd263f4d8d89' into HEAD by @aivv73
+- Merge commit '7fad54031b5d7adfe2eb9c9c83d49685bd2c528f' into HEAD by @aivv73
+- Merge commit '01662084273712a965ac22958897b88df8017bca' into feat/retail-portal-traversal by @aivv73
+- Sync the formatted assignment fixtures by @aivv73
+- Integrate portal geometry and assignment verification by @aivv73
+- Carry effective fixture bases through assignment coverage by @aivv73
+- Carry the qualified map entry through catalog recovery by @aivv73
+- Carry panic-free catalog recovery through the stack by @aivv73
+- Carry catalog-based placement recovery through the stack by @aivv73
+- Carry the validated capture source selection through the stack by @aivv73
+- Carry door and overlap refresh fixes through room assignment by @aivv73
+- Carry the early room membership check through the stack by @aivv73
+- Merge commit 'e94b8cca60f3ded1d6f01fc94c6db6ff9027c24f' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'b95e12949529d08b945fd532f7d7078c34473ede' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'dc891c06640da3fcee4d35571c2777771689f9c8' into feat/retail-portal-traversal by @aivv73
+- Merge commit '37520a2921e807ac7f1f828b03c4def7a7d09973' into feat/retail-portal-traversal by @aivv73
+- Reuse the drawable sphere lookup when mesh extras change by @aivv73
+- Merge commit 'a8e84377aed6b478522ed5b6cb93bed517232572' into feat/retail-portal-traversal by @aivv73
+- Keep the depth regression's original GLB byte comparison by @aivv73
+- Use verified drawable spheres for authored portal culling by @aivv73
+- Merge commit '15371077ae3fb658b94e94f25af5eec7fccdc0eb' into feat/retail-portal-traversal by @aivv73
+- Merge commit '8afe289addeee216b66a37ad2cc9ff0556c026c9' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'f018660a2e9765473222a9de8c4b42ba4935d4d4' into feat/retail-portal-traversal by @aivv73
+- Merge commit '7785403587c98ae942f98c9d3dfbb3d57c2501fb' into feat/retail-portal-traversal by @aivv73
+- Resolve imported occluder links against the current placement by @aivv73
+- Merge commit '2c64853395fe3fce4327a518bd267c24beb71a3a' into feat/retail-portal-traversal by @aivv73
+- Keep switch fixture geometry free of alpha properties after the grass merge by @aivv73
+- Merge commit 'a1b375541b5e8d7de53603c26f7c6c8f7c8b7de3' into feat/retail-portal-traversal by @aivv73
+- Merge commit '3d9582c2a89c70cd348e8b7206d5bbbba466e870' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'bf06ab2fbb6363f0c2f9fb9bbafb29efbca8a5ca' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'b74ec38b327a6ae91a35fa44c45c699297d221c3' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'de1bbe3b97aa388026564e110204e8e3583503da' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'a9e4d139bf34735a38add1e69e74f7695b5d26f0' into feat/retail-portal-traversal by @aivv73
+- Merge commit '4001c4c715ff22436ccf2da1577a90a9c8f81251' into feat/retail-portal-traversal by @aivv73
+- Merge commit '4520124e274c378d90d6de4510b05b2d2b64f984' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'd2c6d0bd3ef0bf7b93eacc4642e643288268c48d' into feat/retail-portal-traversal by @aivv73
+- Merge commit '14816a2f71bee57053f20597224bb1809755298f' into feat/retail-portal-traversal by @aivv73
+- Merge commit '1a4d693a9caca881ac00d30b24c3aa954f0185e1' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'c53ebdd93cca5293435a83d379d636d4535509b8' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'f427cf6b50be16c507e00418d3338b270916980a' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'a8f9a02752127f31429ce2637502f70ffc2b48b2' into feat/retail-portal-traversal by @aivv73
+- Merge commit '8fb60f6efcfff7a6b86086f6a7aa6cc80a717c0d' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'f15ae37e07b836f6ef16cb35ce4c4ff7726df775' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'b84fa95f1caa5d2849695228a3f440e332dca866' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'a23ac1f18600899a03ab6130b22370f5800526c1' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'a52c6a2841f34b937637f2e4f1b5a5d5cbf0b395' into feat/retail-portal-traversal by @aivv73
+- Merge commit '98e6d52f44611423c7ac28a10ead01a4b9719247' into feat/retail-portal-traversal by @aivv73
+- Merge commit '8fafb40dd2be40dedf0a66d87c1b100311b45686' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'f7b2993677391a3b3058091130e84bc040f55f41' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'f58bc603968507dff09559d9b47911b735c5a194' into feat/retail-portal-traversal by @aivv73
+- Keep legacy halls open and clip shadows to the visible doorway by @aivv73
+- Initialize the async pool in the offscreen movement regression by @aivv73
+- Merge commit 'edfb392c4366859ef0a2653e44a593f8a7f6b7fd' into feat/retail-portal-traversal by @aivv73
+- Carry fresh interior imports through source-verified occluder updates by @aivv73
+- Merge commit '93c704052fc047990cbdce75e95b2ffdd7f3ceef' into feat/retail-portal-traversal by @aivv73
+- Merge commit 'caf83ff63c86aef3542cd599f35bd127481ace7d' into feat/retail-portal-traversal by @aivv73
+- Carry the unassigned static fallback through retail traversal by @aivv73
+- Document how incremental plane links retain source proof by @aivv73
+- Merge commit '8c91ee37' into feat/retail-portal-traversal by @aivv73
+- Keep unrelated planes active when a peer removal is retried by @aivv73
+- Check linked and named plane evidence from the pack editor by @aivv73
+- Merge commit 'b6b63eb4' into HEAD by @aivv73
+- Load edited plane pairs after add, override and removal by @aivv73
+- Merge commit 'e3d77116' into HEAD by @aivv73
+- Format the scale regression camera call by @aivv73
+- Merge commit '1cd16bc6' into HEAD by @aivv73
+- Exercise scaled occluders with the authored traversal camera by @aivv73
+- Count the repeated-target plane in the publication fixture by @aivv73
+- Write the switch fixture rotation as a fixed array by @aivv73
+- Merge commit '71dc3fa147548e245f6930487b2c4a9a93757978' into feat/retail-portal-traversal by @aivv73
+- Sync the reviewed occluder query with the lower layer by @aivv73
+- Fix close portal clipping and signed switch selectors by @aivv73
+- Carry conservative occluder extents into linked-plane traversal by @aivv73
+- Merge commit '1dc0da7aed91a81570c021694f1b4624ef5c6f7a' into feat/retail-portal-traversal by @aivv73
+- Identify the Katariah wall from matched retail scale controls by @aivv73
+- Merge commit 'e1f9fcce9687482a2fbbf9017eeafb2091ba86e8' into feat/retail-portal-traversal by @aivv73
+- Sync the tested mesh fingerprint update from the occluder layer by @aivv73
+- Integrate reviewed skin bounds, portal provenance and shadow limits by @aivv73
+- Regenerate unproven closure meshes and retain verified capture graphs by @aivv73
+- Carry the converter silent-failure fix into interior occluders by @aivv73
+- Classify deleted subset placements in the emitted inventory by @aivv73
+- Merge missing-NAME coverage and occluder diagnostics by @aivv73
+- Verify missing-NAME records and report unusable occluders by @aivv73
+- Carry room-culling provenance into interior occlusion by @aivv73
+- Preserve historical placements when their bases retire later by @aivv73
+- Carry capture, placement and room graph review fixes into interior occlusion by @aivv73
+- Carry the animated native sphere regression into interior occlusion by @aivv73
+- Revalidate legacy all-files archive paths before targeted repair by @aivv73
+- Carry legacy model-bound handling into interior occlusion by @aivv73
+- Sync the reviewed room query inventory by @aivv73
+- Exercise composed-body write failures and clarify opaque ACRE links by @aivv73
+- Format consolidated staging tests by @aivv73
+- Keep one read-only registry regression after integration by @aivv73
+- Integrate checked occluder conversions and projection regressions by @aivv73
+- Check converter indices and fixture comparisons by @aivv73
+- Merge the checked room-culling conversions by @aivv73
+- Integrate placement restoration and occluder edit receipts by @aivv73
+- Fix placement restoration and occluder import tracking by @aivv73
+- Integrate atomic GLB publication and verified staging destinations by @aivv73
+- Fix room bounds, archive order, and GLB publication by @aivv73
+- Integrate archive parity and conservative placement projection by @aivv73
+- Preserve room reference evidence across exports and edits by @aivv73
+- Merge capture and room-graph fixes into interior occlusion by @aivv73
+- Preserve authoring paths during all-files archive ingestion by @aivv73
+- Invalidate bounds for deleted model bases and reserve authored link tables by @aivv73
+- Merge the preserved deletion scope from the room-culling base by @aivv73
+- Merge source selection and private staging fallback fixes by @aivv73
+- Apply runtime source filtering during conversion and replay by @aivv73
+- Merge empty-retry recovery and captured mesh ranking from the room-culling base by @aivv73
+- Retain first-definition reference identities in the record reader by @aivv73
+- Review the emitted reference index and deletion columns by @aivv73
+- Protect archive staging and restore reference links by authored target by @aivv73
+- Merge placement and capture review fixes from the room-culling base by @aivv73
+- Synchronize with the merged visibility-volume base by @aivv73
+- Preserve partial cell declaration identity on import by @aivv73
+- Preserve canonical placement links when a transform is absent by @aivv73
+- Integrate authored occluder links, placement recovery, and roomless culling by @aivv73
+- Preserve unresolved authored links across placement edits by @aivv73
+- Combine shared and unique placement fixes for verification by @aivv73
+- Keep placement rejection and unreadable reference evidence by @aivv73
+- Cover malformed required and optional placement fields separately by @aivv73
+- Document malformed occluder fields and marker probes by @aivv73
+- Carry assignment evidence notes into occluder conversion by @aivv73
+- Exercise source-backed restoration and unknown placement identities in layer imports by @aivv73
+- Integrate incoming link and placement recovery with typed occluder exports by @aivv73
+- Carry official reader control and schema notes into #762 by @aivv73
+- Carry reviewed placement and assignment changes into occluders by @aivv73
+- Carry the inventory provenance migration through the room-culling stack by @aivv73
+- Integrate target restoration with typed occluder sources by @aivv73
+- Report unusable occluder scales and keep outgoing links by @aivv73
+- Keep damaged plugin placements from hiding cross-cell occlusion links by @aivv73
+- Integrate converter recovery and tombstones with interior occluders by @aivv73
+- Merge the reviewed placement recovery from #656 into #762 by @aivv73
+- Integrate placement recovery with source-backed link restoration by @aivv73
+- Report occluder omissions and skip damaged plugin primitive overrides by @aivv73
+- Merge commit '91b50e56c4a1e45abc51a50cd3a6c99f3fc80470' into HEAD by @aivv73
+- Merge commit 'd820b226abd1952c81c8a8b0b2881692c98203b7' into HEAD by @aivv73
+- Resolve typed subset links against the pack and protect stored identities by @aivv73
+- Account for rejected linked PlaneMarkers after placement admission by @aivv73
+- Document typed link restoration and decode aligned FormID words by @aivv73
+- Merge commit 'a939e08b' into HEAD by @aivv73
+- Restore incoming placement links from authored typed payloads by @aivv73
+- Merge commit 'f1c91bd2' into HEAD by @aivv73
+- Retain occlusion evidence for rejected reference bodies and ambiguous marker bases by @aivv73
+- Merge commit 'fee405a7c0d1c20fefec6622ffed64c499773ca2' into HEAD by @aivv73
+- Document incoming link updates for placement layers by @aivv73
+- Merge commit 'b2301a12' into HEAD by @aivv73
+- Refresh incoming reference links after placement layer edits by @aivv73
+- Invalidate occluder links from unreadable placement sources by @aivv73
+- Document incoming link restoration after subset edits by @aivv73
+- Merge commit 'ad8c6d75' into HEAD by @aivv73
+- Refresh incoming reference links after subset placement edits by @aivv73
+- Document discarded override link certification and simplify history filtering by @aivv73
+- Merge commit '44c83cc1' into HEAD by @aivv73
+- Revoke occluder link certification for discarded overrides by @aivv73
+- Merge commit '80ae75c05d4069748f4ceaf8c58823b16a0991ea' into HEAD by @aivv73
+- Document subset deletion identity and format its SQL calls by @aivv73
+- Merge commit '9f181e37' into HEAD by @aivv73
+- Validate subset deletion identity and preserve low-ID evidence by @aivv73
+- Merge commit '736cc870' into HEAD by @aivv73
+- Revoke occluder link verification for damaged plugin markers by @aivv73
+- Merge commit '4b2c4f81c7e8c6e980680090d6b660950df1397c' into HEAD by @aivv73
+- Merge commit '00ae76f716cd692333b99a90666549136262b6e9' into HEAD by @aivv73
+- Merge commit 'f82330833350815cc988aafe087573b0ec602e4a' into HEAD by @aivv73
+- Withhold occluder link verification after a truncated marker payload by @aivv73
+- Merge commit '2cdf842f5f083c05b8ddd3ce9a64631d0ab2cb1b' into HEAD by @aivv73
+- Merge commit 'efb3f0f5db18874b967eb92c377ff40ce6043089' into HEAD by @aivv73
+- Merge commit '9cb3f4326b389b29a96a76e239d64fe2d4745381' into HEAD by @aivv73
+- Merge commit '35b9231d9f0310a4cf1e0807e8761afeb00fbf2a' into HEAD by @aivv73
+- Merge commit '52e772ddc7a5b81e656ae4f4447513f8ce1b0db4' into HEAD by @aivv73
+- Merge commit '77ec6d8651df41ba797e55a9793373e16cc79a2e' into HEAD by @aivv73
+- Merge commit '5f4a6286' into HEAD by @aivv73
+- Keep uncertain occluder links and values from affecting visibility by @aivv73
+- Merge commit 'acd4514b270280c1de4fc1e841a2f0e638b7b6a3' into HEAD by @aivv73
+- Merge commit 'f13e81d35ff9d34efae6f513e2c0cd1efdc61e47' into HEAD by @aivv73
+- Merge commit 'cad93e01ff461703aae5463d2f8fc57dabc7c294' into HEAD by @aivv73
+- Merge commit '28a7a03ee849d386ecfc58886cb091bf1440061b' into HEAD by @aivv73
+- Carry the PERK condition fixture correction forward by @aivv73
+- Merge commit '54fc57b51f1284a558011806862c57ec1ea8ee2b' into HEAD by @aivv73
+- Merge commit 'e2d7694acb4cd3fc3b0a53bcb9db0f663c51570d' into HEAD by @aivv73
+- Merge commit '028d1593f5581aec903a8ae8c70512f42928bc30' into HEAD by @aivv73
+- Merge commit 'f4ac01bd2489c1d7e22ddc15fcf5d7f18a8baf17' into HEAD by @aivv73
+- Sync the formatted assignment fixtures by @aivv73
+- Integrate portal geometry and assignment verification by @aivv73
+- Carry effective fixture bases through assignment coverage by @aivv73
+- Carry the qualified map entry through catalog recovery by @aivv73
+- Carry panic-free catalog recovery through the stack by @aivv73
+- Carry catalog-based placement recovery through the stack by @aivv73
+- Carry the validated capture source selection through the stack by @aivv73
+- Carry door and overlap refresh fixes through room assignment by @aivv73
+- Carry the early room membership check through the stack by @aivv73
+- Merge commit 'fa9e8e3637d66278ff29b2c04c948d2c50a67377' into HEAD by @aivv73
+- Merge commit '2cbada18581353d7ea3b94079e34172125bf4dd7' into HEAD by @aivv73
+- Merge commit '02a2832436473143a31be4e891c75fafbef9ce05' into HEAD by @aivv73
+- Merge commit 'f4ef45e9ef470a4791d8a5edea0fd4473bbb847f' into HEAD by @aivv73
+- Merge commit '4a948dfb5b19d843f87fb3bf3075af45081b9dfb' into HEAD by @aivv73
+- Let the occluder projector diagnose repeated and oversized plugin primitives by @aivv73
+- Merge commit '8a738be155a0c6eaf9e6a17080ea2a30f532d919' into HEAD by @aivv73
+- Merge commit '67d0d6df65b3fb9457720d8b0962d5dcb6bb2775' into HEAD by @aivv73
+- Document partial occluder imports and retained outgoing links by @aivv73
+- Keep neighboring plugin placements when an occluder cannot project by @aivv73
+- Merge commit '7957f244ac274263b3793cef739f06684768b95b' into HEAD by @aivv73
+- Merge commit 'b33e7db61699808299f213d05fdc49f76f3372e2' into HEAD by @aivv73
+- Merge commit '055dea1dbf8157195a58bdcd9570d60bb5819d3b' into HEAD by @aivv73
+- Merge commit '7f1678d3e2f3a64a0c4d33600689b54d7ddf3412' into HEAD by @aivv73
+- Merge commit '9f0e3f1d31a7deb35fbd51a90978929aefe3a8f7' into HEAD by @aivv73
+- Merge commit '0cc025e8a0afa411e25d46b01c850c0f11c56778' into HEAD by @aivv73
+- Merge commit 'c0140493c0cc37c1da02ea677f980ce9206fdd3e' into HEAD by @aivv73
+- Merge commit 'd5ff72a9ecc83af3d1aed3b8bf2e2ed3735457fc' into HEAD by @aivv73
+- Merge commit '372f004a3cf66952c9db6cc1ed240f952f5d5ff1' into HEAD by @aivv73
+- Merge commit '798affa90ab056e928bea14c67983effaf815e2d' into HEAD by @aivv73
+- Merge commit 'a7e88df2bf5931a774f8d9a89123e3a6d438be99' into HEAD by @aivv73
+- Project orthographic box silhouettes in box space by @aivv73
+- Merge commit '2c963ef2' into HEAD by @aivv73
+- Use typed extent words in the occluder fixture by @aivv73
+- Merge commit 'be4836769d6cccbc56fba1e375fc29d079ecb2d1' into HEAD by @aivv73
+- Write room and occluder cell certificates in FormID order by @aivv73
+- Merge commit 'ee2d0d6a395cee2656ac365718eb2ab9b41cadf9' into HEAD by @aivv73
+- Merge commit '908486be7d169192761bea67848f7274cec8448a' into HEAD by @aivv73
+- Merge commit '9ed6ce3d5a455a84b842218fe6b5e4d887b83d53' into HEAD by @aivv73
+- Check enable-parent and room-override provenance separately by @aivv73
+- Exercise occluder rollback and corrected overrides in a certified cell by @aivv73
+- Merge commit '19d369aaf150740bc58e087ead913e55fcf1d189' into HEAD by @aivv73
+- Reject ambiguous occluder edits and require verified links for shadows by @aivv73
+- Merge commit 'db3e4d6a66c6c2bc7a2a68d5a49ae5f0c175e9bc' into HEAD by @aivv73
+- Merge commit '4473f0b89a62747ad4497670e0f8ec536d8159fe' into HEAD by @aivv73
+- Keep native occluder and placement IDs distinct across incremental edits by @aivv73
+- Integrate new interiors with incremental occluder projection by @aivv73
+- Merge commit '2595cbdc95ece3a7efdac8d5364d7848f97f3ca5' into HEAD by @aivv73
+- Merge commit '7f22ef5259fb968ae033481a12d2a9dc3ba35b49' into HEAD by @aivv73
+- Merge commit '887f0a48a6d9cb454b47ae455d44167034bd8172' into HEAD by @aivv73
+- Merge commit 'b60ddfdc' into HEAD by @aivv73
+- Describe placement editor and subset certification behavior by @aivv73
+- Apply occluder placements through the existing pack editor by @aivv73
+- Apply occluder edits to converted world databases by @aivv73
+- Merge commit 'c1ae6bdc' into HEAD by @aivv73
+- Preserve typed occluder sources alongside room-link layout checks by @aivv73
+- Record the scaled occluder query in the reviewed inventory by @aivv73
+- Keep scaled occluders within authored extents by @aivv73
+- Merge commit '1492ed3947ea22519d20fdcf5f04db7547fab5d9' into HEAD by @aivv73
+- Merge commit 'f6198b5e4b1e97e827206d3d99a0db8dc717ecaa' into HEAD by @aivv73
+- Merge commit 'd79eedc4' into HEAD by @aivv73
+- Carry reviewed skin admission and portal counts into occluder culling by @aivv73
+- Sync the portable assignment fixture test by @aivv73
+- Integrate authored assignment provenance with occluder reporting by @aivv73
+- Record the reviewed occluder link provenance query by @aivv73
+- Preserve authored occluder links and report conversion omissions by @aivv73
+- Fix and bound room occluder shadows by @aivv73
+- Sync foliage culling ancestry by @aivv73
+- Sync foliage culling ancestry by @aivv73
+- Validate occluder markers before filtering unusable placements by @aivv73
+- Merge updated foliage culling base into occluders by @aivv73
+- Merge room culling test coverage from #656 by @aivv73
+- Carry verified cell traversal into occluder culling by @aivv73
+- Carry the animated web corpus recheck into occluder culling by @aivv73
+- Carry room, portal and animated skin fixes into occluder culling by @aivv73
+- Reject ambiguous occluder bases and stabilize shadow planes by @aivv73
+- Keep the culling stack within the production panic ratchet by @aivv73
+- Refresh culling layer 762 and migrate its reviewed database surface by @aivv73
+- Merge conservative room headers and capture locking into occluders by @aivv73
+- Merge reviewed texture audit inventory from lower layer by @aivv73
+- Merge inventory baseline wording into occluder layer by @aivv73
+- Inventory occluder queries and deferred schema by @aivv73
+- Merge bounds inventory into occluder layer by @aivv73
+- Merge world-data inventory checks into occluders by @aivv73
+- Merge validated assignment bounds and current main into occluders by @aivv73
+- Merge source-snapshot and skin-pose fixes into occluders by @aivv73
+- Merge reviewed bounds fixes into occluder follow-up by @aivv73
+- Make optional recovery queues and LZ4 frame headers explicit by @aivv73
+- Merge the reviewed authored assignment layer into room culling by @aivv73
+- Document subset link provenance and report skipped archive staging by @aivv73
+- Preserve archive texture identities and validate room data before reuse by @aivv73
+- Isolate animation rejection in the native sphere read test by @aivv73
+- Preserve subset model edits on packs without stored room bounds by @aivv73
+- Track the assignment capability query at its room graph loader by @aivv73
+- Merge checked converter casts for the room-culling branch by @aivv73
+- Port shared converter Clippy fixes to #656 by @aivv73
+- Fix capture recovery, staging capacity and room projection review findings by @aivv73
+- Declare deletion identities in the preserved archive scope by @aivv73
+- Recover abandoned extraction on empty retries and preserve converter inputs by @aivv73
+- Review the emitted subset deletion identity column by @aivv73
+- Preserve placement and link evidence across converter failures by @aivv73
+- Synchronize with the merged visibility-volume base by @aivv73
+- Keep identifiable short CELL declarations available to placement imports by @aivv73
+- Retain canonical link targets with no projectable transform by @aivv73
+- Combine archive staging, placement history, and reference restoration fixes by @aivv73
+- Bound archive extraction and reclaim abandoned staging by @aivv73
+- Preserve placement enable parents and restore incoming links by @aivv73
+- Preserve framing scope and settle placement admission history by @aivv73
+- Limit capture updates to selected models and preserve conservative room bounds by @aivv73
+- Certify skin and skeleton bounds only with usable evidence by @aivv73
+- Carry assignment evidence notes into room culling by @aivv73
+- Carry placement, link and portal review fixes into room culling by @aivv73
+- Carry official reader control and schema notes into #656 by @aivv73
+- Integrate reviewed authored assignment and placement recovery by @aivv73
+- Carry the inventory provenance migration through the room-culling stack by @aivv73
+- Carry subset link and recovery fixes into room culling by @aivv73
+- Carry converter recovery and bounded archive reads into room culling by @aivv73
+- Merge the reviewed placement recovery from #745 into #656 by @aivv73
+- Carry placement recovery into room culling by @aivv73
+- Merge commit '1b5d1b72cd8f685a710f21eec6ad1ed271c6be16' into HEAD by @aivv73
+- Merge commit '23275eac68138bcbed31273dc794c8c0fc2a0cac' into HEAD by @aivv73
+- Merge commit '2888d3425068c75db4f190d80dd34d12b80b96dd' into HEAD by @aivv73
+- Merge commit 'aea77585f4ecfda4641969cb2a4b88b785c774d2' into HEAD by @aivv73
+- Merge commit 'cb3dbc5b10df9d2c0ee47618b8f0ea7d40ac5237' into HEAD by @aivv73
+- Merge commit 'e330b05bfe1fff72d455978eee12b588d993b10b' into HEAD by @aivv73
+- Merge commit 'f60b78e1b763c267961304756eadbae1b0c2f7fc' into HEAD by @aivv73
+- Merge commit '840764e70dd623395e1e8ff48eaebdbf4112148a' into HEAD by @aivv73
+- Merge commit '8cc374bf' into HEAD by @aivv73
+- Rank local rigs with the captured mesh joint names by @aivv73
+- Merge commit '7cac4b52d047945ad8656e683fee6d04367f6dc5' into HEAD by @aivv73
+- Merge commit '05d89bbf3e70787c6defd053d71d41f3e6e4ca4c' into HEAD by @aivv73
+- Merge commit '62a5119ead12614d266f29022aec56234fef12ad' into HEAD by @aivv73
+- Merge commit 'c5b46d529a647c5e0c15c0d9a38d8b9cfbdd6292' into HEAD by @aivv73
+- Merge commit '1a9e6725' into HEAD by @aivv73
+- Reject moving or out-of-sphere skin poses by @aivv73
+- Merge commit '0166639f36d3b948fe0fe933b785c2ee432e40a5' into HEAD by @aivv73
+- Merge commit '126787b4111ed591ffdd18915111be78d71a8064' into HEAD by @aivv73
+- Merge commit 'd7750e8df8eacfdcaaba0580926c45ba83babcea' into HEAD by @aivv73
+- Merge commit '930d32ff5ce02a05a9e4a341ecfc9d03156ac6ac' into HEAD by @aivv73
+- Carry the PERK condition fixture correction forward by @aivv73
+- Merge commit '5315937caca7f4c20d2dcaa7c62386ab087b1d0f' into HEAD by @aivv73
+- Merge commit '5f10a3fc7f41d8a343b88d9a54db5ad24137d929' into HEAD by @aivv73
+- Keep normalized model components in a single relative path by @aivv73
+- Cover explicitly weighted scene roots and canonical cobweb spellings by @aivv73
+- Merge commit 'af3f5bcb' into HEAD by @aivv73
+- Merge commit '4bdadc551e4a59655c1a0d5ac2adb92bb813d80d' into HEAD by @aivv73
+- Sync the formatted assignment fixtures by @aivv73
+- Integrate portal geometry and assignment verification by @aivv73
+- Carry effective fixture bases through assignment coverage by @aivv73
+- Carry the qualified map entry through catalog recovery by @aivv73
+- Carry panic-free catalog recovery through the stack by @aivv73
+- Carry catalog-based placement recovery through the stack by @aivv73
+- Carry the validated capture source selection through the stack by @aivv73
+- Carry door and overlap refresh fixes through room assignment by @aivv73
+- Carry the early room membership check through the stack by @aivv73
+- Merge commit '474943f7a4c14b431f2ab8c24c52fb36c7fbbe1b' into HEAD by @aivv73
+- Merge commit 'd566dc055482228083083b507b42833549c1c1a2' into HEAD by @aivv73
+- Merge commit '5dbc223921cead75938297dee62beb1754ae5b8f' into HEAD by @aivv73
+- Merge commit '21a18fee2ca601b5200ffeffc1cdaf0f4a6f1da5' into HEAD by @aivv73
+- Export indexed skeleton targets from their captured NIF bytes by @aivv73
+- Stage capture winners from the same archive mapping used for selection by @aivv73
+- Check absent skin bounds and compare morph weights in the corpus by @aivv73
+- Merge commit '5027a5e930da832c71f54d336a885edb1ec1b96d' into HEAD by @aivv73
+- Document and test room culling for animated meshes by @aivv73
+- Merge commit '641a1e44f340babb94a88310579cb832a6052f8e' into HEAD by @aivv73
+- Merge commit 'e450f7f42769a04056a68fab4e11f6ee5415c7c4' into HEAD by @aivv73
+- Merge commit '5c521a96b1ecc98dea98dee1cb7bb88b4a1a36e2' into HEAD by @aivv73
+- Merge commit 'de32609bd51e6f8baf38e94220388b5170a5b0ad' into HEAD by @aivv73
+- Merge commit '86311008b390b700e3cc96b1e595f8364c693f93' into HEAD by @aivv73
+- Merge commit 'd049f0756dc83e56af74e906c7c1b6d909c35d0c' into HEAD by @aivv73
+- Merge commit '1c90d22ff28641d97ad8349136c11ba670403796' into HEAD by @aivv73
+- Merge commit 'e00e326f7bd9951ebdaeee3596c052e036472595' into HEAD by @aivv73
+- Merge commit '34f5219c62661734b33f1ba79388c9631e7a8426' into HEAD by @aivv73
+- Merge commit 'ad83b02f5a17cb9003206211be7b77b9a8b220cf' into HEAD by @aivv73
+- Merge commit '7c6f729af559f67fa8c3d51dc58c133b7f471cee' into HEAD by @aivv73
+- Merge commit 'ea6342733e3ca51e2fcf3332e217c18a53695f33' into HEAD by @aivv73
+- Verify both Bleak Falls web models with isolated render controls by @aivv73
+- Merge commit '4be7fc63' into HEAD by @aivv73
+- Use the selected rig snapshot throughout conversion and repair by @aivv73
+- Merge commit 'df1b4534ead8ef45792d8652dad49fdd7bcf5c50' into HEAD by @aivv73
+- Keep independently animated descendants visible across room boundaries by @aivv73
+- Merge commit '54d673c1' into HEAD by @aivv73
+- Check skin motion through scene ancestors and load the authored round-wall web by @aivv73
+- Verify room spheres against exported geometry by @aivv73
+- Merge commit '2b31f142ca17aa64fb90e9ae6c7826289f2da22e' into HEAD by @aivv73
+- Merge commit '692c1ccde8b4ba934e1a578c90b8525f545f89fc' into HEAD by @aivv73
+- Merge commit 'cc889bff20b75bf7f9aa49e627528226752fe08b' into HEAD by @aivv73
+- Verify sibling rig inputs and preserve static mesh receipts by @aivv73
+- Merge commit 'b1d2faa167af661b8059a4accc08afd53e13013c' into HEAD by @aivv73
+- Merge commit '9d07490d6faf74b02f0b1d35f31098f94599d55a' into HEAD by @aivv73
+- Merge commit '03261afddd457ffe7773b351350682bb3db34909' into HEAD by @aivv73
+- Merge commit '7cf63907d3381b98aad998938a80f80cd7354e66' into HEAD by @aivv73
+- Merge commit 'b3f93f03281d0441fd37d4d85fa696e9c0b077f2' into HEAD by @aivv73
+- Merge commit '66606bb4' into HEAD by @aivv73
+- Merge commit 'c2ea9a26' into HEAD by @aivv73
+- Merge commit '076d76e7' into HEAD by @aivv73
+- Merge commit 'b58b470711d6ef795ff06e1be00627dfa6925761' into HEAD by @aivv73
+- Merge commit '7dc8b5d6' into HEAD by @aivv73
+- Compare joint ancestry for skinned drawables in the mesh corpus by @aivv73
+- Merge commit '65595d89' into HEAD by @aivv73
+- Match conversion inputs against their snapshot and refresh the mesh fingerprint by @aivv73
+- Sync the reviewed portal count regression by @aivv73
+- Fix skin room sphere admission and rig snapshots by @aivv73
+- Sync the portable capture check from the assignment layer by @aivv73
+- Verify activator assignment and capture skin bindings in the corpus comparison by @aivv73
+- Carry source provenance and warning reporting into the bounds layer by @aivv73
+- Merge source-verified capture and ownership fixes from the assignment layer by @aivv73
+- Sync authored assignment ancestry by @aivv73
+- Sync authored assignment ancestry by @aivv73
+- Merge converter placement checks from authored assignment by @aivv73
+- Merge updated authored assignment base into foliage culling by @aivv73
+- Merge authored assignment test coverage from #745 by @aivv73
+- Carry verified cell traversal into foliage and web culling by @aivv73
+- Record the animated web corpus recheck by @aivv73
+- Carry room graph validation into foliage and web culling by @aivv73
+- Omit room assignment spheres for animated skin bones by @aivv73
+- Keep the culling stack within the production panic ratchet by @aivv73
+- Refresh culling layer 656 and migrate its reviewed database surface by @aivv73
+- Merge room-header and capture-safety fixes from authored assignment by @aivv73
+- Merge reviewed texture audit inventory from lower layer by @aivv73
+- Merge inventory baseline wording into bounds layer by @aivv73
+- Refresh inventory evidence for source bounds conversion by @aivv73
+- Merge authored assignment inventory into bounds layer by @aivv73
+- Merge world-data inventory checks into bounds layer by @aivv73
+- Merge current main and reuse its byte-oriented NIF reader by @aivv73
+- Merge scene-bound validation from authored assignment by @aivv73
+- Merge authored-assignment documentation update by @aivv73
+- Merge complete placed-assignment coverage into bounds evidence by @aivv73
+- Merge malformed authored-field provenance fix into bounds evidence by @aivv73
+- Merge reviewed portal, capture and assignment fixes into bounds evidence by @aivv73
+- Merge live-capture scheduling fix into bounds layer by @aivv73
+- Merge current main into room culling bounds layer by @aivv73
+- Merge main into room culling continuation by @aivv73
+- Merge main NPC outfit support into room culling continuation by @aivv73
+- Merge current main into room culling continuation by @aivv73
+- Merge main into phase2/room-culling by @BimingtonBill
+- Merge origin/main into phase2/room-culling by @TaylorTurnerIT
+- Merge phase1/room-graph-pr into phase2/room-culling by @BimingtonBill
+- Merge origin/main into phase2/room-culling by @BimingtonBill
+- Merge phase1/room-graph-pr into phase2/room-culling by @BimingtonBill
+- Merge main c39449b5 into phase1/room-graph-pr by @BimingtonBill
+- Check authored assignment casts at their conversion boundaries by @aivv73
+- Sync authored room assignments with main for cast validation by @aivv73
+- Use the merged pivot writer for authored room membership by @aivv73
+- Merge main after the visibility-volume PR landed by @aivv73
+- Omit room pivots without a transform and document optional lookups by @aivv73
+- Explain optional room evidence and propagate archive offset errors by @aivv73
+- Document the evidence and limits of the room assignment comparisons by @aivv73
+- Normalize large portal bases before testing sphere ownership by @aivv73
+- Recover damaged cell and placement identities and refresh changed link targets by @aivv73
+- Document subset deletions and accept both official reader notice sets by @aivv73
+- Check the selected archive entry reported by a failed decode by @aivv73
+- Import optional path context for archive staging by @aivv73
+- Merge placement recovery and link fixes into authored assignment by @aivv73
+- Preserve placement damage, validate overrides and refresh deleted links by @aivv73
+- Stage archive extraction and track movement before room graphs arrive by @aivv73
+- Carry main inventory updates into authored room assignment by @aivv73
+- Merge main and adopt per-store inventory review provenance by @aivv73
+- Carry subset link and recovery fixes into authored room assignment by @aivv73
+- Restore subset link targets and retain placement recovery evidence by @aivv73
+- Carry placement recovery and subset tombstones into authored room assignment by @aivv73
+- Integrate durable subset link-target deletions by @aivv73
+- Persist deleted non-placement targets in subset exports by @aivv73
+- Integrate grouped placement duplicate recovery by @aivv73
+- Recover grouped duplicates before checking ungrouped overrides by @aivv73
+- Retain the identity of a truncated CELL declaration during placement import by @aivv73
+- Keep partial group tags conservative and verify every recovered portal pair by @aivv73
+- Bound BSA filename scans and GLB bounds traversal by @aivv73
+- Merge the reviewed placement recovery from #744 into #745 by @aivv73
+- Match the official record control to numeric sound flags and retired bases by @aivv73
+- Count placements retired by later base deletions and recover nested overrides by @aivv73
+- Merge main into the portal volume foundation by @aivv73
+- Carry placement recovery into authored room assignment by @aivv73
+- Recover placement cycles and keep subset deletions consistent by @aivv73
+- Keep native room spheres for known material extensions and cover two-cell assignment by @aivv73
+- Merge commit '0607e201d92dd885e51ff3840168d1955f6588c3' into HEAD by @aivv73
+- Keep usable placement edits when neighboring records are damaged by @aivv73
+- Merge commit 'd7a28ac524ca981a6fd47c620f23620597ef7769' into HEAD by @aivv73
+- Track partial REFR signatures before a discarded group boundary by @aivv73
+- Merge commit 'fb8140eda0a025588c8a522008f8df09786e6409' into HEAD by @aivv73
+- Scope discarded group prefixes with partial cell labels or kinds by @aivv73
+- Merge commit 'e6b1d5a45e5c63bf0f6394a0d06c5e97eca46a71' into HEAD by @aivv73
+- Account for nested cell labels after invalid group boundaries by @aivv73
+- Merge commit '07ddef8531c46203ca4ce8a70bce7dfb49bfc857' into HEAD by @aivv73
+- Merge commit '873a086d9b9a861199bb072849524c43ad49c064' into HEAD by @aivv73
+- Recover superseded default object duplicate layers by @aivv73
+- Merge commit 'ff5949b32937b8cf31b897dc37714b17595ec3f4' into HEAD by @aivv73
+- Bound file-backed archive metadata and payload reads by @aivv73
+- Merge commit '6159c1ddc10ccbf2058950c3fbaf2e986e9d7395' into HEAD by @aivv73
+- Merge commit '938a31b93177989b0b49143e47ab424866c85097' into HEAD by @aivv73
+- Preserve placement damage after invalid groups by @aivv73
+- Resolve subset links after projecting all edited placements by @aivv73
+- Build case-sensitive refresh fixtures without an authored room sphere by @aivv73
+- Merge commit '64a41f347893af87d270ecf9c1f3a15ab11c9ee7' into HEAD by @aivv73
+- Merge commit '724f42f6' into HEAD by @aivv73
+- Resolve native GLB refresh keys against installed asset paths by @aivv73
+- Merge commit '9abe191a0c8484277495ab3ea80fb21baef55267' into HEAD by @aivv73
+- Name the expected cell and base in placement controls by @aivv73
+- Merge commit 'bac51ce16abd6fc68dd1a70f77397526e7a713ba' into HEAD by @aivv73
+- Exercise a grouped predecessor that depends on cycle recovery by @aivv73
+- Merge commit '353e98ccd4c1a19f20aa584a3da2ae2afd60820d' into HEAD by @aivv73
+- Merge commit '9529faf9' into HEAD by @aivv73
+- Check ungrouped placements against usable predecessors by @aivv73
+- Reject deleted low-ID placement bases by @aivv73
+- Merge commit '9d12d6f3' into HEAD by @aivv73
+- Prove native replacement spheres against rigid geometry by @aivv73
+- Merge commit '251a19f207e1806462a7626fd0359850d46e095d' into HEAD by @aivv73
+- Merge commit 'f9a28bea' into HEAD by @aivv73
+- Require explicit outside portal provenance by @aivv73
+- Merge commit '414cba024f238f08f7a4dd1a6bedc45e463351d9' into HEAD by @aivv73
+- Merge commit 'd73914c7' into HEAD by @aivv73
+- Resolve placement cycles and retain typed duplicate fallbacks by @aivv73
+- Merge commit '479235d723476a79e64e84ab83a748344ddb4c14' into HEAD by @aivv73
+- Merge commit '9c5e5db58b44b840ef2ddb19f9db521ad58f21f7' into HEAD by @aivv73
+- Merge commit '8e8bd0abf34b645f95d11dc2b0304c60c70782ba' into HEAD by @aivv73
+- Carry the PERK condition fixture correction forward by @aivv73
+- Give the PERK condition fixture a valid Skyrim base reference by @aivv73
+- Merge commit 'd5b4d33fc30e882095232f51435caa6a7171d800' into HEAD by @aivv73
+- Honor complete deletion headers while recording a truncated group body by @aivv73
+- Merge commit 'd21c052d48cfd6f6781e05076eaec3ce5601346b' into HEAD by @aivv73
+- Track moved placements when a later record in the same import is damaged by @aivv73
+- Merge commit '7751dd9c' into HEAD by @aivv73
+- Keep malformed placement bases and unbounded deletions out of winners by @aivv73
+- Build capture skeleton index from already staged asset keys by @aivv73
+- Merge commit 'dc519414' into HEAD by @aivv73
+- Read selected archive payloads from the original file without mapping it by @aivv73
+- Merge commit 'f5221bf9' into HEAD by @aivv73
+- Merge commit '11e33eee' into HEAD by @aivv73
+- Account for partial placement IDs and child group labels in both readers by @aivv73
+- Merge commit 'd6fdbf50a46fed081fce66dc14db8363b5fa9e5a' into HEAD by @aivv73
+- Preserve placement winners and trace truncated overrides to their cells by @aivv73
+- Apply archive selection once per entry by @aivv73
+- Format the assignment fixture field list by @aivv73
+- Integrate portal geometry and assignment verification by @aivv73
+- Integrate portal aperture validation by @aivv73
+- Keep cells visible when portal apertures are unusable by @aivv73
+- Scan changed room assignments once per frame by @aivv73
+- Scan room assignment changes once per frame by @aivv73
+- Give room assignment fixtures effective bases for each placement type by @aivv73
+- Carry the qualified map entry through catalog recovery by @aivv73
+- Qualify the record map entry in the schema decoder by @aivv73
+- Carry panic-free catalog recovery through the stack by @aivv73
+- Recover placement candidates through occupied entries by @aivv73
+- Carry effective placement catalog validation through the stack by @aivv73
+- Integrate placement recovery against the effective catalog by @aivv73
+- Validate placement targets before finalizing winners by @aivv73
+- Integrate capture source filtering before runtime winner selection by @aivv73
+- Filter raw authoring names before capture source selection by @aivv73
+- Carry the door import fix into authored room assignment by @aivv73
+- Retain the prior door when an import repeats its teleport field by @aivv73
+- Use the cell index for overlap cleanup and verify all refreshed rooms by @aivv73
+- Use authored assignment for the early cell ownership check by @aivv73
+- Skip bounds transforms for references outside the resident graph by @aivv73
+- Merge commit '7c93f6f2b77daacf799b42ed07ceb0b47723414e' into HEAD by @aivv73
+- Preserve room evidence across damaged overrides and share intersected portal volumes by @aivv73
+- Use octal permissions in the unreadable mesh regression by @aivv73
+- Merge commit '96d2336cb13fe4cb7c1abece3523310dbac36ca3' into HEAD by @aivv73
+- Preserve script, door and room state across placement edits by @aivv73
+- Preserve room evidence for equivalent and unreadable mesh winners by @aivv73
+- Stage capture winners from the same archive mapping used for selection by @aivv73
+- Require a usable room sphere after archive repair by @aivv73
+- Merge commit '84ac31db2d232c142c298001c00120de8508a8e1' into HEAD by @aivv73
+- Use fixed-size chunks for the box marker fixture by @aivv73
+- Merge commit '5d183875a4fc0d060380a4085aad481368c4845f' into HEAD by @aivv73
+- Recover room placement imports from damaged plugin records by @aivv73
+- Explain why a model-only refresh preserves incomplete room cells by @aivv73
+- Merge commit 'e291f10b02e7ec2599219683d31176c23c5d4208' into HEAD by @aivv73
+- Validate room box occurrences and exercise unassigned drawables outside all room volumes by @aivv73
+- Merge commit 'e0fc1d60c32b00f9054c46dc2d6959c6f035aca7' into HEAD by @aivv73
+- Merge commit '66879d19e0dd219eacdcdfb57f793bf38143179c' into HEAD by @aivv73
+- Document how discarded placement data affects interior visibility by @aivv73
+- Merge commit 'fd26ace2bdb8c1d821b5518499f4fc622ce00edc' into HEAD by @aivv73
+- Preserve canonical geometry rows during archive rebuilds by @aivv73
+- Merge commit '55b3c6716840edceff4d47169e1299d71fc281e4' into HEAD by @aivv73
+- Give the light-ID warning fixtures resolvable placement bases by @aivv73
+- Merge commit '9d603de0bd2212e567afaa37c0f4370c1b6749ad' into HEAD by @aivv73
+- Keep cells open after rejected placement overrides by @aivv73
+- Merge commit 'b816b0c492a26aabc24b247448e0560739ce4e55' into HEAD by @aivv73
+- Track room graph damage across discarded record frames by @aivv73
+- Reject typed placements whose required base field failed decoding by @aivv73
+- Merge commit '3566a3d306e71ce40c5c04273bf373e2febae64a' into HEAD by @aivv73
+- Require a unique room transform and same-cell link targets for certification by @aivv73
+- Merge commit 'e22d9faa567fa67533d0456aad41b3150f235976' into HEAD by @aivv73
+- Merge commit 'f1f99d366760a055557a4f83f96547a38056c73d' into HEAD by @aivv73
+- Clear outside flags on truncated portal endpoint fields by @aivv73
+- Date the authored-assignment captures before the source-bound fixes by @aivv73
+- Verify rigid room spheres and stage winning capture rigs by @aivv73
+- Merge commit '625f04d5' into HEAD by @aivv73
+- Accept authored room marker extents and parse placement operands positionally by @aivv73
+- Keep incomplete interior room graphs open by @aivv73
+- Merge commit '63a89592126e848c5d661fa8f4510161cd9ae98c' into HEAD by @aivv73
+- Finalize typed completeness from each portal’s source endpoints by @aivv73
+- Merge commit 'dbf25397d84d227a9667c276878a2cc1ea609cbf' into HEAD by @aivv73
+- Refresh door links after subset placement edits by @aivv73
+- Keep uncertified portal endpoints and damaged placements out of room culling by @aivv73
+- Merge commit '5ffb00f3f0353b2db2a1d6263ad2b2ffc8243e4f' into HEAD by @aivv73
+- Explain recovery after an offline bounds refresh fails by @aivv73
+- Read GLB render and assignment bounds from the same JSON document by @aivv73
+- Merge commit '4846a2593ed70e18ca9b76000d6f20b83898bea3' into HEAD by @aivv73
+- Read fresh interior lighting floats as fixed-size words by @aivv73
+- Retain the invalid fresh interior fixture on the authored layer by @aivv73
+- Check the missing CELL identity on a fresh plugin import by @aivv73
+- Keep portal-only packs editable after the assignment schema change by @aivv73
+- Carry fresh interior certification into authored assignment by @aivv73
+- Create certified interiors through room placement imports by @aivv73
+- Merge commit '70319fbe' into HEAD by @aivv73
+- Create certified interiors through room placement imports by @aivv73
+- Integrate the geometric placement refresh base under authored assignment by @aivv73
+- Integrate cell-scoped placement refresh with typed source checks by @aivv73
+- Backport incremental room placement and model bounds updates by @aivv73
+- Record the Bards College outside ownership check by @aivv73
+- Merge commit 'a306c5df' into HEAD by @aivv73
+- Include unresolved room-link targets in per-plugin diagnostics by @aivv73
+- Sync typed placement certification with the portal layer by @aivv73
+- Preserve incomplete typed placements when issuing graph certificates by @aivv73
+- Carry conservative geometric ownership into authored room assignment by @aivv73
+- Use explicit XRMR fixture headers in the portal-layer regression by @aivv73
+- Keep roomed statics visible when geometric ownership is unknown by @aivv73
+- Validate source order for authored room links by @aivv73
+- Record per-plugin room-link diagnostics in the world data inventory by @aivv73
+- Preserve damaged room placements and report link anomalies by @aivv73
+- Refresh model bounds from winning runtime GLBs by @aivv73
+- Keep authored room link slots across placement refreshes by @aivv73
+- Refresh room assignment for post-conversion placement edits by @aivv73
+- Validate source order for authored room links by @aivv73
+- Publish integration reports by replacing the directory entry atomically by @aivv73
+- Record per-plugin room-link diagnostics in the world data inventory by @aivv73
+- Sync the portal layer's room-count regression and policy notes by @aivv73
+- Check declared room links before certifying portal visibility by @aivv73
+- Scope capture fixture schema imports to Unix tests by @aivv73
+- Preserve damaged room placements and report link anomalies by @aivv73
+- Keep verified source assignments across capture preparations by @aivv73
+- Preserve portal provenance and track room ownership off screen by @aivv73
+- Merge malformed-link handling from the portal volume layer by @aivv73
+- Keep malformed room links from certifying partial cell graphs by @aivv73
+- Merge cleared-link fallback from the portal layer by @aivv73
+- Mark the cell incomplete when a room link loses its target by @aivv73
+- Keep placement validation ahead of authored assignment export by @aivv73
+- Keep incomplete marker evidence when omitting unusable placements by @aivv73
+- Merge updated portal volume base into authored assignment by @aivv73
+- Merge main and retain room invalidation before placement validation by @aivv73
+- Merge portal volume test coverage from #744 by @aivv73
+- Carry verified cell traversal into authored room assignment by @aivv73
+- Require a verified cell graph before portal clipping by @aivv73
+- Document source link count validation by @aivv73
+- Carry validated portal apertures into authored room assignment by @aivv73
+- Reject malformed portal apertures during conversion by @aivv73
+- Reject mismatched authored room link counts by @aivv73
+- Keep the culling stack within the production panic ratchet by @aivv73
+- Keep the culling stack within the production panic ratchet by @aivv73
+- Refresh culling layer 745 and migrate its reviewed database surface by @aivv73
+- Refresh culling layer 744 and migrate its reviewed database surface by @aivv73
+- Keep ambiguous room headers conservative and lock capture writes by @aivv73
+- Merge reviewed texture audit inventory from lower layer by @aivv73
+- Merge texture audit main and review inventory source drift by @aivv73
+- Merge inventory baseline wording into authored assignment by @aivv73
+- Distinguish field-trace baseline from current inventory sources by @aivv73
+- Inventory authored assignment queries and deferred stores by @aivv73
+- Merge portal coverage inventory into authored assignment by @aivv73
+- Inventory portal coverage queries and deferred schema by @aivv73
+- Merge schema-inventory checks through portal-volume foundation by @aivv73
+- Merge world-data inventory checks from main by @aivv73
+- Merge current main through portal-volume foundation by @aivv73
+- Merge current main into portal-volume foundation by @aivv73
+- Align culling exemption branches by @aivv73
+- Merge default-on room culling recovery setting into portal volumes by @aivv73
+- Merge portal framing documentation into authored assignment by @aivv73
+- Merge conservative portal and readiness fixes into authored assignment by @aivv73
+- Merge replacement-root readiness fix into portal volumes by @aivv73
+- Merge live-capture scheduling fix into assignment layer by @aivv73
+- Merge live-capture scheduling fix into volumes layer by @aivv73
+- Merge current main into room culling assignment layer by @aivv73
+- Merge current main into room culling volumes layer by @aivv73
+- Merge current main into room culling core layer by @aivv73
+- Keep palette image dependencies alive by @TaylorTurnerIT in [#534](https://github.com/Mudcrab-Team/mudcrab/pull/534)
+- Classify streaming out-of-range roots against the planned centre by @awarebayes in [#296](https://github.com/Mudcrab-Team/mudcrab/pull/296)
+- Merge pull request #425 from Mudcrab-Team/t3/pr411-derived-output-recovery-20261026 by @TaylorTurnerIT in [#425](https://github.com/Mudcrab-Team/mudcrab/pull/425)
+- Merge main into PR425 derived-output recovery by @TaylorTurnerIT
+- Merge pull request #407 from eclepso/fix/gait-asset-path-separators by @TaylorTurnerIT in [#407](https://github.com/Mudcrab-Team/mudcrab/pull/407)
+- Merge main PR406 relative-cache test into PR411 exact-output preflight by @TaylorTurnerIT
+- Merge pull request #406 from eclepso/fix/relative-cache-test-cwd by @TaylorTurnerIT in [#406](https://github.com/Mudcrab-Team/mudcrab/pull/406)
+- Merge latest PR411 author head af7813b7 into successor by @TaylorTurnerIT in [#411](https://github.com/Mudcrab-Team/mudcrab/pull/411)
+- Merge main into fix/derived-output-reuse-provenance by @Eclipsemelody
+- Merge main into fix/derived-output-reuse-provenance by @Eclipsemelody
+- Merge latest407 gait asset path separator fix into PR411 successor by @TaylorTurnerIT
+- Merge main into fix/gait-asset-path-separators by @Eclipsemelody
+- Merge main into fix/gait-asset-path-separators by @Eclipsemelody
+- Merge pull request #424 from Mudcrab-Team/t3/pr384-cache-persistence-20261026 by @TaylorTurnerIT in [#424](https://github.com/Mudcrab-Team/mudcrab/pull/424)
+- Merge pull request #422 from Mudcrab-Team/t3/pr417-cutoff-guard-20261026 by @TaylorTurnerIT in [#422](https://github.com/Mudcrab-Team/mudcrab/pull/422)
+- Merge pull request #423 from Mudcrab-Team/t3/pr383-unix-builder-20261026 by @TaylorTurnerIT in [#423](https://github.com/Mudcrab-Team/mudcrab/pull/423)
+- Merge pull request #417 from awarebayes/fix/effect-palette-prepass-cutoff by @TaylorTurnerIT in [#417](https://github.com/Mudcrab-Team/mudcrab/pull/417)
+- Merge pull request #416 from Mudcrab-Team/integrate/pr393-body-weight by @TaylorTurnerIT in [#416](https://github.com/Mudcrab-Team/mudcrab/pull/416)
+- Merge pull request #415 from Mudcrab-Team/integrate/pr392-skin-sets by @TaylorTurnerIT in [#415](https://github.com/Mudcrab-Team/mudcrab/pull/415)
+- Merge pull request #413 from Mudcrab-Team/integrate/pr391-actor-tints by @TaylorTurnerIT in [#413](https://github.com/Mudcrab-Team/mudcrab/pull/413)
+- Merge pull request #408 from Mudcrab-Team/integrate/pr390-skin-rendering by @TaylorTurnerIT in [#408](https://github.com/Mudcrab-Team/mudcrab/pull/408)
+- Merge pull request #405 from Mudcrab-Team/integrate/pr389-actor-preview by @TaylorTurnerIT in [#405](https://github.com/Mudcrab-Team/mudcrab/pull/405)
+- Merge pull request #404 from Mudcrab-Team/integrate/pr382-actor-spawn by @TaylorTurnerIT in [#404](https://github.com/Mudcrab-Team/mudcrab/pull/404)
+- Merge pull request #403 from Mudcrab-Team/repair/actor-catalog-inheritance by @TaylorTurnerIT in [#403](https://github.com/Mudcrab-Team/mudcrab/pull/403)
+- Merge pull request #402 from Mudcrab-Team/integrate/pr381-hkx-idle by @TaylorTurnerIT in [#402](https://github.com/Mudcrab-Team/mudcrab/pull/402)
+- Merge pull request #291 from awarebayes/feat/289-effect-palette by @TaylorTurnerIT in [#291](https://github.com/Mudcrab-Team/mudcrab/pull/291)
+- Format palette asset registration tests by @TaylorTurnerIT
+- Format palette shader checks by @codex
+- Fix published URI regression formatting by @codex
+- Format published URI regression by @TaylorTurnerIT
+- Merge main into PR #291 integration by @TaylorTurnerIT
+- Switch project license from MIT/Apache-2.0 to GPL-3.0-or-later by @realfakenerd in [#339](https://github.com/Mudcrab-Team/mudcrab/pull/339)
+- Merge pull request #290 from awarebayes/fix/288-ordered-billboard-value-nodes by @TaylorTurnerIT in [#290](https://github.com/Mudcrab-Team/mudcrab/pull/290)
+- Match glTF regression indices to their usize API type by @TaylorTurnerIT
+- Fix public imports in NIF node regression fixtures by @TaylorTurnerIT
+- Merge commit 'a3ccc9a8fb8cac4fa82da8ebcb5c14bd8c8be76a' into t3/pr290-main-integration-20261021 by @TaylorTurnerIT
+- Merge pull request #287 from awarebayes/fix/179-marker-record-flag by @TaylorTurnerIT in [#287](https://github.com/Mudcrab-Team/mudcrab/pull/287)
+- Merge current main into PR #287 marker integration by @TaylorTurnerIT
+- Merge pull request #281 from eclepso/fix/inhouse-advisory-notices by @TaylorTurnerIT in [#281](https://github.com/Mudcrab-Team/mudcrab/pull/281)
+- Format reader warning predicate by @TaylorTurnerIT
+- Match missing-bank warning assertions to reader diagnostics by @TaylorTurnerIT
+- Check missing localized name as publication notice by @TaylorTurnerIT
+- Format localization notice assertions by @TaylorTurnerIT
+- Align localization fixtures with notices by @TaylorTurnerIT
+- Align reader determinism assertions with merged summaries by @TaylorTurnerIT
+- Restore reader notice publication assertion by @TaylorTurnerIT
+- Merge current main into PR281 integration by @TaylorTurnerIT
+- Merge pull request #280 from Mudcrab-Team/t3/269-reader-divergence by @TaylorTurnerIT in [#280](https://github.com/Mudcrab-Team/mudcrab/pull/280)
+- Fix reader-diff fresh output roots by @TaylorTurnerIT
+- Fix converter: bound reader difference diagnostics by @TaylorTurnerIT
+- Merge pinned main into PR #280 integration by @TaylorTurnerIT
+- Merge pull request #279 from Mudcrab-Team/t3/269-docs-db-schema by @TaylorTurnerIT in [#279](https://github.com/Mudcrab-Team/mudcrab/pull/279)
+- Merge main into PR #279 documentation integration by @TaylorTurnerIT
+- Merge pull request #278 from Mudcrab-Team/t3/269-gap6-light-details by @TaylorTurnerIT in [#278](https://github.com/Mudcrab-Team/mudcrab/pull/278)
+- Merge current main into PR #278 integration by @TaylorTurnerIT
+- Merge pull request #277 from Mudcrab-Team/t3/269-gap3-reference-links by @TaylorTurnerIT in [#277](https://github.com/Mudcrab-Team/mudcrab/pull/277)
+- Merge main into PR #277 by @TaylorTurnerIT
+- Merge pull request #276 from Mudcrab-Team/t3/269-gaps1-2-environment-weather by @TaylorTurnerIT in [#276](https://github.com/Mudcrab-Team/mudcrab/pull/276)
+- Preserve unsigned region weather chances by @TaylorTurnerIT
+- Retain optional DALC specular data by @TaylorTurnerIT
+- Merge current main into PR276 integration by @TaylorTurnerIT
+- Merge pull request #271 from Mudcrab-Team/t3/269-gap5-display-names by @TaylorTurnerIT in [#271](https://github.com/Mudcrab-Team/mudcrab/pull/271)
+- Merge current README update into PR 271 by @TaylorTurnerIT
+- Add Discord badge to README by @BimingtonBill
+- Merge current main into PR 271 source repair by @TaylorTurnerIT
+- Add Discord link to README for community engagement by @BimingtonBill
+- Apply rustfmt to focused tests by @TaylorTurnerIT
+- Name loaded string table result by @TaylorTurnerIT
+- Format localization coverage by @TaylorTurnerIT
+- Merge main and repair legacy localization completeness by @TaylorTurnerIT
+- Merge pull request #270 from Mudcrab-Team/t3/269-gap4-statics by @TaylorTurnerIT in [#270](https://github.com/Mudcrab-Team/mudcrab/pull/270)
+- Merge commit 'aced1e050c586789882342c98e8005250f3bcad5' into t3/pr270-normalmerge-repair by @TaylorTurnerIT
+- Merge pull request #268 from Mudcrab-Team/research/sprint-input-provenance by @TaylorTurnerIT in [#268](https://github.com/Mudcrab-Team/mudcrab/pull/268)
+- Merge current main into PR #268 by @TaylorTurnerIT
+- Merge pull request #266 from Mudcrab-Team/chore/schema-validation-tools-20261015 by @TaylorTurnerIT in [#266](https://github.com/Mudcrab-Team/mudcrab/pull/266)
+- Harden schema validation binary reads
+- Merge main into schema validation tools
+- Merge pull request #265 from Mudcrab-Team/fix/263-walk-startup by @TaylorTurnerIT in [#265](https://github.com/Mudcrab-Team/mudcrab/pull/265)
+- Fix PR 265 startup motion reset API by @TaylorTurnerIT
+- Merge PR 265 walk startup integration by @TaylorTurnerIT
+- Merge pull request #262 from Mudcrab-Team/t3/settings-ui-color-grading by @TaylorTurnerIT in [#262](https://github.com/Mudcrab-Team/mudcrab/pull/262)
+- Fix unavailable grade preference saves by @TaylorTurnerIT
+- Merge PR 262 color grading settings into current main by @TaylorTurnerIT
+- Merge approved sRGB grading into native settings by @TaylorTurnerIT
+- Merge current main into PR 262 integration by @TaylorTurnerIT
+- Merge pull request #257 from Mudcrab-Team/t3/bevy-skyrim-color-grading by @TaylorTurnerIT in [#257](https://github.com/Mudcrab-Team/mudcrab/pull/257)
+- Merge PR257 approved color grading into current main by @TaylorTurnerIT
+- Merge PR #219: clear-day lighting, shadows, and fog on the in-house reader by @TaylorTurnerIT
+- Merge current main into PR257 integration by @TaylorTurnerIT
+- Merge pull request #245 from Mudcrab-Team/feat/coderabbit-config by @TaylorTurnerIT in [#245](https://github.com/Mudcrab-Team/mudcrab/pull/245)
+- Merge PR #245 onto current main by @TaylorTurnerIT
+- Merge pull request #243 from Mudcrab-Team/t3/check-bug-report-issue by @TaylorTurnerIT in [#243](https://github.com/Mudcrab-Team/mudcrab/pull/243)
+- Merge PR #243 bug-report source into main by @TaylorTurnerIT
+- Merge pull request #240 from BimingtonBill/phase2/lod-terrain-default-base by @TaylorTurnerIT in [#240](https://github.com/Mudcrab-Team/mudcrab/pull/240)
+- Merge main after PR #237 into PR #240 by @TaylorTurnerIT
+- Merge pull request #237 from BimingtonBill/phase1/bsa-names-hashes by @TaylorTurnerIT in [#237](https://github.com/Mudcrab-Team/mudcrab/pull/237)
+- Merge commit 'b61da440cf5b5805767c033da4675dfddc141f9b' into t3/pr240-oldest-remedy-20261020 by @TaylorTurnerIT
+- Bound reader cache verification and repair by @TaylorTurnerIT
+- Merge main (PR #236 merged, 0e4e223a) into PR #237 branch by @TaylorTurnerIT
+- Reject a stale entry on the batched fast path by @TaylorTurnerIT
+- Keep the unsafe-path test reaching its check; record manifest snapshot by @TaylorTurnerIT
+- Merge PR #236 head into PR #237 branch by @TaylorTurnerIT
+- Merge main into phase1/bsa-names-hashes by @TaylorTurnerIT
+- Merge main into phase1/bsa-names-hashes (picks up the ruzstd security fix) by @BimingtonBill
+- Merge commit '0e4e223aea5189b088b9b1c9c588e7099bc1cd2b' into t3/pr240-oldest-remedy-20261020 by @TaylorTurnerIT
+- Merge pull request #236 from BimingtonBill/phase2/terrain-merge-pr by @TaylorTurnerIT in [#236](https://github.com/Mudcrab-Team/mudcrab/pull/236)
+- Merge commit 'bc47ff1c72e912c518ff8f1feee23d5bbc824a70' into t3/pr240-oldest-remedy-20261020 by @TaylorTurnerIT
+- Merge main into phase2/lod-terrain-default-base (picks up the ruzstd security fix) by @BimingtonBill
+- Merge main (PR 235 merged, b151dd13) into phase2/terrain-merge-pr by @TaylorTurnerIT
+- Merge pull request #235 from BimingtonBill/phase1/terrain-merge-pr by @TaylorTurnerIT in [#235](https://github.com/Mudcrab-Team/mudcrab/pull/235)
+- Merge PR 235 bot-fix successor into phase2/terrain-merge-pr by @TaylorTurnerIT
+- Use a fixed staging folder for the land texture build and clear it on start by @TaylorTurnerIT
+- Require merged-terrain options to name the option and reject repair with it by @TaylorTurnerIT
+- Validate merged-terrain settings in PipelineConfig by @TaylorTurnerIT
+- Merge PR 235 (terrain converter) into phase2/terrain-merge-pr by @TaylorTurnerIT
+- Merge main 338bdd3e (PR 234 merged) into phase1/terrain-merge-pr by @TaylorTurnerIT
+- Merge pull request #234 from BimingtonBill/phase2/perf-routes-send by @TaylorTurnerIT in [#234](https://github.com/Mudcrab-Team/mudcrab/pull/234)
+- Tie land texture settings to the parse-time ini read and persist converted paths by @TaylorTurnerIT
+- Run the merged terrain fixture tests on the CPU LOD encoder by @TaylorTurnerIT
+- Record the settings a land texture table was built from by @TaylorTurnerIT
+- Merge PR 234 head into phase1/terrain-merge-pr by @TaylorTurnerIT
+- Merge main 14aca874 (PR 232 merged) into the PR 234 route work by @TaylorTurnerIT
+- Merge pull request #232 from Mudcrab-Team/fix/jump-ground-probe-ascent by @TaylorTurnerIT in [#232](https://github.com/Mudcrab-Team/mudcrab/pull/232)
+- Merge PR 231 (merged as 44d2f52c) into PR 232 by @TaylorTurnerIT
+- Use repeat_n in the file-route fixture by @TaylorTurnerIT
+- Rustfmt the route test assertions by @TaylorTurnerIT
+- Merge PR 232 candidate 4fb9256e into the PR 234 route work by @TaylorTurnerIT
+- Merge PR 231 publish ba2082e2 (Python-only timing fix) into PR 232 by @TaylorTurnerIT
+- Revise T91 to the current headless jump-ascent contract by @TaylorTurnerIT
+- Merge PR 231 head into PR 232 jump-ascent guard by @TaylorTurnerIT
+- Merge main into phase1/terrain-merge-pr by @TaylorTurnerIT
+- Merge pull request #231 from Mudcrab-Team/t3/lod-status-investigation by @TaylorTurnerIT in [#231](https://github.com/Mudcrab-Team/mudcrab/pull/231)
+- Merge main (PR 230 merged as 7a0a9625) into PR 231 by @TaylorTurnerIT
+- Merge pull request #230 from Mudcrab-Team/perf/lod-gpu-atlas-default by @TaylorTurnerIT in [#230](https://github.com/Mudcrab-Team/mudcrab/pull/230)
+- Merge PR 230 (terrain GPU encoding, main line, PR 229 settings) into PR 231 by @TaylorTurnerIT
+- Merge main (PR 229 settings and controls) into PR 230 by @TaylorTurnerIT
+- Merge pull request #229 from Mudcrab-Team/t3/settings-ui-toggles by @TaylorTurnerIT in [#229](https://github.com/Mudcrab-Team/mudcrab/pull/229)
+- Merge origin/main (224 baseline/fingerprint/profiling contracts) into the PR 229 settings UI branch by @TaylorTurnerIT
+- Wrap the LOD distance regression closure by @TaylorTurnerIT
+- Merge origin/main into the PR 229 settings UI branch by @TaylorTurnerIT
+- Integrate main's pacing instrumentation by @TaylorTurnerIT
+- Allow the eight-argument LOD entry point in strict Clippy by @TaylorTurnerIT
+- Make the full-progress cancellation test wait on a real progress wait by @TaylorTurnerIT
+- Remove duplicated config test definitions from the main merge by @TaylorTurnerIT
+- Merge main into PR 230 and port terrain worker ownership by @TaylorTurnerIT
+- Merge pull request #224 from BimingtonBill/phase2/perf-baseline-send by @TaylorTurnerIT in [#224](https://github.com/Mudcrab-Team/mudcrab/pull/224)
+- Merge origin/main (9e61673f, PR #222) into phase2/perf-baseline-send by @TaylorTurnerIT
+- Merge pull request #222 from BimingtonBill/phase1/ktx2-mip-order by @TaylorTurnerIT in [#222](https://github.com/Mudcrab-Team/mudcrab/pull/222)
+- Merge PR #219 onto main 070b8b3a into phase1/ktx2-mip-order by @TaylorTurnerIT
+- Merge PR #219 remedy head into phase1/ktx2-mip-order by @TaylorTurnerIT
+- Merge main 0f48d296 into phase1/ktx2-mip-order by @BimingtonBill
+- Merge main c39449b5 into phase1/ktx2-mip-order by @BimingtonBill
+- Merge main into phase2/perf-baseline-send by @TaylorTurnerIT
+- Merge pull request #219 from Mudcrab-Team/t3/fix-working-bevy-lighting-build by @TaylorTurnerIT in [#219](https://github.com/Mudcrab-Team/mudcrab/pull/219)
+- Merge actual main ee3e2d42 (PR #212 merged) into PR #219 remedy by @TaylorTurnerIT
+- Merge pull request #212 from Mudcrab-Team/feat/streaming-comparison-benchmarks by @TaylorTurnerIT in [#212](https://github.com/Mudcrab-Team/mudcrab/pull/212)
+- Merge PR #212 candidate into PR #219 lighting branch by @TaylorTurnerIT
+- Merge main (PR #211 merged, b4a20f91) into PR #212 streaming comparison by @TaylorTurnerIT
+- Merge pull request #211 from Mudcrab-Team/feat/adaptive-streaming-control by @TaylorTurnerIT in [#211](https://github.com/Mudcrab-Team/mudcrab/pull/211)
+- Merge PR #211 CodeRabbit fixes (c502c88f) into streaming comparison by @TaylorTurnerIT
+- Merge PR #211 CI snapshot fix (4c4d0cb5) into streaming comparison by @TaylorTurnerIT
+- Merge final PR #211 candidate bb86bb8e (tree 898d1ec1) into streaming comparison by @TaylorTurnerIT
+- Merge main (PR #210 merged, 69baf0fe) into PR #211 remedy by @TaylorTurnerIT
+- Merge pull request #210 from Mudcrab-Team/feat/streaming-demand-priority by @TaylorTurnerIT in [#210](https://github.com/Mudcrab-Team/mudcrab/pull/210)
+- Merge PR #211 candidate into streaming comparison by @TaylorTurnerIT
+- Merge PR #210 final candidate (d5015a2f) into PR #211 remedy by @TaylorTurnerIT
+- Merge main (PR #209 merged, 2f84d6aa) into PR #210 remedy by @TaylorTurnerIT
+- Merge pull request #209 from Mudcrab-Team/perf/converter-nonlod-cache by @TaylorTurnerIT in [#209](https://github.com/Mudcrab-Team/mudcrab/pull/209)
+- Treat an unreadable converter digest as an uncacheable run, not a failure by @TaylorTurnerIT
+- Order merged streaming_costs and plugin_selection modules by @TaylorTurnerIT
+- Merge PR #210 candidate (8848c69a) into PR #211 head by @TaylorTurnerIT
+- Merge PR #209 candidate (converter non-LOD cache) into PR #210 head by @TaylorTurnerIT
+- Use a boolean negation in the add-on cache regression by @TaylorTurnerIT
+- Key database bundles by the configured reader identity and its add-ons by @TaylorTurnerIT
+- Merge origin/main (PR 208 merged) into PR 209 integration by @TaylorTurnerIT
+- Restore non-English database bundles and cover language cache transitions by @TaylorTurnerIT
+- Merge PR 208 converter ingestion into PR 209 cache integration by @TaylorTurnerIT in [#213](https://github.com/Mudcrab-Team/mudcrab/pull/213)
+- Reconcile converter ingestion contracts and cache recovery from PRs #208 and #209 by @TaylorTurnerIT
+- Merge current PR #204 head before converter performance review by @TaylorTurnerIT
+- Merge PR #204: schema-driven in-house record reader by @TaylorTurnerIT
+- Merge main into streaming demand priority (PR #210 remedy) by @TaylorTurnerIT
+- Normalize benchmark CSV line endings by @TaylorTurnerIT
+- Integrate current controller and preserve benchmark reproduction by @TaylorTurnerIT
+- Merge current priority parent into adaptive streaming by @TaylorTurnerIT
+- Merge current trace fixes into streaming priority by @TaylorTurnerIT
+- Carry the launch-interruption evidence fix from the current #201 parent without changing streaming instrumentation by @TaylorTurnerIT
+- Integrate startup repair and bounded CPU ledger diagnostic by @TaylorTurnerIT
+- Compare static and adaptive streaming with native benchmarks by @TaylorTurnerIT
+- Clarify GPU inventory observation availability by @TaylorTurnerIT
+- Add opt-in frame-correlated streaming trace by @TaylorTurnerIT
+- Merge #167: reuse verified terrain LOD chunks, drop redundant compression by @TaylorTurnerIT
+- Merge #200: batch terrain and profile Metal rendering by @TaylorTurnerIT
+- Merge #216: reduce per-file writes during archive extraction by @TaylorTurnerIT
+- Merge current main and unified load order into in-house reader by @Eclipsemelody
+- Make in-house reader output deterministic by @Eclipsemelody
+- Validate localized runtime projections before accepting overrides by @Eclipsemelody
+- Borrow fixture paths and return diagnostic rows directly by @Eclipsemelody
+- Initialize deferred diagnostic fixtures from authoritative metadata by @Eclipsemelody
+- Replay deferred leaves and borrow target-validation buffers by @Eclipsemelody
+- Move runtime filter buffers and release written source records by @Eclipsemelody
+- Retain the terrain regression temporary-directory guard by @Eclipsemelody
+- Avoid cloning the expected VMAD payload in the regression by @Eclipsemelody
+- Restore vanilla WRLD and VMAD compatibility in the legacy reader by @Eclipsemelody
+- Expose vanilla legacy recovery regressions with public fixtures by @Eclipsemelody
+- Satisfy strict reader lint checks without changing export behavior by @Eclipsemelody
+- Integrate full reader audit fixes and preserve regression repairs by @Eclipsemelody
+- Align combined reader regressions with merged track contracts by @Eclipsemelody
+- Fix combined-branch audit findings M1–M3, S1–S3 by @Eclipsemelody
+- Merge R6 schema add-ons (d15ac55) into the combined reader branch by @Eclipsemelody
+- Add runtime record schema add-ons and preserve opaque fields by @Eclipsemelody
+- Merge R5 diagnostics (700a9bc) into the combined reader branch by @Eclipsemelody
+- Persist complete recovery diagnostics and scalar in-house metadata by @Eclipsemelody
+- Merge R4 terrain layers (24265c3) into the combined reader branch by @Eclipsemelody
+- Preserve terrain layers beyond runtime capacity by @Eclipsemelody
+- Merge R3 value meaning (6e7d6c3) into the combined reader branch by @Eclipsemelody
+- Add native value meaning and ordered comparison controls by @Eclipsemelody
+- Merge the clean-room plugins.txt load-order fix into the combined reader branch by @Eclipsemelody
+- Merge memory, cache, recovery and legacy-slot tracks into the combined reader branch by @Eclipsemelody
+- Align legacy texture and armor world-model slots by @Eclipsemelody
+- Version recovery reader behavior as adapter 8 by @Eclipsemelody
+- Use fixed-size VTEX chunks in recovery assertions by @Eclipsemelody
+- Preserve usable record winners through deletion and deferred recovery by @Eclipsemelody
+- Separate asset cache proofs from reader metadata by @Eclipsemelody
+- Reduce in-house reader memory on trimmed integration by @Eclipsemelody
+- Trim record profiling scaffolding and retain exporter regressions by @Eclipsemelody
+- Merge fast-records export and history work into the current reader by @Eclipsemelody
+- Capture retained fast-records work on its original base by @Eclipsemelody
+- Accept mod archives with extra BSA flags and attach them to the right plugin by @Eclipsemelody
+- Merge record override history into the in-house reader by @Eclipsemelody
+- > Co-authored by Codex, checked by @eclepso. by @Eclipsemelody
+- Keep complete records when a later override is torn by @Eclipsemelody
+- Address CodeRabbit review of the in-house record reader by @Eclipsemelody
+- Merge current main into the in-house record reader by @Eclipsemelody
+- Preserve source records and terrain order in the in-house reader by @Eclipsemelody
+- Repair phase 3 integration of the in-house reader by @Eclipsemelody
+- Merge phase 3 F (world, audio, visual extras) into the in-house reader by @Eclipsemelody
+- Test navigation coordinates after worldspace clearing by @Eclipsemelody
+- Accept the documented intermediate lighting prefix by @Eclipsemelody
+- Decode phase 3F world, audio and visual record families by @Eclipsemelody
+- Merge phase 3 E (AI, perks, attached scripts) into the in-house reader by @Eclipsemelody
+- Decode AI packages perks and complete VMAD attachments by @Eclipsemelody
+- Count only new diagnostics when resolving inventory ownership by @Eclipsemelody
+- Integrate phase 2 item and crafting records by @Eclipsemelody
+- Complete typed item and crafting record families by @Eclipsemelody
+- Verify shared phase 2 context and localized description contracts by @Eclipsemelody
+- Integrate phase 2 actor records by @Eclipsemelody
+- Add actor family schemas and contextual decoding by @Eclipsemelody
+- Verify shared phase 2 context and localized description contracts by @Eclipsemelody
+- Integrate phase 2 magic, lists and globals by @Eclipsemelody
+- Complete native magic, list and global record schemas by @Eclipsemelody
+- Verify shared phase 2 context and localized description contracts by @Eclipsemelody
+- Verify shared phase 2 context and localized description contracts by @Eclipsemelody
+- Integrate texture and enable-parent fixes with phase 2 reader hooks by @Eclipsemelody
+- Add schema-driven in-house record reader by @Eclipsemelody
+- Define authored schema for in-house decoder by @Eclipsemelody
+- Merge main into phase2/perf-baseline-send (picks up the ruzstd security fix) by @BimingtonBill
+- Merge main into phase2/perf-baseline-send by @BimingtonBill
+- Format the fingerprint and scene inventory changes by @BimingtonBill
+- Main into phase2/pacing-measure-v2 by @BimingtonBill
+- Format the fingerprint and report changes by @BimingtonBill
+- Merge origin/main into phase2/pacing-measure-v2 by @BimingtonBill
+- Merge compiler ownership lint qualification by @TaylorTurnerIT
+- Merge complete metadata lease lifetime by @TaylorTurnerIT
+- Merge metadata terrain worker ownership into modern stack by @TaylorTurnerIT
+- Merge owned terrain compiler into modern LOD stack by @TaylorTurnerIT
+- Merge refreshed GPU terrain base into modern LOD work by @TaylorTurnerIT
+- Merge current GPU qualification base by @TaylorTurnerIT
+- Merge current main into software Vulkan qualification by @TaylorTurnerIT
+- Merge current reviewed terrain base into GPU LOD defaults by @TaylorTurnerIT
+- Merge current terrain landing base into modern LOD stack by @TaylorTurnerIT
+- Merge current main into reviewed LOD reuse by @TaylorTurnerIT
+- Preserve published LOD specification and CI gates by @TaylorTurnerIT
+- Merge published software Vulkan qualification ancestry by @TaylorTurnerIT
+- Merge current main into GPU qualification for required CI by @TaylorTurnerIT
+- Merge published terrain landing fixes for scoped LOD work by @TaylorTurnerIT
+- Integrate executed software Vulkan encoder qualification by @TaylorTurnerIT
+- Integrate PR175 software GPU round-trip test and bounded SPEC reconciliation by @TaylorTurnerIT
+- Reuse workspace test artifacts for the software GPU run by @TaylorTurnerIT
+- Fix GPU fixture chunk iteration for strict Clippy by @TaylorTurnerIT
+- Exercise GPU UASTC dispatch and decoding on software Vulkan by @TaylorTurnerIT
+- Merge reviewed terrain LOD reuse into current main for integration by @TaylorTurnerIT
+- Main into phase1/terrain-merge-pr (room graph tables, console commands) by @BimingtonBill
+- Main into phase2/terrain-merge-pr (room graph tables, console commands) by @BimingtonBill
+- Integrate merged door links with converter coverage by @TaylorTurnerIT
+- Integrate merged door links with converter coverage by @TaylorTurnerIT
+- Integrate merged door links with converter coverage by @TaylorTurnerIT
+- Integrate merged door links with converter coverage by @TaylorTurnerIT
+- Integrate merged door links with converter coverage by @TaylorTurnerIT
+- Integrate merged door links with converter coverage by @TaylorTurnerIT
+- Integrate converter coverage PR #279 with preceding coverage changes by @TaylorTurnerIT
+- Integrate converter coverage PR #278 with preceding coverage changes by @TaylorTurnerIT
+- Integrate converter coverage PR #277 with preceding coverage changes by @TaylorTurnerIT
+- Integrate converter coverage PR #276 with preceding coverage changes by @TaylorTurnerIT
+- Integrate converter coverage PR #271 with preceding coverage changes by @TaylorTurnerIT
+- Integrate converter coverage PR #270 with preceding coverage changes by @TaylorTurnerIT
+- Merge pull request #208 from Mudcrab-Team/t3/lod-conversion-performance by @TaylorTurnerIT in [#208](https://github.com/Mudcrab-Team/mudcrab/pull/208)
+- Fix LOD audit contract and producer-reuse test review findings by @TaylorTurnerIT
+- Fix converter fixtures and CLI expectations after the main merge by @TaylorTurnerIT
+- Merge main into PR 208 head (oldest-remedy recovery) by @TaylorTurnerIT
+- Merge pull request #200 from Mudcrab-Team/perf/metal-terrain-profiling by @TaylorTurnerIT in [#200](https://github.com/Mudcrab-Team/mudcrab/pull/200)
+- Merge origin/main 58553ab7 into the PR #200 remedy branch by @TaylorTurnerIT
+- Merge pull request #205 from Mudcrab-Team/t3/detect-and-fix-z-fighting by @TaylorTurnerIT in [#205](https://github.com/Mudcrab-Team/mudcrab/pull/205)
+- Merge current main into decal branch for review by @TaylorTurnerIT
+- Stabilize translated overlap area and retain runtime proof requirements by @TaylorTurnerIT
+- Merge main after record-aware remap repair by @TaylorTurnerIT
+- Merge current main and address depth audit review findings by @TaylorTurnerIT
+- Merge pull request #198 from Ggargur/fix/195-localized-npc-names by @TaylorTurnerIT in [#198](https://github.com/Mudcrab-Team/mudcrab/pull/198)
+- Merge main into PR #198 localized string tables (exact-head candidate) by @TaylorTurnerIT
+- Make real-output timing validation reject invalid artifacts by @TaylorTurnerIT in [#173](https://github.com/Mudcrab-Team/mudcrab/pull/173)
+- Merge pull request #126 from BimingtonBill/phase1/physics-coverage by @TaylorTurnerIT in [#126](https://github.com/Mudcrab-Team/mudcrab/pull/126)
+- Merge main into phase1/physics-coverage and resolve asset-path fixture conflict by @TaylorTurnerIT
+- Merge origin/main into phase1/physics-coverage by @TaylorTurnerIT
+- Merge main into phase1/physics-coverage by @TaylorTurnerIT
+- Drop a same-type conversion in the capsule test by @BimingtonBill
+- Merge origin/main into phase1/physics-coverage by @BimingtonBill
+- Merge #118 head 1540418a into phase1/physics-coverage by @BimingtonBill
+- Merge profiling review fixes into batching candidate by @TaylorTurnerIT
+- Integrate canonical sampler, retry and relative-root prerequisites with the separated diagnostics while retaining terrain batching as draft by @TaylorTurnerIT
+- Separate Metal diagnostics, validity receipts and historical evidence from terrain batching by @TaylorTurnerIT
+- Integrate the reviewed relative asset-root fix with current main; normalize the root before locks and database access by @TaylorTurnerIT
+- Reset launch-local evidence before the next campaign iteration so interruption cannot rewrite a completed run by @TaylorTurnerIT
+- Finalize startup campaign artifacts on interruption by @TaylorTurnerIT
+- Merge origin/main into terrain preparation retry fix by @TaylorTurnerIT
+- Fix spill reuse and LOD validation resume by @TaylorTurnerIT
+- Reject impossible KTX mip counts and validate GPU-default conversion by @TaylorTurnerIT
+- Merge latest LOD cache validation and refusal diagnostics by @TaylorTurnerIT
+- Assert the one-per-world LOD totals notice in progress output and report snapshots by @TaylorTurnerIT
+- Report missing terrain LOD manifests as cache refusals by @TaylorTurnerIT
+- Reject malformed terrain LOD reuse and report refusal reasons by @TaylorTurnerIT
+- Default terrain LOD to GPU and batch durable archive ingestion by @TaylorTurnerIT
+- Merge LOD performance baseline for conversion profiling by @TaylorTurnerIT
+- Merge current main and reconcile spec identifiers by @TaylorTurnerIT
+- Merge main into terrain LOD reuse follow-up by @TaylorTurnerIT
+- Backprop §B.80 + §V.121: ignore XESP padding in enable-parent flags by @TaylorTurnerIT
+- Clarify historical revision-3 LOD evidence labels by @TaylorTurnerIT
+- Prove corrected native cold/warm LOD acceptance by @TaylorTurnerIT
+- Resolve LAND projections by plugin priority before LOD reuse by @TaylorTurnerIT
+- Document cold LOD timing and pending warm acceptance by @TaylorTurnerIT
+- Reuse verified terrain LOD chunks and remove redundant compression by @TaylorTurnerIT in [#167](https://github.com/Mudcrab-Team/mudcrab/pull/167)
+- Run GPU UASTC encode and decode tests on lavapipe by @TaylorTurnerIT in [#175](https://github.com/Mudcrab-Team/mudcrab/pull/175)
+- Fix NPC faction remapping and cover single FormID fields by @TaylorTurnerIT in [#171](https://github.com/Mudcrab-Team/mudcrab/pull/171)
+- Strengthen quaternion and performance regression gates by @TaylorTurnerIT in [#172](https://github.com/Mudcrab-Team/mudcrab/pull/172)
+- Separate the CI test compiler cache by @TaylorTurnerIT in [#168](https://github.com/Mudcrab-Team/mudcrab/pull/168)
+- Update Ko-fi username in FUNDING.yml by @realfakenerd in [#178](https://github.com/Mudcrab-Team/mudcrab/pull/178)
+- Merge pull request #70 from BimingtonBill/phase3/launcher-safety by @realfakenerd in [#70](https://github.com/Mudcrab-Team/mudcrab/pull/70)
+- Merge commit '36635e18' into phase3/launcher-safety-review by @BimingtonBill
+- Merge commit 'e707f6d' into phase3/launcher-safety by @BimingtonBill
+- Use the converter's output-folder check by @BimingtonBill
+- Merge commit 'e91a126' into phase3/launcher-safety by @BimingtonBill
+- Merge pull request #69 from BimingtonBill/phase1/output-dir-guard by @realfakenerd in [#69](https://github.com/Mudcrab-Team/mudcrab/pull/69)
+- Revert "chore: rebrand Wah Krah Jol and OpenSkyrim to Mudcrab " by @TaylorTurnerIT in [#74](https://github.com/Mudcrab-Team/mudcrab/pull/74)
+- Merge PR #29 - docs(shared): record the clockwise REFR convention; pin it with a hand-computed fixture by @BimingtonBill in [#29](https://github.com/Mudcrab-Team/mudcrab/pull/29)
+- Merge PR #50 - Log Bevy diagnostics at debug level by @TaylorTurnerIT in [#50](https://github.com/Mudcrab-Team/mudcrab/pull/50)
+- Add Skyrim .lip decoding and inspection tools by @MonoPT in [#26](https://github.com/Mudcrab-Team/mudcrab/pull/26)
+- Modify platforms badge in README.md by @realfakenerd
+- Add Ko-fi username to FUNDING.yml by @realfakenerd
+- Update GitHub Sponsors username in FUNDING.yml by @realfakenerd
+- Merge pull request #21 from TaylorTurnerIT/fix/prune-dangling-texture-uris by @realfakenerd in [#21](https://github.com/Mudcrab-Team/mudcrab/pull/21)
+- Merge fix/converter-skip-failed-assets: skip failed assets with redo list by @TaylorTurnerIT
+- Merge pull request #20 from HazielMagallanes/feat/dummy-content-nif-esm by @realfakenerd in [#20](https://github.com/Mudcrab-Team/mudcrab/pull/20)
+- Merge pull request #19 from HazielMagallanes/feat/dummy-content by @realfakenerd in [#19](https://github.com/Mudcrab-Team/mudcrab/pull/19)
+- Reuse dummy-content fixture builders in tests by @HazielMagallanes
+- Merge pull request #18 from MacLove13/codex/phase2-completion by @realfakenerd in [#18](https://github.com/Mudcrab-Team/mudcrab/pull/18)
+- Merge pull request #17 from MacLove13/plan/phase2-milestone-1 by @realfakenerd in [#17](https://github.com/Mudcrab-Team/mudcrab/pull/17)
+- Merge pull request #16 from MacLove13/fix/phase1-e2e-acceptance by @realfakenerd in [#16](https://github.com/Mudcrab-Team/mudcrab/pull/16)
+- Merge pull request #13 from MacLove13/codex/issue-10-asset-cache by @realfakenerd in [#13](https://github.com/Mudcrab-Team/mudcrab/pull/13)
+- Merge pull request #14 from MacLove13/codex/issue-9-ba2-parser by @realfakenerd in [#14](https://github.com/Mudcrab-Team/mudcrab/pull/14)
+- Merge pull request #12 from MacLove13/codex/issue-8-harden-bsa by @realfakenerd in [#12](https://github.com/Mudcrab-Team/mudcrab/pull/12)
+- Merge pull request #15 from MacLove13/codex/fix-main-tests by @realfakenerd in [#15](https://github.com/Mudcrab-Team/mudcrab/pull/15)
+- Merge pull request #7 from Spagles/main by @realfakenerd in [#7](https://github.com/Mudcrab-Team/mudcrab/pull/7)
+- Organize imports in handlers module by @realfakenerd
+- Merge pull request #6 from MacLove13/codex/phase-2-runtime by @realfakenerd in [#6](https://github.com/Mudcrab-Team/mudcrab/pull/6)
+- Implement Phase 2 runtime and acceptance tooling by @MacLove13
+- Merge pull request #4 from MacLove13/codex/phase-01-asset-pipeline by @realfakenerd in [#4](https://github.com/Mudcrab-Team/mudcrab/pull/4)
+- Ignore interrupted conversion staging by @MacLove13
+- Report archive extraction progress by @MacLove13
+- Implement Phase 01 asset pipeline by @MacLove13
+- Merge pull request #3 from MacLove13/agent/detect-steam-skyrim by @realfakenerd in [#3](https://github.com/Mudcrab-Team/mudcrab/pull/3)
+- Remove dead converter code by @MacLove13
+- Detect Skyrim in Steam libraries by @MacLove13
+- refactor(converter): consolidate ESM core types and remove duplicate by @realfakenerd
+- Add Contributor Covenant Code of Conduct by @realfakenerd
+
+### Documentation
+- BSTimer frame smoothing is active by default by @Labu1 in [#1154](https://github.com/Mudcrab-Team/mudcrab/pull/1154)
+- Fix comments that name missing symbols and check for new ones by @TaylorTurnerIT in [#1021](https://github.com/Mudcrab-Team/mudcrab/pull/1021)
+- Treat unfinishable quests as defects in ADR-0015 by @TaylorTurnerIT in [#893](https://github.com/Mudcrab-Team/mudcrab/pull/893)
+- Classify retail facts as rules, quirks or defects by @TaylorTurnerIT in [#889](https://github.com/Mudcrab-Team/mudcrab/pull/889)
+- Isolate the culled Katariah wall in matched captures by @aivv73
+- Fix interior room schema link by @aivv73
+- Distinguish final mesh metadata from captured geometry by @aivv73
+- Clarify native bound loading and historical mesh checks by @aivv73
+- Identify the measured executable hash explicitly by @aivv73
+- Record stored-bounds eligibility validation by @aivv73
+- Record combined culling frame cost and review limits by @aivv73
+- Clarify supported skin and activator room bounds by @aivv73
+- Verify web and foliage culling against native reference bounds by @aivv73
+- Compare room culling against original Skyrim cameras by @aivv73
+- Record native Skyrim room culling parity gaps by @aivv73
+- Verify outside-room visibility against Skyrim room basics by @aivv73
+- Verify room visibility against saved Skyrim tutorial by @aivv73
+- Align room traversal comments with default fallbacks by @aivv73
+- Record Skyrim compound frustum and unbounded visibility evidence by @aivv73
+- Align room graph notes with the continuation by @aivv73
+- Room markers are recognised by Skyrim.esm's two base forms by @BimingtonBill
+- The engine now reads the room graph tables (room culling, --room-culling) by @BimingtonBill
+- Room graph note cites public sources only by @BimingtonBill
+- Which base types get room overlap rows by @BimingtonBill
+- Describe invalid marker skips and both membership kinds by @BimingtonBill
+- Room graph tables have no engine reader yet by @BimingtonBill
+- Room graph converter design and derived-data input keys by @BimingtonBill
+- Add a guide for finding Metal GPU faults (part of #873) by @TaylorTurnerIT in [#878](https://github.com/Mudcrab-Team/mudcrab/pull/878)
+- Land stacks with merge commits by @TaylorTurnerIT in [#828](https://github.com/Mudcrab-Team/mudcrab/pull/828)
+- State landscape texture scale as values only by @eclepso in [#816](https://github.com/Mudcrab-Team/mudcrab/pull/816)
+- Add GOVERNANCE.md with ranks, joining and access steps by @TaylorTurnerIT in [#752](https://github.com/Mudcrab-Team/mudcrab/pull/752)
+- Document the shared reference library by @TaylorTurnerIT in [#798](https://github.com/Mudcrab-Team/mudcrab/pull/798)
+- Publish retail static-analysis notes by @TaylorTurnerIT in [#705](https://github.com/Mudcrab-Team/mudcrab/pull/705)
+- Remove workstation path from culling research by @aivv73
+- Clarify outside-camera fallback and unassigned-object evidence by @aivv73
+- Compare authored room visibility with retail captures by @aivv73
+- Record room-gap and invalid-extent review validation by @aivv73
+- Record core culling review captures and frame costs by @aivv73
+- Describe incomplete portal source framing by @aivv73
+- Record native Skyrim room culling parity gaps by @aivv73
+- Accept ADR-0014 desktop texture contract by @TaylorTurnerIT in [#719](https://github.com/Mudcrab-Team/mudcrab/pull/719)
+- Fix two stale counts in the spud Papyrus VM note by @TaylorTurnerIT in [#617](https://github.com/Mudcrab-Team/mudcrab/pull/617)
+- Publish spud cross-check reports by @TaylorTurnerIT in [#614](https://github.com/Mudcrab-Team/mudcrab/pull/614)
+- Match workflow.md to the live main_protection ruleset by @TaylorTurnerIT in [#610](https://github.com/Mudcrab-Team/mudcrab/pull/610)
+- Propose phase 1 desktop texture contract by @TaylorTurnerIT in [#493](https://github.com/Mudcrab-Team/mudcrab/pull/493)
+- Add a native frame attribution playbook by @TaylorTurnerIT in [#526](https://github.com/Mudcrab-Team/mudcrab/pull/526)
+- Record the NIF fork and drop stale build notes by @BimingtonBill in [#451](https://github.com/Mudcrab-Team/mudcrab/pull/451)
+- Correct derived link comment about rename by @TaylorTurnerIT
+- Clarify the actor catalog contract by @TaylorTurnerIT in [#394](https://github.com/Mudcrab-Team/mudcrab/pull/394)
+- Rewrite README as a landing page with logo and quick start by @TaylorTurnerIT in [#396](https://github.com/Mudcrab-Team/mudcrab/pull/396)
+- List only the skin failures that remain by @awarebayes
+- State the skin index, vertex-map and duplicate-joint rules by @awarebayes
+- State the skin support boundary by @awarebayes
+- Preserve reader-diff reports and empty-root fallback by @TaylorTurnerIT
+- Repair reader-diff workspace examples by @TaylorTurnerIT
+- Return cell cache validation errors by @TaylorTurnerIT
+- Clarify producer-27 mesh reuse boundary by @TaylorTurnerIT
+- Clarify indexed lookup and supported older schemas by @TaylorTurnerIT
+- Describe implemented reference export flow by @TaylorTurnerIT
+- Correct runtime converter schema range by @TaylorTurnerIT
+- Name the SQLite database format accurately by @TaylorTurnerIT
+- Update converter schema compatibility notes by @TaylorTurnerIT
+- Align world database query guidance by @TaylorTurnerIT
+- Preserve approved sRGB grading capture evidence by @TaylorTurnerIT
+- Verify Nexus camera mods and JSON presets by @TaylorTurnerIT
+- List the generated default land texture by @BimingtonBill
+- Reconcile producer invariants with KTX2 schema 28 by @TaylorTurnerIT
+- Clarify producer transition and KTX2 alignment by @TaylorTurnerIT
+- Qualify the lighting input-ratio calibration as uncalibrated by @TaylorTurnerIT
+- Note what Bevy 0.20 changes for shadow pass timing and draw counts by @BimingtonBill
+- Describe the baseline workload fields, measured_frames and the skipped -Out baseline by @BimingtonBill
+- Say the GPU memory gauges keep their last measured-window value by @BimingtonBill
+- Describe measured-window GPU sampling and null-until-measured counters by @BimingtonBill
+- Document the scene and CPU report sections and the baseline command by @BimingtonBill
+- Document the run fingerprint, GPU passes and GPU memory by @BimingtonBill
+- Note that pipeline counting runs only in measured runs by @BimingtonBill
+- Say why a bad --benchmark-jump only warns by @BimingtonBill
+- Say when pacing is measured and why a jump is skipped by @BimingtonBill
+- Record transaction and progress guarantees by @TaylorTurnerIT
+- Say the terrain merge probe does not cover the depth prepass by @BimingtonBill
+- Document schema validation helpers and tests by @coderabbitai[bot]
+- Make db-schema.md and esm-to-sqlite.md match the world database by @TaylorTurnerIT
+- Name producer 27 with world schema 9 in the schema overview by @TaylorTurnerIT
+- Spell out the rigid body offsets the No Collision check reads by @BimingtonBill
+- Finish the schema 25 sweep in the specs by @BimingtonBill
+- Name the non-uniform sphere skip in the spec; test nits by @BimingtonBill
+- Record Metal profiling results and remaining limits by @TaylorTurnerIT
+- Contributor workflow, PR guide, labels and AI policy by @BimingtonBill in [#107](https://github.com/Mudcrab-Team/mudcrab/pull/107)
+- A dropped Output must already exist by @BimingtonBill
+- Rebrand to Wah Krah Jol and add legal disclaimers by @realfakenerd
+- Record dummy-content architecture decisions by @HazielMagallanes
+- Document fixtures and add security/perf CI gates by @HazielMagallanes
+- Record exterior cell and static scope contracts by @MacLove13
+- Align phase 2 runtime status and scope by @MacLove13
+- Plan Phase 2 milestone 1 implementation by @MacLove13
+- Remove legacy planning folder in favor of docs/specs by @realfakenerd
+- Update technical specifications and roadmap architecture by @realfakenerd
+
+### Fixed
+- Use the retail LOD land rectangle and refresh tiers on time by @TaylorTurnerIT in [#1230](https://github.com/Mudcrab-Team/mudcrab/pull/1230)
+- Read LOD land block maps like retail by @TaylorTurnerIT in [#1225](https://github.com/Mudcrab-Team/mudcrab/pull/1225)
+- Apply the distant depth bias to water by @TaylorTurnerIT in [#1233](https://github.com/Mudcrab-Team/mudcrab/pull/1233)
+- Scale player and NPC movement speeds by actor scale by @Labu1 in [#1155](https://github.com/Mudcrab-Team/mudcrab/pull/1155)
+- Match retail tree LOD fade, stipple and lighting by @TaylorTurnerIT in [#1221](https://github.com/Mudcrab-Team/mudcrab/pull/1221)
+- Lower LOD land in vertex shader (#948, #902) by @TaylorTurnerIT in [#1182](https://github.com/Mudcrab-Team/mudcrab/pull/1182)
+- Force tier-4 object LOD for large-reference block overlap by @TaylorTurnerIT in [#1185](https://github.com/Mudcrab-Team/mudcrab/pull/1185)
+- Pin grid-fitted sun shadows for acceptance screenshots by @TaylorTurnerIT in [#1178](https://github.com/Mudcrab-Team/mudcrab/pull/1178)
+- Bake raw terrain LOD albedo without sRGB round-trip by @TaylorTurnerIT in [#1188](https://github.com/Mudcrab-Team/mudcrab/pull/1188)
+- Remove invented water and bounds defaults by @TaylorTurnerIT in [#1186](https://github.com/Mudcrab-Team/mudcrab/pull/1186)
+- Inherit WRLD PNAM defaults and apply NAMA object LOD by @TaylorTurnerIT in [#1181](https://github.com/Mudcrab-Team/mudcrab/pull/1181)
+- Raise the open-file limit at startup by @TaylorTurnerIT in [#1147](https://github.com/Mudcrab-Team/mudcrab/pull/1147)
+- Scale player capsule and eye height by race by @TaylorTurnerIT in [#1137](https://github.com/Mudcrab-Team/mudcrab/pull/1137)
+- Keep Papyrus array lengths across None slots by @TaylorTurnerIT in [#1139](https://github.com/Mudcrab-Team/mudcrab/pull/1139)
+- Check texture dimension and format before binding by @TaylorTurnerIT in [#1134](https://github.com/Mudcrab-Team/mudcrab/pull/1134)
+- Zero stationary glide velocity per retail landing rules by @TaylorTurnerIT in [#1127](https://github.com/Mudcrab-Team/mudcrab/pull/1127)
+- Carry bevy#25419 for dirty transform trees by @TaylorTurnerIT in [#1129](https://github.com/Mudcrab-Team/mudcrab/pull/1129)
+- Honor CELL XCLC terrain land-hide quadrant flags by @TaylorTurnerIT in [#1102](https://github.com/Mudcrab-Team/mudcrab/pull/1102)
+- Skip despawned entities when marking dirty transform trees by @TaylorTurnerIT in [#1111](https://github.com/Mudcrab-Team/mudcrab/pull/1111)
+- Refresh broad phase on rebase and reset glide velocity by @TaylorTurnerIT in [#1106](https://github.com/Mudcrab-Team/mudcrab/pull/1106)
+- Read VMAD script properties strictly and bind quest aliases by @TaylorTurnerIT in [#1105](https://github.com/Mudcrab-Team/mudcrab/pull/1105)
+- Respect inaccessible, automatic, and hidden door flags by @TaylorTurnerIT in [#1100](https://github.com/Mudcrab-Team/mudcrab/pull/1100)
+- Size actors by race and NPC height, keep only heading by @TaylorTurnerIT in [#803](https://github.com/Mudcrab-Team/mudcrab/pull/803)
+- Recompress or downscale oversized bug-report PNGs by @TaylorTurnerIT in [#1025](https://github.com/Mudcrab-Team/mudcrab/pull/1025)
+- Allow --normal-priority and run Rust tests on script changes by @TaylorTurnerIT in [#1059](https://github.com/Mudcrab-Team/mudcrab/pull/1059)
+- Run cargo builds and tests at low CPU priority by @TaylorTurnerIT in [#1024](https://github.com/Mudcrab-Team/mudcrab/pull/1024)
+- Make mo2 configuration hash path-independent by @Masiarat in [#1005](https://github.com/Mudcrab-Team/mudcrab/pull/1005)
+- Log a light without dynamics instead of panicking by @TaylorTurnerIT in [#1023](https://github.com/Mudcrab-Team/mudcrab/pull/1023)
+- Explain two silent drops and keep the main ratchet red by @TaylorTurnerIT in [#1020](https://github.com/Mudcrab-Team/mudcrab/pull/1020)
+- Stop shared build slots reusing another checkout's build by @TaylorTurnerIT in [#1019](https://github.com/Mudcrab-Team/mudcrab/pull/1019)
+- Bind crash recovery to the recorded removal by @aivv73 in [#922](https://github.com/Mudcrab-Team/mudcrab/pull/922)
+- Keep Rust strings out of retail claim checks by @aivv73 in [#921](https://github.com/Mudcrab-Team/mudcrab/pull/921)
+- Keep Riverwood capture aligned with asset schemas by @aivv73 in [#924](https://github.com/Mudcrab-Team/mudcrab/pull/924)
+- Honour worldspace no-grass flag (WRLD DATA 0x80) by @SaminTanim in [#920](https://github.com/Mudcrab-Team/mudcrab/pull/920)
+- Hold retail's vertical field of view on every window by @g-brrzzn in [#998](https://github.com/Mudcrab-Team/mudcrab/pull/998)
+- Start the skyrim profile with the artistic grade off by @TaylorTurnerIT in [#1012](https://github.com/Mudcrab-Team/mudcrab/pull/1012)
+- Light grass with the raw sun and the scene's ambient by @TaylorTurnerIT in [#1011](https://github.com/Mudcrab-Team/mudcrab/pull/1011)
+- Correct distant object LOD lighting by @TaylorTurnerIT in [#953](https://github.com/Mudcrab-Team/mudcrab/pull/953)
+- Drive sun and ambient colour from the weather by game hour by @TaylorTurnerIT in [#1002](https://github.com/Mudcrab-Team/mudcrab/pull/1002)
+- Keep an INI file that holds a non-UTF-8 byte by @TaylorTurnerIT in [#996](https://github.com/Mudcrab-Team/mudcrab/pull/996)
+- Return typed errors for bad skin indices and unnamed blocks by @TaylorTurnerIT in [#994](https://github.com/Mudcrab-Team/mudcrab/pull/994)
+- Spawn actor heads after their textures load by @TaylorTurnerIT in [#997](https://github.com/Mudcrab-Team/mudcrab/pull/997)
+- Do not flip the terrain normal map's green channel by @TaylorTurnerIT in [#993](https://github.com/Mudcrab-Team/mudcrab/pull/993)
+- Default LOD and view distances to the Ultra preset by @TaylorTurnerIT in [#960](https://github.com/Mudcrab-Team/mudcrab/pull/960)
+- Use Ultra shadow defaults and retail's two cascades by @TaylorTurnerIT in [#961](https://github.com/Mudcrab-Team/mudcrab/pull/961)
+- Point stand-in markers at open issues by @TaylorTurnerIT in [#991](https://github.com/Mudcrab-Team/mudcrab/pull/991)
+- Preserve vertical faces in retail terrain LOD by @TaylorTurnerIT in [#950](https://github.com/Mudcrab-Team/mudcrab/pull/950)
+- Validate object LOD scene orientation by @TaylorTurnerIT in [#951](https://github.com/Mudcrab-Team/mudcrab/pull/951)
+- Terrain does not cast sun shadows by default by @TaylorTurnerIT in [#793](https://github.com/Mudcrab-Team/mudcrab/pull/793)
+- Preserve authored blend factors by @TaylorTurnerIT in [#937](https://github.com/Mudcrab-Team/mudcrab/pull/937)
+- List intended omissions apart from reader failures by @TaylorTurnerIT in [#935](https://github.com/Mudcrab-Team/mudcrab/pull/935)
+- Read the objectslod atlas and skip a world with none by @TaylorTurnerIT in [#932](https://github.com/Mudcrab-Team/mudcrab/pull/932)
+- Omit missing data instead of filling defaults by @TaylorTurnerIT in [#909](https://github.com/Mudcrab-Team/mudcrab/pull/909)
+- Update url to 2.5.9 for RUSTSEC-2026-0592 by @TaylorTurnerIT in [#908](https://github.com/Mudcrab-Team/mudcrab/pull/908)
+- Evaluate authored local-light fade and radius by @TaylorTurnerIT in [#488](https://github.com/Mudcrab-Team/mudcrab/pull/488)
+- Rebind skinned collision bodies to their glTF node by @TaylorTurnerIT in [#883](https://github.com/Mudcrab-Team/mudcrab/pull/883)
+- Read the neighbour's flow map to remove a river seam by @TaylorTurnerIT in [#756](https://github.com/Mudcrab-Team/mudcrab/pull/756)
+- Take exterior fog from the weather record by @TaylorTurnerIT in [#897](https://github.com/Mudcrab-Team/mudcrab/pull/897)
+- Match retail interior portal traversal by @eclepso in [#813](https://github.com/Mudcrab-Team/mudcrab/pull/813)
+- Correct portal crossing and named room assignment by @aivv73
+- Preserve intentionally empty switch scenes by @aivv73
+- Preserve verified capture data and initial drawable geometry by @aivv73
+- Track unlisted reference movement and validate portal apertures by @aivv73
+- Match retail portal traversal and room bounds by @aivv73
+- Keep a shape's UVs when one is non-finite by @TaylorTurnerIT in [#782](https://github.com/Mudcrab-Team/mudcrab/pull/782)
+- Cull foliage and static webs by room visibility by @TaylorTurnerIT in [#656](https://github.com/Mudcrab-Team/mudcrab/pull/656)
+- Derive skin bounds from one source snapshot by @aivv73
+- Match retail ordered-node bound loading by @aivv73
+- Reject automatic simulated skin bounds by @aivv73
+- Retain nested leaf nodes in exported scenes by @aivv73
+- Preserve conservative capture and room metadata in bounds layer by @aivv73
+- Bound source sphere traversal in bounds layer by @aivv73
+- Retain conservative room ownership in bounds layer by @aivv73
+- Invalidate incomplete room data in bounds layer by @aivv73
+- Honor field admission in portal provenance by @aivv73
+- Carry safe room publication into bounds layer by @aivv73
+- Carry unresolved-link fallback into bounds layer by @aivv73
+- Cull distant foliage and static web activators by @aivv73
+- Assign foliage and static web activators to rooms by @aivv73
+- Classify authored room tables in archive scope by @aivv73
+- Preserve NONE multibound visibility overrides by @aivv73
+- Render interior room culling measurement poses by @aivv73
+- Exclude timed-out room culling measurements by @aivv73
+- Shots wait for room graph reads before settling by @BimingtonBill
+- Skip zero XLRM targets in room_links by @BimingtonBill
+- Join a room whose rotation is not finite too by @BimingtonBill
+- Room culling review fixes: walk every resident cell, join non-finite boxes, log the first cull by @BimingtonBill
+- Close the room_portals migration savepoint when RELEASE fails by @BimingtonBill
+- Migrate room_portals in place instead of dropping it by @BimingtonBill
+- Handle every XPOD pair on portal markers by @BimingtonBill
+- Draw the whole cell from a room with no portal by @BimingtonBill
+- Walk overlap edges open when a room of the pair has no portal by @BimingtonBill
+- Narrow overlap edges to the neighbour only and keep doorway narrowing by @BimingtonBill
+- Treat overlap edges as thick portals that narrow the region to both boxes by @BimingtonBill
+- Walk overlap edges only into rooms on screen, and space the portal-only chain apart by @BimingtonBill
+- Join rooms within 8 units, the seam stacked rooms leave in shipped cells by @BimingtonBill
+- Treat rooms whose boxes overlap as one space for the room walk by @BimingtonBill
+- Never cull actors and moving objects by their stored room by @BimingtonBill
+- Room culling review fixes, owner cache, real-path tests by @BimingtonBill
+- Guard room graph against legacy databases and invalid markers by @BimingtonBill
+- Remap room and portal marker FormIDs on references by @BimingtonBill
+- Count inputs excluded by selection policy by @eclepso in [#751](https://github.com/Mudcrab-Team/mudcrab/pull/751)
+- Keep vendored guards working on Windows and shader-only PRs by @TaylorTurnerIT in [#818](https://github.com/Mudcrab-Team/mudcrab/pull/818)
+- Surface localized bank selection errors by @eclepso in [#748](https://github.com/Mudcrab-Team/mudcrab/pull/748)
+- Report unreadable race authoring by @eclepso in [#747](https://github.com/Mudcrab-Team/mudcrab/pull/747)
+- Preserve data across incremental placement edits by @aivv73
+- Use default movement types for unset race links by @TaylorTurnerIT in [#812](https://github.com/Mudcrab-Team/mudcrab/pull/812)
+- Omit unusable runtime field projections by @eclepso in [#750](https://github.com/Mudcrab-Team/mudcrab/pull/750)
+- Match observed Skyrim jump semantics by @aivv73 in [#758](https://github.com/Mudcrab-Team/mudcrab/pull/758)
+- Wait for the current benchmark screenshot to be saved by @aivv73 in [#772](https://github.com/Mudcrab-Team/mudcrab/pull/772)
+- Apply drawing preference changes after restart by @eclepso in [#777](https://github.com/Mudcrab-Team/mudcrab/pull/777)
+- Stop underwater draws above the surface by @eclepso in [#775](https://github.com/Mudcrab-Team/mudcrab/pull/775)
+- Match Skyrim active-state inheritance lookup by @aivv73 in [#764](https://github.com/Mudcrab-Team/mudcrab/pull/764)
+- Carry bevy#26095 and #26588 for stale GPU unpacking jobs by @TaylorTurnerIT in [#802](https://github.com/Mudcrab-Team/mudcrab/pull/802)
+- Smooth the WALK view between physics ticks by @TaylorTurnerIT in [#619](https://github.com/Mudcrab-Team/mudcrab/pull/619)
+- Carry bevy#26504 to stop the morph page fault by @TaylorTurnerIT in [#801](https://github.com/Mudcrab-Team/mudcrab/pull/801)
+- Tighten crash recovery and clean failed marker writes by @TaylorTurnerIT in [#800](https://github.com/Mudcrab-Team/mudcrab/pull/800)
+- Smooth camera height over stair steps by @TaylorTurnerIT in [#511](https://github.com/Mudcrab-Team/mudcrab/pull/511)
+- Apply authored interior environment lighting by @TaylorTurnerIT in [#480](https://github.com/Mudcrab-Team/mudcrab/pull/480)
+- Skip render diagnostics in hidden macOS runs by @TaylorTurnerIT in [#769](https://github.com/Mudcrab-Team/mudcrab/pull/769)
+- Cap shadow-casting point lights to the retail limit by @TaylorTurnerIT in [#761](https://github.com/Mudcrab-Team/mudcrab/pull/761)
+- Align assignment bounds with supported scene transforms by @aivv73
+- Track authored assignments in cell-local space by @aivv73
+- Preserve uncertain room cells and recheck initial targets by @aivv73
+- Retain source uncertainty in capture fixtures by @aivv73
+- Invalidate room data when subset models change by @aivv73
+- Reject linked ancestors of capture assets by @aivv73
+- Invalidate room owners on every transform change by @aivv73
+- Preserve mesh overhangs across implicit room edges by @aivv73
+- Keep repeated multibound targets unknown by @aivv73
+- Confirm before reusing damaged conversion output by @eclepso in [#749](https://github.com/Mudcrab-Team/mudcrab/pull/749)
+- Load swap normals linear so shared normal maps validate by @TaylorTurnerIT in [#754](https://github.com/Mudcrab-Team/mudcrab/pull/754)
+- Retain legacy references without stored model bounds by @aivv73
+- Keep room gaps and invalid extents conservative by @aivv73
+- Preserve authored assignments for every placed type by @aivv73
+- Retain malformed authored room-field evidence by @aivv73
+- Preserve final room links and reject incomplete capture fixtures by @aivv73
+- Preserve ambiguous portal data and near-plane traversal by @aivv73
+- Request room graphs after stale-root cleanup by @aivv73
+- Order live capture commands after room-graph updates by @aivv73
+- Preserve conservative capture and room metadata in assignment layer by @aivv73
+- Reject ambiguous room portal sources by @aivv73
+- Gate live captures on room graph readiness by @aivv73
+- Keep the WALK player supported down stairs and slopes by @TaylorTurnerIT in [#740](https://github.com/Mudcrab-Team/mudcrab/pull/740)
+- Pick terrain LOD tiers with retail's block rule by @TaylorTurnerIT in [#737](https://github.com/Mudcrab-Team/mudcrab/pull/737)
+- Bound source sphere traversal in assignment layer by @aivv73
+- Retain conservative room ownership in assignment layer by @aivv73
+- Invalidate incomplete room data in assignment layer by @aivv73
+- Invalidate incomplete room data in volumes layer by @aivv73
+- Retain admitted portal provenance in assignment layer by @aivv73
+- Honor portal field admission by @aivv73
+- Require trustworthy portal provenance and complete room exports by @aivv73
+- Require trustworthy portal provenance and complete room exports by @aivv73
+- Carry unresolved-link fallback into assignment layer by @aivv73
+- Carry unresolved-link fallback into volumes layer by @aivv73
+- Retain fallback for unresolved room links by @aivv73
+- Classify authored room tables in archive scope by @aivv73
+- Tell a damaged conversion output from an empty one by @TaylorTurnerIT in [#730](https://github.com/Mudcrab-Team/mudcrab/pull/730)
+- Preserve motion and defer paused world commits by @eclepso in [#712](https://github.com/Mudcrab-Team/mudcrab/pull/712)
+- Tag swap geometry in NIFs with Havok collision by @TaylorTurnerIT in [#724](https://github.com/Mudcrab-Team/mudcrab/pull/724)
+- Build and run converter tests on Windows by @eclepso in [#710](https://github.com/Mudcrab-Team/mudcrab/pull/710)
+- Drive sun direction from the game clock and climate by @eclepso in [#588](https://github.com/Mudcrab-Team/mudcrab/pull/588)
+- Mouse look follows retail rates by @TaylorTurnerIT in [#709](https://github.com/Mudcrab-Team/mudcrab/pull/709)
+- Use the configured default for null landscape bases by @eclepso in [#537](https://github.com/Mudcrab-Team/mudcrab/pull/537)
+- Preserve interactive start-shot framing by @TaylorTurnerIT in [#487](https://github.com/Mudcrab-Team/mudcrab/pull/487)
+- Report unreadable staged outputs and RACE errors by @TaylorTurnerIT in [#658](https://github.com/Mudcrab-Team/mudcrab/pull/658)
+- Use CPU light clustering on Metal by @TaylorTurnerIT in [#489](https://github.com/Mudcrab-Team/mudcrab/pull/489)
+- Recover from input, manifest and GPU startup failures by @TaylorTurnerIT in [#479](https://github.com/Mudcrab-Team/mudcrab/pull/479)
+- Bound NIF scene depth and refuse unparsable skins by @BimingtonBill in [#445](https://github.com/Mudcrab-Team/mudcrab/pull/445)
+- Audit retained data and repair coverage gaps by @TaylorTurnerIT in [#507](https://github.com/Mudcrab-Team/mudcrab/pull/507)
+- Scope the footprint guard's CLI flags in the script audit by @TaylorTurnerIT in [#613](https://github.com/Mudcrab-Team/mudcrab/pull/613)
+- Fail closed on the footprint guard's ancestor chain by @TaylorTurnerIT in [#609](https://github.com/Mudcrab-Team/mudcrab/pull/609)
+- Dispatch functions and events by script state by @eclepso in [#573](https://github.com/Mudcrab-Team/mudcrab/pull/573)
+- Name a lost GPU device in the run failure by @awarebayes in [#553](https://github.com/Mudcrab-Team/mudcrab/pull/553)
+- Stop pipelined rendering deadlocking at exit on macOS by @awarebayes in [#554](https://github.com/Mudcrab-Team/mudcrab/pull/554)
+- Drop the DX12 backend bit off Windows by @awarebayes in [#529](https://github.com/Mudcrab-Team/mudcrab/pull/529)
+- Upgrade rusqlite to clear RUSTSEC-2026-0459 by @awarebayes in [#551](https://github.com/Mudcrab-Team/mudcrab/pull/551)
+- Settle WALK door arrivals before fade-in by @TaylorTurnerIT in [#481](https://github.com/Mudcrab-Team/mudcrab/pull/481)
+- Keep land texture array paths inside the converted pack by @BimingtonBill in [#457](https://github.com/Mudcrab-Team/mudcrab/pull/457)
+- Create each engine log under a fresh name by @BimingtonBill in [#456](https://github.com/Mudcrab-Team/mudcrab/pull/456)
+- Refuse broken door scales and coc/coe outside the streamed space by @BimingtonBill in [#454](https://github.com/Mudcrab-Team/mudcrab/pull/454)
+- Keep a bounded asset-failure log with an exact total by @BimingtonBill in [#453](https://github.com/Mudcrab-Team/mudcrab/pull/453)
+- Fail the benchmark when its report cannot be written by @BimingtonBill in [#452](https://github.com/Mudcrab-Team/mudcrab/pull/452)
+- Clear unusable texture set paths instead of aborting by @awarebayes in [#463](https://github.com/Mudcrab-Team/mudcrab/pull/463)
+- Climb narrow stair flights with supported capsule sweeps by @TaylorTurnerIT in [#482](https://github.com/Mudcrab-Team/mudcrab/pull/482)
+- Preserve texture detail on own-emitting fixtures by @TaylorTurnerIT in [#483](https://github.com/Mudcrab-Team/mudcrab/pull/483)
+- Attach authored collision to audited fixed containers by @TaylorTurnerIT in [#486](https://github.com/Mudcrab-Team/mudcrab/pull/486)
+- Mask terrain specular with normal-map alpha by @eclepso in [#536](https://github.com/Mudcrab-Team/mudcrab/pull/536)
+- Preserve world lighting in rendering defaults by @TaylorTurnerIT in [#485](https://github.com/Mudcrab-Team/mudcrab/pull/485)
+- Retain LAND layers with missing diffuse images by @TaylorTurnerIT in [#500](https://github.com/Mudcrab-Team/mudcrab/pull/500)
+- Attach authored collision to fixed-body ACTI records by @awarebayes in [#420](https://github.com/Mudcrab-Team/mudcrab/pull/420)
+- Report light and emittance projection omissions by @Ggargur in [#387](https://github.com/Mudcrab-Team/mudcrab/pull/387)
+- Decode sound flags and unrestricted navmesh links by @BimingtonBill in [#385](https://github.com/Mudcrab-Team/mudcrab/pull/385)
+- Bake terrain LOD with the run's default land texture by @BimingtonBill in [#449](https://github.com/Mudcrab-Team/mudcrab/pull/449)
+- Trim texture-swap names, check array counts, index recovery by @BimingtonBill in [#447](https://github.com/Mudcrab-Team/mudcrab/pull/447)
+- Stop maintenance tools trusting baked IDs and raw paths by @BimingtonBill in [#450](https://github.com/Mudcrab-Team/mudcrab/pull/450)
+- Keep a published pack complete when cleanup fails by @BimingtonBill in [#448](https://github.com/Mudcrab-Team/mudcrab/pull/448)
+- Bound sizes read from untrusted archives and records by @BimingtonBill in [#446](https://github.com/Mudcrab-Team/mudcrab/pull/446)
+- Run all script tests and watch nested Cargo.toml files by @BimingtonBill in [#444](https://github.com/Mudcrab-Team/mudcrab/pull/444)
+- Give self-hosted GPU workflows read-only tokens by @BimingtonBill in [#443](https://github.com/Mudcrab-Team/mudcrab/pull/443)
+- Preserve geometry when legacy skins cannot bind by @eclepso in [#410](https://github.com/Mudcrab-Team/mudcrab/pull/410)
+- Keep skins whose unused buffer vertices carry no weights by @BimingtonBill in [#440](https://github.com/Mudcrab-Team/mudcrab/pull/440)
+- Ignore the NIF root node's own transform by @awarebayes in [#295](https://github.com/Mudcrab-Team/mudcrab/pull/295)
+- Exclude shapes with the NIF Hidden flag by @awarebayes in [#294](https://github.com/Mudcrab-Team/mudcrab/pull/294)
+- Classify absent localized keys as notices by @eclepso in [#412](https://github.com/Mudcrab-Team/mudcrab/pull/412)
+- Move zstd to 0.14.3 for four RustSec advisories by @TaylorTurnerIT in [#433](https://github.com/Mudcrab-Team/mudcrab/pull/433)
+- Reject exact gait output directories before map removal by @TaylorTurnerIT
+- Preflight gait output ancestors before marker removal by @TaylorTurnerIT
+- Verify optional derived copies in scratch before publishing by @TaylorTurnerIT
+- Omit unreadable derived outputs during reuse by @Eclipsemelody
+- Record derived output provenance and recover local reuse gaps by @Eclipsemelody
+- Canonicalize gait asset paths on Windows by @Eclipsemelody
+- Fall back to ordinary persistence when POSIX rename is unsupported by @TaylorTurnerIT
+- Replace open cache files while preserving proofs by @BimingtonBill
+- Scope bug-report directory mutability to unix by @BimingtonBill
+- Keep the palette prepass alpha cutoff local by @awarebayes
+- Return errors for malformed morph target lengths by @TaylorTurnerIT
+- Repair actor inputs and template regression by @TaylorTurnerIT
+- Reclaim orphaned skin-depth scene budgets by @TaylorTurnerIT
+- Validate actor skin shaders and preserve sampler defaults by @TaylorTurnerIT
+- Stage remaining loose textures after archives by @TaylorTurnerIT
+- Protect texture retries and reject incomplete heads by @TaylorTurnerIT
+- Clean all gait outputs on fail-fast errors by @TaylorTurnerIT
+- Quiet absent gait inputs and require demo paths by @TaylorTurnerIT
+- Preserve catalog fallback and gate pending actor movement by @TaylorTurnerIT
+- Resolve actor catalog template traits and skin overrides by @TaylorTurnerIT
+- Bound retained animation memory by @TaylorTurnerIT
+- Bound animation samples and preserve cache coverage by @TaylorTurnerIT
+- Preserve unchanged bodies and single-parent skeletons by @TaylorTurnerIT in [#401](https://github.com/Mudcrab-Team/mudcrab/pull/401)
+- Remap actor catalog body-chain links by @TaylorTurnerIT in [#388](https://github.com/Mudcrab-Team/mudcrab/pull/388)
+- Fall back to MOD2 when an ARMA has no female model by @awarebayes in [#357](https://github.com/Mudcrab-Team/mudcrab/pull/357)
+- Name FaceGen geometry after the plugin-local FormID by @awarebayes
+- Reject an overflowing merged skin palette by @awarebayes
+- Emit one scene-reachable skeleton per skinned model by @awarebayes
+- Name the chosen skeleton by its own key by @awarebayes
+- Look up repair skeletons by normalized key, from one index by @awarebayes
+- Place partition rows through the vertex map and keep inverse-bind scale by @awarebayes
+- Reject a skin that binds a duplicated skeleton name by @awarebayes
+- Read vertex-buffer bone indices as skin-instance bones by @awarebayes
+- Walk every parsed node variant on the skin path by @awarebayes
+- Keep the first duplicate skeleton node and skip non-NiNode children by @awarebayes
+- Read Skyrim headers without Max Filepath by @awarebayes
+- Register palette assets with NIF materials by @TaylorTurnerIT
+- Resolve palette shader test sources by @codex
+- Match palette shadow alpha modes by @codex
+- Match palette failure to published URI by @TaylorTurnerIT
+- Satisfy auto-deref lint in depth pipeline by @TaylorTurnerIT
+- Release probe read before appending report by @TaylorTurnerIT
+- Preserve palette masks in depth shadows by @TaylorTurnerIT
+- Preserve localization recovery severity by @TaylorTurnerIT
+- Preserve schema-valid reference links by @TaylorTurnerIT
+- Report environment database open failures by @TaylorTurnerIT
+- Expose string reader to legacy adapter by @TaylorTurnerIT
+- Scope legacy v3 cache proof to English by @TaylorTurnerIT
+- Avoid duplicate static integration rows by @TaylorTurnerIT
+- Recover invalid static model projections by @TaylorTurnerIT
+- Retain probe tolerance below sampled ground by @TaylorTurnerIT
+- Borrow movement tuning for collision probe by @TaylorTurnerIT
+- Accept loaded support above sampled terrain by @TaylorTurnerIT
+- Guard walk startup and teleport collision by @TaylorTurnerIT
+- Allow independently injected overlay system parameters by @TaylorTurnerIT
+- Allow the teleport system's expanded parameter list by @TaylorTurnerIT
+- Start interactive sessions in walk mode by @TaylorTurnerIT
+- Report effective grading pivot in evidence by @TaylorTurnerIT
+- Initialize current grade overrides in settings preview by @TaylorTurnerIT
+- Resolve settings integration Clippy diagnostics by @TaylorTurnerIT
+- Keep image controls contiguous and assert source precision by @TaylorTurnerIT
+- Correct capture query and preference fixture borrows by @TaylorTurnerIT
+- Expose grouped settings parameters to scheduling by @TaylorTurnerIT
+- Keep saved record mode tied to explicit source by @TaylorTurnerIT
+- Apply saved grading precedence before startup by @TaylorTurnerIT
+- Pass metric references directly to capture baseline by @TaylorTurnerIT
+- Snapshot live scene shot failure baseline by @TaylorTurnerIT
+- Reject conflicting live start camera modes by @TaylorTurnerIT
+- Restore PR257 integration contracts by @TaylorTurnerIT
+- Repair PR257 merge integration by @TaylorTurnerIT
+- Preserve console output and capture reproducibility by @TaylorTurnerIT
+- Validate grading and add matched capture controls by @TaylorTurnerIT
+- Align configuration with v2 schema by @realfakenerd
+- Report automated session modes accurately by @TaylorTurnerIT
+- Upgrade zip past blocking advisories by @TaylorTurnerIT
+- Handle bug-report worker spawn failures by @TaylorTurnerIT
+- Skip idle bug-report resource churn by @TaylorTurnerIT
+- Address bug-report review feedback by @TaylorTurnerIT
+- Re-extract BSA archives cached by the old name decoder by @BimingtonBill
+- Use the extension-index bits for .adp name hashes by @BimingtonBill
+- Hash .adp files like the converter does by @BimingtonBill
+- Decode BSA names as Windows-1252 and verify name hashes by @BimingtonBill
+- Bake the default land texture, not white, into terrain LOD by @BimingtonBill
+- Release held responses whose load left the window by @TaylorTurnerIT
+- Pass schedule_scenes to the merged cell spawn test by @TaylorTurnerIT
+- Check every planned window's workload before the first run by @TaylorTurnerIT
+- Refuse partial route windows before scoring or comparing by @TaylorTurnerIT
+- A --route run measures its moving frames and passes only when finished by @TaylorTurnerIT
+- Give route windows their travel time plus a readiness allowance by @TaylorTurnerIT
+- The route stands still on its start frame by @TaylorTurnerIT
+- Preserve jump ascent through ground probe overlap by @TaylorTurnerIT
+- Validate builder timing before registering a candidate by @TaylorTurnerIT
+- Report builder failures with stable, bounded reasons by @TaylorTurnerIT
+- Keep launch-owned values out of saved settings by @TaylorTurnerIT
+- Take the run fingerprint after the first frame applies settings by @TaylorTurnerIT
+- Keep airborne state when the console opens by @TaylorTurnerIT
+- Address settings menu review findings by @TaylorTurnerIT
+- Share terrain sampler for Apple Metal by @TaylorTurnerIT
+- Keep the metadata rebuild completeness diagnostic on the established phrase by @TaylorTurnerIT
+- Regenerate producer-27 KTX2 textures under producer 28 by @TaylorTurnerIT
+- Pack KTX2 level data with the exact alignment the spec gives by @BimingtonBill
+- Store GPU-encoded KTX2 mip level data smallest-first too by @BimingtonBill
+- Store KTX2 mip level data smallest-first, as the spec requires by @BimingtonBill
+- Preflight baseline identities and expose repeat coverage by @TaylorTurnerIT
+- Compile the merged profiling contract by @TaylorTurnerIT
+- Score baselines only on complete repeats and identified data sets by @TaylorTurnerIT
+- Address CodeRabbit findings on streaming control and costs by @TaylorTurnerIT
+- Match the runner's profile scenario label and check resume deadlines by @TaylorTurnerIT
+- Finish unsettled routes at a real-time deadline by @TaylorTurnerIT
+- Check run pairing identity before comparison eligibility by @TaylorTurnerIT
+- Ship a streaming cost catalog from metadata rebuilds by @TaylorTurnerIT
+- Claim native depth material dependencies in scene demand by @TaylorTurnerIT
+- Validate the selected streaming asset root by @TaylorTurnerIT
+- Address PR #210 review findings and guard LOD batching under request controls by @TaylorTurnerIT
+- Publish cost metadata and expose admission blockers by @TaylorTurnerIT
+- Shorten idle recovery during initial loading by @TaylorTurnerIT
+- Allow larger CPU bursts during stationary startup by @TaylorTurnerIT
+- Distinguish frame jitter and bound cell queries by @TaylorTurnerIT
+- Recover intake and retire unused texture claims by @TaylorTurnerIT
+- Reject empty Riverwood captures by @TaylorTurnerIT
+- Record physical window dimensions for captures by @TaylorTurnerIT
+- Handle interruption while publishing a startup process by @TaylorTurnerIT
+- Address lighting PR review feedback by @TaylorTurnerIT
+- Switch fog to Bevy visibility model by @TaylorTurnerIT
+- Fit fog inscattering to Skyrim's near-far ramp by @TaylorTurnerIT
+- Let placed objects cast sun shadows by @TaylorTurnerIT
+- Share terrain sampler for Apple Metal by @TaylorTurnerIT
+- Share Skyrim SE plugin selection with MO2 profiles by @Eclipsemelody
+- Respect implicit plugins and recover bad player lists by @Eclipsemelody
+- Require scene group start and end markers by @Eclipsemelody
+- Compare asset modification times and say dense-legacy is compared by hand by @BimingtonBill
+- Give the baseline and profile scripts a UTF-8 BOM by @BimingtonBill
+- Add dense-legacy to the visual-review template when it is required by @BimingtonBill
+- Keep measuring a baseline window that fails an engine gate by @BimingtonBill
+- Identify a data set by its files, not only its converter settings by @BimingtonBill
+- Refuse comparisons across data sets, machines and moved scenes by @BimingtonBill
+- Take the bundle's GPU capabilities from the fingerprint, keep only measured scene counts by @BimingtonBill
+- Give the baseline's world scenes their standard places and make dense a dense place by @BimingtonBill
+- Carry measured_frames and per-pass sample counts into the baseline by @BimingtonBill
+- Refuse -Scenarios all without -Assets, never abort on a stale baseline by @BimingtonBill
+- Only report GPU counters the render world measured by @BimingtonBill
+- Report the GPU sections over the measured window only by @BimingtonBill
+- Compare only comparable baselines and report the gaps honestly by @BimingtonBill
+- Take every render diagnostic measurement once by @BimingtonBill
+- Keep each baseline window's provenance and aggregate key unions by @BimingtonBill
+- Count only a report this invocation wrote as a repeat by @BimingtonBill
+- Measure fly lag against the camera Transform by @BimingtonBill
+- Drop the benchmark jump in single-scene fixture runs by @BimingtonBill
+- Record fly lag and pipeline counts only in measured runs by @BimingtonBill
+- Ignore --benchmark-jump in a synthetic --benchmark-only run by @BimingtonBill
+- Treat a --benchmark-jump run as an automated camera path by @BimingtonBill
+- Ignore --benchmark-jump in a --shots run by @BimingtonBill
+- List --benchmark-jump in --help by @BimingtonBill
+- Correct the failed-window-cell latch test by @BimingtonBill
+- Measure only in benchmark runs; settle failed cells; real frame times by @BimingtonBill
+- Pacing review follow-ups by @BimingtonBill
+- Require two ready frames, keep fly-lag counts exact and drop jumps the run would undo by @BimingtonBill
+- Hold metadata source lease through publication by @TaylorTurnerIT
+- Retain metadata leases during terrain worker cancellation by @TaylorTurnerIT
+- Run terrain compilation in an owned blocking worker by @TaylorTurnerIT
+- Finish transactions before async progress by @TaylorTurnerIT
+- Keep conversion future sendable during chunk progress by @TaylorTurnerIT
+- Pack supercompressed mip levels without padding, report the default texture that survived by @BimingtonBill
+- Key merged terrain meshes by the textures the table lacks, check array usage by @BimingtonBill
+- Pack supercompressed mip levels without padding, report the default texture that survived by @BimingtonBill
+- Key merged terrain meshes by the textures the table lacks, check array usage by @BimingtonBill
+- Drop an explicit deref clippy rejects by @TaylorTurnerIT
+- Align legacy movement links with in-house reader by @TaylorTurnerIT
+- Use as_chunks for constant-size entries by @TaylorTurnerIT
+- Report faithful in-house outcomes as notices by @Eclipsemelody
+- Tighten marker comments, test the spawn wiring by @awarebayes
+- Hide editor markers by record flag, not by filename by @awarebayes
+- Keep shapes under ordered, billboard and value nodes in place by @awarebayes
+- Cover every masked palette probe row and load palettes in the wall probe by @awarebayes
+- Keep authored depth on palette effects by @awarebayes
+- Isolate shot failures and route camera controls by @TaylorTurnerIT
+- Respect authored shadow flags on depth materials by @TaylorTurnerIT
+- Remove vulnerable ruzstd decoder from decal branch by @TaylorTurnerIT
+- Close SQLite connections before cleanup by @TaylorTurnerIT
+- Resolve one absolute asset root at startup by @TaylorTurnerIT in [#191](https://github.com/Mudcrab-Team/mudcrab/pull/191)
+- Filter initially disabled references before spawning by @TaylorTurnerIT in [#189](https://github.com/Mudcrab-Team/mudcrab/pull/189)
+- Expect world database schema 9 in the Riverwood LOD capture gate by @TaylorTurnerIT
+- Close physics coverage validation gaps by @TaylorTurnerIT
+- Keep schema 24 packages valid for a metadata rebuild by @BimingtonBill
+- Accept converter schema 25 in the Riverwood LOD capture gate by @BimingtonBill
+- Bump the converter schema to 25 for collision coverage by @BimingtonBill
+- Sample each NIF once per collision layer in the census by @BimingtonBill
+- Refuse spheres under a non-uniform transform; test multi-spheres end to end by @BimingtonBill
+- An empty static scene never vouches for a reused name by @BimingtonBill
+- Trust a reused node name only when the GLB keeps the NIF order by @BimingtonBill
+- Keep bodies on reused node names when the GLB comes from the same NIF by @BimingtonBill
+- Check rigid-body nodes against the written GLB in every path by @BimingtonBill
+- Check both collision filter copies and test new shapes end to end by @BimingtonBill
+- Reject out-of-range radii and non-colliding bodies by @BimingtonBill
+- Harden rigid-body extraction after review (#104 phase a) by @BimingtonBill
+- Pass formatting and strict Clippy on terrain branch by @TaylorTurnerIT
+- Integrate canonical missing-scope coverage checks by @TaylorTurnerIT
+- Reject missing placement scope and reference identity by @TaylorTurnerIT
+- Address profiling review and integrate canonical audit repairs by @TaylorTurnerIT in [#207](https://github.com/Mudcrab-Team/mudcrab/pull/207)
+- Validate native trace limits and source provenance by @TaylorTurnerIT
+- Report nullable placements as coverage gaps and enforce regression CI by @TaylorTurnerIT
+- Close native profiling filter quote by @TaylorTurnerIT
+- Crop shutdown tails and refresh HUD patch by @TaylorTurnerIT
+- Resolve one absolute asset root at startup by @TaylorTurnerIT
+- Retry meshes after deferred GPU preparation by @TaylorTurnerIT
+- Contain malformed glTF metadata and input errors by @TaylorTurnerIT
+- Honor authored decal depth state by @TaylorTurnerIT
+- Share terrain sampler for Apple Metal by @TaylorTurnerIT
+- Show terrain LOD batch counts in CLI progress by @TaylorTurnerIT
+- Bind acceptance verification to the committed proof by @TaylorTurnerIT
+- Use fixed-size RGBA chunks for alpha detection by @TaylorTurnerIT
+- Reuse verified terrain chunks and bound compilation by @TaylorTurnerIT
+- Match the palette prepass to alpha to coverage and UV1 by @awarebayes
+- Load palettes with their scene and test palette alpha in the prepass by @awarebayes
+- Address review of the effect palette material by @awarebayes
+- Keep building windows dark by day, as Skyrim does by @Ggargur in [#252](https://github.com/Mudcrab-Team/mudcrab/pull/252)
+- Stop the water reflection drawing below the water by @BimingtonBill in [#261](https://github.com/Mudcrab-Team/mudcrab/pull/261)
+- Cut the frame hitch when the camera crosses a cell by @BimingtonBill in [#241](https://github.com/Mudcrab-Team/mudcrab/pull/241)
+- Select plugins like Skyrim SE and skip bad load-order entries by @eclepso in [#233](https://github.com/Mudcrab-Team/mudcrab/pull/233)
+- Retry meshes delayed by the GPU upload budget by @TaylorTurnerIT in [#201](https://github.com/Mudcrab-Team/mudcrab/pull/201)
+- Fail on input discovery errors by @TaylorTurnerIT in [#190](https://github.com/Mudcrab-Team/mudcrab/pull/190)
+- Prevent stale indirect draws on DX12 by @eclepso in [#166](https://github.com/Mudcrab-Team/mudcrab/pull/166)
+- Restore volcanic grass normal bindings by @eclepso in [#177](https://github.com/Mudcrab-Team/mudcrab/pull/177)
+- Remap reference and cell FormID fields into load-order numbering by @eclepso in [#136](https://github.com/Mudcrab-Team/mudcrab/pull/136)
+- Normalize explicit plugin load-order precedence by @eclepso in [#176](https://github.com/Mudcrab-Team/mudcrab/pull/176)
+- Make two pipeline tests pass on Windows by @eclepso in [#170](https://github.com/Mudcrab-Team/mudcrab/pull/170)
+- Correct normal direction and authored surface inputs by @TaylorTurnerIT in [#142](https://github.com/Mudcrab-Team/mudcrab/pull/142)
+- Restore Skyrim roughness and normal-alpha specular masks by @TaylorTurnerIT in [#141](https://github.com/Mudcrab-Team/mudcrab/pull/141)
+- Preserve authored static emission energy by @TaylorTurnerIT in [#139](https://github.com/Mudcrab-Team/mudcrab/pull/139)
+- Compose sky and reflections before tone mapping by @TaylorTurnerIT in [#137](https://github.com/Mudcrab-Team/mudcrab/pull/137)
+- Align glTF and LAND sampler defaults by @TaylorTurnerIT in [#102](https://github.com/Mudcrab-Team/mudcrab/pull/102)
+- Ready to play on every schema the engine loads; one schema range in shared by @BimingtonBill in [#95](https://github.com/Mudcrab-Team/mudcrab/pull/95)
+- Keep prune records across a resumed conversion by @BimingtonBill in [#93](https://github.com/Mudcrab-Team/mudcrab/pull/93)
+- Validate terrain caches and repair invalid normals by @eclepso in [#92](https://github.com/Mudcrab-Team/mudcrab/pull/92)
+- Correct terrain texture scale and distant filtering by @eclepso in [#91](https://github.com/Mudcrab-Team/mudcrab/pull/91)
+- Validate plugin records and preserve load-order identities by @eclepso in [#89](https://github.com/Mudcrab-Team/mudcrab/pull/89)
+- Pin Rust 1.98.1 after stable rollout broke Clippy by @TaylorTurnerIT in [#120](https://github.com/Mudcrab-Team/mudcrab/pull/120)
+- Restore the acceptance script's UTF-8 BOM and guard it in CI by @HazielMagallanes in [#67](https://github.com/Mudcrab-Team/mudcrab/pull/67)
+- Remove the staging folder after a resumed publish too by @BimingtonBill in [#73](https://github.com/Mudcrab-Team/mudcrab/pull/73)
+- Keep pruned texture references recoverable; small fixes after the staging merge by @BimingtonBill in [#71](https://github.com/Mudcrab-Team/mudcrab/pull/71)
+- Load world database schema 3 again; errors name the accepted range; lights keep their layers by @BimingtonBill in [#72](https://github.com/Mudcrab-Team/mudcrab/pull/72)
+- Never publish over a folder that is not a conversion; no Start while the game runs by @BimingtonBill
+- Keep the Data folder out of every folder a run replaces by @BimingtonBill
+- Re-check the folder under its backup name before deleting it by @BimingtonBill
+- Join the output-folder refusal onto one line by @BimingtonBill
+- Refuse an output folder that is not an earlier conversion by @BimingtonBill
+- A pruned dangling texture does not make a conversion incomplete by @BimingtonBill in [#30](https://github.com/Mudcrab-Team/mudcrab/pull/30)
+- Reuse a staged output only when its provenance is current by @BimingtonBill in [#31](https://github.com/Mudcrab-Team/mudcrab/pull/31)
+- Exterior cells take the worldspace's default water height by @BimingtonBill in [#36](https://github.com/Mudcrab-Team/mudcrab/pull/36)
+- The bounds check skips empty models and keeps precision far from the origin by @BimingtonBill in [#34](https://github.com/Mudcrab-Team/mudcrab/pull/34)
+- Creation reference angles turn clockwise by @BimingtonBill in [#25](https://github.com/Mudcrab-Team/mudcrab/pull/25)
+- Prune dangling texture URIs from converted GLBs by @TaylorTurnerIT
+- Complete Creation Club asset conversion (84 failures to zero) by @TaylorTurnerIT
+- Skip failed assets and record redo list instead of aborting by @TaylorTurnerIT
+- Use pure-Rust miniz_oxide for zlib payloads by @HazielMagallanes
+- Stabilize benchmark scheduling priority by @MacLove13
+- Ignore sub-resolution profiling jitter by @MacLove13
+- Measure steady-state acceptance memory by @MacLove13
+- Keep acceptance benchmarks unthrottled by @MacLove13
+- Make stress acceptance rebase-safe by @MacLove13
+- Bound acceptance stress traversal by @MacLove13
+- Keep phase 2 closure validation read only by @MacLove13
+- Verify complete phase 2 campaign evidence by @MacLove13
+- Align streaming fixture with world schema by @MacLove13
+- Select renderable exterior world cells by @MacLove13
+- Capture reviewable phase 2 world evidence by @MacLove13
+- Bound world streaming commits per frame by @MacLove13
+- Harden dense streaming asset loads by @MacLove13
+- Skip aliases for unavailable texture sources by @MacLove13
+- Isolate texture color spaces in runtime assets by @MacLove13
+- Complete phase 2 asset fidelity contracts by @MacLove13
+- Inspect the complete DDS error chain by @MacLove13
+- Remove redundant terrain layer conversion by @MacLove13
+- Complete Phase 1 real asset pipeline by @MacLove13
+- Harden BSA archive parsing by @MacLove13
+- Restore passing converter tests by @MacLove13
+- Fix(esm): support compound subrecords and verify file type in game by @realfakenerd
+- Preserve non-FormID subrecords in ESM remapping, normalize asset paths, and fix ACHR endianness in [#5](https://github.com/Mudcrab-Team/mudcrab/pull/5)
+- Propagate configured scenario name into benchmark report by @Spagles
+- Prevent status text sync from clobbering active conversion progress by @Spagles
+- Correctly cast boolean values to int and float in Papyrus runtime by @Spagles
+- Correctly index persistent exterior references into R-Tree by @Spagles
+- Use little endian for decompressed payload size by @realfakenerd
+- Switch database dependency to rusqlite bundled for cross-platform builds by @realfakenerd
+
+### Performance
+- Open startup catalogs in parallel and fuse SQL scans by @TaylorTurnerIT in [#1136](https://github.com/Mudcrab-Team/mudcrab/pull/1136)
+- Lift loading budgets and prioritize object LOD checks by @TaylorTurnerIT in [#1135](https://github.com/Mudcrab-Team/mudcrab/pull/1135)
+- Batch terrain LOD off the main thread by @TaylorTurnerIT in [#1138](https://github.com/Mudcrab-Team/mudcrab/pull/1138)
+- Query LOD chunks R-tree first on a separate DB worker by @TaylorTurnerIT in [#1133](https://github.com/Mudcrab-Team/mudcrab/pull/1133)
+- Enable asynchronous Metal pipeline compilation by @TaylorTurnerIT in [#1131](https://github.com/Mudcrab-Team/mudcrab/pull/1131)
+- Share compiled crates across isolated builds with sccache by @TaylorTurnerIT in [#1130](https://github.com/Mudcrab-Team/mudcrab/pull/1130)
+- Default to direct drawing on Metal by @TaylorTurnerIT in [#527](https://github.com/Mudcrab-Team/mudcrab/pull/527)
+- Stop settings and console marking themselves changed by @BimingtonBill in [#455](https://github.com/Mudcrab-Team/mudcrab/pull/455)
+- Reduce extraction and warm conversion work by @TaylorTurnerIT
+- Skip settled scene ownership reconciliation by @TaylorTurnerIT
+- Reduce per-file writes during archive extraction
+- Default terrain atlas encoding to GPU by @TaylorTurnerIT
+- Reuse terrain selection scratch maps by @TaylorTurnerIT
+- Batch terrain and profile Metal rendering by @TaylorTurnerIT
+- Reuse exact UASTC blocks within each atlas by @TaylorTurnerIT
+- Reduce per-file writes during archive extraction by @makiavell in [#216](https://github.com/Mudcrab-Team/mudcrab/pull/216)
+- Arm 32 loaded models a frame instead of 4 by @BimingtonBill in [#121](https://github.com/Mudcrab-Team/mudcrab/pull/121)
+- Compress uncompressed DDS textures to native BC1/BC7 instead of re-encoding them with Basis by @BimingtonBill in [#114](https://github.com/Mudcrab-Team/mudcrab/pull/114)
+- Validate generated artifacts in parallel by @BimingtonBill in [#97](https://github.com/Mudcrab-Team/mudcrab/pull/97)
+- Convert asset batches in parallel with Rayon and Tokio progress streaming by @realfakenerd
+- Reuse thread-local Lua VM state and scratch string buffers in ScriptConverter by @realfakenerd
+- Remove nested thread pool from Basis encoder by @realfakenerd
+- Stream BSA archive decompression directly to disk with Rayon by @realfakenerd
+- Memory-map texture and script inputs using memmap2 by @realfakenerd
+
+### Tests
+- Pin that a converted legacy skin deforms as the NIF … by @realfakenerd in [#765](https://github.com/Mudcrab-Team/mudcrab/pull/765)
+- Snapshot every fixture world database row by @TaylorTurnerIT in [#849](https://github.com/Mudcrab-Team/mudcrab/pull/849)
+- Refresh the switch export fingerprint by @aivv73
+- Cover inactive switches with skinned scene roots by @aivv73
+- Validate portal replay inputs and model-bound controls by @aivv73
+- Record the verified occluder link column by @aivv73
+- Exercise capture controls and incomplete graph lookup by @aivv73
+- Copy multibound fixture references directly by @aivv73
+- Include occluder tables in archive deferral by @aivv73
+- Reproduce ordered-node bound selection by @aivv73
+- Expect full rendering through incomplete room graphs by @aivv73
+- Re-measure a slow grass cell once before failing by @eclepso in [#826](https://github.com/Mudcrab-Team/mudcrab/pull/826)
+- Add fuzz targets for byte-level parsers by @TaylorTurnerIT in [#845](https://github.com/Mudcrab-Team/mudcrab/pull/845)
+- Validate every WGSL shader with naga by @TaylorTurnerIT in [#847](https://github.com/Mudcrab-Team/mudcrab/pull/847)
+- Gate jump physics on retained native trajectories by @aivv73 in [#759](https://github.com/Mudcrab-Team/mudcrab/pull/759)
+- Exercise unresolved links in a certified cell by @aivv73
+- Prove the whole placed NPC scale grouping by @TaylorTurnerIT in [#806](https://github.com/Mudcrab-Team/mudcrab/pull/806)
+- Fail CI when a vendored Bevy hunk is dropped by @TaylorTurnerIT in [#805](https://github.com/Mudcrab-Team/mudcrab/pull/805)
+- Pin the vendored morph shader bound by @TaylorTurnerIT in [#799](https://github.com/Mudcrab-Team/mudcrab/pull/799)
+- Supply canonical player jump inputs in fixtures by @aivv73 in [#544](https://github.com/Mudcrab-Team/mudcrab/pull/544)
+- Assert the held object stays held through a jump by @TaylorTurnerIT in [#753](https://github.com/Mudcrab-Team/mudcrab/pull/753)
+- Require preserved XPOD occurrences by @aivv73
+- Retain assignment spheres in merged fixture snapshots by @aivv73
+- Characterize the LOD versus full-detail seam by @TaylorTurnerIT in [#738](https://github.com/Mudcrab-Team/mudcrab/pull/738)
+- Pin that the root transform rule ignores the extension by @TaylorTurnerIT in [#461](https://github.com/Mudcrab-Team/mudcrab/pull/461)
+- Pin which layer owns the NIF root transform by @TaylorTurnerIT in [#460](https://github.com/Mudcrab-Team/mudcrab/pull/460)
+- Use message names for localized warning fixtures by @TaylorTurnerIT in [#478](https://github.com/Mudcrab-Team/mudcrab/pull/478)
+- Make the unremovable derived-file test portable to Windows by @eclepso in [#431](https://github.com/Mudcrab-Team/mudcrab/pull/431)
+- Skip read-only occupant test when root can unlink by @TaylorTurnerIT
+- Run the relative-cache test from a short working directory by @Eclipsemelody
+- Close destination proof before portable fallback publication by @TaylorTurnerIT
+- Scope cutoff guard to the called palette discard by @TaylorTurnerIT
+- Reject literal cutoffs hidden behind commented comparisons by @TaylorTurnerIT
+- Pin the palette prepass cutoff at each comparison by @TaylorTurnerIT
+- Cover the actor model catalog by @awarebayes
+- Cover the merged-palette overflow at parse time by @awarebayes in [#300](https://github.com/Mudcrab-Team/mudcrab/pull/300)
+- Fail the retail skin sample on any conversion error by @awarebayes
+- Use unique palette plugin registrations by @TaylorTurnerIT
+- Follow composed palette helper linkage by @codex
+- Model Bevy mesh view shader binding by @codex
+- Compare complete palette shader asset path by @TaylorTurnerIT
+- Cover special NIF node integration by @TaylorTurnerIT
+- Distinguish reader outcomes from disabled LOD notice by @TaylorTurnerIT
+- Borrow malformed localization fixture bytes by @TaylorTurnerIT
+- Keep localization CLI fixtures on CPU by @TaylorTurnerIT
+- Initialize subset export schema by @TaylorTurnerIT
+- Model reference deletion override by @TaylorTurnerIT
+- Ignore unused DALC fixture case flag by @TaylorTurnerIT
+- Replay metadata after localized bank removal by @TaylorTurnerIT
+- Retain localized reader warnings by @TaylorTurnerIT
+- Expect all missing localized names by @TaylorTurnerIT
+- Align retained proofs with producer by @TaylorTurnerIT
+- Cover localized reader edge cases by @TaylorTurnerIT
+- Clear strict lint and clarify MODL fallback by @TaylorTurnerIT
+- Fix static recovery assertions by @TaylorTurnerIT
+- Initialize gizmos in the world player harness by @TaylorTurnerIT
+- Match JSON grade expectations to f32 fixtures by @TaylorTurnerIT
+- Use canonical path in LOD identity fixture by @TaylorTurnerIT
+- Fix reader cache regression fixtures by @TaylorTurnerIT
+- Check BSA name hashes against a vanilla archive by @BimingtonBill
+- Cover default land LOD identity by @TaylorTurnerIT
+- Count the default land texture in the layout budget test by @BimingtonBill
+- Cover loading the default land texture for terrain LOD by @BimingtonBill
+- Name std Duration in the file-route acceptance fixture by @TaylorTurnerIT
+- Route tests follow the start-frame contract by @TaylorTurnerIT
+- Tighten the KTX2 packing tests after review by @BimingtonBill
+- Update the conversion manifest snapshot for exact KTX2 level packing by @BimingtonBill
+- Record streaming cost catalog in pipeline report snapshot by @TaylorTurnerIT
+- Give the cell pipeline fixture its active space by @TaylorTurnerIT
+- Verify raw cache reuse and report counters by @TaylorTurnerIT
+- Guard POSIX checks and clarify reproduction by @TaylorTurnerIT
+- Cover deferred response fairness and shared commit timing by @TaylorTurnerIT
+- Drop #167's LAND tie-rejection test by @TaylorTurnerIT
+- Prove the loading windows use the real clock by @BimingtonBill
+- Cover the fingerprint, GPU-pass and GPU-memory reports by @BimingtonBill
+- Pin the --benchmark-jump position maths by @BimingtonBill
+- Cover the schedule-timing gate through the metrics plugin by @BimingtonBill
+- Protect acceptance proof and portable collision fixtures by @TaylorTurnerIT
+- Preserve Windows environment in root guards by @TaylorTurnerIT
+- Retain standalone schema evidence tools by @TaylorTurnerIT
+- Construct legacy lights table directly for migration coverage by @TaylorTurnerIT
+- Construct legacy lights table directly for migration coverage by @TaylorTurnerIT
+- Scaffold the emittance clone test for the merged material plugin by @TaylorTurnerIT
+- A zero-length authored capsule loads as a sphere by @BimingtonBill
+- Follow the converter schema bump to 25 by @BimingtonBill
+- An empty static scene keeps reused names unique by @BimingtonBill
+- Check bodies through one written-GLB helper by @BimingtonBill
+- Set each collision filter copy separately in body fixtures by @BimingtonBill
+- Cover delayed route captures and document verification limits by @TaylorTurnerIT
+- Verify repeated Fiji starts and classify runner options by @TaylorTurnerIT
+- Capture repeated terrain startups with lifecycle checks by @TaylorTurnerIT
+- Check collisions on case-insensitive filesystems by @TaylorTurnerIT
+- Give the fixture a player NPC_, race and default movement type by @BimingtonBill in [#75](https://github.com/Mudcrab-Team/mudcrab/pull/75)
+- A light record and its placed reference in the fixture plugin by @BimingtonBill in [#39](https://github.com/Mudcrab-Team/mudcrab/pull/39)
+- An interior cell and a linked load-door pair by @BimingtonBill in [#23](https://github.com/Mudcrab-Team/mudcrab/pull/23)
+- Harden ESM fixtures with sweeps, benches and budgets by @HazielMagallanes
+- Add benches, release budgets and symlink hardening by @HazielMagallanes
+- Add pipeline end-to-end and parser hardening sweeps by @HazielMagallanes
+- Round-trip dummy-content fixtures through real parsers by @HazielMagallanes
+
+### Tooling & CI
+- Add the architecture manifest and its checker (ADR-0016 phase 1) by @TaylorTurnerIT in [#1220](https://github.com/Mudcrab-Team/mudcrab/pull/1220)
+- Add engine boundary ratchet and baseline by @TaylorTurnerIT in [#1171](https://github.com/Mudcrab-Team/mudcrab/pull/1171)
+- Gate heavy Rust jobs on the homelab runner by @TaylorTurnerIT in [#1152](https://github.com/Mudcrab-Team/mudcrab/pull/1152)
+- Flag new invented defaults on retail data by @TaylorTurnerIT in [#1098](https://github.com/Mudcrab-Team/mudcrab/pull/1098)
+- Guard every Skyrim record field with a disposition by @TaylorTurnerIT in [#1084](https://github.com/Mudcrab-Team/mudcrab/pull/1084)
+- Flag new sRGB decodes of retail record colours by @TaylorTurnerIT in [#1086](https://github.com/Mudcrab-Team/mudcrab/pull/1086)
+- Flag new catch-alls on retail enum values by @TaylorTurnerIT in [#1083](https://github.com/Mudcrab-Team/mudcrab/pull/1083)
+- Guard every known Skyrim flag with a disposition by @TaylorTurnerIT in [#1026](https://github.com/Mudcrab-Team/mudcrab/pull/1026)
+- Discover Python unit tests by @aivv73 in [#923](https://github.com/Mudcrab-Team/mudcrab/pull/923)
+- Require an issue-linked marker on stand-ins for retail data by @TaylorTurnerIT in [#907](https://github.com/Mudcrab-Team/mudcrab/pull/907)
+- Add a branch sync script that resolves mechanical conflicts by @TaylorTurnerIT in [#885](https://github.com/Mudcrab-Team/mudcrab/pull/885)
+- Retry after Ubuntu dependency mirror failure by @aivv73
+- Give every issue and pull request a milestone by @TaylorTurnerIT in [#882](https://github.com/Mudcrab-Team/mudcrab/pull/882)
+- Align the reviewed room-culling stack by @aivv73
+- Gate lossy casts on lines a pull request adds by @TaylorTurnerIT in [#842](https://github.com/Mudcrab-Team/mudcrab/pull/842)
+- Label large pull requests and document splitting by @TaylorTurnerIT in [#852](https://github.com/Mudcrab-Team/mudcrab/pull/852)
+- Add a scheduled cargo-mutants run for the converter readers by @TaylorTurnerIT in [#853](https://github.com/Mudcrab-Team/mudcrab/pull/853)
+- Add a silent-failure ratchet beside the unwrap ratchet by @TaylorTurnerIT in [#846](https://github.com/Mudcrab-Team/mudcrab/pull/846)
+- Require a source on retail claims by @TaylorTurnerIT in [#841](https://github.com/Mudcrab-Team/mudcrab/pull/841)
+- Build once and partition the nextest run by @TaylorTurnerIT in [#844](https://github.com/Mudcrab-Team/mudcrab/pull/844)
+- Give each inventory store its own reviewed commit by @TaylorTurnerIT in [#843](https://github.com/Mudcrab-Team/mudcrab/pull/843)
+- Generate inventory hashes in CI, not in commits by @TaylorTurnerIT in [#808](https://github.com/Mudcrab-Team/mudcrab/pull/808)
+- Ratchet production unwrap, expect and panic! counts by @TaylorTurnerIT in [#657](https://github.com/Mudcrab-Team/mudcrab/pull/657)
+- Refresh world-data inventory after the texture audit by @TaylorTurnerIT in [#790](https://github.com/Mudcrab-Team/mudcrab/pull/790)
+- Run Windows Clippy and tests nightly by @eclepso in [#711](https://github.com/Mudcrab-Team/mudcrab/pull/711)
+- Require SAFETY comments on unsafe blocks by @TaylorTurnerIT in [#682](https://github.com/Mudcrab-Team/mudcrab/pull/682)
+- Add a phys_footprint guard for cluster launches by @TaylorTurnerIT in [#591](https://github.com/Mudcrab-Team/mudcrab/pull/591)
+- Add git-cliff, changelogs, automated release by @realfakenerd in [#426](https://github.com/Mudcrab-Team/mudcrab/pull/426)
+- Invalidate meshes with the legacy-skin-export contract by @awarebayes
+- Add eclepso to CODEOWNERS by @TaylorTurnerIT in [#315](https://github.com/Mudcrab-Team/mudcrab/pull/315)
+- Adopt Skyrim Guard persona in tone instructions by @realfakenerd
+- Add CodeRabbit configuration with issue validation and auto-labeling by @realfakenerd
+- Run the scripts job for lod-experiment changes by @TaylorTurnerIT
+- Prepare performance evidence and lint checks by @TaylorTurnerIT
+- Annotate owned compiler argument boundary by @TaylorTurnerIT
+- Run PR208 checks after retargeting to main by @TaylorTurnerIT
+- Require independent human review before merge by @TaylorTurnerIT in [#192](https://github.com/Mudcrab-Team/mudcrab/pull/192)
+- Rename OpenSkyrim to Mudcrab with a re-runnable script by @BimingtonBill in [#127](https://github.com/Mudcrab-Team/mudcrab/pull/127)
+- Rebrand Wah Krah Jol and OpenSkyrim to Mudcrab by @realfakenerd in [#66](https://github.com/Mudcrab-Team/mudcrab/pull/66)
+- Merge staging into main (PRs #38, #40-#49, #51-#61, #64) by @realfakenerd in [#65](https://github.com/Mudcrab-Team/mudcrab/pull/65)
+- Accept phase 2 converter schema 13 by @MacLove13
+- Retrigger pull request checks by @MacLove13
+- Increase clippy and test job timeouts to 30m by @realfakenerd
+- Streamline pull request template by @realfakenerd
+- Streamline all issue templates to concise format by @realfakenerd
+- Simplify feature request issue template by @realfakenerd
+- Split check_and_test into parallel clippy and test jobs by @realfakenerd
+- Remove deadcode by @realfakenerd
+- Add format check step to CI workflow by @realfakenerd
+- Change the email to the real by @realfakenerd
+- New tests and fmt action by @realfakenerd
+- Update pull request template by @realfakenerd
+- Expand ignored build and game artifacts by @realfakenerd
+- Add project licenses, contributing guidelines, and github workflows by @realfakenerd
+
+### 🛡️ New Adventurers
+* @TaylorTurnerIT made their first contribution to the realm in [#1230](https://github.com/Mudcrab-Team/mudcrab/pull/1230)
+* @Labu1 made their first contribution to the realm in [#1155](https://github.com/Mudcrab-Team/mudcrab/pull/1155)
+* @realfakenerd made their first contribution to the realm in [#586](https://github.com/Mudcrab-Team/mudcrab/pull/586)
+* @Masiarat made their first contribution to the realm in [#1005](https://github.com/Mudcrab-Team/mudcrab/pull/1005)
+* @aivv73 made their first contribution to the realm in [#923](https://github.com/Mudcrab-Team/mudcrab/pull/923)
+* @SaminTanim made their first contribution to the realm in [#920](https://github.com/Mudcrab-Team/mudcrab/pull/920)
+* @g-brrzzn made their first contribution to the realm in [#998](https://github.com/Mudcrab-Team/mudcrab/pull/998)
+* @eclepso made their first contribution to the realm in [#813](https://github.com/Mudcrab-Team/mudcrab/pull/813)
+* @awarebayes made their first contribution to the realm in [#299](https://github.com/Mudcrab-Team/mudcrab/pull/299)
+* @BimingtonBill made their first contribution to the realm in [#427](https://github.com/Mudcrab-Team/mudcrab/pull/427)
+* @Ggargur made their first contribution to the realm in [#387](https://github.com/Mudcrab-Team/mudcrab/pull/387)
+* @Eclipsemelody made their first contribution to the realm
+* @codex made their first contribution to the realm
+* @coderabbitai[bot] made their first contribution to the realm
+* @makiavell made their first contribution to the realm in [#216](https://github.com/Mudcrab-Team/mudcrab/pull/216)
+* @MonoPT made their first contribution to the realm in [#154](https://github.com/Mudcrab-Team/mudcrab/pull/154)
+* @mauwpix made their first contribution to the realm in [#119](https://github.com/Mudcrab-Team/mudcrab/pull/119)
+* @HazielMagallanes made their first contribution to the realm in [#67](https://github.com/Mudcrab-Team/mudcrab/pull/67)
+* @MacLove13 made their first contribution to the realm
+* @Spagles made their first contribution to the realm
+
+
+<!-- generated by git-cliff -->
