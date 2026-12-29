@@ -886,16 +886,30 @@ fn format_check_report(report: &converter::CheckReport) -> String {
 }
 
 /// Parse conversion, check, or repair arguments with boxed pipeline commands.
+/// Split the registered-pack guard options from a command's other arguments.
+fn split_guard_options(args: &[OsString]) -> Result<(Vec<OsString>, Option<PathBuf>, bool)> {
+    let (mut rest, mut registry, mut allow) = (Vec::new(), None, false);
+    let mut args = args.iter().cloned();
+    while let Some(argument) = args.next() {
+        match argument.to_str() {
+            Some("--registry") => registry = Some(next_path_value(&mut args, "--registry")?),
+            Some("--allow-registered-output") => allow = true,
+            _ => rest.push(argument),
+        }
+    }
+    Ok((rest, registry, allow))
+}
+
 fn apply_room_placements(args: &[OsString]) -> Result<()> {
     use converter::esm::placement_edits::{PlacementSource, apply};
 
-    const USAGE: &str =
-        "usage: converter apply-room-placements <asset directory> (--plugin FILE | --native FILE)";
+    const USAGE: &str = "usage: converter apply-room-placements <asset directory> (--plugin FILE | --native FILE) [--registry FILE] [--allow-registered-output]";
     if matches!(args, [arg] if arg == "-h" || arg == "--help") {
         println!("{USAGE}");
         return Ok(());
     }
-    let [pack, format, input] = args else {
+    let (args, registry, allow_registered_output) = split_guard_options(args)?;
+    let [pack, format, input] = args.as_slice() else {
         bail!("{USAGE}");
     };
     let input = Path::new(input);
@@ -904,6 +918,12 @@ fn apply_room_placements(args: &[OsString]) -> Result<()> {
         Some("--native") => PlacementSource::NativeJson(input),
         _ => bail!("select --plugin or --native"),
     };
+    // The command edits the asset directory in place, so a registered pack is refused (#973).
+    let (guard, warning) = cli_guard(registry.as_deref(), allow_registered_output);
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    guard.check_output(Path::new(pack))?;
     let report = apply(Path::new(pack), source)?;
     let creations = if report.created_cells.is_empty() {
         String::new()
@@ -973,12 +993,7 @@ fn parse_command(args: Vec<OsString>) -> Result<Command> {
         }
         return Ok(Command::Repair(Box::new(cli), apply));
     }
-    parse_cli(args).map(|cli| {
-        // --registry and --allow-registered-output apply to the metadata-rebuild branch too:
-        // the resolved guard and the producer identity are passed through to publication
-        // instead of being silently ignored (#973 review).
-        Command::Convert(Box::new(cli))
-    })
+    parse_cli(args).map(|cli| Command::Convert(Box::new(cli)))
 }
 
 /// The registered-pack guard for a command line: the resolved registry, with a visible
@@ -1856,6 +1871,7 @@ fn usage() -> &'static str {
        converter -V | --version
        converter check <output directory> [--full]
        converter apply-room-placements <asset directory> (--plugin FILE | --native FILE)
+                 [--registry FILE] [--allow-registered-output]
        converter derive-outfits <target> --registry <packs.json> --clone-of <pack> [--replace] [--converter-head <sha>]
        converter derive-terrain-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data> [--force] [--converter-head <sha>]
        converter derive-object-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data>
@@ -1941,7 +1957,7 @@ into it instead of stopping the merged-terrain build; the report lists every one
 --language selects the string tables that localized plugins' names are read from,
 Strings/<plugin>_<language>.STRINGS, as Skyrim's sLanguage does. Default: english.
 
-Registered-pack protection: conversion and repair-failed refuse an output that is, lies inside,
+Registered-pack protection: conversion, repair-failed and apply-room-placements refuse an output that is, lies inside,
 or contains a pack registered in packs.json, because registered packs are immutable; a
 registered path still protects its name even when the pack directory is missing. The registry
 is --registry FILE, else $MUDCRAB_WORKSPACE_ROOT/packs.json, else .mudcrab-local/packs.json
@@ -2471,6 +2487,45 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn room_placement_guard_options_are_split_from_the_positional_arguments() {
+        let (rest, registry, allow) = split_guard_options(&args(&[
+            "pack",
+            "--registry",
+            "packs.json",
+            "--plugin",
+            "a.esp",
+            "--allow-registered-output",
+        ]))
+        .unwrap();
+        assert_eq!(rest, args(&["pack", "--plugin", "a.esp"]));
+        assert_eq!(registry, Some(PathBuf::from("packs.json")));
+        assert!(allow);
+        assert!(split_guard_options(&args(&["pack", "--registry"])).is_err());
+    }
+
+    #[test]
+    fn room_placements_refuse_a_registered_pack() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        let registry = root.path().join("packs.json");
+        std::fs::write(
+            &registry,
+            serde_json::to_vec(&serde_json::json!({ "base": { "path": pack } })).unwrap(),
+        )
+        .unwrap();
+        let mut command = vec![pack.clone().into_os_string()];
+        command.extend(args(&["--plugin", "a.esp", "--registry"]));
+        command.push(registry.into_os_string());
+        let error = apply_room_placements(&command).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("registered pack"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_dir(&pack).unwrap().count(), 0);
     }
 
     #[test]

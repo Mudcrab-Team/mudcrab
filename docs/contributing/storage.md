@@ -123,15 +123,16 @@ reference registry, not a content-addressed asset store or a full artifact check
 Use the converter's full package validation when file integrity needs proving. Published
 packs remain immutable by workflow policy; the tool does not chmod a user's existing pack.
 
-The converter enforces that policy itself: conversion and `repair-failed` refuse an output
+The converter enforces that policy itself: conversion, `repair-failed` and
+`apply-room-placements` refuse an output
 that is, lies inside, or contains a registered pack — before any lock or directory is created,
 again after each lock is acquired, and once more at publication. Repair splits lock
 acquisition from publication recovery, so no recovery copy or removal can run before the
 guard has checked the output under every lock, on the requested path and on the resolved
 alternate path. A registered path still protects
 its name even when the pack directory is missing, because recreated content can satisfy
-`pack-path`'s manifest hashes while the assets differ. On Windows, where the filesystem
-aliases paths that differ only in case, the guard compares case-insensitively so a missing
+`pack-path`'s manifest hashes while the assets differ. On Windows and macOS, where the filesystem
+usually aliases paths that differ only in case, the guard compares case-insensitively so a missing
 registered `Packs\Foo` still protects `packs\foo\bar`; everywhere else the comparison stays
 exact and case-sensitive. The registry is `--registry
 <packs.json>`, else `$MUDCRAB_WORKSPACE_ROOT/packs.json`, else `.mudcrab-local/packs.json`

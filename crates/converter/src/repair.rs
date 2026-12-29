@@ -220,9 +220,9 @@ impl PackRegistry {
     /// the write guard fails closed on the registry entry itself rather than on what happens
     /// to be on disk. The explicit override, or removing the stale entry, is the remedy.
     pub fn check_output(&self, output: &Path) -> Result<()> {
-        // Windows filesystems alias paths that differ only in case, so the guard folds case
-        // there; everywhere else the comparison stays exact and case-sensitive (#973 review).
-        self.check_output_folded(output, cfg!(windows))
+        // Windows and macOS filesystems usually alias paths that differ only in case, so the
+        // guard folds case there, also on a case-sensitive volume (the override remains); everywhere else the comparison stays exact and case-sensitive (#973 review).
+        self.check_output_folded(output, cfg!(any(windows, target_os = "macos")))
     }
 
     /// The guard with an explicit case-folding choice, so the Windows alias behavior is
@@ -311,7 +311,7 @@ fn guard_components(path: &Path, fold_case: bool) -> Vec<String> {
 }
 
 /// Path equality for the guard: folded per component when `fold_case`, and the native,
-/// case-sensitive `Path` equality otherwise, so non-Windows behavior is not weakened
+/// case-sensitive `Path` equality otherwise, so other hosts are not weakened
 /// (#973 review).
 fn guard_eq(a: &Path, b: &Path, fold_case: bool) -> bool {
     if fold_case {
@@ -2222,7 +2222,7 @@ mod tests {
         let aliased_same = root.path().join("packs").join("FOO");
         let aliased_child = root.path().join("packs").join("foo").join("bar");
         let aliased_container = root.path().join("packs");
-        // Folded comparison (the Windows rule) refuses every alias, with the pack and the
+        // Folded comparison (the Windows and macOS rule) refuses every alias, with the pack and the
         // outputs missing on disk so their final components keep the case they were given.
         for output in [&aliased_same, &aliased_child, &aliased_container] {
             let error = registry.check_output_folded(output, true).unwrap_err();
@@ -2258,8 +2258,11 @@ mod tests {
             );
         }
         // The public entry point applies the host rule: case-sensitive here, folded on
-        // Windows (#973 review).
-        assert!(registry.check_output(&aliased_child).is_ok() || cfg!(windows));
+        // Windows and macOS (#973 review).
+        assert_eq!(
+            registry.check_output(&aliased_child).is_err(),
+            cfg!(any(windows, target_os = "macos"))
+        );
     }
 
     #[test]
