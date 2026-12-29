@@ -123,6 +123,9 @@ const CHECK_PROBLEM_LINES: usize = 20;
 /// Usage line of `derive-outfits`, printed by its help and its errors.
 const DERIVE_OUTFITS_USAGE: &str = "usage: converter derive-outfits <target> --registry <packs.json> --clone-of <pack> [--replace] [--converter-head <sha>]";
 
+/// Usage line of `derive-grass`, printed by its help and its errors.
+const DERIVE_GRASS_USAGE: &str = "usage: converter derive-grass <target> --registry <packs.json> --clone-of <pack> [--force] [--converter-head <sha>]";
+
 /// Usage line of `derive-material-values`, printed by its help and its errors.
 const DERIVE_MATERIAL_VALUES_USAGE: &str = "usage: converter derive-material-values <pack> --registry <packs.json> --data <Skyrim Data> --output <new file>";
 
@@ -240,6 +243,10 @@ async fn main() -> Result<()> {
     if args.first().and_then(|argument| argument.to_str()) == Some("derive-outfits") {
         let command_line = std::env::args().collect::<Vec<String>>();
         return derive_outfits(&args[1..], command_line);
+    }
+    if args.first().and_then(|argument| argument.to_str()) == Some("derive-grass") {
+        let command_line = receipt_command(std::env::args_os());
+        return derive_grass(&args[1..], command_line);
     }
     if args.first().and_then(|argument| argument.to_str()) == Some("derive-terrain-lod") {
         let command_line = receipt_command(std::env::args_os());
@@ -1405,6 +1412,103 @@ fn parse_derive_outfits_options(
     })
 }
 
+/// Parse `derive-grass` options and report what the overlay produced.
+fn derive_grass(args: &[OsString], command_line: Vec<String>) -> Result<()> {
+    if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h")) {
+        println!("{DERIVE_GRASS_USAGE}");
+        return Ok(());
+    }
+    let options = parse_derive_grass_options(args, command_line)?;
+    let report = converter::derive_grass::run(&options)?;
+    println!(
+        "Derived grass cache {} ({} bytes added, {} ms)",
+        report.cache.display(),
+        report.bytes_added,
+        report.elapsed_ms
+    );
+    println!("Receipt: {}", report.receipt.display());
+    println!(
+        "Baked {} cells, skipped {}",
+        report.bake.baked_cells, report.bake.skipped_cells
+    );
+    for notice in report.bake.notices() {
+        eprintln!("notice: {notice}");
+    }
+    for warning in report.bake.warnings() {
+        eprintln!("warning: {warning}");
+    }
+    Ok(())
+}
+
+/// Parse the target and the clone inputs of `derive-grass`.
+fn parse_derive_grass_options(
+    args: &[OsString],
+    command_line: Vec<String>,
+) -> Result<converter::derive_grass::DeriveGrassOptions> {
+    let mut positional = Vec::new();
+    let mut registry = None;
+    let mut clone_of = None;
+    let mut force = false;
+    let mut converter_head = None;
+    let mut args = args.iter().cloned();
+    let next_option_value = |args: &mut std::iter::Cloned<std::slice::Iter<'_, OsString>>,
+                             option: &str|
+     -> Result<OsString> {
+        let value = next_value(args, option)?;
+        if value.to_string_lossy().starts_with('-') {
+            bail!("{option} requires a value before the next option");
+        }
+        Ok(value)
+    };
+    while let Some(argument) = args.next() {
+        match argument.to_str() {
+            Some("--registry") => {
+                registry = Some(PathBuf::from(next_option_value(&mut args, "--registry")?))
+            }
+            Some("--clone-of") => {
+                let value = next_option_value(&mut args, "--clone-of")?;
+                clone_of =
+                    Some(value.into_string().map_err(|_| {
+                        color_eyre::eyre::eyre!("--clone-of value is not valid UTF-8")
+                    })?);
+            }
+            Some("--converter-head") => {
+                let value = next_option_value(&mut args, "--converter-head")?;
+                converter_head = Some(value.into_string().map_err(|_| {
+                    color_eyre::eyre::eyre!("--converter-head value is not valid UTF-8")
+                })?);
+            }
+            Some("--force") => force = true,
+            Some(flag) if flag.starts_with('-') => {
+                bail!("unknown derive-grass option {flag:?}")
+            }
+            _ => {
+                if !positional.is_empty() {
+                    bail!("{DERIVE_GRASS_USAGE}");
+                }
+                positional.push(PathBuf::from(argument));
+            }
+        }
+    }
+    let Some(target) = positional.into_iter().next() else {
+        bail!("{DERIVE_GRASS_USAGE}");
+    };
+    let Some(registry) = registry else {
+        bail!("derive-grass requires --registry");
+    };
+    let Some(clone_of) = clone_of else {
+        bail!("derive-grass requires --clone-of");
+    };
+    Ok(converter::derive_grass::DeriveGrassOptions {
+        target,
+        registry,
+        clone_of,
+        force,
+        converter_head,
+        command: command_line,
+    })
+}
+
 /// Parse conversion options, preserving source selection and schema add-on order for resumed runs.
 fn parse_cli(args: Vec<OsString>) -> Result<Cli> {
     let mut positional = Vec::new();
@@ -1763,6 +1867,7 @@ fn usage() -> &'static str {
        converter check <output directory> [--full]
        converter apply-room-placements <asset directory> (--plugin FILE | --native FILE)
        converter derive-outfits <target> --registry <packs.json> --clone-of <pack> [--replace] [--converter-head <sha>]
+       converter derive-grass <target> --registry <packs.json> --clone-of <pack> [--force] [--converter-head <sha>]
        converter derive-terrain-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data> [--force] [--converter-head <sha>]
        converter derive-object-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data>
                  [--worldspace <EditorID>] [--force] [--converter-head <sha>]
@@ -1868,6 +1973,17 @@ conversion with --mo2-instance. It cannot resume or cooperatively cancel.
 
 derive-outfits writes only actor-outfits.json and a receipt into an APFS clone of a registered pack,
 from the records the pack already holds. It reads no game data and never writes into a registered pack.
+
+derive-grass writes only grass_cache.rkyv and grass-overlay-receipt.json into a writable clone of
+a registered pack (an APFS clone via `cp -c -R` on macOS, or a full copy on Windows or Linux),
+from the world database, land cache and models the pack already holds. It reads no game data,
+holds the pack lock, stages output before replacing an existing cache with --force, and never
+writes into a registered pack. It re-bakes grass for the pack's existing world database; it does
+not yet include mods added after conversion or MudCrab-native mods. If conversion-manifest.json
+does not record cell_cache_preserved.rkyv, derive-grass trusts the clone's validated land cache
+and records its SHA-256 in the receipt. conversion-manifest.json is left unchanged so later derive
+runs still recognize the clone; if the manifest already lists derived/grass-cache, converter check
+can report a size or hash mismatch on grass_cache.rkyv.
 
 derive-terrain-lod replaces the terrain LOD chunks of an APFS clone of a registered pack with chunks
 compiled from the retail .btr meshes, colour maps and normal maps in the Skyrim Data folder. It
@@ -2419,6 +2535,173 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(usage.contains("converter check <output directory> [--full]"));
+    }
+
+    /// The derive-grass subcommand keeps every overlay input and the recorded command line.
+    #[test]
+    fn parses_derive_grass_options() {
+        let command_line: Vec<String> = [
+            "converter",
+            "derive-grass",
+            "clone",
+            "--registry",
+            "packs.json",
+            "--clone-of",
+            "base",
+            "--force",
+            "--converter-head",
+            "abc123",
+        ]
+        .map(String::from)
+        .to_vec();
+        let options = parse_derive_grass_options(
+            &args(&[
+                "clone",
+                "--registry",
+                "packs.json",
+                "--clone-of",
+                "base",
+                "--converter-head",
+                "abc123",
+                "--force",
+            ]),
+            command_line.clone(),
+        )
+        .unwrap();
+        assert_eq!(options.target, PathBuf::from("clone"));
+        assert_eq!(options.registry, PathBuf::from("packs.json"));
+        assert_eq!(options.clone_of, "base");
+        assert!(options.force);
+        assert_eq!(options.converter_head.as_deref(), Some("abc123"));
+        assert_eq!(options.command, command_line);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn derive_grass_accepts_non_unicode_paths_for_receipt_command() {
+        use std::os::unix::ffi::OsStringExt;
+        let target = OsString::from_vec(b"clone-\xff".to_vec());
+        let registry = OsString::from_vec(b"packs-\xfe.json".to_vec());
+        let raw_args = vec![
+            target.clone(),
+            OsString::from("--registry"),
+            registry.clone(),
+            OsString::from("--clone-of"),
+            OsString::from("base"),
+        ];
+        let recorded = receipt_command(
+            [OsString::from("converter"), OsString::from("derive-grass")]
+                .into_iter()
+                .chain(raw_args.iter().cloned()),
+        );
+        let options = parse_derive_grass_options(&raw_args, recorded.clone()).unwrap();
+        assert_eq!(options.target, PathBuf::from(target));
+        assert_eq!(options.registry, PathBuf::from(registry));
+        assert_eq!(options.command, recorded);
+        assert!(recorded.iter().any(|item| item.contains(r"\xFF")));
+        assert!(recorded.iter().any(|item| item.contains(r"\xFE")));
+    }
+
+    #[test]
+    fn rejects_malformed_derive_grass_arguments() {
+        let usage = parse_derive_grass_options(
+            &args(&["--registry", "packs.json", "--clone-of", "base"]),
+            Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(usage.contains("usage:"), "{usage}");
+        assert!(
+            parse_derive_grass_options(&args(&["clone", "--clone-of", "base"]), Vec::new())
+                .unwrap_err()
+                .to_string()
+                .contains("derive-grass requires --registry")
+        );
+        assert!(
+            parse_derive_grass_options(&args(&["clone", "--registry", "packs.json"]), Vec::new())
+                .unwrap_err()
+                .to_string()
+                .contains("derive-grass requires --clone-of")
+        );
+        assert!(
+            parse_derive_grass_options(
+                &args(&[
+                    "clone",
+                    "--registry",
+                    "packs.json",
+                    "--clone-of",
+                    "base",
+                    "--bogus"
+                ]),
+                Vec::new()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("unknown derive-grass option")
+        );
+        assert!(
+            parse_derive_grass_options(
+                &args(&[
+                    "clone",
+                    "--registry",
+                    "packs.json",
+                    "--clone-of",
+                    "base",
+                    "--replace"
+                ]),
+                Vec::new()
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("unknown derive-grass option")
+        );
+        let missing_before_flag: [&[&str]; 3] = [
+            &[
+                "clone",
+                "--registry",
+                "packs.json",
+                "--clone-of",
+                "base",
+                "--converter-head",
+                "--force",
+            ],
+            &["clone", "--registry", "--clone-of", "base"],
+            &["clone", "--registry", "packs.json", "--clone-of", "--force"],
+        ];
+        for malformed in missing_before_flag {
+            let message = parse_derive_grass_options(&args(malformed), Vec::new())
+                .unwrap_err()
+                .to_string();
+            assert!(
+                message.contains("requires a value before the next option"),
+                "{malformed:?}: {message}"
+            );
+        }
+        let incomplete_sets: [&[&str]; 3] = [
+            &["clone", "--registry"],
+            &["clone", "--clone-of"],
+            &["clone", "--converter-head"],
+        ];
+        for incomplete in incomplete_sets {
+            assert!(
+                parse_derive_grass_options(&args(incomplete), Vec::new()).is_err(),
+                "{incomplete:?} was accepted"
+            );
+        }
+        assert!(
+            parse_derive_grass_options(
+                &args(&[
+                    "clone",
+                    "second",
+                    "--registry",
+                    "packs.json",
+                    "--clone-of",
+                    "base"
+                ]),
+                Vec::new()
+            )
+            .is_err()
+        );
     }
 
     /// The derive-outfits subcommand keeps every overlay input and the recorded command line.
