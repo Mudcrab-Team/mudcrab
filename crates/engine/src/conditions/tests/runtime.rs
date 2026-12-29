@@ -1223,6 +1223,84 @@ fn rank_and_place_queries_distinguish_missing_empty_and_filled_bindings() {
 }
 
 #[test]
+fn observed_subjects_keep_runtime_identity_and_placement_separate() {
+    let sources = sources();
+    let actor = FormId(0xff000001);
+    let player = FormId(PLAYER_REFERENCE);
+    let mut live = RuntimeConditions::default();
+    let c = live.inputs_mut().activity_mut();
+    c.current_locations.insert(actor, Some(FormId(HOLD)));
+    c.editor_locations.insert(actor, Some(FormId(TOWN)));
+    c.reference_types.insert((actor, FormId(KEYWORD)), true);
+    c.resolved_bases.insert(actor, FormId(WOMAN));
+    c.actor_sexes.insert(actor, Sex::Male);
+    let original = live.clone();
+    let scenario = scenario::console_scenario(&[
+        "alias.120.1=FF000001",
+        "actor-sex.FF000001=1",
+        "resolved-base.FF000001=111",
+        "current-location.200=none",
+        "editor-location.14=none",
+        "ref-type.14.106=0",
+        "ref-type.FF000001.106=1",
+    ])
+    .unwrap()
+    .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None)
+        .with_providers(&live)
+        .with_scenario(scenario);
+    assert_eq!(facts.base_record(actor), Some(FormId(COPY)));
+    assert_eq!(facts.authored_base(actor), None);
+    assert_eq!(facts.sex(actor), Some(Sex::Female));
+    assert_eq!(facts.location(actor), Some(Some(FormId(HOLD))));
+    assert_eq!(facts.is_in_location(actor, FormId(TOWN)), Some(false));
+    assert_eq!(facts.is_placed_in_location(actor, FormId(HOLD)), Some(true));
+    assert_eq!(facts.location(FormId(INSIDE)), Some(None));
+    assert_eq!(
+        facts.placed_location(FormId(INSIDE)),
+        Some(Some(FormId(TOWN)))
+    );
+    assert_eq!(facts.placed_location(player), Some(None));
+    assert_eq!(facts.has_reference_type(actor, FormId(KEYWORD)), Some(true));
+    assert_eq!(facts.has_reference_type(actor, FormId(TOWN)), Some(true));
+    assert_eq!(facts.has_reference_type(player, FormId(TOWN)), Some(false));
+    assert_eq!(facts.has_reference_type(player, FormId(HOLD)), None);
+    let mut test = item(72);
+    test.run_on = RunOn::QuestAlias;
+    test.run_on_argument = 1;
+    test.parameters[0].form = Some(FormId(COPY));
+    test.comparison = Comparison::Value(1.0);
+    let scope = Scope {
+        quest: Some(FormId(QUEST)),
+        ..Scope::default()
+    };
+    assert!(
+        evaluate(&[test], scope, &Functions(&facts))
+            .strict()
+            .unwrap()
+    );
+    live.inputs_mut().remove_reference(actor);
+    let changed = EngineFacts::new(&sources.connection, None, None).with_providers(&live);
+    assert_eq!(changed.base_record(actor), None);
+    assert_eq!(changed.sex(actor), None);
+    assert_eq!(changed.location(actor), None);
+    assert_eq!(changed.placed_location(actor), None);
+    assert_eq!(changed.has_reference_type(actor, FormId(KEYWORD)), None);
+    let old = EngineFacts::new(&sources.connection, None, None).with_providers(&original);
+    assert_eq!(old.base_record(actor), Some(FormId(WOMAN)));
+    assert_eq!(old.sex(actor), Some(Sex::Male));
+    for bad in [
+        "actor-sex.200=2",
+        "resolved-base.200=0",
+        "ref-type.14.0=1",
+        "current-location.0=none",
+        "editor-location.14=0",
+    ] {
+        assert!(scenario::console_scenario(&[bad]).is_err());
+    }
+}
+
+#[test]
 fn measured_ranges_and_faction_ranks_follow_their_snapshot_and_pair() {
     let sources = sources();
     let mut live = RuntimeConditions::default();

@@ -106,6 +106,16 @@ pub struct ActivityContext {
     pub actor_package_refs: HashMap<(FormId, FormId, u32), Option<FormId>>,
     /// Each actor or object owns its own readings.
     pub references: HashMap<FormId, ReferenceActivity>,
+    /// Base identities selected for spawned or leveled references.
+    pub resolved_bases: HashMap<FormId, FormId>,
+    /// Observed sex, independent of template resolution.
+    pub actor_sexes: HashMap<FormId, super::Sex>,
+    /// Current locations and original editor placements are separate bindings.
+    pub current_locations: HashMap<FormId, Option<FormId>>,
+    /// Explicit absence of a placement differs from a missing observation.
+    pub editor_locations: HashMap<FormId, Option<FormId>>,
+    /// Individual location reference tags, keyed by reference and type.
+    pub reference_types: HashMap<(FormId, FormId), bool>,
     /// Measured range in game units for the ordered caller and target.
     pub distances: HashMap<(FormId, FormId), f32>,
     /// Signed faction ranks, independent of direct membership observations.
@@ -216,6 +226,12 @@ impl ActivityContext {
         self.actor_package_refs
             .retain(|(actor, _, _), value| *actor != id && *value != Some(id));
         self.references.remove(&id);
+        self.resolved_bases.remove(&id);
+        self.actor_sexes.remove(&id);
+        self.current_locations.remove(&id);
+        self.editor_locations.remove(&id);
+        self.reference_types
+            .retain(|(reference, _), _| *reference != id);
         for r in self.references.values_mut() {
             if r.container == Some(Some(id)) {
                 r.container = None;
@@ -455,6 +471,27 @@ impl ActivityContext {
                     .insert((owner, index.parse().map_err(|_| ())?), member)
                     .is_some()
             }
+            ["resolved-base", who] => self.resolved_bases.insert(id(who)?, id(value)?).is_some(),
+            ["actor-sex", who] => {
+                let sex = match value {
+                    "0" => super::Sex::Male,
+                    "1" => super::Sex::Female,
+                    _ => return Err(()),
+                };
+                self.actor_sexes.insert(id(who)?, sex).is_some()
+            }
+            ["current-location", who] => self
+                .current_locations
+                .insert(id(who)?, optional()?)
+                .is_some(),
+            ["editor-location", who] => self
+                .editor_locations
+                .insert(id(who)?, optional()?)
+                .is_some(),
+            ["ref-type", who, kind] => self
+                .reference_types
+                .insert((id(who)?, id(kind)?), flag()?)
+                .is_some(),
             ["link", source] => self
                 .links
                 .insert((id(source)?, None), optional()?)

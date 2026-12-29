@@ -504,6 +504,16 @@ A direct membership observation is independent of a rank. Distances must
 be finite and nonnegative. Even the largest finite float is preserved for
 the measured pair. No range is inferred for another pair or direction.
 
+For a spawned reference, `resolved-base.FF000001=111` supplies the chosen
+base identity and `actor-sex.FF000001=1` supplies the observed sex (0 male,
+1 female). These readings leave the authored record and template chain intact.
+Use `current-location.200=106` and `editor-location.200=107` independently.
+Both follow parent locations for containment and accept `none`. Moving does
+not change editor placement. A single `ref-type.14.106=0` answers only the
+specified reference and location reference type. A missing player placement
+does not establish a negative tag reading. See Creation Kit revisions 10911,
+10922, 23300, 25120 and 23134. Refresh session-only IDs after loading a save.
+
 Use `combat.200=none` to clear a captured opponent for actor 200. This does
 not supply a replacement target. Use `link.200=201` for a default link and
 `link.200.333=none` to clear just the link with keyword 333. Observed links

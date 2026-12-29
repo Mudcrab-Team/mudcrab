@@ -1923,8 +1923,29 @@ impl<'a> EngineFacts<'a> {
         Some(f32::from_le_bytes(bytes))
     }
 
+    fn location_matches(&self, mut current: Option<u32>, location: FormId) -> Option<bool> {
+        let mut seen = HashSet::new();
+        while let Some(id) = current {
+            if id == location.0 {
+                return Some(true);
+            }
+            if !seen.insert(id) {
+                return None;
+            }
+            current = self.fields(id, "LCTN")?.link(b"PNAM");
+        }
+        Some(false)
+    }
+
     /// The location of the place where a reference is. `Some(None)` when that place has none.
     fn current_location(&self, reference: FormId) -> Option<Option<u32>> {
+        if let Some(value) = self.binding(|c| c.current_locations.get(&reference).copied()) {
+            return Some(value.map(|location| location.0));
+        }
+        self.cell_location(reference)
+    }
+
+    fn cell_location(&self, reference: FormId) -> Option<Option<u32>> {
         let cell = self.cell(reference)?;
         let of_cell = self
             .connection
@@ -2128,6 +2149,9 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn base_record(&self, reference: FormId) -> Option<FormId> {
+        if let Some(base) = self.binding(|c| c.resolved_bases.get(&reference).copied()) {
+            return Some(base);
+        }
         let base = self.authored_base(reference)?;
         // The function asks for the actor that the leveled list picked, and none was picked yet.
         (!self.is_leveled(base)?).then_some(FormId(base))
@@ -2941,6 +2965,9 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn sex(&self, reference: FormId) -> Option<Sex> {
+        if let Some(sex) = self.binding(|c| c.actor_sexes.get(&reference).copied()) {
+            return Some(sex);
+        }
         let flags = self.actor_flags(reference, USE_TRAITS)?;
         Some(if flags & ACBS_FEMALE == 0 {
             Sex::Male
@@ -3003,37 +3030,26 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn is_in_location(&self, reference: FormId, location: FormId) -> Option<bool> {
-        let mut seen = HashSet::new();
-        let mut current = self.current_location(reference)?;
-        while let Some(id) = current {
-            if id == location.0 {
-                return Some(true);
-            }
-            if !seen.insert(id) {
-                return None;
-            }
-            current = self.fields(id, "LCTN")?.link(b"PNAM");
-        }
-        Some(false)
+        self.location_matches(self.current_location(reference)?, location)
     }
 
-    // The engine moves only the player, so any other reference is still where it was placed.
     fn location(&self, reference: FormId) -> Option<Option<FormId>> {
         Some(self.current_location(reference)?.map(FormId))
     }
 
     fn placed_location(&self, reference: FormId) -> Option<Option<FormId>> {
+        if let Some(value) = self.binding(|c| c.editor_locations.get(&reference).copied()) {
+            return Some(value);
+        }
         if reference.0 == PLAYER_REFERENCE {
             return None;
         }
-        self.location(reference)
+        Some(self.cell_location(reference)?.map(FormId))
     }
 
     fn is_placed_in_location(&self, reference: FormId, location: FormId) -> Option<bool> {
-        if reference.0 == PLAYER_REFERENCE {
-            return None;
-        }
-        self.is_in_location(reference, location)
+        let placed = self.placed_location(reference)?.map(|id| id.0);
+        self.location_matches(placed, location)
     }
 
     fn enclosing_location(&self, location: FormId, keyword: FormId) -> Option<Option<FormId>> {
@@ -3082,6 +3098,9 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn has_reference_type(&self, reference: FormId, kind: FormId) -> Option<bool> {
+        if let Some(value) = self.binding(|c| c.reference_types.get(&(reference, kind)).copied()) {
+            return Some(value);
+        }
         let fields = self.fields(reference.0, &self.record_type(reference.0)?)?;
         Some(fields.link(b"XLRT") == Some(kind.0))
     }
