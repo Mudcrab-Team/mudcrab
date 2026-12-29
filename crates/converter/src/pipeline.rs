@@ -746,6 +746,10 @@ impl AssetPipeline {
             // of a content or configuration hash. Library callers default to no identity.
             converter_revision: identity.revision.clone(),
             converter_program_sha256: identity.program_sha256.clone(),
+            // A fresh conversion derives from no source pack manifest, so there is no
+            // derived-from producer to preserve (#974 review).
+            source_converter_revision: None,
+            source_converter_program_sha256: None,
             schema_addons: config.schemas()?.identities().to_vec(),
             asset_configuration_hashes: ["nif", "dds", "pex"]
                 .into_iter()
@@ -6267,19 +6271,18 @@ fn publish_directory(staging: &Path, output: &Path) -> Result<()> {
     publish_directory_with_policy(staging, output, true)
 }
 
-pub(crate) fn publish_new_directory(staging: &Path, output: &Path, lock: &AssetLock) -> Result<()> {
+pub(crate) fn publish_new_directory(
+    staging: &Path,
+    output: &Path,
+    lock: &AssetLock,
+    registry: &crate::repair::PackRegistry,
+) -> Result<()> {
     // A metadata rebuild publishes into a new, disjoint directory that must not exist; the
-    // shared-storage registry is still checked here at publication, so a rebuild refuses an
-    // output that is, lies inside, or contains a registered pack (#973). The manifest identity
-    // is not stamped on this route: the rebuilt manifest retains the source pack's recorded
-    // identity (see metadata.rs).
-    publish_directory_locked(
-        staging,
-        output,
-        false,
-        lock,
-        &crate::repair::PackRegistry::shared_storage(None, false),
-    )
+    // caller's guard is enforced here at publication under the lock, so a rebuild refuses an
+    // output that is, lies inside, or contains a registered pack (#973 review). The caller
+    // resolves and reports the guard on its own path, so the warning stays visible even
+    // though the converter CLI installs no log logger.
+    publish_directory_locked(staging, output, false, lock, registry)
 }
 
 #[cfg(test)]
@@ -15986,6 +15989,96 @@ mod tests {
             assert!(!output.exists());
             assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
         }
+    }
+
+    /// The metadata rebuild route enforces the guard it is passed, before any lock or
+    /// staging write, and the explicit override gets past it (#973 review).
+    #[tokio::test]
+    async fn metadata_rebuild_enforces_the_passed_registry_before_any_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("Data");
+        let source = directory.path().join("source");
+        let output = directory.path().join("modern");
+        fs::create_dir(&data).unwrap();
+        fs::create_dir(&source).unwrap();
+        let config = PipelineConfig::new(&data, &output);
+        let registry = registry_naming(&output, directory.path());
+        let (tx, _rx) = mpsc::channel(1);
+        let error = AssetPipeline::rebuild_metadata_async_with_provenance(
+            config.clone(),
+            &source,
+            tx,
+            &registry,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(crate::repair::ALLOW_REGISTERED_OUTPUT_FLAG),
+            "refusal must name the override: {message}"
+        );
+        assert!(message.contains("registered pack"), "{message}");
+        // The refusal precedes any lock or write: only Data, the source and the registry
+        // exist, and the output was never created.
+        assert!(!output.exists());
+        let mut names: Vec<_> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Data", "packs.json", "source"]);
+        // The explicit override gets past the guard and fails on the source pack's own
+        // merits (no manifest), not on the registry.
+        let override_registry = crate::repair::PackRegistry {
+            allow_registered_output: true,
+            ..registry
+        };
+        let (tx, _rx) = mpsc::channel(1);
+        let error = AssetPipeline::rebuild_metadata_async_with_provenance(
+            config,
+            &source,
+            tx,
+            &override_registry,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains(crate::repair::ALLOW_REGISTERED_OUTPUT_FLAG),
+            "the override passed the guard: {message}"
+        );
+    }
+
+    /// Publication of a new rebuild directory enforces the caller's guard under the lock,
+    /// and the explicit override publishes (#973 review).
+    #[test]
+    fn new_directory_publication_enforces_the_callers_registry() {
+        let directory = tempfile::tempdir().unwrap();
+        let staging = directory.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        let output = directory.path().join("assets");
+        let registry = registry_naming(&output, directory.path());
+        let lock = AssetLock::acquire_exclusive(&output).unwrap();
+        let error = publish_new_directory(&staging, &output, &lock, &registry).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(crate::repair::ALLOW_REGISTERED_OUTPUT_FLAG),
+            "refusal must name the override: {message}"
+        );
+        assert!(message.contains("registered pack"), "{message}");
+        // Nothing was published: the output does not exist and the staging folder is whole.
+        assert!(!output.exists());
+        assert!(staging.exists());
+        // The explicit override gets past the guard and publishes the new directory.
+        let override_registry = crate::repair::PackRegistry {
+            allow_registered_output: true,
+            ..registry
+        };
+        publish_new_directory(&staging, &output, &lock, &override_registry).unwrap();
+        assert!(output.exists());
+        assert!(!staging.exists());
     }
 
     /// Explicit invalidation regenerates every mask even when previous cell keys still match.

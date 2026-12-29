@@ -427,15 +427,35 @@ with module.lease(pathlib.Path(sys.argv[2])):
             "complete": True,
             "converter_revision": "abc123",
             "converter_program_sha256": "deadbeef",
+            "source_converter_revision": "source123",
+            "source_converter_program_sha256": "sourceef",
         })
         workspace.write_json(pack / "integration-report.json", {"passed": True})
         self.ws.register_pack("identified", pack)
         entry = workspace.read_json(self.store / "packs.json")["identified"]
         self.assertEqual(entry["converter_revision"], "abc123")
         self.assertEqual(entry["converter_program_sha256"], "deadbeef")
+        self.assertEqual(entry["source_converter_revision"], "source123")
+        self.assertEqual(entry["source_converter_program_sha256"], "sourceef")
         self.assertEqual(self.ws.pack_path("identified"), pack.resolve())
         # Re-registering the same pack is idempotent, identity included.
         self.ws.register_pack("identified", pack)
+        # A re-saved manifest whose current identity was cleared registers no current
+        # producer, while the preserved source producer still registers (#974).
+        cleared = self.base / "cleared pack"
+        cleared.mkdir()
+        workspace.write_json(cleared / "conversion-manifest.json", {
+            "complete": True,
+            "source_converter_revision": "source123",
+            "source_converter_program_sha256": "sourceef",
+        })
+        workspace.write_json(cleared / "integration-report.json", {"passed": True})
+        self.ws.register_pack("cleared", cleared)
+        entry = workspace.read_json(self.store / "packs.json")["cleared"]
+        self.assertNotIn("converter_revision", entry)
+        self.assertNotIn("converter_program_sha256", entry)
+        self.assertEqual(entry["source_converter_revision"], "source123")
+        self.assertEqual(entry["source_converter_program_sha256"], "sourceef")
         # A manifest without the identity fields registers exactly as before (#974).
         legacy = self.base / "legacy pack"
         legacy.mkdir()
@@ -445,6 +465,8 @@ with module.lease(pathlib.Path(sys.argv[2])):
         entry = workspace.read_json(self.store / "packs.json")["legacy"]
         self.assertNotIn("converter_revision", entry)
         self.assertNotIn("converter_program_sha256", entry)
+        self.assertNotIn("source_converter_revision", entry)
+        self.assertNotIn("source_converter_program_sha256", entry)
         self.assertEqual(self.ws.pack_path("legacy"), legacy.resolve())
 
     def test_bootstrap_never_overwrites_existing_agent_instructions(self):

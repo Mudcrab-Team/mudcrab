@@ -117,10 +117,39 @@ impl AssetPipeline {
     /// MO2 source selection is unsupported by this package-matched Data route.
     /// Reader and grass data-loss warnings keep the rebuilt report and manifest incomplete;
     /// successful compatibility notices do not affect their shared completeness rule.
+    ///
+    /// Library default, kept deliberately: the shared-storage guard resolved when the call
+    /// starts and no producer identity, so the rebuilt manifest clears stale current
+    /// identity fields and preserves the source producer in the source fields (#973, #974
+    /// review). The command line uses [`Self::rebuild_metadata_async_with_provenance`] to
+    /// pass its resolved guard and identity through to publication.
     pub async fn rebuild_metadata_async(
+        config: PipelineConfig,
+        source_assets: &Path,
+        progress_tx: Sender<ProgressEvent>,
+    ) -> Result<PipelineReport> {
+        let registry = crate::repair::PackRegistry::shared_storage(None, false);
+        Self::rebuild_metadata_async_with_provenance(
+            config,
+            source_assets,
+            progress_tx,
+            &registry,
+            None,
+        )
+        .await
+    }
+
+    /// Metadata rebuild with an explicit registered-pack guard and producer identity (#973,
+    /// #974 review). The same guard is checked on the derived output before any lock or
+    /// staging write and again at publication under the lock; the rebuilt manifest stamps
+    /// `identity` as the current producer when the route has one and clears the current
+    /// fields otherwise, preserving the source producer in the source fields either way.
+    pub async fn rebuild_metadata_async_with_provenance(
         mut config: PipelineConfig,
         source_assets: &Path,
         progress_tx: Sender<ProgressEvent>,
+        registry: &crate::repair::PackRegistry,
+        identity: Option<&crate::cache::ConverterIdentity>,
     ) -> Result<PipelineReport> {
         ensure!(
             config.mo2.is_none(),
@@ -149,13 +178,18 @@ impl AssetPipeline {
         let source = fs::canonicalize(source_assets)?;
         config.data_dir = fs::canonicalize(&config.data_dir)?;
         config.output_dir = new_output_path(&config.output_dir, &source, &config.data_dir)?;
+        // Refuse a registered output before any lock or staging write; publication checks
+        // the same guard again under the lock (#973 review).
+        registry.check_output(&config.output_dir)?;
         // Both leases stay with the rebuild until publication; the terrain worker holds clones.
         let source_lock = Arc::new(AssetLock::acquire_shared(&source)?);
         let output_lock = Arc::new(AssetLock::acquire_exclusive(&config.output_dir)?);
-        let source_manifest = fs::read(source.join("conversion-manifest.json"))?;
         // Read the original version; normal cache loading deliberately invalidates
         // incompatible assets during migration, which this explicit route verifies instead.
-        let mut manifest: ConversionManifest = serde_json::from_slice(&source_manifest)?;
+        // The rebuild re-saves a manifest it did not produce, so producer identity is
+        // re-recorded at load: the current fields are stamped or cleared and the source
+        // producer is preserved in the source fields (#974 review).
+        let (source_manifest, mut manifest) = load_source_manifest_for_resave(&source, identity)?;
         let source_reader = source_reader_identity(&source)?;
         let retained_reader = retained_reader_identity(&source, &source_reader)?;
         let source_lineage = crate::records::schema_lineage::lineage_digest(&source_reader);
@@ -298,7 +332,9 @@ impl AssetPipeline {
             shared::streaming_costs::STREAMING_COST_FILE_NAME,
         ));
         let publication_started = Instant::now();
-        if let Err(error) = publish_new_directory(&staging, &config.output_dir, &output_lock) {
+        if let Err(error) =
+            publish_new_directory(&staging, &config.output_dir, &output_lock, registry)
+        {
             let _ = fs::remove_dir_all(&staging);
             return Err(error);
         }
@@ -478,6 +514,21 @@ fn settings_for_source_reader_in_lineage(
     Ok(settings)
 }
 
+/// Load the source pack's manifest for the rebuild re-save and re-record producer identity
+/// (#974 review). The rebuilt manifest stamps the rebuilding binary as the current producer
+/// when the route has an identity and clears the current fields otherwise, preserving the
+/// source producer in the source fields; the source bytes are returned unchanged for the
+/// provenance record (`metadata-source-conversion-manifest.json`) and the tamper check.
+fn load_source_manifest_for_resave(
+    source: &Path,
+    identity: Option<&crate::cache::ConverterIdentity>,
+) -> Result<(Vec<u8>, ConversionManifest)> {
+    let source_manifest = fs::read(source.join("conversion-manifest.json"))?;
+    let mut manifest: ConversionManifest = serde_json::from_slice(&source_manifest)?;
+    manifest.restamp_producer_identity(identity);
+    Ok((source_manifest, manifest))
+}
+
 /// Resolve a new metadata output disjoint from source assets and game inputs.
 fn new_output_path(output: &Path, source: &Path, data: &Path) -> Result<PathBuf> {
     let name = output
@@ -503,8 +554,8 @@ fn new_output_path(output: &Path, source: &Path, data: &Path) -> Result<PathBuf>
         output.display()
     );
     // The lock file and the staging folder would land inside another pack, and a registered
-    // pack is immutable. The converter does not read the pack registry, so refuse any output
-    // folder that sits inside a directory holding a conversion manifest.
+    // pack is immutable. The registered-pack guard checks the registry itself; this manifest
+    // heuristic stays as defense in depth for packs that were never registered.
     if let Some(pack) = output
         .ancestors()
         .skip(1)
@@ -1818,6 +1869,87 @@ async fn progress_event(progress: &Sender<ProgressEvent>, stage: ProgressStage, 
 mod tests {
     use super::*;
     use crate::cache::CacheEntry;
+
+    /// The rebuild re-save never presents the source producer as current: an explicit
+    /// identity is stamped, a library route clears the current fields, and the source
+    /// producer is preserved across repeated rebuilds (#974 review).
+    #[test]
+    fn rebuild_resave_never_presents_the_source_producer_as_current() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("conversion-manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": crate::cache::CONVERTER_SCHEMA_VERSION,
+                "complete": true,
+                "configuration_hash": "configuration",
+                "inputs_by_kind": {},
+                "failures": {},
+                "archives": {},
+                "entries": {},
+                "converter_revision": "source-rev",
+                "converter_program_sha256": "source-sha",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let identity = crate::cache::ConverterIdentity {
+            revision: Some("current-rev".to_owned()),
+            program_sha256: Some("current-sha".to_owned()),
+        };
+        // A route with its own identity stamps it as current and preserves the source
+        // producer; the source bytes come back unchanged for the provenance record.
+        let (source_bytes, manifest) =
+            load_source_manifest_for_resave(&source, Some(&identity)).unwrap();
+        assert_eq!(
+            source_bytes,
+            fs::read(source.join("conversion-manifest.json")).unwrap()
+        );
+        assert_eq!(manifest.converter_revision.as_deref(), Some("current-rev"));
+        assert_eq!(
+            manifest.converter_program_sha256.as_deref(),
+            Some("current-sha")
+        );
+        assert_eq!(
+            manifest.source_converter_revision.as_deref(),
+            Some("source-rev")
+        );
+        assert_eq!(
+            manifest.source_converter_program_sha256.as_deref(),
+            Some("source-sha")
+        );
+        // A library route has no identity: the current fields are cleared rather than left
+        // presenting the source producer as current, and the source identity is preserved.
+        let (_, manifest) = load_source_manifest_for_resave(&source, None).unwrap();
+        assert_eq!(manifest.converter_revision, None);
+        assert_eq!(manifest.converter_program_sha256, None);
+        assert_eq!(
+            manifest.source_converter_revision.as_deref(),
+            Some("source-rev")
+        );
+        assert_eq!(
+            manifest.source_converter_program_sha256.as_deref(),
+            Some("source-sha")
+        );
+        // Repeated rebuilds keep the earliest derived-from producer instead of overwriting
+        // it with the immediate predecessor.
+        let second = crate::cache::ConverterIdentity {
+            revision: Some("second-rev".to_owned()),
+            program_sha256: Some("second-sha".to_owned()),
+        };
+        let mut manifest = manifest;
+        manifest.restamp_producer_identity(Some(&second));
+        assert_eq!(manifest.converter_revision.as_deref(), Some("second-rev"));
+        assert_eq!(
+            manifest.source_converter_revision.as_deref(),
+            Some("source-rev")
+        );
+        assert_eq!(
+            manifest.source_converter_program_sha256.as_deref(),
+            Some("source-sha")
+        );
+    }
 
     /// Failed optional-copy cleanup is counted once per output while verified neighbors survive.
     #[test]

@@ -1057,9 +1057,16 @@ class Workspace:
             documents[filename] = document
         entry = {"path": str(path), "manifests": hashes}
         # Converter provenance (#974): copy the identity the manifest records, when it records
-        # one. Manifests written before those fields existed register exactly as before.
+        # one. Manifests written before those fields existed register exactly as before. The
+        # source fields preserve the producer a repair or metadata rebuild derived from, so a
+        # re-saved manifest never registers a stale producer as current.
         conversion = documents["conversion-manifest.json"]
-        for key in ("converter_revision", "converter_program_sha256"):
+        for key in (
+            "converter_revision",
+            "converter_program_sha256",
+            "source_converter_revision",
+            "source_converter_program_sha256",
+        ):
             value = conversion.get(key)
             if isinstance(value, str) and value:
                 entry[key] = value

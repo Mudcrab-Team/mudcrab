@@ -95,7 +95,20 @@ pub struct OutputOwnership {
 impl OutputOwnership {
     /// Acquires exclusive ownership and recovers any interrupted repair before
     /// callers inspect the previous manifest. Also supports first-time outputs.
+    /// Callers that must run guard checks between locking and any recovery mutation use
+    /// [`Self::acquire_locked`] and [`Self::recover`] instead (#973 review).
     pub fn acquire(output: &Path) -> Result<Self> {
+        let ownership = Self::acquire_locked(output)?;
+        ownership.recover()?;
+        Ok(ownership)
+    }
+
+    /// Acquires exclusive ownership without recovering an interrupted publication: it
+    /// creates the parent directories and the sibling lock file, takes the lock and
+    /// rejects symlink outputs. Recovery is a separate step ([`Self::recover`]) so a
+    /// caller can check its guards after every lock is held and before recovery copies
+    /// or removes any published file (#973 review).
+    pub fn acquire_locked(output: &Path) -> Result<Self> {
         let name = output
             .file_name()
             .ok_or_else(|| color_eyre::eyre::eyre!("output must name a directory"))?;
@@ -121,11 +134,17 @@ impl OutputOwnership {
                 "output directory cannot be a symlink"
             );
         }
-        recover_publication(&output)?;
         Ok(Self {
             output,
             _lock: lock,
         })
+    }
+
+    /// Recovers any interrupted publication under the held lock. Split from
+    /// [`Self::acquire_locked`] so guard checks can run between locking and recovery
+    /// (#973 review).
+    pub fn recover(&self) -> Result<()> {
+        recover_publication(&self.output)
     }
 
     pub fn output(&self) -> &Path {
@@ -201,6 +220,15 @@ impl PackRegistry {
     /// the write guard fails closed on the registry entry itself rather than on what happens
     /// to be on disk. The explicit override, or removing the stale entry, is the remedy.
     pub fn check_output(&self, output: &Path) -> Result<()> {
+        // Windows filesystems alias paths that differ only in case, so the guard folds case
+        // there; everywhere else the comparison stays exact and case-sensitive (#973 review).
+        self.check_output_folded(output, cfg!(windows))
+    }
+
+    /// The guard with an explicit case-folding choice, so the Windows alias behavior is
+    /// testable on any host (#973 review). `fold_case` false keeps the native, case-sensitive
+    /// `Path` comparison untouched.
+    fn check_output_folded(&self, output: &Path, fold_case: bool) -> Result<()> {
         let Some(registry_path) = &self.path else {
             return Ok(());
         };
@@ -222,25 +250,86 @@ impl PackRegistry {
             let path = shared::asset_lock::resolve_asset_path(&registered.path)
                 .wrap_err_with(|| format!("refused: cannot resolve registered pack `{name}`"))?;
             ensure!(
-                candidate != path,
+                !guard_eq(&candidate, &path, fold_case),
                 "refused: output {} is the registered pack `{name}` ({}); registered packs are immutable, so convert to a different folder or pass {ALLOW_REGISTERED_OUTPUT_FLAG} to write into it anyway",
                 output.display(),
                 path.display()
             );
             ensure!(
-                !candidate.starts_with(&path),
+                !guard_starts_with(&candidate, &path, fold_case),
                 "refused: output {} lies inside the registered pack `{name}` ({}); registered packs are immutable, so convert to a different folder or pass {ALLOW_REGISTERED_OUTPUT_FLAG} to write into it anyway",
                 output.display(),
                 path.display()
             );
             ensure!(
-                !path.starts_with(&candidate),
+                !guard_starts_with(&path, &candidate, fold_case),
                 "refused: output {} contains the registered pack `{name}` ({}); publishing there would move the registered pack aside, so choose a different folder or pass {ALLOW_REGISTERED_OUTPUT_FLAG}",
                 output.display(),
                 path.display()
             );
         }
         Ok(())
+    }
+
+    /// Test-only: add an entry to the registry file, simulating a pack registered while a
+    /// repair holds its locks (#973 review).
+    #[cfg(test)]
+    fn register_for_test(&self, name: &str, path: &Path) -> Result<()> {
+        let Some(registry_path) = &self.path else {
+            bail!("test registry has no file to register into");
+        };
+        let mut document: serde_json::Value = serde_json::from_slice(&fs::read(registry_path)?)?;
+        document
+            .as_object_mut()
+            .ok_or_else(|| color_eyre::eyre::eyre!("test registry is not an object"))?
+            .insert(
+                name.to_owned(),
+                serde_json::json!({ "path": path.to_string_lossy() }),
+            );
+        fs::write(registry_path, serde_json::to_vec(&document)?)?;
+        Ok(())
+    }
+}
+
+/// Case-folded components for guard comparison (#973 review). On a case-insensitive
+/// filesystem two paths that differ only in case name the same directory, so equality and
+/// containment must fold case there. Missing final components keep the case they were
+/// given, which is exactly where an alias would otherwise slip through; folding the
+/// components catches it. Sibling prefixes still never match, because the comparison stays
+/// component-wise.
+fn guard_components(path: &Path, fold_case: bool) -> Vec<String> {
+    path.components()
+        .map(|component| {
+            let text = component.as_os_str().to_string_lossy();
+            if fold_case {
+                text.to_lowercase()
+            } else {
+                text.into_owned()
+            }
+        })
+        .collect()
+}
+
+/// Path equality for the guard: folded per component when `fold_case`, and the native,
+/// case-sensitive `Path` equality otherwise, so non-Windows behavior is not weakened
+/// (#973 review).
+fn guard_eq(a: &Path, b: &Path, fold_case: bool) -> bool {
+    if fold_case {
+        guard_components(a, true) == guard_components(b, true)
+    } else {
+        a == b
+    }
+}
+
+/// Component-wise containment for the guard: folded when `fold_case`, and the native
+/// `Path::starts_with` otherwise (#973 review).
+fn guard_starts_with(path: &Path, base: &Path, fold_case: bool) -> bool {
+    if fold_case {
+        let path = guard_components(path, true);
+        let base = guard_components(base, true);
+        path.as_slice().starts_with(base.as_slice())
+    } else {
+        path.starts_with(base)
     }
 }
 
@@ -291,6 +380,22 @@ pub fn resolve_pack_registry(explicit: Option<&Path>) -> RegistryResolution {
     }
 }
 
+/// Load the published manifest for a re-save and re-record producer identity (#974 review).
+/// A repair re-saves a manifest it did not produce, so the source producer's identity must
+/// never stay presented as the current one: the current fields are stamped with `identity`
+/// when the route has one and cleared otherwise, and the source producer moves into the
+/// source fields. The published bytes are returned unchanged for the tamper check that
+/// compares them after the repair ran.
+fn load_manifest_for_resave(
+    output: &Path,
+    identity: Option<&crate::cache::ConverterIdentity>,
+) -> Result<(Vec<u8>, ConversionManifest)> {
+    let original_bytes = fs::read(output.join("conversion-manifest.json"))?;
+    let mut manifest: ConversionManifest = serde_json::from_slice(&original_bytes)?;
+    manifest.restamp_producer_identity(identity);
+    Ok((original_bytes, manifest))
+}
+
 /// Without `apply`, only a repair directory inside the output is written. Keep it for inspection.
 /// The guard resolves the shared-storage registry, so a repair refuses a registered output
 /// unless the caller uses [`repair_failed_with_registry`] with an explicit scope (#973).
@@ -301,30 +406,60 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
 /// Repair with the registered-pack guard (#973): refuses an output registered in `packs.json`
 /// before any lock is taken for writing, checks again under the output locks before any repair
 /// write, and once more at publication, unless the explicit override was supplied.
+/// A library route has no producer identity, so the re-saved manifest clears the current
+/// identity fields and preserves the source producer in the source fields rather than
+/// presenting a stale producer as current (#974 review).
 pub fn repair_failed_with_registry(
     config: &PipelineConfig,
     apply: bool,
     registry: &PackRegistry,
+) -> Result<RepairReport> {
+    repair_failed_with_provenance(config, apply, registry, None)
+}
+
+/// Repair with the registered-pack guard and the producer identity (#973, #974 review).
+///
+/// The guard is checked before any lock is taken, again after each lock is acquired, and
+/// once more at publication. Lock acquisition is split from publication recovery, so no
+/// recovery mutation can run before the guard has checked the output under every lock,
+/// on the requested path and on the resolved alternate path (#973 review). The re-saved
+/// manifest stamps `identity` as the current producer when the route has one and clears
+/// the current fields otherwise, preserving the source producer in the source fields
+/// either way (#974 review).
+pub fn repair_failed_with_provenance(
+    config: &PipelineConfig,
+    apply: bool,
+    registry: &PackRegistry,
+    identity: Option<&crate::cache::ConverterIdentity>,
 ) -> Result<RepairReport> {
     config.validate()?;
     ensure!(
         config.resume_staging.is_none() && !config.invalidate_cache,
         "repair cannot resume staging or invalidate the pack"
     );
+    // Refuse a registered output before any lock or directory is created (#973 review).
     registry.check_output(&config.output_dir)?;
     let _asset_lock = shared::asset_lock::AssetLock::acquire_exclusive(&config.output_dir)
         .wrap_err("cannot repair an asset directory in use")?;
-    let ownership = OutputOwnership::acquire(&config.output_dir)?;
+    // The registry can change while the first lock is taken; check again before the
+    // ownership lock creates its parent directories and lock file (#973 review).
+    registry.check_output(&config.output_dir)?;
+    let ownership = OutputOwnership::acquire_locked(&config.output_dir)?;
     let output = ownership.output().to_path_buf();
-    // The registry can change while the locks are taken; check again under them, before the
-    // manifest is read and any repair directory or write happens (#973).
+    #[cfg(test)]
+    if REGISTER_BEFORE_RECOVERY.with(|flag| flag.replace(false)) {
+        registry.register_for_test("mid-repair registration", &output)?;
+    }
+    // Check again under the ownership lock, on the requested path and on the resolved
+    // alternate path, before recovery copies or removes any published file (#973 review).
+    registry.check_output(&config.output_dir)?;
     registry.check_output(&output)?;
+    ownership.recover()?;
     let mut pinned_config = config.clone();
     pinned_config.output_dir = output.clone();
     let config = &pinned_config;
     let manifest_path = config.output_dir.join("conversion-manifest.json");
-    let original_bytes = fs::read(&manifest_path)?;
-    let mut manifest: ConversionManifest = serde_json::from_slice(&original_bytes)?;
+    let (original_bytes, mut manifest) = load_manifest_for_resave(&config.output_dir, identity)?;
     ensure!(
         manifest.schema_version == CONVERTER_SCHEMA_VERSION,
         "repair requires the current manifest schema"
@@ -1640,6 +1775,10 @@ fn recover_publication(output: &Path) -> Result<()> {
 #[cfg(test)]
 thread_local! {
     static FAIL_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Test hook: when set, the next repair registers its output in the guard's registry
+    /// after the output locks are held and before recovery, simulating a registration that
+    /// lands mid-repair (#973 review).
+    static REGISTER_BEFORE_RECOVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Write and sync all backups and rollback intents before changing any published path.
@@ -2002,6 +2141,186 @@ mod tests {
     fn invalid_asset_failure_key_does_not_abort_repair_selection() {
         let root = Path::new("/data");
         assert!(recoverable_failure_asset_key("textures/bad%.dds", root).is_none());
+    }
+
+    #[test]
+    fn registration_before_recovery_is_refused_without_recovery_mutations() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        write_pack(&pack);
+        // An interrupted publication waits beside the pack: recovery would restore `a`
+        // from the backup, remove `new`, and drop the journal.
+        let backup = root.path().join("backup");
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("a"), "original").unwrap();
+        fs::write(pack.join("a"), "repaired").unwrap();
+        fs::write(pack.join("new"), "new").unwrap();
+        let journal = PublicationJournal {
+            backup: backup.clone(),
+            paths: vec![("a".into(), true), ("new".into(), false)],
+        };
+        let journal_path = sibling_path(&pack, "repair-journal.json");
+        fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+        // The registry does not name the pack yet; the test hook registers it after the
+        // output locks are held and before recovery, simulating a registration that lands
+        // mid-repair (#973 review).
+        let registry_path = root.path().join("packs.json");
+        fs::write(
+            &registry_path,
+            serde_json::to_vec(&serde_json::json!({})).unwrap(),
+        )
+        .unwrap();
+        let registry = PackRegistry {
+            path: Some(registry_path),
+            allow_registered_output: false,
+        };
+        let data = root.path().join("Data");
+        fs::create_dir(&data).unwrap();
+        let config = PipelineConfig::new(&data, &pack);
+        REGISTER_BEFORE_RECOVERY.with(|flag| flag.set(true));
+        let error = repair_failed_with_registry(&config, true, &registry).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(ALLOW_REGISTERED_OUTPUT_FLAG),
+            "refusal must name the override: {message}"
+        );
+        assert!(message.contains("registered pack"), "{message}");
+        // No recovery mutation followed the registration: the journal, the backup and the
+        // published bytes are exactly as they were (#973 review).
+        assert!(journal_path.exists(), "journal must survive the refusal");
+        assert_eq!(fs::read_to_string(backup.join("a")).unwrap(), "original");
+        assert_eq!(fs::read_to_string(pack.join("a")).unwrap(), "repaired");
+        assert!(
+            pack.join("new").exists(),
+            "recovery must not remove published files after a refusal"
+        );
+        // Control: the same fixture recovers when the guard is not tripped, proving the
+        // recovery above was live and would have mutated the pack.
+        let ownership = OutputOwnership::acquire_locked(&pack).unwrap();
+        ownership.recover().unwrap();
+        assert_eq!(fs::read_to_string(pack.join("a")).unwrap(), "original");
+        assert!(!pack.join("new").exists());
+        assert!(!journal_path.exists());
+    }
+
+    #[test]
+    fn guard_folds_case_only_where_the_filesystem_aliases_it() {
+        let root = tempfile::tempdir().unwrap();
+        // A registered pack missing on disk keeps the case it was named with; an output
+        // that differs only in case aliases it on a case-insensitive filesystem (#973 review).
+        let registered = root.path().join("Packs").join("Foo");
+        let registry_path = root.path().join("packs.json");
+        fs::write(
+            &registry_path,
+            serde_json::to_vec(&serde_json::json!({ "base": { "path": registered } })).unwrap(),
+        )
+        .unwrap();
+        let registry = PackRegistry {
+            path: Some(registry_path),
+            allow_registered_output: false,
+        };
+        let aliased_same = root.path().join("packs").join("FOO");
+        let aliased_child = root.path().join("packs").join("foo").join("bar");
+        let aliased_container = root.path().join("packs");
+        // Folded comparison (the Windows rule) refuses every alias, with the pack and the
+        // outputs missing on disk so their final components keep the case they were given.
+        for output in [&aliased_same, &aliased_child, &aliased_container] {
+            let error = registry.check_output_folded(output, true).unwrap_err();
+            assert!(
+                format!("{error:#}").contains(ALLOW_REGISTERED_OUTPUT_FLAG),
+                "folded refusal must name the override for {}: {error:#}",
+                output.display()
+            );
+        }
+        // Case-sensitive comparison keeps the historical behavior on hosts whose filesystem
+        // does not alias case: distinct spellings compare unrelated (#973 review).
+        for output in [&aliased_same, &aliased_child, &aliased_container] {
+            assert!(
+                registry.check_output_folded(output, false).is_ok(),
+                "case-sensitive comparison must not refuse {}",
+                output.display()
+            );
+        }
+        // Sibling prefixes never match, folded or not: `foobar` is not inside `Foo`.
+        for output in [
+            root.path().join("packs").join("foobar").join("baz"),
+            root.path().join("packs").join("Foobar"),
+        ] {
+            assert!(
+                registry.check_output_folded(&output, true).is_ok(),
+                "sibling prefix refused when folded: {}",
+                output.display()
+            );
+            assert!(
+                registry.check_output_folded(&output, false).is_ok(),
+                "sibling prefix refused: {}",
+                output.display()
+            );
+        }
+        // The public entry point applies the host rule: case-sensitive here, folded on
+        // Windows (#973 review).
+        assert!(registry.check_output(&aliased_child).is_ok() || cfg!(windows));
+    }
+
+    #[test]
+    fn repair_resave_never_presents_the_source_producer_as_current() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        fs::create_dir(&pack).unwrap();
+        fs::write(
+            pack.join("conversion-manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": CONVERTER_SCHEMA_VERSION,
+                "complete": false,
+                "configuration_hash": "configuration",
+                "inputs_by_kind": {},
+                "failures": {},
+                "archives": {},
+                "entries": {},
+                "converter_revision": "source-rev",
+                "converter_program_sha256": "source-sha",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let identity = crate::cache::ConverterIdentity {
+            revision: Some("current-rev".to_owned()),
+            program_sha256: Some("current-sha".to_owned()),
+        };
+        // A route with its own identity stamps it as current and preserves the source
+        // producer in the source fields (#974 review).
+        let (original_bytes, manifest) = load_manifest_for_resave(&pack, Some(&identity)).unwrap();
+        assert_eq!(manifest.converter_revision.as_deref(), Some("current-rev"));
+        assert_eq!(
+            manifest.converter_program_sha256.as_deref(),
+            Some("current-sha")
+        );
+        assert_eq!(
+            manifest.source_converter_revision.as_deref(),
+            Some("source-rev")
+        );
+        assert_eq!(
+            manifest.source_converter_program_sha256.as_deref(),
+            Some("source-sha")
+        );
+        // The tamper check still compares against the untouched published bytes.
+        assert_eq!(
+            original_bytes,
+            fs::read(pack.join("conversion-manifest.json")).unwrap()
+        );
+        // A library route has no identity: the current fields are cleared rather than left
+        // presenting the source producer as current, and the source identity is preserved.
+        let (_, manifest) = load_manifest_for_resave(&pack, None).unwrap();
+        assert_eq!(manifest.converter_revision, None);
+        assert_eq!(manifest.converter_program_sha256, None);
+        assert_eq!(
+            manifest.source_converter_revision.as_deref(),
+            Some("source-rev")
+        );
+        assert_eq!(
+            manifest.source_converter_program_sha256.as_deref(),
+            Some("source-sha")
+        );
     }
 
     #[test]

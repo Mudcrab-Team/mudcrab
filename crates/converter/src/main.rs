@@ -283,7 +283,14 @@ async fn main() -> Result<()> {
         Command::Repair(cli, apply) => {
             let config = cli.pipeline_config();
             let registry = cli_pack_registry(&cli);
-            let report = converter::repair::repair_failed_with_registry(&config, apply, &registry)?;
+            // The command line stamps its producer identity into the re-saved manifest and
+            // preserves the source producer in the source fields (#974 review).
+            let report = converter::repair::repair_failed_with_provenance(
+                &config,
+                apply,
+                &registry,
+                Some(converter::cache::converter_identity()),
+            )?;
             println!(
                 "Repair {}: {} converted, {} classified/excluded, {} failures. Files/report: {}",
                 if report.published {
@@ -383,9 +390,19 @@ async fn main() -> Result<()> {
             "Reusing manifest-verified package assets from {}. Retained models, textures and scripts are not refreshed from Data; use normal conversion after source asset changes.",
             source.display()
         );
-        AssetPipeline::rebuild_metadata_async(config, source, tx)
-            .await
-            .map_err(converter::PipelineFailure::from)
+        // Provenance for the rebuild route too (#973, #974 review): the guard is resolved
+        // and reported here so its warning is visible on the CLI, and the same guard and
+        // the producer identity are passed through to the rebuild and its publication.
+        let registry = cli_pack_registry(&cli);
+        AssetPipeline::rebuild_metadata_async_with_provenance(
+            config,
+            source,
+            tx,
+            &registry,
+            Some(converter::cache::converter_identity()),
+        )
+        .await
+        .map_err(converter::PipelineFailure::from)
     } else {
         // Provenance for this run (#973, #974): the converter identity recorded in the
         // published manifest, and the registered-pack guard resolved by the shared-storage
@@ -956,16 +973,11 @@ fn parse_command(args: Vec<OsString>) -> Result<Command> {
         }
         return Ok(Command::Repair(Box::new(cli), apply));
     }
-    parse_cli(args).and_then(|cli| {
-        // A metadata rebuild publishes to a new disjoint directory guarded by the
-        // shared-storage registry at publication; an explicit registry or override would be
-        // silently ignored on this branch, so reject them instead (#973 review).
-        if cli.reuse_assets.is_some() && (cli.registry.is_some() || cli.allow_registered_output) {
-            bail!(
-                "--registry and --allow-registered-output do not apply to --reuse-assets metadata rebuilds; a rebuild publishes to a new disjoint directory guarded by the shared-storage registry"
-            );
-        }
-        Ok(Command::Convert(Box::new(cli)))
+    parse_cli(args).map(|cli| {
+        // --registry and --allow-registered-output apply to the metadata-rebuild branch too:
+        // the resolved guard and the producer identity are passed through to publication
+        // instead of being silently ignored (#973 review).
+        Command::Convert(Box::new(cli))
     })
 }
 
@@ -973,16 +985,39 @@ fn parse_command(args: Vec<OsString>) -> Result<Command> {
 /// warning when no shared storage could be determined, so protection is never silently
 /// inactive (#973 review).
 fn cli_pack_registry(cli: &Cli) -> converter::repair::PackRegistry {
-    let resolution = converter::repair::resolve_pack_registry(cli.registry.as_deref());
-    if matches!(
+    let (registry, warning) = cli_guard(cli.registry.as_deref(), cli.allow_registered_output);
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    registry
+}
+
+/// Resolve the command-line guard and the warning to print when protection cannot be
+/// resolved (#973 review). Factored so the warning mapping and the explicit-registry
+/// behavior are testable without capturing stderr.
+fn cli_guard(
+    explicit: Option<&Path>,
+    allow_registered_output: bool,
+) -> (converter::repair::PackRegistry, Option<&'static str>) {
+    let resolution = converter::repair::resolve_pack_registry(explicit);
+    let warning = guard_warning(&resolution);
+    (
+        converter::repair::PackRegistry::from_resolution(resolution, allow_registered_output),
+        warning,
+    )
+}
+
+/// The visible warning for a resolution that leaves protection inactive (#973 review).
+/// `Empty` means the storage root was found and holds no registry, so nothing is registered
+/// and no warning is due; only `Unresolvable` warns.
+fn guard_warning(resolution: &converter::repair::RegistryResolution) -> Option<&'static str> {
+    matches!(
         resolution,
         converter::repair::RegistryResolution::Unresolvable
-    ) {
-        eprintln!(
-            "warning: registered-pack protection is inactive: no shared storage could be resolved from the current directory; pass --registry <packs.json> to enforce it"
-        );
-    }
-    converter::repair::PackRegistry::from_resolution(resolution, cli.allow_registered_output)
+    )
+    .then_some(
+        "warning: registered-pack protection is inactive: no shared storage could be resolved from the current directory; pass --registry <packs.json> to enforce it",
+    )
 }
 
 fn parse_check(args: impl Iterator<Item = OsString>) -> Result<CheckCli> {
@@ -1914,14 +1949,20 @@ beside the common git directory of the checkout the command runs from, the same 
 rule scripts/workspace.py uses, read directly from the git files. When no registry file exists
 no pack is registered; when no storage root can be determined the command says so on stderr
 and protection is inactive — pass --registry to enforce it. --allow-registered-output is the
-explicit override every refusal names; both options are rejected with --reuse-assets, whose
-rebuild publishes to a new disjoint directory under the shared-storage guard. The published
-manifest records the converter's provenance when it can be determined: converter_revision
-(the git head of the checkout that compiled the binary, read from its git files when the run
-starts — never the directory the command runs from; a checkout that advanced after
-compilation records its current head, so converter_program_sha256, the SHA-256 of the
-running binary, is the exact producing identity). Neither joins any content or
-configuration hash, and workspace.py register-pack copies both into the packs.json entry.
+explicit override every refusal names; both options also apply to --reuse-assets, whose
+rebuild publishes to a new disjoint directory checked before any lock and again at
+publication under the same guard. The published manifest records the converter's provenance
+when it can be determined: converter_revision (the git head of the checkout that compiled
+the binary, read from its git files when the run starts — never the directory the command
+runs from; a checkout that advanced after compilation records its current head, so
+converter_program_sha256, the SHA-256 of the running binary, is the exact producing
+identity). Repair and metadata rebuild re-save a manifest they did not produce, so they
+re-record identity instead of leaving the source producer presented as current: the current
+fields are stamped with the running binary's identity on the command line or cleared on
+library routes, and the source producer is preserved in source_converter_revision and
+source_converter_program_sha256. Neither the current nor the source fields join any content
+or configuration hash, and workspace.py register-pack copies all four into the packs.json
+entry.
 
 While it runs, one status line is redrawn on the terminal, four times a second at most:
 
@@ -1941,7 +1982,8 @@ the existence and size of every file, and with --full their hashes too. Exit cod
 package. Data supplies matching plugins, LOD settings and terrain diffuse inputs; retained
 models, textures and scripts are not refreshed from Data. Use normal conversion after
 changing those source assets. This route does not support MO2 selection; use a normal
-conversion with --mo2-instance. It cannot resume or cooperatively cancel.
+conversion with --mo2-instance. It cannot resume or cooperatively cancel. The
+registered-pack guard and the producer identity described above apply to this route too.
 
 derive-outfits writes only actor-outfits.json and a receipt into an APFS clone of a registered pack,
 from the records the pack already holds. It reads no game data and never writes into a registered pack.
@@ -2193,21 +2235,51 @@ mod tests {
         assert_eq!(cli.registry, None);
         assert!(!cli.allow_registered_output);
         assert!(parse_cli(args(&["Data", "--registry"])).is_err());
-        // The registry options are rejected on the metadata-rebuild branch, where they would
-        // be silently ignored (#973 review).
+        // The registry options apply to the metadata-rebuild branch too: the resolved guard
+        // and the producer identity are passed through to publication instead of being
+        // rejected or silently ignored (#973 review).
         for flag in ["--registry", "--allow-registered-output"] {
             let mut arguments = vec!["Data", "out", "--reuse-assets", "old", flag];
             if flag == "--registry" {
                 arguments.push("packs.json");
             }
-            let error = parse_command(args(&arguments)).unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("do not apply to --reuse-assets metadata rebuilds"),
-                "{flag}: {error}"
-            );
+            let command = parse_command(args(&arguments)).unwrap_or_else(|error| {
+                panic!("{flag} must be accepted on metadata rebuild: {error}")
+            });
+            let Command::Convert(cli) = command else {
+                panic!("{flag}: expected a convert command");
+            };
+            assert!(cli.reuse_assets.is_some(), "{flag}");
+            if flag == "--registry" {
+                assert_eq!(cli.registry, Some(PathBuf::from("packs.json")));
+            } else {
+                assert!(cli.allow_registered_output, "{flag}");
+            }
         }
+    }
+
+    #[test]
+    fn cli_guard_warns_visibly_only_when_protection_cannot_be_resolved() {
+        use converter::repair::RegistryResolution;
+        // Unresolvable maps to a visible warning naming the enforcement option (#973 review).
+        let warning = guard_warning(&RegistryResolution::Unresolvable).expect("warning due");
+        assert!(warning.contains("--registry"), "{warning}");
+        assert!(warning.contains("protection is inactive"), "{warning}");
+        // A found storage root without a registry, and an enforced registry, warn nothing.
+        assert_eq!(guard_warning(&RegistryResolution::Empty), None);
+        assert_eq!(
+            guard_warning(&RegistryResolution::Enforced(PathBuf::from("packs.json"))),
+            None
+        );
+        // An explicit registry is enforced as given, with the override preserved, so the
+        // CLI has an enforcement option even outside a checkout (#973 review).
+        let explicit = PathBuf::from("some packs.json");
+        let (registry, warning) = cli_guard(Some(&explicit), true);
+        assert_eq!(registry.path, Some(explicit));
+        assert!(registry.allow_registered_output);
+        assert_eq!(warning, None);
+        let (registry, _) = cli_guard(Some(Path::new("packs.json")), false);
+        assert!(!registry.allow_registered_output);
     }
 
     #[test]

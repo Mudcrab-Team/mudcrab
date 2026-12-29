@@ -455,6 +455,22 @@ pub struct ConversionManifest {
     /// could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub converter_program_sha256: Option<String>,
+    /// Producer identity this manifest derived from, preserved when a route re-saves a
+    /// source pack's manifest (repair, metadata rebuild) so the source producer is never
+    /// presented as the current one (#974 review).
+    ///
+    /// Reviewer provenance only: like the current fields above, these never join
+    /// `configuration_hash`, the per-kind asset settings proofs or any content hash. The two
+    /// source fields identify one producer as a pair and are only ever filled together, so
+    /// the earliest derived-from producer is kept across repeated re-saves without mixing
+    /// halves from different producers. Absent in manifests written before this field existed
+    /// and when the source recorded no identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_converter_revision: Option<String>,
+    /// SHA-256 of the converter binary that produced the source pack this manifest derives
+    /// from, preserved alongside [`Self::source_converter_revision`] (#974 review).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_converter_program_sha256: Option<String>,
     /// Ordered identities of the runtime schema add-ons used by this pack.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_addons: Vec<crate::records::addons::SchemaAddonIdentity>,
@@ -628,6 +644,33 @@ impl ConversionManifest {
             return Ok(manifest);
         }
         Ok(manifest)
+    }
+
+    /// Re-record producer identity when a route re-saves a manifest it did not produce
+    /// (#974 review). Repair and metadata rebuild load a source pack's manifest and save it
+    /// again, so the source producer's identity must never stay presented as the current
+    /// one: the current fields are stamped with `identity` when the route has one (the
+    /// command line does) and cleared otherwise, and the previous current identity moves
+    /// into the source fields. The source fields identify one producer as a pair, so the
+    /// previous current identity moves in only when neither source field is recorded yet;
+    /// once either is present both stay untouched, and a partial original identity can
+    /// never be completed with a later producer's half across repeated re-saves. A route
+    /// that re-saves without any identity available therefore records no current producer
+    /// rather than a stale one. None of these fields ever joins a content or configuration
+    /// hash.
+    pub fn restamp_producer_identity(&mut self, identity: Option<&ConverterIdentity>) {
+        let previous_revision = self.converter_revision.take();
+        let previous_program = self.converter_program_sha256.take();
+        if let Some(identity) = identity {
+            self.converter_revision = identity.revision.clone();
+            self.converter_program_sha256 = identity.program_sha256.clone();
+        }
+        if self.source_converter_revision.is_none()
+            && self.source_converter_program_sha256.is_none()
+        {
+            self.source_converter_revision = previous_revision;
+            self.source_converter_program_sha256 = previous_program;
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -3411,6 +3454,125 @@ mod tests {
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(document.get("converter_revision").is_none());
         assert!(document.get("converter_program_sha256").is_none());
+    }
+
+    #[test]
+    fn restamp_never_leaves_a_source_producer_presented_as_current() {
+        let identity = |revision: &str, program: &str| ConverterIdentity {
+            revision: Some(revision.to_owned()),
+            program_sha256: Some(program.to_owned()),
+        };
+        let mut manifest = ConversionManifest {
+            converter_revision: Some("source-rev".to_owned()),
+            converter_program_sha256: Some("source-sha".to_owned()),
+            ..Default::default()
+        };
+        // A route with its own identity stamps it and preserves the source producer.
+        manifest.restamp_producer_identity(Some(&identity("current-rev", "current-sha")));
+        assert_eq!(manifest.converter_revision.as_deref(), Some("current-rev"));
+        assert_eq!(
+            manifest.converter_program_sha256.as_deref(),
+            Some("current-sha")
+        );
+        assert_eq!(
+            manifest.source_converter_revision.as_deref(),
+            Some("source-rev")
+        );
+        assert_eq!(
+            manifest.source_converter_program_sha256.as_deref(),
+            Some("source-sha")
+        );
+        // A route without an identity clears the current fields instead of leaving the
+        // source producer presented as current, and still preserves the source identity.
+        let mut manifest = ConversionManifest {
+            converter_revision: Some("source-rev".to_owned()),
+            converter_program_sha256: Some("source-sha".to_owned()),
+            ..Default::default()
+        };
+        manifest.restamp_producer_identity(None);
+        assert_eq!(manifest.converter_revision, None);
+        assert_eq!(manifest.converter_program_sha256, None);
+        assert_eq!(
+            manifest.source_converter_revision.as_deref(),
+            Some("source-rev")
+        );
+        assert_eq!(
+            manifest.source_converter_program_sha256.as_deref(),
+            Some("source-sha")
+        );
+        // Repeated re-saves keep the earliest derived-from producer rather than
+        // overwriting it with the immediate predecessor.
+        manifest.restamp_producer_identity(Some(&identity("second-rev", "second-sha")));
+        assert_eq!(manifest.converter_revision.as_deref(), Some("second-rev"));
+        assert_eq!(
+            manifest.source_converter_revision.as_deref(),
+            Some("source-rev")
+        );
+        // A partial original identity is preserved as a pair: a source that recorded only
+        // a revision (no program hash) must never gain a later producer's program hash, and
+        // the inverse must never gain a later producer's revision (#974 review).
+        for (original_revision, original_program) in
+            [(Some("source-rev"), None), (None, Some("source-sha"))]
+        {
+            let mut manifest = ConversionManifest {
+                converter_revision: original_revision.map(str::to_owned),
+                converter_program_sha256: original_program.map(str::to_owned),
+                ..Default::default()
+            };
+            manifest.restamp_producer_identity(Some(&identity("first-rev", "first-sha")));
+            assert_eq!(
+                manifest.source_converter_revision.as_deref(),
+                original_revision
+            );
+            assert_eq!(
+                manifest.source_converter_program_sha256.as_deref(),
+                original_program
+            );
+            manifest.restamp_producer_identity(Some(&identity("second-rev", "second-sha")));
+            assert_eq!(manifest.converter_revision.as_deref(), Some("second-rev"));
+            assert_eq!(
+                manifest.converter_program_sha256.as_deref(),
+                Some("second-sha")
+            );
+            assert_eq!(
+                manifest.source_converter_revision.as_deref(),
+                original_revision,
+                "source revision must stay the original producer's half"
+            );
+            assert_eq!(
+                manifest.source_converter_program_sha256.as_deref(),
+                original_program,
+                "source program hash must stay the original producer's half"
+            );
+        }
+        // A manifest that never recorded an identity stays identity-free, and the source
+        // fields round-trip through save and load like the current ones (#974).
+        let mut manifest = ConversionManifest::default();
+        manifest.restamp_producer_identity(None);
+        assert_eq!(manifest.source_converter_revision, None);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("conversion-manifest.json");
+        manifest.source_converter_revision = Some("source-rev".to_owned());
+        manifest.source_converter_program_sha256 = Some("source-sha".to_owned());
+        manifest.save(&path).unwrap();
+        let loaded = ConversionManifest::load(&path).unwrap();
+        assert_eq!(
+            loaded.source_converter_revision.as_deref(),
+            Some("source-rev")
+        );
+        assert_eq!(
+            loaded.source_converter_program_sha256.as_deref(),
+            Some("source-sha")
+        );
+        // Old readers keep the old shape when no source identity is recorded.
+        let mut manifest = loaded;
+        manifest.source_converter_revision = None;
+        manifest.source_converter_program_sha256 = None;
+        manifest.save(&path).unwrap();
+        let document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(document.get("source_converter_revision").is_none());
+        assert!(document.get("source_converter_program_sha256").is_none());
     }
 
     #[test]
