@@ -958,8 +958,8 @@ mod tests {
                 [RUNNING],
             )
             .unwrap();
-        assert!(pack.topics().is_empty());
-        assert_eq!(pack.ask(|dialogue| dialogue.menu()).maybe.len(), 1);
+        let menu = pack.ask(|dialogue| dialogue.menu());
+        assert!(matches!(menu.maybe.as_slice(), [(0x301, _)]), "{menu:?}");
     }
 
     #[test]
