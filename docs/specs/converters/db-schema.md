@@ -2546,6 +2546,12 @@ the `INFO` record is in, so `records` cannot tell it. The topic names its quest 
 line without a live `DIAL` topic has no row. The legacy reader does not keep the groups and leaves
 the table empty.
 
+An export of selected records changes a published database in place. It adds two tables that a
+complete export drops, and that readers ignore. `condition_subset_links` keeps the authored target of
+each condition link that is `NULL` because the target is not there, so that the link comes back with
+the target. `info_topics_withdrawn` has the columns of `info_topics` and keeps the rows whose line or
+topic is deleted or has another type. They return to `info_topics` when both exist again.
+
 Top-level `PERK` `CTDA` conditions (even on perks with zero effects) and effects (`PRKE`..`PRKF`)
 whose `PRKE`, effect `DATA`, `EPFT`, `EPF2`, `EPF3`, `EPFD`, `PRKF`, or `CTDA` payload cannot be
 decoded (including missing or non-empty `PRKF`, or missing/rejected required numeric/link/text

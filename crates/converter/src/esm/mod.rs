@@ -351,6 +351,10 @@ impl EsmParser {
     }
 
     /// Merge plugin records with validated slots and EditorID-based game settings.
+    ///
+    /// The records alone do not say which links the reader cleared, so exporting them with
+    /// `exporter::export_to_db` cannot tell such a link from an authored zero. Use
+    /// [`Self::convert_plugins`] for a database, which keeps that information.
     pub fn merge_plugins(plugin_paths: &[PathBuf]) -> Result<HashMap<u32, RawRecord>> {
         let order = load_order::LoadOrder::read(plugin_paths)?;
         Self::merge_plugins_with_load_order(plugin_paths, &order)
@@ -2039,6 +2043,15 @@ fn remap_record_form_ids(
         sections.cleared_effect_links = cleared_perk_effect_links;
         sections.cleared_condition_links = cleared_condition_links;
         (!sections.is_empty()).then_some(sections)
+    } else if record_type != *b"PERK"
+        && condition_lists::removal_joins_lists(&record.subrecords, |index| {
+            malformed_subrecords.binary_search(&index).is_ok()
+        })
+    {
+        Some(perks::PerkRejectedSections {
+            top_level: true,
+            ..perks::PerkRejectedSections::default()
+        })
     } else if !cleared_condition_links.is_empty() {
         Some(perks::PerkRejectedSections {
             cleared_condition_links,
