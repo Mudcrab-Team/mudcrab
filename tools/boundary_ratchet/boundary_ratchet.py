@@ -219,8 +219,6 @@ def find_matching_angle(code: str, start: int) -> int:
 
 
 def cfg_test_spans_for(code: str) -> list[tuple[int, int]]:
-    if "cfg" not in code or "test" not in code:
-        return []
     if _UNWRAP is not None:
         return _UNWRAP.cfg_test_spans(code)
     spans: list[tuple[int, int]] = []
