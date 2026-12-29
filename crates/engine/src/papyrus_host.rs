@@ -5733,7 +5733,10 @@ return Script
         write
             .call::<()>((host.runtime().clone(), quest.clone(), "Pair", 7))
             .unwrap();
-        assert_eq!(quest.raw_get::<Value>("Pair").unwrap(), Value::Nil);
+        assert_eq!(
+            quest.as_table().unwrap().raw_get::<Value>("Pair").unwrap(),
+            Value::Nil
+        );
         let again = proxy(host.lua(), host.runtime(), CONTROL_QUEST, "Quest").unwrap();
         assert_eq!(again, quest, "a quest stays the same object");
         // A script compares its quest with itself.
