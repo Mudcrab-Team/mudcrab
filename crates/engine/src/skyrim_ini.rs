@@ -155,7 +155,7 @@ fn expected_range(section: &str, key: &str) -> Option<String> {
         | ("display", "bsaoenable")
         | ("display", "bsaoapplyfog")
         | ("general", "bcompensateunstableframetime") => Some("0 or 1".into()),
-        ("general", "ifpsclamp") => Some("a whole number from 0 to 65535".into()),
+        ("general", "ifpsclamp") => Some("a whole number".into()),
         ("general", "iunstableframetimehistorysize") => Some("a whole number of at least 3".into()),
         ("display", "freinhardwhitescale")
         | ("display", "ffilmicwhitescale")
@@ -213,7 +213,7 @@ fn is_usable(section: &str, key: &str, raw: &str) -> Option<bool> {
         | ("display", "bsaoenable")
         | ("display", "bsaoapplyfog")
         | ("general", "bcompensateunstableframetime") => Some(parse_flag(raw).is_some()),
-        ("general", "ifpsclamp") => Some(raw.parse::<u16>().is_ok()),
+        ("general", "ifpsclamp") => Some(raw.parse::<i32>().is_ok()),
         ("general", "iunstableframetimehistorysize") => {
             Some(raw.parse::<usize>().is_ok_and(|value| value >= 3))
         }
@@ -405,7 +405,7 @@ impl SkyrimIni {
             }
         }
         if let Some(raw) = self.get("General", "iFPSClamp") {
-            match raw.parse::<u16>() {
+            match raw.parse::<i32>() {
                 Ok(value @ 1..=199) => hdr.fps_clamp = value,
                 Ok(_) => hdr.fps_clamp = 0,
                 Err(_) => eprintln!("warning: ignoring iFPSClamp={raw:?}; expected a whole number"),
@@ -1126,6 +1126,26 @@ Display bUseMultipleLuminanceReferences 1 - -
         let reversed = apply("[Display]\nfGammaMin=1.5\nfGammaMax=0.7\n").retail_hdr;
         assert_eq!(reversed.gamma_min, 0.6);
         assert_eq!(reversed.gamma_max, 1.4);
+
+        for raw in ["-60", "-1", "0", "200", "70000"] {
+            let clamped = apply(&format!("[General]\niFPSClamp={raw}\n")).retail_hdr;
+            assert_eq!(clamped.fps_clamp, 0, "iFPSClamp={raw}");
+        }
+        for valid in [1, 60, 199] {
+            let clamped = apply(&format!("[General]\niFPSClamp={valid}\n")).retail_hdr;
+            assert_eq!(clamped.fps_clamp, valid);
+        }
+        for override_raw in ["-1", "-60", "70000"] {
+            let mut merged = SkyrimIni::default();
+            merged.merge_str("[General]\niFPSClamp=60\n");
+            merged.merge_str(&format!("[General]\niFPSClamp={override_raw}\n"));
+            let mut config = EngineConfig::default();
+            merged.apply_retail_hdr(&mut config);
+            assert_eq!(
+                config.retail_hdr.fps_clamp, 0,
+                "later iFPSClamp={override_raw} must override earlier 60 cleanly"
+            );
+        }
     }
 
     #[test]
