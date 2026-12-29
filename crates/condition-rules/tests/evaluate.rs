@@ -292,6 +292,39 @@ fn swap_with_a_subject_replacing_run_on_is_unsettled() {
 }
 
 #[test]
+fn an_unrecognized_run_on_is_reported_as_that_also_with_a_swap() {
+    let mut item = condition(KNOWN);
+    item.run_on = RunOn::Unrecognized(8);
+    item.flags = Flags::SWAP_SUBJECT_TARGET;
+    assert_eq!(
+        reason(item, BOTH, &answering(1.0)),
+        UnknownReason::RunOn(RunOn::Unrecognized(8))
+    );
+}
+
+#[test]
+fn a_value_that_is_not_finite_has_no_comparison() {
+    let global = FormId(0x5000);
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for operator in (0..=5).map(Operator::from_number) {
+            let mut item = condition(KNOWN);
+            item.operator = operator;
+            assert_eq!(
+                reason(item.clone(), BOTH, &answering(value)),
+                UnknownReason::Fact("a finite answer")
+            );
+            item.comparison = Comparison::Global(global);
+            let mut facts = answering(1.0);
+            facts.globals.insert(global, value);
+            assert_eq!(
+                reason(item, BOTH, &facts),
+                UnknownReason::Fact("a finite comparison value")
+            );
+        }
+    }
+}
+
+#[test]
 fn an_empty_list_passes_without_asking() {
     let facts = answering(0.0);
     assert_eq!(evaluate(&[], Scope::default(), &facts).strict(), Ok(true));
