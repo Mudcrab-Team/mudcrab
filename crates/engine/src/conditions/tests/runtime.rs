@@ -1424,6 +1424,48 @@ fn typed_scenarios_supply_each_activity_and_slot_with_its_own_parameters() {
 }
 
 #[test]
+fn a_scenario_hides_only_the_live_readings_that_it_replaces() {
+    use condition_rules::Facts;
+    let sources = sources();
+    let [a, b] = [INSIDE, OUTSIDE].map(FormId);
+    let mut runtime = RuntimeConditions::default();
+    let live = runtime.inputs_mut().activity_mut();
+    live.camera_target = Some(b);
+    live.last_mount = Some(Some(a));
+    live.events.insert(2, b);
+    live.visible.insert(a, [Some(true), None]);
+    live.visible.insert(b, [Some(false), Some(true)]);
+    let actor = live.references.entry(a).or_default();
+    actor.current_speed = Some(5.0);
+    actor.velocity = [Some(1.0), Some(2.0), None];
+    let ask = |args: &[&str], id, raw| {
+        let scenario = scenario::console_scenario(args).unwrap().unwrap();
+        let facts = EngineFacts::new(&sources.connection, None, None)
+            .with_providers(&runtime)
+            .with_scenario(scenario);
+        let mut test = item(id);
+        test.parameters[0].raw = Some(raw);
+        let subject = Some(a);
+        Functions(&facts).function(Call {
+            item: &test,
+            scope: Scope {
+                subject,
+                ..Scope::default()
+            },
+        })
+    };
+    let other = ["protected.200=1", "velocity.200.X=9"];
+    assert_eq!(ask(&other, 683, 0), Ok(5.0));
+    assert_eq!(ask(&other, 446, 88), Ok(9.0));
+    assert_eq!(ask(&other, 446, 89), Ok(2.0));
+    assert_eq!(ask(&other, 339, 0), Ok(1.0));
+    assert_eq!(ask(&["last-mount=none"], 339, 0), Ok(0.0));
+    // The camera of the scenario goes before the live one.
+    assert_eq!(ask(&other, 522, 0), Ok(0.0));
+    assert_eq!(ask(&["camera=200"], 522, 0), Ok(1.0));
+}
+
+#[test]
 fn captured_activity_is_immutable_and_forgets_incoming_links_on_removal() {
     let sources = sources();
     let mut world = World::new();

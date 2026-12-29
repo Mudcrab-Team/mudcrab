@@ -399,9 +399,9 @@ pub struct RecordCache {
     givers: RefCell<Option<Option<Rc<Givers>>>>,
     /// The items that a leveled list can give.
     leveled_items: RefCell<HashMap<u32, Rc<HashSet<u32>>>>,
-    /// Memoized authored `start_items` results when `scripts` is `None`.
+    /// Memoized authored `start_items` results, which nothing at run time changed.
     start_items: RefCell<HashMap<(u32, u32), Option<u32>>>,
-    /// Memoized authored `faction_rank` results when `scripts` is `None`.
+    /// Memoized authored `faction_rank` results, which nothing at run time changed.
     faction_ranks: RefCell<HashMap<(u32, u32), Option<Option<i8>>>>,
     relationships: RefCell<Option<Relationships>>,
     /// The types of the records and the authored base records of the references that were asked.
@@ -1167,12 +1167,18 @@ impl<'a> EngineFacts<'a> {
             if !giver.with_game && !changed.is_some_and(|quest| quest.running) {
                 return false;
             }
-            let forced = self
-                .scripts
-                .and_then(|scripts| scripts.aliases.get(&(giver.quest, giver.alias)));
-            match forced {
-                Some(None) => return false,
-                Some(Some(forced)) if *forced == reference.0 => return true,
+            let key = (FormId(giver.quest), giver.alias);
+            let filled = self
+                .binding(|c| c.aliases.get(&key).copied())
+                .map(|holder| holder.map(|holder| holder.0))
+                .or_else(|| {
+                    let scripts = self.scripts?;
+                    scripts.aliases.get(&(giver.quest, giver.alias)).copied()
+                });
+            match filled {
+                Some(Some(holder)) if holder == reference.0 => return true,
+                // Whoever was in the alias before can still have its items.
+                Some(_) if !matches!(gift, Gift::Item(_)) => return false,
                 _ => {}
             }
             match giver.holder {
@@ -1344,13 +1350,13 @@ impl<'a> EngineFacts<'a> {
     /// How many items of a kind a reference has before a script gives it some. `None` when a
     /// leveled list, an outfit or a quest can add one.
     pub(crate) fn start_items(&self, reference: FormId, item: FormId) -> Option<u32> {
-        if self.scripts.is_none()
+        if self.is_authored()
             && let Some(&cached) = self.cache.start_items.borrow().get(&(reference.0, item.0))
         {
             return cached;
         }
         let result = self.compute_start_items(reference, item);
-        if self.scripts.is_none() {
+        if self.is_authored() {
             self.cache
                 .start_items
                 .borrow_mut()
@@ -2039,6 +2045,11 @@ impl EngineFacts<'_> {
             .or_else(|| read(self.providers?.inputs.activity()?))
     }
 
+    /// Whether the answers come from the records alone, and can be kept for other questions.
+    fn is_authored(&self) -> bool {
+        self.scripts.is_none() && self.scenario.is_none() && self.providers.is_none()
+    }
+
     fn opponent(&self, actor: FormId) -> Option<FormId> {
         self.scenario
             .as_ref()
@@ -2064,10 +2075,7 @@ impl GameState for EngineFacts<'_> {
             261 => self.parent_query(query),
             465 | 497 => self.inventory_query(query),
             447 | 571 | 572 | 645 | 675 => RuntimeInputs::default().answer(query),
-            _ => match self.activity_context() {
-                Some(context) => context.answer(self, query),
-                None => ActivityContext::default().answer(self, query),
-            },
+            _ => self.activity_answer(query),
         }
     }
 
@@ -2540,7 +2548,7 @@ impl GameState for EngineFacts<'_> {
             };
             return Some(Some(i8::try_from(*rank).ok()?)); // silent-ok: a rank outside the format is no answer.
         }
-        if self.scripts.is_none()
+        if self.is_authored()
             && let Some(&cached) = self.cache.faction_ranks.borrow().get(&key)
         {
             return cached;
@@ -2558,7 +2566,7 @@ impl GameState for EngineFacts<'_> {
             // The rank that an alias gives is not known.
             (!self.may_be_given(reference, Gift::Faction(faction.0))).then_some(None)
         })();
-        if self.scripts.is_none() {
+        if self.is_authored() {
             self.cache.faction_ranks.borrow_mut().insert(key, result);
         }
         result
@@ -3215,7 +3223,7 @@ impl GameState for EngineFacts<'_> {
         let [a, b, c, d] = parameters[0].raw?.to_le_bytes();
         let operation = u16::from_le_bytes([a, b]);
         let index = u16::from_le_bytes([c, d]);
-        let member = *self.activity_context()?.story.get(&(scope.quest, index))?;
+        let member = self.binding(|c| c.story.get(&(scope.quest, index)).copied())?;
         if let StoryMember::Number(value) = member {
             return (operation == 2 && value.is_finite()).then_some(value);
         }
@@ -3248,20 +3256,18 @@ impl GameState for EngineFacts<'_> {
             RunOn::EventData => {
                 let index = call.item.run_on_argument;
                 if let Ok(member) = u16::try_from(index)
-                    && let Some(value) = self
-                        .activity_context()
-                        .and_then(|c| c.story.get(&(call.scope.quest, member)))
+                    && let Some(value) =
+                        self.binding(|c| c.story.get(&(call.scope.quest, member)).copied())
                 {
                     return match value {
-                        StoryMember::Reference(id) => Ok(Some(*id)),
+                        StoryMember::Reference(id) => Ok(Some(id)),
                         _ => unknown,
                     };
                 }
                 self.scenario
                     .as_ref()
-                    .and_then(|s| s.events.get(&index))
-                    .or_else(|| self.activity_context()?.events.get(&index))
-                    .copied()
+                    .and_then(|s| s.events.get(&index).copied())
+                    .or_else(|| self.binding(|c| c.events.get(&index).copied()))
                     .map_or(unknown, |id| Ok(Some(id)))
             }
             RunOn::QuestAlias => {
@@ -4166,6 +4172,19 @@ mod tests {
         assert_eq!(answers(&facts, CORPSE), (Some(None), Some(0)));
         assert!(facts.may_be_given(FormId(ALIVE), Gift::Keyword(VOICE)));
         assert!(!facts.may_be_given(FormId(ALIVE), Gift::Keyword(NORD)));
+
+        // Someone else is in the alias now. The first one can still have the item. An answer for
+        // that moment is not kept for the others.
+        let filled = format!("alias.180.0={CORPSE:X}");
+        let scenario = scenario::console_scenario(&[&filled]).unwrap().unwrap();
+        let mut other = EngineFacts::new(&connection, None, None).with_scenario(scenario);
+        other.cache = Rc::clone(&facts.cache);
+        for _ in 0..2 {
+            assert_eq!(answers(&other, ALIVE), (Some(None), None));
+            assert_eq!(answers(&other, CORPSE), (None, None));
+            assert_eq!(answers(&facts, ALIVE), (None, None));
+            assert_eq!(answers(&facts, CORPSE), (Some(None), Some(0)));
+        }
 
         // A script started the second quest.
         let mut scripts = WorldState::default();
@@ -5282,6 +5301,37 @@ mod tests {
         assert_eq!(empty(GUARD), Some(true));
         assert_eq!(facts.null_package_data(scope, 8), None);
         assert_eq!(facts.null_package_data(scope, 99), None);
+        // The input for the actor itself needs the one that runs the package.
+        let sights = ["sight.200.200=1", "sight.201.201=1"];
+        let scenario = scenario::console_scenario(&sights).unwrap().unwrap();
+        let seen = EngineFacts::new(&connection, None, None).with_scenario(scenario);
+        let sees = |run_on, subject, input| {
+            let item = ConditionItem {
+                function: 27,
+                parameters: [
+                    Parameter {
+                        raw: Some(input),
+                        ..Parameter::default()
+                    },
+                    Parameter::default(),
+                ],
+                operator: Operator::Equal,
+                comparison: Comparison::Value(0.0),
+                flags: Flags::USE_PACKAGE_DATA,
+                run_on,
+                reference: None,
+                run_on_argument: 0,
+            };
+            let scope = Scope {
+                subject: Some(FormId(subject)),
+                ..scope
+            };
+            use condition_rules::Facts;
+            Functions(&seen).function(Call { item: &item, scope })
+        };
+        assert_eq!(sees(RunOn::Subject, INSIDE, 6), Ok(1.0));
+        assert!(sees(RunOn::Target, OUTSIDE, 6).is_err());
+        assert_eq!(sees(RunOn::Target, OUTSIDE, 8), Ok(1.0));
         let references = [6, 7, 8, 2].map(|input| facts.package_reference(scope, input));
         assert_eq!(
             references,

@@ -1225,6 +1225,8 @@ pub struct RuntimeQuery<'a> {
     pub uses_aliases: bool,
     /// Reference arguments name package inputs.
     pub uses_package_data: bool,
+    /// Whether the subject is still the actor that runs the package, after run-on and swap.
+    pub subject_runs_package: bool,
 }
 
 /// Answers the functions of [`ConditionFunction`] from a [`GameState`].
@@ -1242,6 +1244,7 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                 parameters: &call.item.parameters,
                 uses_aliases: flags.contains(Flags::USE_ALIASES),
                 uses_package_data: flags.contains(Flags::USE_PACKAGE_DATA),
+                subject_runs_package: subject_runs_package(call.item),
             })?;
             return if value.is_finite() {
                 Ok(value)
