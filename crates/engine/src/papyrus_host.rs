@@ -582,8 +582,7 @@ impl PapyrusHost {
         };
         let hook = parts.clone();
         let attach = lua.create_function(move |lua, (runtime, quest): (Table, u32)| {
-            hook.host(lua, runtime).attach_wanted_quest(quest);
-            Ok(())
+            Ok(hook.host(lua, runtime).attach_wanted_quest(quest))
         })?;
         runtime_table.set("attach_scripts", attach)?;
         bind_natives(&lua, &runtime_table, &parts)?;
@@ -665,10 +664,10 @@ impl PapyrusHost {
     }
 
     /// Attach the scripts of a quest because another script needs them. The list of allowed scripts
-    /// is only about what the engine attaches by itself.
-    fn attach_wanted_quest(&self, quest: u32) {
+    /// is only about what the engine attaches by itself. Returns false when a later call can do more.
+    fn attach_wanted_quest(&self, quest: u32) -> bool {
         if self.is_attached(quest) || self.forms.record_type(quest).as_deref() != Some("QUST") {
-            return;
+            return true;
         }
         if self.depth.get() >= MAX_STAGE_DEPTH {
             self.note_once(
@@ -677,7 +676,7 @@ impl PapyrusHost {
                     "quest {quest:08X} attaches inside {MAX_STAGE_DEPTH} nested calls; its scripts are left out"
                 ),
             );
-            return;
+            return false;
         }
         let depth = self.depth.get();
         self.depth.set(depth + 1);
@@ -689,6 +688,7 @@ impl PapyrusHost {
                 format!("script {script} of quest {quest:08X} is missing: {reason}"),
             );
         }
+        true
     }
 
     /// Copy the numbers in the variables of all attached scripts, for conditions that ask for them.
@@ -742,6 +742,18 @@ impl PapyrusHost {
         state.running = false;
         state.stages_done.extend(&stages);
         self.world().quests.insert(quest, state);
+        self.forget_updates(quest);
+        for stage in stages {
+            self.run_stage(quest, stage);
+        }
+        // The functions of the last stages can set timers too, or start the quest again.
+        if !quest_now(&self.world(), &*self.forms, quest).running {
+            self.forget_updates(quest);
+        }
+    }
+
+    /// End the timers of a quest and its aliases.
+    fn forget_updates(&self, quest: u32) {
         if let Ok(forget) = self.runtime.get::<Function>("forget_updates")
             && let Err(error) = forget.call::<()>((self.runtime.clone(), quest))
         {
@@ -749,9 +761,6 @@ impl PapyrusHost {
                 "error",
                 format!("cannot end the timers of a quest: {error}"),
             );
-        }
-        for stage in stages {
-            self.run_stage(quest, stage);
         }
     }
 
@@ -5520,6 +5529,90 @@ return Script
         assert_eq!(value("Word").to_string().unwrap(), "");
         assert_eq!(value("Who"), Value::Nil);
         assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_script_waits_for_the_hours_of_the_game() {
+        let dir = fixture_dir();
+        more_natives(dir.path(), &[("Utility", "", &[("WaitGameTime", 1)])]);
+        let host = host_with(dir.path(), base_forms(), true);
+        let start = |name: &str, hours: f64| {
+            let runtime = host.runtime().clone();
+            let chunk = format!(
+                "return function(rt) rt:spawn('{name}', function() \
+                 rt:call_static('Utility', 'WaitGameTime', {{{hours}}}) \
+                 rt.woke = (rt.woke or '') .. '{name}' end) end"
+            );
+            let spawn: Function = host.lua().load(chunk).eval().unwrap();
+            spawn.call::<()>(runtime).unwrap();
+        };
+        let woke = || {
+            let woke: Option<String> = host.runtime().get("woke").unwrap();
+            woke.unwrap_or_default()
+        };
+        host.set_game_time(0.0, 23.5);
+        start("b", 1.0);
+        start("a", 0.75);
+        // Real time does not count, and the clock of the game can stand still.
+        host.advance(10_000.0);
+        host.set_game_time(0.0, 23.5);
+        assert_eq!(woke(), "");
+        // The wait goes on after midnight.
+        host.set_game_time(1.0, 0.25);
+        assert_eq!(woke(), "a");
+        host.set_game_time(1.0, 0.5);
+        assert_eq!(woke(), "ab");
+        assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_stopped_quest_keeps_no_timer() {
+        for (restarts, timers) in [(false, 0), (true, 1)] {
+            let dir = fixture_dir();
+            let restart = match restarts {
+                true => "self.__runtime:native(self, \"Start\", {})",
+                false => "",
+            };
+            // Both the first event and the last stage set the timer.
+            let set = "self.__runtime:register_update(self, 5, false)";
+            let more = format!(
+                "Script[\"OnInit\"] = function(self) {set} end\n\
+                 Script[\"End\"] = function(self) {restart} {set} end\n"
+            );
+            let forms = staged_quest(dir.path(), &[(200, "End", 9)], &more);
+            let host = host_with(dir.path(), forms, true);
+            host.world().quests.insert(
+                CONTROL_QUEST,
+                QuestState {
+                    running: true,
+                    ..QuestState::default()
+                },
+            );
+            call(&host, CONTROL_QUEST, "Quest", "Stop", &[]);
+            let updates: Table = host.runtime().get("updates").unwrap();
+            assert_eq!(updates.pairs::<Value, Value>().count(), timers);
+            assert_eq!(errors(&host), Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn a_quest_that_was_refused_attaches_later() {
+        let dir = fixture_dir();
+        let forms = staged_quest(dir.path(), &[], "");
+        let host = host_with(dir.path(), forms, false);
+        let quest = proxy(host.lua(), host.runtime(), CONTROL_QUEST, "Quest").unwrap();
+        let note = || {
+            let method: Function = host.runtime().get("call_method").unwrap();
+            let args = host.lua().create_sequence_from([4]).unwrap();
+            let call = (host.runtime().clone(), quest.clone(), "Note", args);
+            method.call::<Value>(call).unwrap()
+        };
+        host.depth.set(MAX_STAGE_DEPTH);
+        note();
+        assert!(!host.is_attached(CONTROL_QUEST));
+        host.depth.set(0);
+        note();
+        assert!(host.is_attached(CONTROL_QUEST));
     }
 
     #[test]

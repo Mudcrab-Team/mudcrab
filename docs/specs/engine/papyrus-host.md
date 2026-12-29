@@ -130,6 +130,7 @@ entry into script code is a coroutine, so a wait suspends one script and nothing
 | Quest | `SetObjectiveDisplayed`, `SetObjectiveCompleted`, `SetObjectiveFailed`, the questions for them, `CompleteAllObjectives` | the state of each objective, and a notice on the screen ([quests](quests.md)) |
 | Form, Alias, ActiveMagicEffect | `RegisterForUpdate`, `RegisterForSingleUpdate`, `UnregisterForUpdate` | the scheduler |
 | Utility | `Wait`, `WaitMenuMode` | suspend the calling script |
+| Utility | `WaitGameTime` | suspends the calling script for hours of the game. While the time of the game is unknown it logs a fault and does not wait |
 | Form, Alias, ActiveMagicEffect | `RegisterForUpdateGameTime`, `RegisterForSingleUpdateGameTime`, `UnregisterForUpdateGameTime` | timers in hours of the game. After a long time comes one update. A quest that stops ends its timers and those of its aliases |
 | Utility | `RandomInt`, `RandomFloat`, `GetCurrentGameTime` | random numbers, and the days since the start of the game |
 | Debug | `Trace`, `Notification`, `OpenUserLog`, `TraceUser`, `CloseUserLog` | log lines. A user log has no file of its own |

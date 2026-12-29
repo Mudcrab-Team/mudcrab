@@ -1078,11 +1078,7 @@ impl<'a> EngineFacts<'a> {
     /// leveled list, an outfit or a quest can add one.
     pub(crate) fn start_items(&self, reference: FormId, item: FormId) -> Option<u32> {
         if self.scripts.is_none()
-            && let Some(&cached) = self
-                .cache
-                .start_items
-                .borrow()
-                .get(&(reference.0, item.0))
+            && let Some(&cached) = self.cache.start_items.borrow().get(&(reference.0, item.0))
         {
             return cached;
         }
@@ -1430,8 +1426,12 @@ impl<'a> EngineFacts<'a> {
 
     /// Whether a form has a keyword. A placed reference also has the ones of its base record.
     pub fn form_has_keyword(&self, form: u32, keyword: u32) -> Option<bool> {
+        // The pack has no record for the reference of the player.
+        if form == PLAYER_REFERENCE {
+            return self.has_keyword(FormId(form), FormId(keyword));
+        }
         let kind = self.record_type(form)?;
-        if kind == "ACHR" || kind == "REFR" || form == PLAYER_REFERENCE {
+        if kind == "ACHR" || kind == "REFR" {
             return self.has_keyword(FormId(form), FormId(keyword));
         }
         Some(self.fields(form, &kind)?.links(b"KWDA").contains(&keyword))

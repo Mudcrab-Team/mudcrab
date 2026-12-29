@@ -25,6 +25,7 @@ function Runtime.new()
         clock = 0,
         -- Timers in the time of the game, which is not known before the first frame.
         game_updates = {},
+        game_sleepers = {},
         hours = nil,
         strict_natives = false,
     }, Runtime)
@@ -210,7 +211,8 @@ function Runtime:scripts_of(value)
     if self.attach_scripts ~= nil and not self.attach_asked[form_id]
         and self:inherits(value.__name, "Quest") then
         self.attach_asked[form_id] = true
-        self.attach_scripts(self, form_id)
+        -- The host refuses inside too many nested calls. A later call can try again.
+        if self.attach_scripts(self, form_id) == false then self.attach_asked[form_id] = nil end
     end
     return self.objects[form_id] or {}
 end
@@ -530,8 +532,17 @@ function Runtime:resume(thread, label)
         return
     end
     if coroutine.status(thread) == "suspended" then
-        local seconds = type(request) == "table" and tonumber(request.wait) or 0
         self.sequence = self.sequence + 1
+        if type(request) == "table" and request.until_hours ~= nil then
+            self.game_sleepers[#self.game_sleepers + 1] = {
+                thread = thread,
+                label = label,
+                wake = request.until_hours,
+                sequence = self.sequence,
+            }
+            return
+        end
+        local seconds = type(request) == "table" and tonumber(request.wait) or 0
         self.sleepers[#self.sleepers + 1] = {
             thread = thread,
             label = label,
@@ -550,26 +561,32 @@ end
 
 function Runtime:advance(seconds)
     self.clock = self.clock + (seconds or 0)
+    self:wake_sleepers("sleepers", self.clock)
+    self:fire_updates(self.updates, self.clock, "OnUpdate")
+end
+
+-- Go on with every script whose wait is over.
+function Runtime:wake_sleepers(list, now)
     local due, waiting = {}, {}
-    for _, entry in ipairs(self.sleepers) do
-        if entry.wake <= self.clock then
+    for _, entry in ipairs(self[list]) do
+        if entry.wake <= now then
             due[#due + 1] = entry
         else
             waiting[#waiting + 1] = entry
         end
     end
-    self.sleepers = waiting
+    self[list] = waiting
     table.sort(due, by_time_then_order)
     for _, entry in ipairs(due) do
         self:resume(entry.thread, entry.label)
     end
-    self:fire_updates(self.updates, self.clock, "OnUpdate")
 end
 
 -- Tell the scripts the time of the game in hours. However much time passed, an update comes
 -- once (Creation Kit wiki, OnUpdateGameTime - Form, revision 25692).
 function Runtime:set_game_time(hours)
     self.hours = hours
+    self:wake_sleepers("game_sleepers", hours)
     self:fire_updates(self.game_updates, hours, "OnUpdateGameTime")
 end
 
@@ -633,6 +650,16 @@ function Runtime:wait(seconds)
     return nil
 end
 
+-- Utility.WaitGameTime suspends the calling script thread for hours of the game.
+function Runtime:wait_game_time(hours)
+    if not coroutine.isyieldable() then
+        return self:fault("Utility.WaitGameTime called outside a script thread; the wait was skipped")
+    end
+    if self.hours == nil then return self:fault("the time of the game is not known yet") end
+    coroutine.yield({ until_hours = self.hours + math.max(0, tonumber(hours) or 0) })
+    return nil
+end
+
 -- A form has one timer for all its scripts. An alias has its own.
 function Runtime:timer_key(target)
     if rawget(target, "__alias_id") ~= nil then return target end
@@ -677,6 +704,7 @@ function Runtime:register_builtin_natives()
     end
     self:register_native("Utility", "Wait", function(_, seconds) return runtime:wait(seconds) end)
     self:register_native("Utility", "WaitMenuMode", function(_, seconds) return runtime:wait(seconds) end)
+    self:register_native("Utility", "WaitGameTime", function(_, hours) return runtime:wait_game_time(hours) end)
     -- Form, Alias and ActiveMagicEffect each declare their own update natives.
     for _, class_name in ipairs({ "Form", "Alias", "ActiveMagicEffect" }) do
         self:register_native(class_name, "RegisterForUpdate", function(target, interval)
