@@ -939,6 +939,7 @@ fn a_supplied_combat_target_changes_only_the_observed_actors_activity() {
 #[test]
 fn a_fight_without_a_named_opponent_leaves_its_target_and_group_open() {
     let sources = sources();
+    insert(&sources.connection, INSIDE, "ACHR", vec![]);
     insert(&sources.connection, OUTSIDE, "ACHR", vec![]);
     let scenario = scenario::console_scenario(&[
         "in-combat.200=1",
@@ -969,6 +970,7 @@ fn a_fight_without_a_named_opponent_leaves_its_target_and_group_open() {
 #[test]
 fn a_dead_actor_has_an_unknown_killer() {
     let sources = sources();
+    insert(&sources.connection, INSIDE, "ACHR", vec![]);
     let scenario = scenario::console_scenario(&["dead.200=1"])
         .unwrap()
         .unwrap();

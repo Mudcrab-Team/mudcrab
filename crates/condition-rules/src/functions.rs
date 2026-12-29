@@ -1902,14 +1902,14 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             }
             ConditionFunction::Activity(activity) => {
                 // A question about something in particular needs to name it.
-                match activity {
-                    Activity::Killer | Activity::FurnitureReference => {
-                        reference(game, call)?;
-                    }
-                    Activity::FurnitureObject | Activity::CombatTargetKeyword => {
-                        record(call, 0)?;
-                    }
-                    _ => {}
+                if matches!(activity, Activity::Killer | Activity::FurnitureReference) {
+                    reference(game, call)?;
+                }
+                if matches!(
+                    activity,
+                    Activity::FurnitureObject | Activity::CombatTargetKeyword
+                ) {
+                    record(call, 0)?;
                 }
                 // Not 0: a fight that the actor ignores does not count.
                 let not_ignored = activity == Activity::InCombat && number(call, 0)? != 0;
