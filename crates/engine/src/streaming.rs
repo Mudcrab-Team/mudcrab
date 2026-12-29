@@ -3848,7 +3848,7 @@ fn track_asset_readiness(
     scene_extras: Query<&GltfSceneExtras>,
     primitives: RenderPrimitiveQuery,
     transforms: Query<(&Transform, &GlobalTransform)>,
-    images: Res<Assets<Image>>,
+    mut images: ResMut<Assets<Image>>,
     world_assets: Res<Assets<WorldAsset>>,
     mut fallback_assets: ResMut<DiagnosticFallbackAssets>,
     mut static_cache: ResMut<StaticCollisionCache>,
@@ -3974,6 +3974,24 @@ fn track_asset_readiness(
                 commands.entity(entity).remove::<PendingAssetProfile>();
                 completed_this_scan += 1;
                 continue;
+            }
+            if !profile.decodes_colour_srgb()
+                && let Some(palette_materials) = palettes.1.as_deref()
+            {
+                for descendant in children.iter_descendants(entity) {
+                    if let Some(palette_handle) = palettes
+                        .0
+                        .get(descendant)
+                        .ok()
+                        .and_then(effect_palette_handle)
+                        && let Some(material) = palette_materials.get(palette_handle)
+                    {
+                        crate::nif_material::retag_effect_palette_to_raw_texels(
+                            material,
+                            &mut images,
+                        );
+                    }
+                }
             }
             let validation = validate_spawned_asset(
                 entity,
@@ -5232,11 +5250,8 @@ pub(crate) fn validate_standard_material(
     Ok(validated)
 }
 
-/// Validates the standard half of an effect palette material, then its palette. The standard half
-/// follows the profile's colour space; the palette does not, because the converter publishes it at
-/// a plain path rather than under a `.opensky-srgb` alias, and Bevy keys images by path. Both
-/// profiles therefore sample the palette through an sRGB view until a pack publishes an alias for
-/// it.
+/// Validates the standard half of an effect palette material, then its palette. Both follow the
+/// profile's colour space (`sRGB` under `mudcrab`, linear/UNORM under `skyrim`).
 pub(crate) fn validate_effect_palette_material(
     material: &EffectPaletteMaterial,
     images: &Assets<Image>,
@@ -5244,7 +5259,7 @@ pub(crate) fn validate_effect_palette_material(
 ) -> Result<usize, String> {
     let validated = validate_standard_material(&material.base, images, colour_srgb)?;
     if let Some(palette) = material.extension.palette() {
-        validate_material_image("palette", palette, true, images)?;
+        validate_material_image("palette", palette, colour_srgb, images)?;
         Ok(validated + 1)
     } else {
         Ok(validated)
@@ -10179,7 +10194,7 @@ mod tests {
         );
         assert_eq!(
             validate_effect_palette_material(
-                &material(srgb.clone(), linear.clone()),
+                &material(linear.clone(), linear.clone()),
                 &images,
                 false
             ),
@@ -10195,7 +10210,7 @@ mod tests {
             .contains("palette image color space mismatch")
         );
         assert!(
-            validate_effect_palette_material(&material(linear.clone(), linear), &images, false)
+            validate_effect_palette_material(&material(srgb.clone(), linear), &images, false)
                 .unwrap_err()
                 .contains("palette image color space mismatch")
         );
