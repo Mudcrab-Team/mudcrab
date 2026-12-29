@@ -3144,7 +3144,7 @@
           "path": "crates/engine/src/world/environment/interior.rs"
         },
         {
-          "anchor": "the same). The far clamp above 163,840 and the clip distance are not applied.",
+          "anchor": "draws no fog. The clip distance is reported only and is not applied.",
           "path": "docs/specs/engine/interior-environment.md"
         }
       ],
@@ -3245,7 +3245,7 @@
           "path": "crates/engine/src/world/environment/interior.rs"
         },
         {
-          "anchor": "near_color: lighting.fog_near_color.unwrap_or([0; 3]),",
+          "anchor": "near_color: lighting.fog_near_color,",
           "path": "crates/engine/src/world/environment/interior.rs"
         },
         {
@@ -3276,7 +3276,7 @@
           "path": "crates/engine/src/world/environment/interior.rs"
         },
         {
-          "anchor": "let far = lighting.fog_far.unwrap_or(0.0);",
+          "anchor": "let far = match self.far {",
           "path": "crates/engine/src/world/environment/interior.rs"
         },
         {
@@ -3330,7 +3330,7 @@
           "path": "crates/engine/src/world/environment/interior.rs"
         },
         {
-          "anchor": "let near = lighting.fog_near.unwrap_or(0.0);",
+          "anchor": "let near = match self.near {",
           "path": "crates/engine/src/world/environment/interior.rs"
         },
         {
