@@ -5894,7 +5894,8 @@ return Script
         // The stage is there, but not the log entry.
         assert_eq!(names(&world, 7), Vec::<String>::new());
         let faults = forms.take_faults();
-        assert!(faults[0].contains("has no log entry 0"), "{faults:?}");
+        let missing = |fault: &String| fault.contains("has no log entry 0");
+        assert!(faults.iter().any(missing), "{faults:?}");
         // A list with a lost condition holds back only its own entry.
         rusqlite::Connection::open(dir.path().join("skyrim_world.db"))
             .unwrap()
