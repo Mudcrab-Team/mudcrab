@@ -535,7 +535,9 @@ impl<'a> Dialogue<'a> {
         if answer.0 != Verdict::False {
             for list in load_lists(self.facts.connection(), quest)? {
                 let after = list.after.as_ref().map(|(tag, _)| tag.as_str());
-                if after.is_some_and(|tag| BEFORE_QUEST_CONDITIONS.contains(&tag)) {
+                // Conditions that were lost without their place can be the ones of the dialogue.
+                let lost = after.is_none() && list.items.is_none();
+                if lost || after.is_some_and(|tag| BEFORE_QUEST_CONDITIONS.contains(&tag)) {
                     let (verdict, missing) = self.passes(list.items.as_deref(), quest);
                     answer = (answer.0.and(verdict), join(&answer.1, &missing));
                 }
@@ -942,6 +944,22 @@ mod tests {
         // Nobody needs to know whether the quest runs when the line cannot pass.
         pack.passes(0x322, false);
         assert_eq!(pack.ask(|dialogue| dialogue.menu()).maybe, []);
+    }
+
+    #[test]
+    fn lost_quest_conditions_leave_its_dialogue_open() {
+        let pack = Pack::new();
+        pack.branch(0x300, TOP_LEVEL, RUNNING, 50.0);
+        pack.line(0x302, 0x301, 0, vec![]);
+        assert_eq!(pack.topics(), [0x301]);
+        pack.0
+            .execute(
+                "INSERT INTO condition_lists VALUES (?1, 'QUST', 0, NULL, NULL, 0)",
+                [RUNNING],
+            )
+            .unwrap();
+        assert!(pack.topics().is_empty());
+        assert_eq!(pack.ask(|dialogue| dialogue.menu()).maybe.len(), 1);
     }
 
     #[test]
