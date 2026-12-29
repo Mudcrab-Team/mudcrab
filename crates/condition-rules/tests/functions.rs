@@ -1234,6 +1234,34 @@ fn functions_about_clothes_places_and_doors() {
         ask(584, form(OTHER), number(0)),
         Err(UnknownReason::Unsettled(_))
     ));
+    // Only here an empty reference is the target.
+    let angle = condition(584, number(0), number(i32::from(b'X')));
+    let turned = |target| {
+        let scope = Scope { target, ..SCOPE };
+        Functions(&Yard).function(Call {
+            item: &angle,
+            scope,
+        })
+    };
+    assert_eq!(turned(Some(OTHER)), Ok(355.0));
+    assert!(matches!(turned(None), Err(UnknownReason::Unsettled(_))));
+    // Both changes together leave the actor that runs the package.
+    let mut input = condition(611, number(1), none());
+    let scope = Scope {
+        package: Some(RECORD),
+        ..SCOPE
+    };
+    for (run_on, flags, known) in [
+        (RunOn::Subject, Flags(0), true),
+        (RunOn::Target, Flags::SWAP_SUBJECT_TARGET, true),
+        (RunOn::Target, Flags(0), false),
+        (RunOn::Subject, Flags::SWAP_SUBJECT_TARGET, false),
+    ] {
+        (input.run_on, input.flags) = (run_on, flags);
+        let item = &input;
+        let answer = Functions(&Yard).function(Call { item, scope });
+        assert_eq!(answer.is_ok(), known, "{run_on:?} {flags:?}");
+    }
     let item = condition(487, none(), none());
     assert_eq!(
         Functions(&Yard).function(Call {
