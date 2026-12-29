@@ -499,7 +499,21 @@ function Runtime:proxy(form_id, class_name)
     local list = self.objects[form_id]
     if class_name ~= "Quest" and list ~= nil and list[1] ~= nil then return list[1] end
     local proxy = self.proxies[form_id]
-    if proxy ~= nil then return proxy end
+    if proxy ~= nil then
+        -- Who asked first can have known less about the form, such as that an actor is an object.
+        local held = proxy.__name
+        if type(held) == "string" and string.lower(held) ~= string.lower(class_name)
+            and not table.isfrozen(proxy) and self:inherits(class_name, held) then
+            local class = self:class_named(class_name)
+            local fresh = type(class.new) == "function" and class.new(self)
+                or setmetatable({}, { __index = class })
+            for key, value in pairs(fresh) do
+                if rawget(proxy, key) == nil then rawset(proxy, key, value) end
+            end
+            setmetatable(proxy, getmetatable(fresh))
+        end
+        return proxy
+    end
     local class = self:class_named(class_name) or self:class_named("Form")
     if class == nil then
         return self:fault("cannot make a proxy for form " .. tostring(form_id) .. ": class " .. tostring(class_name) .. " not found")

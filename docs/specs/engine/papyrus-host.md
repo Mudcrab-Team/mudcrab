@@ -41,7 +41,8 @@ when a stage runs its functions ([quests](quests.md)). `SLICE_SCRIPTS` does not 
 can have several scripts. Other scripts get the quest as an object without a script of its own, and a
 cast gives the script of the wanted type (Quest Stage Fragments, 25742, uses such a cast for
 `kmyQuest`). A call or a property that the object does not have goes to the one script of the quest
-that has it. When two have it, the engine logs an error and does not pick. A cast to a type that no
+that has it. When two have it, the engine logs an error and does not pick. The script name in a line
+or stage is matched without regard to upper and lower case. A cast to a type that no
 script of the quest has gives the object back; Papyrus would give `None`.
 
 **Quest aliases.** An object value with an alias id other than `0xFFFF` names a quest alias (#1051).

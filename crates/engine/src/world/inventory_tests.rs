@@ -75,15 +75,15 @@ fn variant(changes: Vec<String>, id: String) -> Value {
     json!({"id": id, "schema": "create_tables", "changes": changes, "result": query_result(&connection)})
 }
 
-/// The Python to run: `PYTHON`, or the first name that starts. Windows installs `python` and `py`,
-/// and its `python3` can be a placeholder that only fails.
+/// The Python to run: `PYTHON`, or the first name that starts a Python 3. Windows installs `python`
+/// and `py`, its `python3` can be a placeholder that only fails, and `python` can be a Python 2.
 fn python() -> std::ffi::OsString {
     std::env::var_os("PYTHON").unwrap_or_else(|| {
         ["python3", "python", "py"]
             .into_iter()
             .find(|name| {
                 Command::new(name)
-                    .arg("--version")
+                    .args(["-c", "import sys; sys.exit(sys.version_info[0] != 3)"])
                     .output()
                     .is_ok_and(|output| output.status.success())
             })

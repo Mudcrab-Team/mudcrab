@@ -91,7 +91,10 @@ impl<'a> Links<'a> {
                     "SELECT (SELECT record_type FROM records WHERE form_id=?1),
                             EXISTS(SELECT 1 FROM [references] WHERE id=?1),
                             EXISTS(SELECT 1 FROM subset_nonplacement_deletions WHERE form_id=?1),
-                            EXISTS(SELECT 1 FROM subset_placement_deletions WHERE form_id=?1)",
+                            EXISTS(SELECT 1 FROM subset_placement_deletions WHERE form_id=?1)
+                            OR (EXISTS(SELECT 1 FROM formid_map WHERE form_id=?1)
+                                AND NOT EXISTS(SELECT 1 FROM records WHERE form_id=?1)
+                                AND NOT EXISTS(SELECT 1 FROM [references] WHERE id=?1))",
                 )
                 .and_then(|mut stmt| {
                     stmt.query_row([id], |row| {
