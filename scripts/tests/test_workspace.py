@@ -72,10 +72,13 @@ class WorkspaceTests(unittest.TestCase):
     def cargo_env(self, args, label, extra_env=None, sccache="/fake/sccache", server_ok=True,
                   normal_priority=False):
         """The environment the cargo child process receives."""
-        # A developer's own wrapper or opt-out must not leak into these tests.
+        # A developer's own wrapper, job caps, devenv profile, or Cargo home must not leak into tests.
         clean = {key: value for key, value in os.environ.items()
                  if key not in ("RUSTC_WRAPPER", "MUDCRAB_NO_SCCACHE", "SCCACHE_CACHE_SIZE",
-                                "SCCACHE_DIR", "SCCACHE_BASEDIRS")}
+                                "SCCACHE_DIR", "SCCACHE_BASEDIRS", "CARGO_BUILD_JOBS",
+                                "MUDCRAB_CARGO_BUILD_JOBS", "MUDCRAB_NO_JOB_CAP",
+                                "DEVENV_PROFILE")}
+        clean["CARGO_HOME"] = str(self.base / "cargo-home")
         seen = []
         original_run = subprocess.run
         def run(command, **run_kwargs):
@@ -159,6 +162,68 @@ class WorkspaceTests(unittest.TestCase):
                                   normal_priority=True)
         self.assertEqual(kept["RUSTC_WRAPPER"], "/caller/wrapper")
         self.assertIn("RUSTC_WRAPPER=/caller/wrapper", stderr.getvalue())
+
+    def test_low_priority_and_sccache_discover_linux_and_nixos_fixed_paths(self):
+        with patch.object(workspace.sys, "platform", "linux"), \
+                patch.object(workspace.Path, "is_file",
+                             autospec=True,
+                             side_effect=lambda p: str(p) == "/run/current-system/sw/bin/nice"):
+            self.assertEqual(workspace.Workspace.low_priority_prefix(),
+                             ["/run/current-system/sw/bin/nice", "-n", "19"])
+        clean_env = {k: v for k, v in os.environ.items() if k != "DEVENV_PROFILE"}
+        for candidate in ("/usr/bin/sccache", "/run/current-system/sw/bin/sccache"):
+            with patch.dict(os.environ, clean_env, clear=True), \
+                    patch.object(workspace.Path, "is_file",
+                                 autospec=True,
+                                 side_effect=lambda p, target=candidate: str(p) == target):
+                self.assertEqual(workspace.Workspace.sccache_path(), candidate)
+        devenv_bin = "/nix/store/fake-devenv-profile/bin/sccache"
+        with patch.dict(os.environ, {**clean_env, "DEVENV_PROFILE": "/nix/store/fake-devenv-profile"}, clear=True), \
+                patch.object(workspace.Path, "is_file",
+                             autospec=True,
+                             side_effect=lambda p: str(p) == devenv_bin):
+            self.assertEqual(workspace.Workspace.sccache_path(), devenv_bin)
+
+    def test_concurrent_cargo_builds_cap_jobs_and_respect_overrides(self):
+        # Single build leaves CARGO_BUILD_JOBS unset.
+        single = self.cargo_env(["check", "--locked"], None)
+        self.assertNotIn("CARGO_BUILD_JOBS", single)
+
+        # Holding a second build lease divides available cores across active builds.
+        other_lock = self.ws.root / "locks" / "slot-1.lock"
+        with workspace.lease(other_lock), patch.object(workspace.os, "cpu_count", return_value=12):
+            capped = self.cargo_env(["check", "--locked"], None)
+            self.assertEqual(capped["CARGO_BUILD_JOBS"], "6")
+            # Explicit opt-out, caller env, explicit -j/--jobs, and explicit override are respected.
+            opted_out = self.cargo_env(["check", "--locked"], None, {"MUDCRAB_NO_JOB_CAP": "1"})
+            self.assertNotIn("CARGO_BUILD_JOBS", opted_out)
+            caller_env = self.cargo_env(["check", "--locked"], None, {"CARGO_BUILD_JOBS": "3"})
+            self.assertEqual(caller_env["CARGO_BUILD_JOBS"], "3")
+            explicit_flag = self.cargo_env(["check", "-j", "4", "--locked"], None)
+            self.assertNotIn("CARGO_BUILD_JOBS", explicit_flag)
+            custom = self.cargo_env(["check", "--locked"], None, {"MUDCRAB_CARGO_BUILD_JOBS": "5"})
+            self.assertEqual(custom["CARGO_BUILD_JOBS"], "5")
+
+            # Lower [build] jobs in Cargo config is preserved (never raised by the cap).
+            cargo_home = self.base / "cargo-home-low"
+            cargo_home.mkdir(exist_ok=True)
+            (cargo_home / "config.toml").write_text("[build]\njobs = 2\n", encoding="utf-8")
+            low_cfg = self.cargo_env(["check", "--locked"], None, {"CARGO_HOME": str(cargo_home)})
+            self.assertNotIn("CARGO_BUILD_JOBS", low_cfg)
+
+            # Negative [build] jobs (-11 on 12 CPUs -> 1) is also preserved.
+            cargo_home_neg = self.base / "cargo-home-neg"
+            cargo_home_neg.mkdir(exist_ok=True)
+            (cargo_home_neg / "config.toml").write_text("[build]\njobs = -11\n", encoding="utf-8")
+            neg_cfg = self.cargo_env(["check", "--locked"], None, {"CARGO_HOME": str(cargo_home_neg)})
+            self.assertNotIn("CARGO_BUILD_JOBS", neg_cfg)
+
+            # Higher [build] jobs (10 > 6) is still capped down to 6.
+            cargo_home_high = self.base / "cargo-home-high"
+            cargo_home_high.mkdir(exist_ok=True)
+            (cargo_home_high / "config.toml").write_text("[build]\njobs = 10\n", encoding="utf-8")
+            high_cfg = self.cargo_env(["check", "--locked"], None, {"CARGO_HOME": str(cargo_home_high)})
+            self.assertEqual(high_cfg["CARGO_BUILD_JOBS"], "6")
 
     def run_build(self, label=None, returncode=0):
         observed = []
