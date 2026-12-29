@@ -68,6 +68,53 @@ class CountTests(unittest.TestCase):
             1,
         )
 
+    def test_mask_with_comments_preserves_spans_and_newlines(self):
+        cases = [
+            (
+                "line_and_nested_block_comments",
+                "a // hi\n/* out /* in\n*/ end */ b",
+                "a      \n            \n          b",
+                [(2, 7), (8, 30)],
+            ),
+            (
+                "multi_hash_raw_string",
+                'let s = r##"a "#\nb"##; // tail',
+                "let s =         \n    ;        ",
+                [(23, 30)],
+            ),
+            (
+                "byte_and_c_raw_strings",
+                'let a = br#"x"#; let b = cr"y\nz";',
+                "let a =        ; let b =     \n  ;",
+                [],
+            ),
+            (
+                "escaped_quotes_and_chars",
+                r'''let s = "a\"b\\"; let c = '\''; let l: &'a str;''',
+                "let s =         ; let c =     ; let l: &'a str;",
+                [],
+            ),
+            (
+                "malformed_escaped_char_preserves_newline",
+                "a '\\\n' b",
+                "a   \n  b",
+                [],
+            ),
+            (
+                "identifier_ending_in_r_before_string",
+                'let bar"x";',
+                "let bar   ;",
+                [],
+            ),
+        ]
+        for name, source, expected_code, expected_comments in cases:
+            with self.subTest(name=name):
+                code, comments = ratchet.mask_with_comments(source)
+                self.assertEqual(code, expected_code)
+                self.assertEqual(comments, expected_comments)
+                self.assertEqual(len(code), len(source))
+                self.assertEqual(code.count("\n"), source.count("\n"))
+
     def test_skips_a_cfg_test_module(self):
         self.assertEqual(
             count(

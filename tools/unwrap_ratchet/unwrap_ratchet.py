@@ -160,7 +160,7 @@ def mask_with_comments(text):
             while j < n and text[j] not in "'\n":
                 j += 1
             if j < n and text[j] == "'":
-                out.append(" " * (j + 1 - start))
+                out.append(_blank_chunk(text[start : j + 1]))
                 pos = j + 1
                 continue
         elif text[start + 2 : start + 3] == "'" and text[start + 1 : start + 2] != "\n":
@@ -375,24 +375,14 @@ def cfg_test_spans(code):
     `#[test]` function, and every block that starts with a test-only inner attribute.
     """
     spans = []
-
-    def covered(pos):
-        return any(start <= pos <= end for start, end in spans)
-
     for match in _CFG_OUTER_ATTR.finditer(code):
-        if covered(match.start()):
-            continue
         close = matching_bracket(code, code.index("[", match.start()))
         if attributes_require_test(code[match.start() : close + 1]):
             spans.append((match.start(), item_end(code, close + 1, match.start())))
     for match in TEST_FUNCTION_ATTRIBUTE.finditer(code):
-        if covered(match.start()):
-            continue
         close = matching_bracket(code, code.index("[", match.start()))
         spans.append((match.start(), item_end(code, close + 1, match.start())))
     for match in _CFG_INNER_ATTR.finditer(code):
-        if covered(match.start()):
-            continue
         close = matching_bracket(code, code.index("[", match.start()))
         if not attributes_require_test(code[match.start() : close + 1]):
             continue
