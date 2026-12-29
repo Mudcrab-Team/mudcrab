@@ -145,13 +145,16 @@ fn alias_name(facts: &EngineFacts<'_>, quest: &Fields, id: u32, alias: &str) -> 
         let location = facts.alias_location(FormId(id), number)??;
         return name(&facts.fields(location.0, "LCTN")?);
     }
-    let reference = facts.alias_reference(FormId(id), number)??;
     // Creation Kit wiki, Quest Alias Tab (revision 26283): the title of a message can replace the name
     // of the reference in the alias.
     if let Some((_, message)) = display {
+        if !facts.alias_is_filled(FormId(id), number)? {
+            return None;
+        }
         let message = u32::from_le_bytes(*message.first_chunk::<4>()?);
         return name(&facts.fields(message, "MESG")?).filter(|name| !name.contains('<'));
     }
+    let reference = facts.alias_reference(FormId(id), number)??;
     name(&facts.name_fields(reference)?)
 }
 
