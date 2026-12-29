@@ -80,6 +80,7 @@ def load_unwrap_ratchet():
 
 unwrap_ratchet = load_unwrap_ratchet()
 production_files = unwrap_ratchet.production_files
+production_file_entries = unwrap_ratchet.production_file_entries
 cfg_test_spans = unwrap_ratchet.cfg_test_spans
 crate_names = unwrap_ratchet.crate_names
 read_baseline = unwrap_ratchet.read_baseline
@@ -250,17 +251,12 @@ def first_discarded_question(code, start, end):
     return -1
 
 
-def sites_in_file(path):
-    """The silent-failure sites in one file, as `(label, 1-based line, line text)`.
-
-    Sites under a test-only `#[cfg(...)]` or a `#[test]` function are not sites.
-    """
-    text = path.read_text(encoding="utf-8", errors="replace")
-    code, comments = mask(text)
+def _sites_in_parsed(text, code, comments, test_spans):
     line_starts = [0]
-    for index, char in enumerate(text):
-        if char == "\n":
-            line_starts.append(index + 1)
+    offset = text.find("\n")
+    while offset >= 0:
+        line_starts.append(offset + 1)
+        offset = text.find("\n", offset + 1)
 
     source_lines = text.splitlines()
 
@@ -272,7 +268,7 @@ def sites_in_file(path):
 
     marked = marker_lines(text, comments, line_of)
     skipped = bytearray(len(code))
-    for start, end in cfg_test_spans(code):
+    for start, end in test_spans:
         skipped[start : end + 1] = b"\x01" * (end + 1 - start)
 
     sites = []
@@ -312,24 +308,37 @@ def sites_in_file(path):
     return sites
 
 
+def sites_in_file(path):
+    """The silent-failure sites in one file, as `(label, 1-based line, line text)`.
+
+    Sites under a test-only `#[cfg(...)]` or a `#[test]` function are not sites.
+    """
+    text = path.read_text(encoding="utf-8", errors="replace")
+    code, comments = mask(text)
+    return _sites_in_parsed(text, code, comments, cfg_test_spans(code))
+
+
 def count_file(path):
     return len(sites_in_file(path))
 
 
 def count_crate(root, crate):
-    return sum(count_file(path) for path in production_files(root / "crates" / crate))
+    return sum(
+        len(_sites_in_parsed(text, code, comments, test_spans))
+        for _path, text, code, comments, test_spans in production_file_entries(root / "crates" / crate)
+    )
 
 
 def crate_sites(root, crate):
     """The sites of one crate as `(repository path, label, line, line text)`."""
     sites = []
-    for path in production_files(root / "crates" / crate):
+    for path, text, code, comments, test_spans in production_file_entries(root / "crates" / crate):
         try:
             relative = path.relative_to(root).as_posix()
         except ValueError:  # a `#[path]` outside the repository root
             relative = path.as_posix()
-        for label, line, text in sites_in_file(path):
-            sites.append((relative, label, line, text))
+        for label, line, text_line in _sites_in_parsed(text, code, comments, test_spans):
+            sites.append((relative, label, line, text_line))
     return sites
 
 
