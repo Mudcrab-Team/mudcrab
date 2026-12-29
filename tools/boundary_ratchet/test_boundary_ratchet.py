@@ -1132,6 +1132,25 @@ class BoundaryRatchetTests(unittest.TestCase):
             # Group::State = 1 State write
             self.assertEqual(counts.get("sys_b|sys_a|foreign_write|State"), 1)
 
+    def test_ignores_standalone_test_fn_without_cfg_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_file(
+                root,
+                "crates/engine/src/sys_b.rs",
+                "pub mod sub;\n"
+                "use crate::sys_a::StateA;\n"
+                "pub fn b_fn() {}\n"
+                "#[test]\n"
+                "fn standalone_test_write(mut s: ResMut<StateA>) {\n"
+                "    s.count = 1;\n"
+                "}\n",
+            )
+            cfg = boundary_ratchet.load_config(root / "tools/boundary_ratchet/config.json")
+            counts, findings, _ = boundary_ratchet.scan_tree(root, cfg)
+            self.assertEqual(findings, [])
+            self.assertEqual(counts, {})
+
 
 if __name__ == "__main__":
     unittest.main()

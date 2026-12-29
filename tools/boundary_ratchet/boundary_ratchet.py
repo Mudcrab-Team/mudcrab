@@ -70,12 +70,33 @@ def _load_unwrap_helpers():
 _UNWRAP = _load_unwrap_helpers()
 
 
+_RAW_STR_RE = re.compile(r'(?:b|c)?r(#*)"')
+_CFG_TEST_RE = re.compile(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b)")
+_CFG_TEST_ATTR_RE = re.compile(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b)[^\]]*\]")
+_PATH_ATTR_RE = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
+_BRACE_RE = re.compile(r"[{}]")
+_PARAM_NAME_RE = re.compile(r"^\s*(?:mut\s+|ref\s+)*([a-z_][a-z0-9_]*)\s*:")
+_CLOSURE_PARAM_RE = re.compile(r"^\s*(?:mut\s+|ref\s+)*([a-z_][a-z0-9_]*)\s*(?::|$)")
+_INSERT_RES_TYPE_RE = re.compile(
+    r"^((?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*)\s*(?:$|\(|\{|::)"
+)
+_INSERT_ENT_TYPE_RE = re.compile(r"\b((?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Z][A-Za-z0-9_]*)\b")
+_SELF_REBIND_PREFIX_RE = re.compile(r"^(?:&(?:\s*mut\s+)?\s*\*?\s*)?([A-Za-z_][A-Za-z0-9_]*)\b")
+_STRUCT_FIELD_IDENT_RE = re.compile(r"(?<![.\w])([A-Za-z_][A-Za-z0-9_]*)\s*(?::|,|$)")
+_COMP_DERIVE_RE = re.compile(r"\bComponent\b")
+_RES_DERIVE_RE = re.compile(r"\bResource\b")
+_VAR_CAND_RE = re.compile(r"(?<![.\w:])([a-z_][a-z0-9_]*)(?!\s*[.(:{])")
+_AS_ALIAS_RE = re.compile(r"^(.*?)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)\s*$")
+_INCLUDE_MACRO_RE = re.compile(r"\binclude\s*!\s*\(")
+_INCLUDE_STR_RE = re.compile(r'^\s*"([^"]+\.rs)"\s*$')
+
+
 def _fallback_mask_with_comments(text: str) -> tuple[str, list[tuple[int, int]]]:
     """Strip comments and string/char literals while preserving line numbers and columns."""
     out = list(text)
     comments: list[tuple[int, int]] = []
     n = len(text)
-    raw_re = re.compile(r'(?:b|c)?r(#*)"')
+    raw_re = _RAW_STR_RE
 
     def blank(start: int, end: int) -> None:
         for k in range(start, min(end, n)):
@@ -201,8 +222,7 @@ def cfg_test_spans_for(code: str) -> list[tuple[int, int]]:
     if _UNWRAP is not None:
         return _UNWRAP.cfg_test_spans(code)
     spans: list[tuple[int, int]] = []
-    cfg_re = re.compile(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b)[^\]]*\]")
-    for m in cfg_re.finditer(code):
+    for m in _CFG_TEST_ATTR_RE.finditer(code):
         pos = m.end()
         while pos < len(code):
             while pos < len(code) and code[pos].isspace():
@@ -224,9 +244,10 @@ def cfg_test_spans_for(code: str) -> list[tuple[int, int]]:
 
 def line_starts(text: str) -> list[int]:
     starts = [0]
-    for idx, ch in enumerate(text):
-        if ch == "\n":
-            starts.append(idx + 1)
+    pos = text.find("\n")
+    while pos != -1:
+        starts.append(pos + 1)
+        pos = text.find("\n", pos + 1)
     return starts
 
 
@@ -235,14 +256,24 @@ def line_of_offset(starts: list[int], offset: int) -> int:
     return bisect_right(starts, offset)
 
 
-def test_line_numbers(code: str, is_test_only: bool) -> set[int]:
+def test_line_numbers(
+    code: str,
+    is_test_only: bool,
+    *,
+    lines: list[str] | None = None,
+    starts: list[int] | None = None,
+) -> set[int]:
     """Return 1-based line numbers belonging to #[cfg(test)] blocks."""
-    lines = code.splitlines()
     if is_test_only:
-        return set(range(1, len(lines) + 1))
-    starts = line_starts(code)
+        line_count = len(lines) if lines is not None else len(code.splitlines())
+        return set(range(1, line_count + 1))
+    spans = cfg_test_spans_for(code)
+    if not spans:
+        return set()
+    if starts is None:
+        starts = line_starts(code)
     out: set[int] = set()
-    for start, end in cfg_test_spans_for(code):
+    for start, end in spans:
         first = line_of_offset(starts, start)
         last = line_of_offset(starts, max(start, end - 1))
         out.update(range(first, last + 1))
@@ -295,7 +326,7 @@ def get_parsed_module(mf: ModuleFile) -> ParsedModule:
     raw_lines = raw.splitlines()
     lines = clean.splitlines()
     starts = line_starts(clean)
-    t_lines = test_line_numbers(clean, mf.is_test_only)
+    t_lines = test_line_numbers(clean, mf.is_test_only, lines=lines, starts=starts)
     line_mods, inline_pub = compute_line_modpaths(lines, mf.modpath, mf.effective_public, t_lines)
     mf._parsed = ParsedModule(
         raw=raw,
@@ -375,17 +406,46 @@ def load_config(path: Path) -> dict:
     return data
 
 
+_MODPATH_INDEX_CACHE: dict[int, tuple[dict, int, dict[str, str], dict[str, str | None]]] = {}
+
+
+def _modpath_lookup_tables(config: dict) -> tuple[dict[str, str], dict[str, str | None]]:
+    """Build or reuse an O(depth) `mod_prefix -> system` map and memo dict for `config`."""
+    systems = config["systems"]
+    cid = id(config)
+    cached = _MODPATH_INDEX_CACHE.get(cid)
+    if cached is not None and cached[0] is systems and cached[1] == len(systems):
+        return cached[2], cached[3]
+    prefix_map: dict[str, str] = {}
+    for sys_name, sys_cfg in systems.items():
+        for mod_prefix in sys_cfg.get("modules", ()):
+            if mod_prefix not in prefix_map:
+                prefix_map[mod_prefix] = sys_name
+    memo: dict[str, str | None] = {}
+    if len(_MODPATH_INDEX_CACHE) > 32:
+        _MODPATH_INDEX_CACHE.clear()
+    _MODPATH_INDEX_CACHE[cid] = (systems, len(systems), prefix_map, memo)
+    return prefix_map, memo
+
+
 def system_for_modpath(modpath: str, config: dict) -> str | None:
     """Resolve `modpath` (e.g. `streaming::lod`) to a configured system using longest prefix."""
-    best_len = -1
-    best_sys: str | None = None
-    for sys_name, sys_cfg in config["systems"].items():
-        for mod_prefix in sys_cfg.get("modules", []):
-            if modpath == mod_prefix or modpath.startswith(mod_prefix + "::"):
-                if len(mod_prefix) > best_len:
-                    best_len = len(mod_prefix)
-                    best_sys = sys_name
-    return best_sys
+    prefix_map, memo = _modpath_lookup_tables(config)
+    if modpath in memo:
+        return memo[modpath]
+    cur = modpath
+    found: str | None = None
+    while True:
+        hit = prefix_map.get(cur)
+        if hit is not None:
+            found = hit
+            break
+        sep = cur.rfind("::")
+        if sep < 0:
+            break
+        cur = cur[:sep]
+    memo[modpath] = found
+    return found
 
 
 def system_for_relpath(rel_path: str, config: dict) -> str | None:
@@ -406,7 +466,7 @@ def strip_comments_preserve_strings(raw_src: str) -> str:
     out: list[str] = []
     i = 0
     n = len(raw_src)
-    raw_re = re.compile(r'(?:b|c)?r(#*)"')
+    raw_re = _RAW_STR_RE
     while i < n:
         c = raw_src[i]
         if raw_src.startswith("//", i):
@@ -488,75 +548,80 @@ def parse_mod_decls(raw_src: str, clean_src: str | None = None) -> list[dict[str
         if not s:
             continue
 
-        m = MOD_DECL_RE.match(line)
-        if m:
-            vis = (m.group(1) or "private").strip()
-            name = m.group(2)
-            clean_attrs_text = " ".join(pending_clean_attrs)
-            raw_attrs_text = " ".join(pending_raw_attrs)
-            is_test = bool(
-                any(bool(a["is_test"]) for a in inline_stack)
-                or re.search(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b)", clean_attrs_text)
-            )
-            path_m = re.search(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]', raw_attrs_text)
-            ancestry = [
-                (str(a["name"]), str(a["vis"]), a["path"]) for a in inline_stack
-            ]
-            decls.append(
-                {
-                    "name": name,
-                    "vis": vis,
-                    "is_test": "1" if is_test else "",
-                    "path": path_m.group(1) if path_m else None,
-                    "inline_ancestry": ancestry,
-                }
-            )
-            pending_clean_attrs.clear()
-            pending_raw_attrs.clear()
-            continue
-
-        im = INLINE_MOD_RE.match(line)
-        if im:
-            mvis = (im.group(1) or "private").strip()
-            mname = im.group(2)
-            clean_attrs_text = " ".join(pending_clean_attrs)
-            raw_attrs_text = " ".join(pending_raw_attrs)
-            m_is_test = bool(
-                any(bool(a["is_test"]) for a in inline_stack)
-                or re.search(r"#\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\b)", clean_attrs_text)
-            )
-            m_path_m = re.search(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]', raw_attrs_text)
-            m_path = m_path_m.group(1) if m_path_m else None
-            opens = line.count("{")
-            closes = line.count("}")
-            if opens > closes:
-                inline_stack.append(
+        if "mod" in line:
+            m = MOD_DECL_RE.match(line)
+            if m:
+                vis = (m.group(1) or "private").strip()
+                name = m.group(2)
+                clean_attrs_text = " ".join(pending_clean_attrs)
+                raw_attrs_text = " ".join(pending_raw_attrs)
+                is_test = bool(
+                    any(bool(a["is_test"]) for a in inline_stack)
+                    or _CFG_TEST_RE.search(clean_attrs_text)
+                )
+                path_m = _PATH_ATTR_RE.search(raw_attrs_text)
+                ancestry = [
+                    (str(a["name"]), str(a["vis"]), a["path"]) for a in inline_stack
+                ]
+                decls.append(
                     {
-                        "depth": brace_depth,
-                        "name": mname,
-                        "vis": mvis,
-                        "is_test": m_is_test,
-                        "path": m_path,
+                        "name": name,
+                        "vis": vis,
+                        "is_test": "1" if is_test else "",
+                        "path": path_m.group(1) if path_m else None,
+                        "inline_ancestry": ancestry,
                     }
                 )
-            brace_depth += opens - closes
-            while inline_stack and brace_depth <= int(inline_stack[-1]["depth"]):
-                inline_stack.pop()
-            pending_clean_attrs.clear()
-            pending_raw_attrs.clear()
-            continue
+                pending_clean_attrs.clear()
+                pending_raw_attrs.clear()
+                continue
+
+            im = INLINE_MOD_RE.match(line)
+            if im:
+                mvis = (im.group(1) or "private").strip()
+                mname = im.group(2)
+                clean_attrs_text = " ".join(pending_clean_attrs)
+                raw_attrs_text = " ".join(pending_raw_attrs)
+                m_is_test = bool(
+                    any(bool(a["is_test"]) for a in inline_stack)
+                    or _CFG_TEST_RE.search(clean_attrs_text)
+                )
+                m_path_m = _PATH_ATTR_RE.search(raw_attrs_text)
+                m_path = m_path_m.group(1) if m_path_m else None
+                opens = line.count("{")
+                closes = line.count("}")
+                if opens > closes:
+                    inline_stack.append(
+                        {
+                            "depth": brace_depth,
+                            "name": mname,
+                            "vis": mvis,
+                            "is_test": m_is_test,
+                            "path": m_path,
+                        }
+                    )
+                brace_depth += opens - closes
+                while inline_stack and brace_depth <= int(inline_stack[-1]["depth"]):
+                    inline_stack.pop()
+                pending_clean_attrs.clear()
+                pending_raw_attrs.clear()
+                continue
 
         if s and not s.startswith("#["):
             pending_clean_attrs.clear()
             pending_raw_attrs.clear()
 
-        for ch in line:
-            if ch == "{":
-                brace_depth += 1
-            elif ch == "}":
-                brace_depth -= 1
-                while inline_stack and brace_depth <= int(inline_stack[-1]["depth"]):
-                    inline_stack.pop()
+        if "{" in line or "}" in line:
+            if not inline_stack:
+                brace_depth += line.count("{") - line.count("}")
+            else:
+                for ch in line:
+                    if ch == "{":
+                        brace_depth += 1
+                    elif ch == "}":
+                        brace_depth -= 1
+                        while inline_stack and brace_depth <= int(inline_stack[-1]["depth"]):
+                            inline_stack.pop()
 
     return decls
 
@@ -798,7 +863,11 @@ def extract_use_statements(
         if allowed_lines is not None and line_no not in allowed_lines:
             i += 1
             continue
-        m = USE_STMT_RE.match(lines[i])
+        line = lines[i]
+        if "use " not in line and "use\t" not in line:
+            i += 1
+            continue
+        m = USE_STMT_RE.match(line)
         if m:
             vis = (m.group(1) or "private").strip()
             modp = modpath_per_line[i]
@@ -919,24 +988,26 @@ def compute_line_modpaths(
         line_no = idx + 1
         cur_mod, _, cur_pub = stack[-1]
         modpaths.append(cur_mod)
-        im = INLINE_MOD_RE.match(line)
-        if im:
-            mvis = (im.group(1) or "private").strip()
-            mname = im.group(2)
-            new_mod = f"{cur_mod}::{mname}"
-            in_test = line_no in test_lines
-            new_pub = False if in_test else (cur_pub and (mvis == "pub"))
-            if not in_test:
-                inline_eff_pub[new_mod] = new_pub
-            opens = line.count("{")
-            closes = line.count("}")
-            if opens > closes:
-                stack.append((new_mod, brace_depth + 1, new_pub))
-            brace_depth += opens - closes
-            continue
-        brace_depth += line.count("{") - line.count("}")
-        while len(stack) > 1 and brace_depth < stack[-1][1]:
-            stack.pop()
+        if "mod" in line:
+            im = INLINE_MOD_RE.match(line)
+            if im:
+                mvis = (im.group(1) or "private").strip()
+                mname = im.group(2)
+                new_mod = f"{cur_mod}::{mname}"
+                in_test = line_no in test_lines
+                new_pub = False if in_test else (cur_pub and (mvis == "pub"))
+                if not in_test:
+                    inline_eff_pub[new_mod] = new_pub
+                opens = line.count("{")
+                closes = line.count("}")
+                if opens > closes:
+                    stack.append((new_mod, brace_depth + 1, new_pub))
+                brace_depth += opens - closes
+                continue
+        if "{" in line or "}" in line:
+            brace_depth += line.count("{") - line.count("}")
+            while len(stack) > 1 and brace_depth < stack[-1][1]:
+                stack.pop()
     return modpaths, inline_eff_pub
 
 
@@ -1901,12 +1972,17 @@ def scan_module(
 
     # Inline paths `crate::...` / `super::...` / `engine::...`
     for idx, line in enumerate(lines):
+        if "::" not in line:
+            continue
         line_no = idx + 1
-        if USE_STMT_RE.match(line):
+        if ("use " in line or "use\t" in line) and USE_STMT_RE.match(line):
+            continue
+        matches = list(INLINE_PATH_RE.finditer(line))
+        if not matches:
             continue
         modp = line_mods[idx]
         cur_sys = system_for_modpath(modp, config) or from_sys
-        for m in INLINE_PATH_RE.finditer(line):
+        for m in matches:
             segs = m.group(1).split("::")
             resolved = resolve_segments(segs, modp, crate_names, mf.is_bin_root, crate_name=mf.crate_name)
             if resolved is None:
@@ -1950,14 +2026,16 @@ def scan_module(
         return findings
 
     # Build clean text with test lines blanked out (preserving character offsets!)
-    non_test_chars = list(clean)
-    for idx, line in enumerate(lines):
-        if (idx + 1) in t_lines:
-            start_off = starts[idx]
-            end_off = start_off + len(line)
-            for k in range(start_off, end_off):
-                non_test_chars[k] = " "
-    prod_code = "".join(non_test_chars)
+    if not t_lines:
+        prod_code = clean
+    else:
+        non_test_chars = list(clean)
+        for idx, line in enumerate(lines):
+            if (idx + 1) in t_lines:
+                start_off = starts[idx]
+                end_off = start_off + len(line)
+                non_test_chars[start_off:end_off] = [" "] * (end_off - start_off)
+        prod_code = "".join(non_test_chars)
 
     reserved_var_names = {"self", "mut", "ref", "pub", "let", "const", "type"}
 
@@ -1997,8 +2075,8 @@ def scan_module(
 
     def is_self_rebind(vname: str, rhs: str) -> bool:
         s = rhs.strip()
-        prefix_m = re.match(rf"^(?:&(?:\s*mut\s+)?\s*\*?\s*)?{re.escape(vname)}\b", s)
-        if not prefix_m:
+        prefix_m = _SELF_REBIND_PREFIX_RE.match(s)
+        if not prefix_m or prefix_m.group(1) != vname:
             return False
         return _consume_identity_suffixes(s, prefix_m.end())
 
@@ -2029,7 +2107,7 @@ def scan_module(
                     sinfo = None
                 pending_scope_at[body_brace][bm.group(1)] = sinfo
             else:
-                pm = re.match(r"^\s*(?:mut\s+|ref\s+)*([a-z_][a-z0-9_]*)\s*:", chunk)
+                pm = _PARAM_NAME_RE.match(chunk)
                 if pm and pm.group(1) not in reserved_var_names:
                     pending_scope_at[body_brace][pm.group(1)] = None
 
@@ -2078,7 +2156,7 @@ def scan_module(
                     sinfo = None
                 closure_params[bm.group(1)] = sinfo
             else:
-                pm = re.match(r"^\s*(?:mut\s+|ref\s+)*([a-z_][a-z0-9_]*)\s*(?::|$)", chunk)
+                pm = _CLOSURE_PARAM_RE.match(chunk)
                 if pm and pm.group(1) not in reserved_var_names:
                     closure_params[pm.group(1)] = None
                 elif chunk.strip() in ("_", ""):
@@ -2168,7 +2246,7 @@ def scan_module(
             if body_brace is not None:
                 pending_scope_at[body_brace][vname] = None
 
-    for bm in re.finditer(r"[{}]", prod_code):
+    for bm in _BRACE_RE.finditer(prod_code):
         off = bm.start()
         if bm.group(0) == "{":
             events.append((off, 2, ("open", pending_scope_at.get(off))))
@@ -2183,7 +2261,7 @@ def scan_module(
         open_paren = m.end() - 1
         close_paren = find_matching_bracket(prod_code, open_paren)
         arg = prod_code[open_paren + 1 : close_paren].strip()
-        tm = re.match(r"^((?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Za-z_][A-Za-z0-9_]*)\s*(?:$|\(|\{|::)", arg)
+        tm = _INSERT_RES_TYPE_RE.match(arg)
         if tm:
             events.append((m.start(), 3, ("insert_res", tm.group(1), m.start())))
 
@@ -2278,7 +2356,7 @@ def scan_module(
                 emit_write(offset, ident, "insert_resource")
         elif kind == "insert_ent":
             _, arg, offset = payload
-            for tm in re.finditer(r"\b((?:[A-Za-z_][A-Za-z0-9_]*::)*[A-Z][A-Za-z0-9_]*)\b", arg):
+            for tm in _INSERT_ENT_TYPE_RE.finditer(arg):
                 emit_write(offset, tm.group(1), "entity.insert", require_ecs="component")
             for vname in _top_level_entity_var_candidates(arg):
                 sinfo = lookup_var(vname)
@@ -2299,8 +2377,9 @@ def scan_module(
         open_brace = m.end() - 1
         close_brace = find_matching_bracket(prod_code, open_brace)
         body = _top_level_brace_text(prod_code[open_brace + 1 : close_brace])
+        present_fields = set(_STRUCT_FIELD_IDENT_RE.findall(body))
         for fname in sinfo.fields:
-            if re.search(rf"(?<![.\w]){re.escape(fname)}\s*(?::|,|$)", body):
+            if fname in present_fields:
                 findings.append(
                     Finding(
                         from_system=cur_sys,
