@@ -8,12 +8,13 @@ use bevy::{asset::AssetId, prelude::Resource, world_serialization::WorldAsset};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BenchmarkWindow {
     Warmup,
     Measured,
     Settlement,
+    #[default]
     OutsideBenchmark,
 }
 
@@ -138,7 +139,7 @@ pub(crate) struct StreamingBenchmarkRouteSnapshot {
     pub route_distance_units: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub(crate) struct StreamingFrameSample {
     pub main_frame: u64,
     pub elapsed_ms: f64,
@@ -148,6 +149,10 @@ pub(crate) struct StreamingFrameSample {
     /// Present only for the opt-in route; timestamps share `elapsed_ms`'s epoch.
     pub streaming_benchmark_route: Option<StreamingBenchmarkRouteSnapshot>,
     pub camera: Option<CameraObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub near_pending: Option<[usize; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub near_cells: Option<[usize; 2]>,
     pub streaming: Option<StreamingSnapshot>,
     pub scene_admission: Option<SceneAdmissionSnapshot>,
     /// Populated by `push_frame` from the bounded scene ledger.
@@ -160,6 +165,17 @@ pub(crate) struct StreamingFrameSample {
     /// Sampled render-world aggregates retain their own source-frame identifiers.
     pub gpu: Option<crate::streaming_gpu_metrics::GpuPreparationObservation>,
     pub adaptive: Option<crate::streaming::runtime::RuntimeSnapshot>,
+}
+
+impl StreamingFrameSample {
+    pub(crate) fn set_near_streaming(
+        &mut self,
+        near_pending: Option<[usize; 2]>,
+        near_cells: Option<[usize; 2]>,
+    ) {
+        self.near_pending = near_pending;
+        self.near_cells = near_cells;
+    }
 }
 
 #[derive(Resource)]
@@ -350,6 +366,8 @@ mod tests {
             benchmark_window,
             streaming_benchmark_route: None,
             camera: None,
+            near_pending: None,
+            near_cells: None,
             streaming: None,
             scene_admission: None,
             scenes: SceneCounts::default(),

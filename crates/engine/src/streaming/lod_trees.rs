@@ -610,6 +610,7 @@ pub(super) fn update_lod_trees(
     camera: Query<&Transform, With<StreamingCamera>>,
     asset_server: Res<AssetServer>,
     runtime: Option<Res<super::runtime::StreamingRuntime>>,
+    loading_phase: Option<Res<super::LoadingPhase>>,
     mut budget: ResMut<StreamingCommitBudget>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut tree_materials: ResMut<Assets<TreeMaterial>>,
@@ -798,7 +799,15 @@ pub(super) fn update_lod_trees(
             handle
         });
         for key in ready_keys {
-            if budget.remaining == 0 || budget.elapsed_limit_reached(runtime.as_deref(), &config) {
+            if budget.remaining == 0
+                || budget.elapsed_limit_reached_for_phase(
+                    runtime.as_deref(),
+                    &config,
+                    loading_phase
+                        .as_ref()
+                        .is_some_and(|phase| phase.is_active()),
+                )
+            {
                 break;
             }
             let Some(task) = trees.decoding.remove(&key) else {

@@ -476,6 +476,9 @@ pub(super) struct TerrainLodOverlay(Handle<Image>);
 pub(super) struct PendingLodChunk {
     metadata: LodChunkMetadata,
     asset: Option<Handle<WorldAsset>>,
+    scene_armed: bool,
+    deferred_from_loading: bool,
+    load_completed_recorded: bool,
     scene_spawned: bool,
     hash_task: Option<Task<Result<(), LodChunkFailure>>>,
     hash_verified: bool,
@@ -685,6 +688,9 @@ pub(super) fn pending_fixture(metadata: LodChunkMetadata) -> PendingLodChunk {
     PendingLodChunk {
         metadata,
         asset: None,
+        scene_armed: true,
+        deferred_from_loading: false,
+        load_completed_recorded: false,
         scene_spawned: false,
         hash_task: None,
         hash_verified: false,
@@ -865,9 +871,15 @@ pub(super) fn collect_lod_chunks(
     mut budget: ResMut<StreamingCommitBudget>,
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
-    runtime: Option<Res<super::runtime::StreamingRuntime>>,
+    (runtime, loading_phase): (
+        Option<Res<super::runtime::StreamingRuntime>>,
+        Option<Res<super::LoadingPhase>>,
+    ),
 ) {
     let started = Instant::now();
+    let loading_phase = loading_phase
+        .as_deref()
+        .is_some_and(super::LoadingPhase::is_active);
     for _ in 0..LOD_RESPONSE_SCAN_LIMIT {
         let Some(response) = database.try_lod_response() else {
             break;
@@ -935,9 +947,7 @@ pub(super) fn collect_lod_chunks(
         }
     }
 
-    if config.prioritize_streaming
-        && let Some(center) = streaming.center
-    {
+    if let Some(center) = streaming.center {
         streaming
             .pending_chunks
             .make_contiguous()
@@ -955,7 +965,7 @@ pub(super) fn collect_lod_chunks(
             });
     }
     while budget.remaining > 0 {
-        if budget.elapsed_limit_reached(runtime.as_deref(), &config) {
+        if budget.elapsed_limit_reached_for_phase(runtime.as_deref(), &config, loading_phase) {
             break;
         }
         let Some((generation, metadata, retry_attempt)) = streaming.pending_chunks.pop_front()
@@ -1032,7 +1042,8 @@ pub(super) fn collect_lod_chunks(
         let chunk_origin = metadata.origin;
         let min_grid = chunk_min_grid(key, metadata.origin);
         let schedule_scenes = requests::enabled(&config);
-        let asset = if schedule_scenes {
+        let defer_loading = loading_phase && !schedule_scenes;
+        let asset = if schedule_scenes || defer_loading {
             None
         } else {
             let scene_path = GltfAssetLabel::Scene(0).from_asset(metadata.payload_path.clone());
@@ -1041,7 +1052,7 @@ pub(super) fn collect_lod_chunks(
             profiler.observe_scene(handle.id(), &asset_server);
             Some(handle)
         };
-        let hash_task = if schedule_scenes {
+        let hash_task = if schedule_scenes || defer_loading {
             None
         } else {
             let expected_hash = metadata.content_hash.clone();
@@ -1102,6 +1113,9 @@ pub(super) fn collect_lod_chunks(
                 PendingLodChunk {
                     metadata,
                     asset: asset.clone(),
+                    scene_armed: !defer_loading,
+                    deferred_from_loading: defer_loading,
+                    load_completed_recorded: false,
                     scene_spawned: false,
                     hash_task,
                     hash_verified: false,
@@ -1149,6 +1163,242 @@ pub(super) fn start_admitted_chunk(world: &mut World, entity: Entity, handle: Ha
         Some(IoTaskPool::get().spawn(async move { verify_payload_hash(path, expected_hash) }));
 }
 
+fn chunk_distance_sq(center: Option<IVec2>, metadata: &LodChunkMetadata) -> i128 {
+    let Some(center) = center else {
+        return 0;
+    };
+    let key = metadata.key;
+    let min = chunk_min_grid(key, metadata.origin);
+    let side = i64::from(key.tier.side_cells());
+    let dx = min.0 + side / 2 - i64::from(center.x);
+    let dy = min.1 + side / 2 - i64::from(center.y);
+    i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy)
+}
+
+/// Measured wall-clock arrival pacer for deferred `LoadingPhase` LOD chunk GLB loads (zero
+/// fixed item-count caps). Tracks how many milliseconds of `PreUpdate + render` gap arriving LOD
+/// chunks cost and grants new `asset_server.load` credit within
+/// [`super::LOADING_PHASE_LOD_ARRIVAL_SLICE_MS`] while predicted in-flight arrival cost stays within
+/// [`super::LOADING_PHASE_LOD_INFLIGHT_WINDOW_MS`].
+#[derive(Resource, Default)]
+pub(super) struct LoadingLodLoadPacer {
+    credit_ms: f64,
+    est_arrival_ms: Option<f64>,
+    prev_arrived: usize,
+}
+
+/// Starts deferred `LoadingPhase` LOD chunk GLB loads nearest-first under [`LoadingLodLoadPacer`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn start_pending_lod_loads(
+    config: Res<EngineConfig>,
+    asset_server: Res<AssetServer>,
+    world_assets: Res<Assets<WorldAsset>>,
+    streaming: Res<LodStreaming>,
+    full_metrics: Option<Res<StreamingMetrics>>,
+    timing: Option<Res<super::LoadingFrameTiming>>,
+    mut pacer: ResMut<LoadingLodLoadPacer>,
+    mut profiler: ResMut<ProfilingState>,
+    mut pending_chunks: Query<(Entity, &LodChunkRoot, &mut PendingLodChunk)>,
+) {
+    let mut arrived_now = 0usize;
+    let mut in_flight = 0usize;
+    let mut unstarted = Vec::new();
+    let mut any_deferred = false;
+    let center = streaming.center;
+
+    for (entity, root, mut pending) in &mut pending_chunks {
+        if !pending.deferred_from_loading {
+            continue;
+        }
+        any_deferred = true;
+        if let Some(asset) = pending.asset.as_ref() {
+            if !pending.load_completed_recorded {
+                let failed =
+                    asset_server
+                        .get_load_states(asset.id())
+                        .is_some_and(|(load, _, recursive)| {
+                            matches!(load, LoadState::Failed(_))
+                                || matches!(recursive, RecursiveDependencyLoadState::Failed(_))
+                        });
+                if world_assets.contains(asset.id()) || failed {
+                    pending.load_completed_recorded = true;
+                    arrived_now += 1;
+                } else {
+                    in_flight += 1;
+                }
+            }
+        } else {
+            unstarted.push((
+                chunk_distance_sq(center, &pending.metadata),
+                root.key,
+                entity,
+            ));
+        }
+    }
+
+    if !any_deferred {
+        pacer.credit_ms = 0.0;
+        pacer.prev_arrived = 0;
+        return;
+    }
+
+    // `render_gap_ms` on frame N+1 captures the pipelined extract cost of frame N's arrived
+    // LOD chunks; attributing to `prev_arrived` keeps `est_arrival_ms` from underestimating.
+    if pacer.prev_arrived > 0 {
+        let overhead_ms = if let Some(timing) = timing.as_deref() {
+            ((timing.pre_update_ms - 2.0).max(0.0) + (timing.render_gap_ms - 18.0).max(0.0))
+                .max(1.0)
+        } else {
+            1.0
+        };
+        let sample = (overhead_ms / (pacer.prev_arrived as f64)).max(1.0);
+        pacer.est_arrival_ms = Some(match pacer.est_arrival_ms {
+            Some(prev) if sample > prev => prev * 0.5 + sample * 0.5,
+            Some(prev) => prev * 0.75 + sample * 0.25,
+            None => sample,
+        });
+    }
+    pacer.prev_arrived = arrived_now;
+
+    if unstarted.is_empty() {
+        return;
+    }
+
+    if full_metrics
+        .as_deref()
+        .is_some_and(|metrics| metrics.loading_cells > 0 || metrics.active_requests > 0)
+    {
+        return;
+    }
+
+    let cost_ms = match pacer.est_arrival_ms {
+        Some(ms) => ms,
+        None => super::LOADING_PHASE_LOD_ARRIVAL_SLICE_MS,
+    }
+    .max(1.0);
+    let overloaded = timing.as_deref().is_some_and(|timing| {
+        timing.last_frame_ms > super::LOADING_PHASE_FRAME_PACE_CEILING_MS
+            || timing.pre_update_ms > super::LOADING_PHASE_LOD_ARRIVAL_SLICE_MS * 1.5
+            || timing.render_gap_ms > 35.0
+    });
+    let pipeline_full = (in_flight as f64) * cost_ms >= super::LOADING_PHASE_LOD_INFLIGHT_WINDOW_MS;
+    if in_flight == 0 || (!overloaded && !pipeline_full) {
+        let max_credit = cost_ms.max(super::LOADING_PHASE_LOD_ARRIVAL_SLICE_MS * 2.0);
+        pacer.credit_ms =
+            (pacer.credit_ms + super::LOADING_PHASE_LOD_ARRIVAL_SLICE_MS).min(max_credit);
+    }
+
+    if pacer.credit_ms < cost_ms {
+        return;
+    }
+
+    unstarted.sort_by_key(|(dist_sq, key, _)| (*dist_sq, *key));
+    for (_, _, entity) in unstarted {
+        if pacer.credit_ms < cost_ms {
+            break;
+        }
+        if in_flight > 0
+            && ((in_flight + 1) as f64) * cost_ms > super::LOADING_PHASE_LOD_INFLIGHT_WINDOW_MS
+        {
+            break;
+        }
+        let Ok((_, _, mut pending)) = pending_chunks.get_mut(entity) else {
+            continue;
+        };
+        let scene_path = GltfAssetLabel::Scene(0).from_asset(pending.metadata.payload_path.clone());
+        let handle = asset_server.load(scene_path);
+        profiler.observe_scene(handle.id(), &asset_server);
+        let expected_hash = pending.metadata.content_hash.clone();
+        let hash_path = config.assets_dir().join(&pending.metadata.payload_path);
+        pending.asset = Some(handle);
+        pending.hash_task = Some(
+            IoTaskPool::get().spawn(async move { verify_payload_hash(hash_path, expected_hash) }),
+        );
+        pacer.credit_ms -= cost_ms;
+        in_flight += 1;
+    }
+}
+
+/// Arms ready LOD chunk scenes that were deferred during `LoadingPhase`, nearest chunks first,
+/// within [`super::LoadingSpawnPacer`]'s remaining `SpawnScene` wall-clock budget. Deferred
+/// `LoadingPhase` chunks continue draining smoothly under the pacer after `LoadingPhase` exits.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn arm_ready_lod_chunks(
+    mut commands: Commands,
+    world_assets: Res<Assets<WorldAsset>>,
+    streaming: Res<LodStreaming>,
+    loading_phase: Option<Res<super::LoadingPhase>>,
+    mut pacer: Option<ResMut<super::LoadingSpawnPacer>>,
+    mut pending_chunks: Query<(Entity, &LodChunkRoot, &mut PendingLodChunk)>,
+) {
+    let loading_phase = loading_phase
+        .as_deref()
+        .is_some_and(super::LoadingPhase::is_active);
+    let has_deferred_unarmed = pending_chunks.iter().any(|(_, _, p)| !p.scene_armed);
+    if !loading_phase && !has_deferred_unarmed {
+        return;
+    }
+    if loading_phase && pacer.as_deref().is_some_and(|p| p.last_armed_models() > 0) {
+        if let Some(pacer) = pacer.as_deref_mut() {
+            pacer.note_lod_armed(0);
+        }
+        return;
+    }
+    if !loading_phase && let Some(pacer) = pacer.as_deref_mut() {
+        pacer.clear_model_spawn_expectation();
+    }
+    let allowance = match pacer.as_deref_mut() {
+        Some(pacer) => pacer.next_lod_allowance(),
+        None => usize::MAX,
+    };
+    if allowance == 0 {
+        return;
+    }
+    let center = streaming.center;
+    let mut ready = Vec::new();
+    for (entity, root, pending) in &pending_chunks {
+        if pending.scene_armed {
+            continue;
+        }
+        let Some(asset) = pending.asset.as_ref() else {
+            continue;
+        };
+        if !pending.hash_verified || !world_assets.contains(asset.id()) {
+            continue;
+        }
+        ready.push((
+            chunk_distance_sq(center, &pending.metadata),
+            root.key,
+            entity,
+        ));
+    }
+    if ready.is_empty() {
+        return;
+    }
+    ready.sort_by_key(|(dist_sq, key, _)| (*dist_sq, *key));
+    let mut armed = 0usize;
+    for (_, _, entity) in ready.into_iter().take(allowance) {
+        let Ok((_, _, mut pending)) = pending_chunks.get_mut(entity) else {
+            continue;
+        };
+        if let Some(asset) = pending.asset.clone() {
+            commands.entity(entity).insert(WorldAssetRoot(asset));
+            pending.scene_armed = true;
+            armed += 1;
+        }
+    }
+    if let Some(pacer) = pacer.as_deref_mut() {
+        pacer.note_lod_armed(armed);
+    }
+}
+
+type LodReadinessContext<'w, 's> = (
+    Query<'w, 's, &'static Name>,
+    Query<'w, 's, &'static GltfMaterialName>,
+    Option<Res<'w, super::StreamingCommitBudget>>,
+    Option<Res<'w, super::LoadingPhase>>,
+);
+
 /// Validate loaded LOD chunks and record completion latency or schedule retries for failures.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn track_lod_readiness(
@@ -1157,7 +1407,7 @@ pub(super) fn track_lod_readiness(
     world_assets: Res<Assets<WorldAsset>>,
     meshes: Res<Assets<Mesh>>,
     children: Query<&Children>,
-    names: (Query<&Name>, Query<&GltfMaterialName>),
+    names: LodReadinessContext,
     mesh_handles: Query<&Mesh3d>,
     materials: Query<&MeshMaterial3d<StandardMaterial>>,
     mut material_assets: ResMut<Assets<StandardMaterial>>,
@@ -1169,7 +1419,22 @@ pub(super) fn track_lod_readiness(
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
 ) {
-    let (names, material_names) = names;
+    let (names, material_names, commit_budget, loading_phase) = names;
+    let in_loading = loading_phase
+        .as_deref()
+        .is_some_and(super::LoadingPhase::is_active);
+    let deferred_active = !in_loading
+        && pending_chunks
+            .iter()
+            .any(|(_, _, p)| p.deferred_from_loading);
+    let slice_limit_micros = if in_loading {
+        Some(super::LOADING_PHASE_COMMIT_SLICE_MICROS)
+    } else if deferred_active {
+        // Leave headroom for batching and visibility under `16.67 ms` after `LoadingPhase`.
+        Some(6_000)
+    } else {
+        None
+    };
     let started = Instant::now();
     if noise.loading(&asset_server) {
         return;
@@ -1195,6 +1460,7 @@ pub(super) fn track_lod_readiness(
             }
         }
     });
+    let mut completed_this_scan = 0usize;
     for (entity, root, mut pending) in &mut pending_chunks {
         let Some(asset) = pending.asset.clone() else {
             continue;
@@ -1247,11 +1513,24 @@ pub(super) fn track_lod_readiness(
             }
         }
 
-        if !pending.scene_spawned
+        if !pending.scene_armed
+            || !pending.scene_spawned
             || !asset_server.is_loaded_with_dependencies(asset.id())
             || world_assets.get(&asset).is_none()
         {
             continue;
+        }
+        let limit_hit = slice_limit_micros.is_some_and(|limit| {
+            commit_budget.as_deref().map_or_else(
+                || started.elapsed().as_micros() >= u128::from(limit),
+                |budget| {
+                    budget.loading_slice_elapsed(in_loading)
+                        || started.elapsed().as_micros() >= u128::from(limit)
+                },
+            )
+        });
+        if completed_this_scan != 0 && limit_hit {
+            break;
         }
 
         let ValidatedScene { patches, block } = match validate_lod_scene(
@@ -1407,6 +1686,7 @@ pub(super) fn track_lod_readiness(
                     patches,
                 });
         }
+        completed_this_scan += 1;
     }
     update_counts(&streaming, &mut metrics, &mut profiler);
     profiler.record_elapsed("lod/readiness", started);
@@ -1437,7 +1717,18 @@ pub(super) fn batch_ready_lod_chunks(
     )>,
     mut streaming: ResMut<LodStreaming>,
     mut profiler: ResMut<ProfilingState>,
+    loading_phase: Option<Res<super::LoadingPhase>>,
 ) {
+    let loading_phase = loading_phase
+        .as_deref()
+        .is_some_and(super::LoadingPhase::is_active);
+    let max_commit_micros = if loading_phase {
+        config
+            .max_commit_micros_per_frame
+            .min(super::LOADING_PHASE_COMMIT_SLICE_MICROS)
+    } else {
+        config.max_commit_micros_per_frame
+    };
     streaming.terrain_batch_commit_used = false;
     let pending_dispatch = pending.iter().len();
     let mut in_flight_count = in_flight.iter().len();
@@ -1480,14 +1771,12 @@ pub(super) fn batch_ready_lod_chunks(
         }
         return;
     }
-    if !terrain_batch_time_available(&budget, config.max_commit_micros_per_frame) {
+    if !terrain_batch_time_available(&budget, max_commit_micros) {
         return;
     }
 
     let started = Instant::now();
-    let batch_budget_micros = config
-        .max_commit_micros_per_frame
-        .min(TERRAIN_BATCH_FRAME_BUDGET_MICROS);
+    let batch_budget_micros = max_commit_micros.min(TERRAIN_BATCH_FRAME_BUDGET_MICROS);
 
     let mut finished: Vec<_> = in_flight
         .iter()
@@ -1505,7 +1794,7 @@ pub(super) fn batch_ready_lod_chunks(
     for (_, key, entity) in finished {
         if installed_or_failed > 0
             && (started.elapsed().as_micros() >= u128::from(batch_budget_micros)
-                || !terrain_batch_time_available(&budget, config.max_commit_micros_per_frame))
+                || !terrain_batch_time_available(&budget, max_commit_micros))
         {
             break;
         }
@@ -1564,7 +1853,7 @@ pub(super) fn batch_ready_lod_chunks(
         }
         if (installed_or_failed > 0 || dispatched_or_failed > 0)
             && (started.elapsed().as_micros() >= u128::from(batch_budget_micros)
-                || !terrain_batch_time_available(&budget, config.max_commit_micros_per_frame))
+                || !terrain_batch_time_available(&budget, max_commit_micros))
         {
             break;
         }
