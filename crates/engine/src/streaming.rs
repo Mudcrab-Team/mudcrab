@@ -1422,7 +1422,7 @@ fn plan_cells(
     } else {
         usize::MAX
     };
-    let outstanding_limit = match config.max_streaming_backlog {
+    let outstanding_limit = match config.max_streaming_backlog() {
         0 => usize::MAX,
         limit => limit,
     };
@@ -1554,11 +1554,14 @@ fn despawn_cells(world: &mut World) {
             _ => None,
         })
         .collect();
+    fn with_profiler(world: &mut World, f: impl FnOnce(&mut ProfilingState)) {
+        f(&mut world.resource_mut::<ProfilingState>());
+    }
     if retiring.is_empty() {
         world.resource_mut::<StreamingMetrics>().despawns_this_frame = 0;
-        world
-            .resource_mut::<ProfilingState>()
-            .set_gauge("streaming/despawns_this_frame", 0.0);
+        with_profiler(world, |profiler| {
+            profiler.set_gauge("streaming/despawns_this_frame", 0.0);
+        });
         return;
     }
     retiring.sort_by_key(|(key, _)| cell_order_key(*key));
@@ -1586,9 +1589,9 @@ fn despawn_cells(world: &mut World) {
     }
     for (key, _) in retiring.iter().take(budget) {
         world.resource_mut::<TerrainContinuity>().edges.remove(key);
-        world
-            .resource_mut::<ProfilingState>()
-            .event(format!("{key:?}"), "unloaded", None);
+        with_profiler(world, |profiler| {
+            profiler.event(format!("{key:?}"), "unloaded", None);
+        });
     }
     let cells = budget as u64;
     let remaining = backlog - budget;
@@ -1605,19 +1608,22 @@ fn despawn_cells(world: &mut World) {
         }
         metrics.max_despawns_per_frame
     };
-    let mut profiler = world.resource_mut::<ProfilingState>();
-    profiler.record_elapsed("streaming/cell_despawn", started);
-    profiler.increment("streaming/despawned_cells", cells);
-    profiler.increment("streaming/despawned_entities", entities as u64);
-    profiler.set_gauge("streaming/despawns_this_frame", cells as f64);
-    profiler.set_gauge(
-        "streaming/max_despawns_per_frame",
-        max_despawns_per_frame as f64,
-    );
-    profiler.set_gauge("streaming/retiring_cells", remaining as f64);
+    with_profiler(world, |profiler| {
+        profiler.record_elapsed("streaming/cell_despawn", started);
+        profiler.increment("streaming/despawned_cells", cells);
+        profiler.increment("streaming/despawned_entities", entities as u64);
+        profiler.set_gauge("streaming/despawns_this_frame", cells as f64);
+        profiler.set_gauge(
+            "streaming/max_despawns_per_frame",
+            max_despawns_per_frame as f64,
+        );
+        profiler.set_gauge("streaming/retiring_cells", remaining as f64);
+        if overflow {
+            profiler.increment("streaming/retire_backlog_overflows", 1);
+            profiler.event("streaming", "retire_backlog_overflow", Some(backlog as f64));
+        }
+    });
     if overflow {
-        profiler.increment("streaming/retire_backlog_overflows", 1);
-        profiler.event("streaming", "retire_backlog_overflow", Some(backlog as f64));
         warn!(
             backlog,
             bound = backlog_bound,
@@ -2055,7 +2061,7 @@ pub(crate) fn window_center(config: &EngineConfig, translation: Vec3, origin: IV
 /// The exterior grid square the camera is over: its rebased translation, put back through the
 /// render origin. The planner streams from this square and the lifecycle checks measure against
 /// it, so both read the same one.
-pub(crate) fn streaming_center(translation: Vec3, origin: IVec2) -> IVec2 {
+pub fn streaming_center(translation: Vec3, origin: IVec2) -> IVec2 {
     let global_x = translation.x + origin.x as f32 * CELL_SIZE;
     let global_y = -translation.z + origin.y as f32 * CELL_SIZE;
     IVec2::new(
@@ -2505,15 +2511,17 @@ fn spawn_cell_with_mode(
 ) -> Result<Entity, String> {
     crate::perf_span::perf_span!("streaming/spawn_cell");
     let spawn_started = Instant::now();
+    let cell_id = payload.cell_id;
+    let cell_key = payload.key;
     let reference_count = payload
         .references
         .iter()
         .filter(|row| row.initially_enabled)
         .count();
     let suppressed_count = payload.references.len() - reference_count;
-    let root_translation = cell_translation(payload.key, origin);
+    let root_translation = cell_translation(cell_key, origin);
     let terrain_started = Instant::now();
-    let terrain_grid = match payload.key {
+    let terrain_grid = match cell_key {
         CellKey::Exterior { grid_x, grid_y, .. } => Some(IVec2::new(grid_x, grid_y)),
         CellKey::Interior(_) => None,
     };
@@ -2609,13 +2617,13 @@ fn spawn_cell_with_mode(
     }
 
     let mut root_commands = commands.spawn((
-        Name::new(format!("Cell {:08X}", payload.cell_id)),
-        CellRef(payload.cell_id),
+        Name::new(format!("Cell {cell_id:08X}")),
+        CellRef(cell_id),
         StreamedCellRoot,
         Transform::from_translation(root_translation),
         Visibility::default(),
     ));
-    if let CellKey::Exterior { grid_x, grid_y, .. } = payload.key {
+    if let CellKey::Exterior { grid_x, grid_y, .. } = cell_key {
         root_commands.insert(ExteriorCellGrid(IVec2::new(grid_x, grid_y)));
         // Insert for both unmerged and merged terrain so LOD tiles stay suppressed in partial
         // `XCLC` land holes where the merged mesh already omits those quadrants.
@@ -2627,11 +2635,11 @@ fn spawn_cell_with_mode(
         }
     }
     let large_members = manage_large_references
-        .then(|| catalog.large_references.members.get(&payload.key))
+        .then(|| catalog.large_references.members.get(&cell_key))
         .flatten();
     if let Some(members) = large_members {
         root_commands.insert(large_references::ordinary_members(
-            payload.key,
+            cell_key,
             members,
             &payload.references,
             actor_catalog,
@@ -2708,8 +2716,8 @@ fn spawn_cell_with_mode(
                 terrain_physics,
             };
             pending_terrain_build = Some(PendingTerrainBuild {
-                cell_id: payload.cell_id,
-                key: payload.key,
+                cell_id,
+                key: cell_key,
                 started: terrain_started,
                 targets: PendingTerrainTargets::Merged(patch_entity),
                 task: Some(
@@ -2768,8 +2776,8 @@ fn spawn_cell_with_mode(
                     terrain_physics,
                 };
                 pending_terrain_build = Some(PendingTerrainBuild {
-                    cell_id: payload.cell_id,
-                    key: payload.key,
+                    cell_id,
+                    key: cell_key,
                     started: terrain_started,
                     targets: PendingTerrainTargets::Quadrants(async_targets),
                     task: Some(
@@ -2794,7 +2802,7 @@ fn spawn_cell_with_mode(
                         "water type FormID missing or unreadable in waters table"
                     };
                     warn!(
-                        cell = format_args!("{:08X}", payload.cell_id),
+                        cell = format_args!("{cell_id:08X}"),
                         water_id = format_args!("{form_id:08X}"),
                         reason,
                         "Water surface type lookup failed; falling back to DefaultWater styling"
@@ -3978,7 +3986,7 @@ struct PendingModel {
 }
 
 #[derive(Component)]
-pub(crate) struct PendingAssetProfile {
+pub struct PendingAssetProfile {
     started: Instant,
     scene_spawned: bool,
     path: String,

@@ -187,18 +187,20 @@ fn prioritize_object_chunks(
     let cell_size = f64::from(CELL_SIZE);
     chunks.sort_by(|a, b| {
         let rank = |chunk: &LodChunkMetadata| {
-            let (x, y) = chunk_min_grid(chunk.key, chunk.origin);
+            let key = chunk.key;
+            let chunk_origin = chunk.origin;
+            let (x, y) = chunk_min_grid(key, chunk_origin);
             let cell = DVec2::new(x as f64, y as f64);
-            let origin = IVec2::new(chunk.origin.grid_x, chunk.origin.grid_y);
+            let origin = IVec2::new(chunk_origin.grid_x, chunk_origin.grid_y);
             let not_wanted = distances.object_tier(camera, cell, origin, nama, large_ref_grid_size)
-                != Some(chunk.key.tier);
+                != Some(key.tier);
             let min = cell * cell_size;
-            let max = min + DVec2::splat(f64::from(chunk.key.tier.side_cells()) * cell_size);
+            let max = min + DVec2::splat(f64::from(key.tier.side_cells()) * cell_size);
             let dist_sq = (min - camera)
                 .max(camera - max)
                 .max(DVec2::ZERO)
                 .length_squared();
-            (not_wanted, dist_sq, chunk.key)
+            (not_wanted, dist_sq, key)
         };
         let ra = rank(a);
         let rb = rank(b);

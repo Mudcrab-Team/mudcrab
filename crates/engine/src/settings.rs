@@ -675,18 +675,19 @@ impl RenderingSettings {
         if self.version != 1 {
             return;
         }
-        let defaults = EngineConfig::default();
+        let (cell_commits, model_spawns, upload_mib, cell_unloads) =
+            EngineConfig::default().streaming_budget_defaults();
         if self.cell_commits == 1 {
-            self.cell_commits = defaults.max_cell_commits_per_frame;
+            self.cell_commits = cell_commits;
         }
         if self.model_spawns == 32 {
-            self.model_spawns = defaults.max_model_spawns_per_frame;
+            self.model_spawns = model_spawns;
         }
         if self.upload_mib == 16 {
-            self.upload_mib = defaults.max_upload_mib_per_frame;
+            self.upload_mib = upload_mib;
         }
         if self.cell_unloads == 2 {
-            self.cell_unloads = defaults.max_cell_unloads_per_frame;
+            self.cell_unloads = cell_unloads;
         }
         self.version = 2;
     }

@@ -408,7 +408,7 @@ fn sample_streaming_trace(
     } else {
         (None, None)
     };
-    let sample = StreamingFrameSample {
+    let mut sample = StreamingFrameSample {
         main_frame: profiler.main_frame(),
         elapsed_ms: profiler.elapsed_ms(),
         delta_ms: profiler.trace_delta_ms,
@@ -419,8 +419,6 @@ fn sample_streaming_trace(
             .as_deref()
             .map(|route| route_snapshot(route, profiler.elapsed_ms())),
         camera,
-        near_pending,
-        near_cells,
         streaming: streaming.as_deref().map(Into::into),
         scene_admission: (config.prioritize_streaming || config.max_scene_loads != 0)
             .then(|| {
@@ -444,7 +442,9 @@ fn sample_streaming_trace(
         adaptive: runtime
             .as_ref()
             .and_then(|runtime| runtime.snapshot.clone()),
+        ..Default::default()
     };
+    sample.set_near_streaming(near_pending, near_cells);
     if let Some(trace) = profiler.trace.as_mut() {
         if let Some(server) = server {
             for event in events.read() {

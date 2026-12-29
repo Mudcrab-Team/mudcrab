@@ -1337,6 +1337,20 @@ impl EngineConfig {
         &self.assets_dir
     }
 
+    pub(crate) fn max_streaming_backlog(&self) -> usize {
+        self.max_streaming_backlog
+    }
+
+    /// Default per-frame streaming budgets `(cell_commits, model_spawns, upload_mib, cell_unloads)`.
+    pub(crate) fn streaming_budget_defaults(&self) -> (usize, usize, usize, usize) {
+        (
+            self.max_cell_commits_per_frame,
+            self.max_model_spawns_per_frame,
+            self.max_upload_mib_per_frame,
+            self.max_cell_unloads_per_frame,
+        )
+    }
+
     pub(crate) fn tree_lod_disabled(&self) -> bool {
         self.no_tree_lod
     }

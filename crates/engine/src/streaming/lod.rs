@@ -1167,8 +1167,9 @@ fn chunk_distance_sq(center: Option<IVec2>, metadata: &LodChunkMetadata) -> i128
     let Some(center) = center else {
         return 0;
     };
-    let min = chunk_min_grid(metadata.key, metadata.origin);
-    let side = i64::from(metadata.key.tier.side_cells());
+    let key = metadata.key;
+    let min = chunk_min_grid(key, metadata.origin);
+    let side = i64::from(key.tier.side_cells());
     let dx = min.0 + side / 2 - i64::from(center.x);
     let dy = min.1 + side / 2 - i64::from(center.y);
     i128::from(dx) * i128::from(dx) + i128::from(dy) * i128::from(dy)
@@ -1308,7 +1309,7 @@ pub(super) fn start_pending_lod_loads(
         let handle = asset_server.load(scene_path);
         profiler.observe_scene(handle.id(), &asset_server);
         let expected_hash = pending.metadata.content_hash.clone();
-        let hash_path = config.assets_dir.join(&pending.metadata.payload_path);
+        let hash_path = config.assets_dir().join(&pending.metadata.payload_path);
         pending.asset = Some(handle);
         pending.hash_task = Some(
             IoTaskPool::get().spawn(async move { verify_payload_hash(hash_path, expected_hash) }),

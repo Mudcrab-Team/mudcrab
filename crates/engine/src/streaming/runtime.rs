@@ -158,7 +158,7 @@ impl FromWorld for StreamingRuntime {
             None => StreamingCostCatalog::empty(fingerprint.clone()),
         };
         let hard = configured_budgets(config);
-        let limit = config.max_streaming_backlog;
+        let limit = config.max_streaming_backlog();
         let mut settings = ControllerSettings {
             adaptive: config.adaptive_streaming,
             fixed: hard,

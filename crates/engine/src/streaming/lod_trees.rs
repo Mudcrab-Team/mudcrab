@@ -803,7 +803,9 @@ pub(super) fn update_lod_trees(
                 || budget.elapsed_limit_reached_for_phase(
                     runtime.as_deref(),
                     &config,
-                    loading_phase.as_ref().is_some_and(|phase| phase.is_active()),
+                    loading_phase
+                        .as_ref()
+                        .is_some_and(|phase| phase.is_active()),
                 )
             {
                 break;
