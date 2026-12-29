@@ -166,7 +166,8 @@ pub fn gap_label((row, time): LightingGap) -> String {
 
 /// The gate of the weather's sun and ambient colour: the `NAM0` Sunlight colour and the `DALC`
 /// block of all four day parts, or every one the record lacks. Nothing is mixed from a part of
-/// them. [`WeatherSky::lighting_at`] and [`distant_tree_light`] both pass through it.
+/// them. [`WeatherSky::lighting_at`], [`weather_lighting_at`], and [`distant_tree_light`] pass
+/// through it.
 // STAND-IN(#1007): one missing value drops the sun and the ambient together.
 fn slot_lighting(weather: &Weather) -> Result<[SlotLighting; 4], Vec<LightingGap>> {
     let mut gaps = Vec::new();
@@ -201,6 +202,28 @@ fn mix_colours(colours: [[u8; 3]; 4], weights: SlotWeights) -> Color {
         sum / 255.0
     };
     Color::srgb(channel(0), channel(1), channel(2))
+}
+
+fn mix_slot_lighting(slots: &[SlotLighting; 4], timing: SunTiming, hour: f64) -> WeatherLighting {
+    let weights = slot_weights(hour, timing);
+    let mix = |pick: &dyn Fn(&SlotLighting) -> [u8; 3]| {
+        mix_colours(slots.map(|slot| pick(&slot)), weights)
+    };
+    WeatherLighting {
+        sunlight: mix(&|slot| slot.sunlight),
+        ambient_cube: [0, 1, 2, 3, 4, 5].map(|face| mix(&|slot| slot.ambient_cube[face])),
+    }
+}
+
+/// The sun colour and ambient cube of `weather` at a game hour, passed through the same gate as
+/// [`WeatherSky::lighting_at`]: all four `NAM0` Sunlight colours and all four `DALC` blocks must
+/// be present, or the error names every missing value.
+pub fn weather_lighting_at(
+    weather: &Weather,
+    timing: SunTiming,
+    hour: f64,
+) -> Result<WeatherLighting, Vec<LightingGap>> {
+    slot_lighting(weather).map(|slots| mix_slot_lighting(&slots, timing, hour))
 }
 
 /// The two colours the `DistantTree` billboards read, mixed at one hour.
@@ -409,21 +432,14 @@ impl WeatherSky {
     /// The sun colour and ambient cube at a game hour: the record's four slots mixed by
     /// [`slot_weights`], as 8-bit sRGB like the sky colours. At noon this is the record's day
     /// slot, at midnight its night slot. `None` when the record lacks any sun colour or `DALC`
-    /// block ([`Self::lighting_omissions`]): the caller keeps its own light and says so.
+    /// block ([`Self::lighting_omissions`]): the caller falls back to the stand-in light and says so.
     /// STAND-IN(#1007): one missing value drops the sun and the ambient together.
     ///
     /// The mix carries the whole night look. There is no night factor here: a dark night slot
     /// makes a dark sun and ambient when the caller multiplies by the scene's light scale.
     pub fn lighting_at(&self, hour: f64) -> Option<WeatherLighting> {
         let slots = self.lighting.as_ref()?;
-        let weights = slot_weights(hour, self.timing);
-        let mix = |pick: &dyn Fn(&SlotLighting) -> [u8; 3]| {
-            mix_colours(slots.map(|slot| pick(&slot)), weights)
-        };
-        Some(WeatherLighting {
-            sunlight: mix(&|slot| slot.sunlight),
-            ambient_cube: [0, 1, 2, 3, 4, 5].map(|face| mix(&|slot| slot.ambient_cube[face])),
-        })
+        Some(mix_slot_lighting(slots, self.timing, hour))
     }
 
     /// The weather's palette at a game hour: the five colours mixed by [`slot_weights`], and the

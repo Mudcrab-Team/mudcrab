@@ -4,9 +4,12 @@ use super::lod_objects::{LodObjectRoot, ObjectSceneReady};
 use crate::{
     config::EngineConfig,
     lights::AMBIENT_ILLUMINANCE,
+    sky::WeatherLighting,
     sun::{GameClock, world_sun_direction},
     visual_profile::VisualProfile,
-    weather_sky::{DEFAULT_WEATHER_FORM_ID, slot_weights},
+    weather_sky::{
+        DEFAULT_WEATHER_FORM_ID, LightingGap, gap_label, slot_weights, weather_lighting_at,
+    },
     world::{
         database::{LodObjectAtlas, verify_lod_object_atlas},
         environment::{EnvironmentCatalog, TimeOfDay, interior::AmbientCube},
@@ -140,6 +143,10 @@ struct Atlases {
     materials: HashMap<u32, Handle<ObjectMaterial>>,
     /// Worlds whose `skyrim` lighting is missing and already logged.
     unlit: HashSet<u32>,
+    /// Weather values already logged as missing: the world, the row and the day part.
+    incomplete: HashSet<(u32, LightingGap)>,
+    /// Worlds without a sun direction, already logged.
+    sunless: HashSet<u32>,
 }
 
 #[derive(Component)]
@@ -374,6 +381,8 @@ fn update_object_lighting(
     let Atlases {
         materials: handles,
         unlit,
+        incomplete,
+        sunless,
         ..
     } = &mut *atlases;
     let (Some(clock), Some(catalog)) = (clock, catalog) else {
@@ -390,8 +399,9 @@ fn update_object_lighting(
         return;
     };
     for (world, handle) in handles.iter() {
+        let mut gaps = Vec::new();
         let lighting = if skyrim {
-            object_lighting(&catalog, &config, clock.hour, *world)
+            object_lighting(&catalog, &config, clock.hour, *world, &mut gaps)
         } else {
             mudcrab_lighting(&catalog, clock.hour, *world)
         };
@@ -407,6 +417,23 @@ fn update_object_lighting(
             continue;
         };
         unlit.remove(world);
+        for gap in unreported_gaps(incomplete, *world, &gaps) {
+            warn!(
+                world = %world_editor_id(config.assets_dir(), *world),
+                "object LOD keeps the fixed day light at every hour: the weather record has no {} (#1007)",
+                gap_label(gap)
+            );
+        }
+        if skyrim && lighting.sun_direction == Vec4::ZERO {
+            if sunless.insert(*world) {
+                warn!(
+                    world = %world_editor_id(config.assets_dir(), *world),
+                    "object LOD takes no sun: the world has no sun direction"
+                );
+            }
+        } else {
+            sunless.remove(world);
+        }
         if materials
             .get(handle)
             .is_some_and(|material| material.extension.lighting != lighting)
@@ -415,6 +442,18 @@ fn update_object_lighting(
             material.extension.lighting = lighting;
         }
     }
+}
+
+/// The weather values of `world` that are not yet logged. Each one is returned once.
+pub(super) fn unreported_gaps(
+    reported: &mut HashSet<(u32, LightingGap)>,
+    world: u32,
+    gaps: &[LightingGap],
+) -> Vec<LightingGap> {
+    gaps.iter()
+        .copied()
+        .filter(|gap| reported.insert((world, *gap)))
+        .collect()
 }
 
 /// Logs once per world that the `skyrim` object LOD has no light inputs.
@@ -489,44 +528,35 @@ pub(super) fn resolved_sun_direction(
 
 /// The retail directional ambient rows, sun RGB and sun direction for one worldspace and hour.
 /// The shader has no fog input: the retail fog composite fogs the draw (`object_atlas_base`).
+/// A weather that lacks a value gives no partial mix: object LOD keeps the fixed day light
+/// (`WeatherLighting::default`) and `gaps` names each missing value.
 fn object_lighting(
     catalog: &EnvironmentCatalog,
     config: &EngineConfig,
     hour: f64,
     world: u32,
+    gaps: &mut Vec<LightingGap>,
 ) -> Option<ObjectLighting> {
     let weather = catalog.weather(DEFAULT_WEATHER_FORM_ID)?;
     let timing = catalog
         .worldspace_climate(world)
         .and_then(|id| catalog.sun_timing(id))?;
-    let mut lighting = ObjectLighting::for_profile(VisualProfile::Skyrim);
-    let mut sunlight_scale = 0.0;
     // STAND-IN(#946): use the engine's single exterior weather and base image space.
     // Weather transitions, flashes, image-space overrides and modifiers are unmodeled.
     // Use the constructor default when the pack lacks a resolved IMSP slot.
-    for (index, (time, weight)) in TimeOfDay::ALL
-        .into_iter()
-        .zip(slot_weights(hour, timing))
-        .enumerate()
-    {
+    let weather_lighting = match weather_lighting_at(weather, timing, hour) {
+        Ok(light) => light,
+        Err(missing) => {
+            gaps.extend(missing);
+            // STAND-IN(#1007): the near objects' fixed day light replaces the record at every
+            // hour when any NAM0 Sunlight colour or DALC block is missing.
+            WeatherLighting::default()
+        }
+    };
+    let mut sunlight_scale = 0.0;
+    for (index, weight) in slot_weights(hour, timing).into_iter().enumerate() {
         if weight == 0.0 {
             continue;
-        }
-        // skyrim_decomp#1003 G02. A day part without a DALC row adds nothing, so its share of the
-        // ambient is dark. Retail's constructor default is white. The engine omits it instead of
-        // inventing a row for a weather that lacks one (no invented data).
-        if let Some(dalc) = weather.directional_ambient.get(&time) {
-            let cube = AmbientCube::from_dalc(dalc);
-            let weighted = |rgb| (Vec3::from_array(rgb) * weight).extend(0.0);
-            lighting.mean += weighted(cube.mean);
-            lighting.x += weighted(cube.half_difference_x);
-            lighting.y += weighted(cube.half_difference_y);
-            lighting.z += weighted(cube.half_difference_z);
-        }
-        // skyrim_decomp#1003 G03. A day part without a NAM0 sunlight row adds no sun.
-        if let Some(sunlight) = weather.color("sunlight", time) {
-            lighting.sun_rgb +=
-                (Vec3::from_array(sunlight.map(f32::from)) * (weight / 255.0)).extend(0.0);
         }
         // A day part with no form takes the default image space (SPEC-1 section 2.4).
         let form = weather.image_spaces[index]
@@ -538,12 +568,19 @@ fn object_lighting(
                 .and_then(|image_space| image_space.sunlight_scale)
                 .unwrap_or(DEFAULT_SUNLIGHT_SCALE);
     }
+    let cube = weather_lighting.directional_ambient();
+    let sun = weather_lighting.sunlight.to_srgba();
+    let mut lighting = ObjectLighting::for_profile(VisualProfile::Skyrim);
+    lighting.mean = cube.mean.extend(0.0);
+    lighting.x = cube.slope_x.extend(0.0);
+    lighting.y = cube.slope_y.extend(0.0);
+    lighting.z = cube.slope_z.extend(0.0);
     // STAND-IN(#946): use the initialized sun fade of 1 and DALC intercept operand of 0.
     // The effective fade and any runtime writes to the intercept operand are unverified.
     // The colour and the scale are each blended by the day-part weights, then multiplied. The
     // product of the two sums differs from the sum of the products. Retail takes the scale from
     // the active image space after its own blend (G03). Whether the two agree is unverified.
-    lighting.sun_rgb *= sunlight_scale;
+    lighting.sun_rgb = Vec3::new(sun.red, sun.green, sun.blue).extend(0.0) * sunlight_scale;
     lighting.sun_direction = resolved_sun_direction(catalog, config, hour, world);
     Some(lighting)
 }
@@ -896,13 +933,14 @@ mod tests {
 
     fn day_weather() -> Weather {
         let mut weather = Weather::default();
-        weather.directional_ambient.insert(
-            TimeOfDay::Day,
-            dalc([51, 153, 0, 204, 102, 255], [255; 6], [0; 6]),
-        );
-        weather
-            .colors
-            .insert(("sunlight".to_owned(), TimeOfDay::Day), [255, 51, 0]);
+        for time in TimeOfDay::ALL {
+            weather
+                .directional_ambient
+                .insert(time, dalc([51, 153, 0, 204, 102, 255], [255; 6], [0; 6]));
+            weather
+                .colors
+                .insert(("sunlight".to_owned(), time), [255, 51, 0]);
+        }
         weather
     }
 
@@ -944,7 +982,9 @@ mod tests {
         weather.image_spaces[1] = Some(DAY_SPACE);
         let catalog = catalog(weather, vec![(DAY_SPACE, space(2.5))]);
         let config = EngineConfig::default();
-        let lighting = object_lighting(&catalog, &config, 12.0, WORLD).unwrap();
+        let mut gaps = Vec::new();
+        let lighting = object_lighting(&catalog, &config, 12.0, WORLD, &mut gaps).unwrap();
+        assert!(gaps.is_empty(), "{gaps:?}");
         // Mean is the face average. Slopes are half the face differences, unclamped and unscaled.
         assert_near(lighting.mean, [0.5, 1.0, 0.0, 0.0]);
         assert_near(lighting.x, [0.2, 0.0, 0.0, 0.0]);
@@ -964,7 +1004,9 @@ mod tests {
             sun_position: Some((90.0, 35.0)),
             ..default()
         };
-        let lighting = object_lighting(&catalog, &config, 12.0, WORLD).unwrap();
+        let mut gaps = Vec::new();
+        let lighting = object_lighting(&catalog, &config, 12.0, WORLD, &mut gaps).unwrap();
+        assert!(gaps.is_empty(), "{gaps:?}");
         let expected = crate::sun::sun_rotation(&config, None) * Vec3::Z;
         assert_near(
             lighting.sun_direction,
@@ -975,13 +1017,16 @@ mod tests {
 
     #[test]
     fn a_missing_image_space_uses_the_labelled_constructor_default() {
+        let mut gaps = Vec::new();
         let lighting = object_lighting(
             &catalog(day_weather(), Vec::new()),
             &EngineConfig::default(),
             12.0,
             WORLD,
+            &mut gaps,
         )
         .unwrap();
+        assert!(gaps.is_empty(), "{gaps:?}");
         assert_near(
             lighting.sun_rgb,
             [
@@ -1015,7 +1060,10 @@ mod tests {
             weather,
             vec![(DAY_SPACE, space(3.0)), (SUNSET_SPACE, space(1.0))],
         );
-        let lighting = object_lighting(&catalog, &EngineConfig::default(), hour, WORLD).unwrap();
+        let mut gaps = Vec::new();
+        let lighting =
+            object_lighting(&catalog, &EngineConfig::default(), hour, WORLD, &mut gaps).unwrap();
+        assert!(gaps.is_empty(), "{gaps:?}");
         // The weights sum to 1. Day mean is (0.5, 1, 0). Sunset mean is (0.4, 0, 1).
         assert_near(lighting.mean, [0.5 * day + 0.4 * sunset, day, sunset, 0.0]);
         assert_near(lighting.x, [0.2 * day, 0.0, 0.0, 0.0]);
@@ -1032,26 +1080,47 @@ mod tests {
         );
     }
 
+    /// One missing value, even in a day part with no weight at noon, drops the whole record:
+    /// object LOD keeps the fixed day light (`WeatherLighting::default`) and names the gap.
     #[test]
-    fn a_missing_dalc_row_or_sun_colour_adds_nothing() {
-        let mut weather = day_weather();
-        weather.directional_ambient.clear();
-        weather.colors.clear();
-        let lighting = object_lighting(
-            &catalog(weather, Vec::new()),
-            &EngineConfig::default(),
-            12.0,
-            WORLD,
-        )
-        .unwrap();
-        for value in [
-            lighting.mean,
-            lighting.x,
-            lighting.y,
-            lighting.z,
-            lighting.sun_rgb,
+    fn a_missing_weather_value_gives_the_near_objects_fixed_day_light() {
+        let fallback = WeatherLighting::default();
+        let expected_cube = fallback.directional_ambient();
+        let expected_sun = fallback.sunlight.to_srgba();
+        for (row, time) in [
+            ("sunlight", TimeOfDay::Sunset),
+            ("DALC", TimeOfDay::Sunrise),
+            ("DALC", TimeOfDay::Day),
         ] {
-            assert_eq!(value, Vec4::ZERO);
+            let mut weather = day_weather();
+            if row == "DALC" {
+                weather.directional_ambient.remove(&time);
+            } else {
+                weather.colors.remove(&(row.to_owned(), time));
+            }
+            let mut gaps = Vec::new();
+            let lighting = object_lighting(
+                &catalog(weather, Vec::new()),
+                &EngineConfig::default(),
+                12.0,
+                WORLD,
+                &mut gaps,
+            )
+            .unwrap();
+            assert_eq!(gaps, [(row, time)]);
+            assert_near(lighting.mean, expected_cube.mean.extend(0.0).to_array());
+            assert_near(lighting.x, expected_cube.slope_x.extend(0.0).to_array());
+            assert_near(lighting.y, expected_cube.slope_y.extend(0.0).to_array());
+            assert_near(lighting.z, expected_cube.slope_z.extend(0.0).to_array());
+            assert_near(
+                lighting.sun_rgb,
+                [
+                    expected_sun.red * DEFAULT_SUNLIGHT_SCALE,
+                    expected_sun.green * DEFAULT_SUNLIGHT_SCALE,
+                    expected_sun.blue * DEFAULT_SUNLIGHT_SCALE,
+                    0.0,
+                ],
+            );
         }
     }
 
@@ -1059,8 +1128,18 @@ mod tests {
     fn lighting_needs_the_default_weather_and_a_worldspace_climate() {
         let config = EngineConfig::default();
         let catalog = catalog(day_weather(), Vec::new());
-        assert!(object_lighting(&catalog, &config, 12.0, WORLD + 1).is_none());
-        assert!(object_lighting(&EnvironmentCatalog::default(), &config, 12.0, WORLD).is_none());
+        let mut gaps = Vec::new();
+        assert!(object_lighting(&catalog, &config, 12.0, WORLD + 1, &mut gaps).is_none());
+        assert!(
+            object_lighting(
+                &EnvironmentCatalog::default(),
+                &config,
+                12.0,
+                WORLD,
+                &mut gaps
+            )
+            .is_none()
+        );
     }
 
     /// Builds an app with the lighting system, one world material and the given profile.
@@ -1218,5 +1297,44 @@ mod tests {
                 assert_eq!(value, Vec4::ZERO, "{reason}");
             }
         }
+    }
+
+    #[test]
+    fn a_missing_weather_value_and_missing_sun_direction_are_logged_once() {
+        let mut weather = day_weather();
+        weather.directional_ambient.remove(&TimeOfDay::Night);
+        let catalog = EnvironmentCatalog::with_sun_for_tests(WORLD, 1, TIMING, [None; 5])
+            .with_weather_for_tests(DEFAULT_WEATHER_FORM_ID, weather, Vec::new());
+        let (mut app, handle) = lighting_app(VisualProfile::Skyrim, Some(catalog));
+        app.world_mut()
+            .resource_mut::<EngineConfig>()
+            .sun_settings_overrides[4] = Some(14.0);
+        let warnings = Warnings::default();
+        tracing::subscriber::with_default(Registry::default().with(warnings.clone()), || {
+            app.update();
+            app.update();
+        });
+        let messages = warnings.0.lock().unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|text| text.contains("DALC (Night)"))
+                .count(),
+            1,
+            "{messages:?}"
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|text| text.contains("the world has no sun direction"))
+                .count(),
+            1,
+            "{messages:?}"
+        );
+        assert_eq!(lighting_of(&app, &handle).sun_direction, Vec4::ZERO);
+        assert_eq!(
+            app.world().resource::<Atlases>().sunless,
+            HashSet::from([WORLD])
+        );
     }
 }
