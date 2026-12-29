@@ -1299,14 +1299,15 @@ fn a_distance_can_come_from_package_data() {
 }
 
 #[test]
-fn an_empty_reference_is_the_target() {
+fn an_empty_reference_is_not_taken_for_the_target() {
     let item = condition(1, number(0), Parameter::default());
     let ask = |target| {
         let scope = Scope { target, ..SCOPE };
         Functions(&Yard).function(Call { item: &item, scope })
     };
-    assert_eq!(ask(Some(OTHER)), Ok(100.0));
-    assert!(matches!(ask(None), Err(UnknownReason::Unsettled(_))));
+    for target in [Some(OTHER), None] {
+        assert!(matches!(ask(target), Err(UnknownReason::Unsettled(_))));
+    }
 }
 
 #[test]

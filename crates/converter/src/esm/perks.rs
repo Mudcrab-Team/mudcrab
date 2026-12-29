@@ -339,7 +339,7 @@ fn collect_cleared_ctda_links(
 
 /// What the in-house reader dropped or cleared in the conditions of a record that is not a
 /// `PERK`. All conditions of the record count as one section, `None`, with `top_level` set when one
-/// was dropped.
+/// was dropped, or when a damaged end is too short to tell which field it was.
 pub(crate) fn inhouse_rejected_conditions(
     raw_payload: &[u8],
     canonical: &RawRecord,
@@ -376,7 +376,7 @@ pub(crate) fn inhouse_rejected_conditions(
         || (!rejected_fields.is_empty() && has_any_condition)
         || (!payload_complete
             && (raw.iter().any(|(tag, _)| tag == b"CTDA")
-                || truncated_tag.is_some_and(|tag| is_condition(&tag))));
+                || truncated_tag.is_none_or(|tag| is_condition(&tag))));
     if has_zero_link && !sections.top_level {
         collect_cleared_ctda_links(
             &raw,

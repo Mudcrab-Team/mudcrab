@@ -37,6 +37,8 @@ const LAST_PICTURE: f32 = 11.0;
 struct Preview {
     folder: Option<std::path::PathBuf>,
     done: usize,
+    /// When the picture before the next key was taken.
+    pictured: Option<f32>,
 }
 
 fn main() {
@@ -57,7 +59,11 @@ fn main() {
             ..default()
         })
         .insert_resource(CursorCapture::Captured)
-        .insert_resource(Preview { folder, done: 0 })
+        .insert_resource(Preview {
+            folder,
+            done: 0,
+            pictured: None,
+        })
         .add_plugins((ConversationPlugin, ObjectivesPlugin))
         .add_systems(Startup, show_objectives)
         .add_systems(
@@ -133,12 +139,15 @@ fn press_keys(
     };
     // The picture needs a moment before the key changes the screen.
     if let Some(name) = name
-        && now > at - 0.5
-        && now - time.delta_secs() <= at - 0.5
+        && preview.pictured.is_none()
     {
-        picture(name);
+        if now > at - 0.5 {
+            picture(name);
+            preview.pictured = Some(now);
+        }
+        return;
     }
-    if now > *at {
+    if now > *at && preview.pictured.is_none_or(|taken| now > taken + 0.4) {
         let mut key = |state| {
             keys.write(KeyboardInput {
                 key_code: *key_code,
@@ -152,5 +161,6 @@ fn press_keys(
         key(ButtonState::Pressed);
         key(ButtonState::Released);
         preview.done += 1;
+        preview.pictured = None;
     }
 }

@@ -1704,6 +1704,18 @@ impl<'a> EngineFacts<'a> {
         (!started).then_some(Fill::Empty)
     }
 
+    /// Whether something is in an alias, also when it is not known what. `None` when that is open.
+    pub(crate) fn alias_is_filled(&self, quest: FormId, alias: i32) -> Option<bool> {
+        if let Some(reference) = self.alias_reference(quest, alias) {
+            return Some(reference.is_some());
+        }
+        matches!(
+            self.new_game_fill(quest, alias)?,
+            Fill::Created | Fill::OneOfSeveral
+        )
+        .then_some(true)
+    }
+
     /// Whether a form has a keyword. A placed reference also has the ones of its base record.
     pub fn form_has_keyword(&self, form: u32, keyword: u32) -> Option<bool> {
         // The pack has no record for the reference of the player.
@@ -1990,7 +2002,7 @@ pub fn actor_value_number(name: &str) -> Option<i32> {
     if let Some(number) = name.strip_prefix("variable") {
         // silent-ok: another name that starts like this has no number here.
         let number = number.parse::<i32>().ok()?;
-        return (1..=10).contains(&number).then_some(67 + number);
+        return (1..=10).contains(&number).then(|| 67 + number);
     }
     let position = FIRST.iter().position(|known| *known == name)?;
     i32::try_from(position).ok() // silent-ok: the list is short.
@@ -3678,6 +3690,51 @@ mod tests {
     }
 
     #[test]
+    fn an_objective_has_the_title_of_a_created_reference() {
+        const TITLE: u32 = 0x1A0;
+        let connection = pack_with_quests();
+        let named = |id: u32, name: &[u8], fill: Vec<Field>| {
+            let mut fields = vec![(*b"ALST", link(id)), (*b"ALID", name.to_vec())];
+            fields.push((*b"FNAM", link(2)));
+            fields.extend(fill);
+            fields.push((*b"ALED", vec![]));
+            fields
+        };
+        let title = || (*b"ALDN", link(TITLE));
+        let mut quest = vec![
+            (*b"DNAM", vec![1; 12]),
+            (*b"QOBJ", vec![10, 0]),
+            (
+                *b"NNAM",
+                b"<Alias=Made>, <Alias=Plain>, <Alias=Nobody>\0".to_vec(),
+            ),
+        ];
+        quest.extend(alias(0, 0, Some((*b"ALUA", COPY))));
+        let created = || vec![(*b"ALCO", link(WOMAN)), (*b"ALCA", link(0x8000_0000))];
+        let mut titled = created();
+        titled.push(title());
+        quest.extend(named(1, b"Made\0", titled));
+        quest.extend(named(2, b"Plain\0", created()));
+        quest.extend(named(3, b"Nobody\0", vec![title()]));
+        insert(&connection, 0x1A1, "QUST", quest);
+        insert(
+            &connection,
+            TITLE,
+            "MESG",
+            vec![(*b"FULL", b"The Stranger\0".to_vec())],
+        );
+        let facts = EngineFacts::new(&connection, None, None);
+        let filled = [0, 1, 2, 3, 9].map(|at| facts.alias_is_filled(FormId(0x1A1), at));
+        assert_eq!(
+            filled,
+            [Some(true), Some(true), Some(true), Some(false), None]
+        );
+        let text = crate::objectives::objective_text(&facts, 0x1A1, 10).unwrap();
+        assert_eq!(text.objective, "The Stranger, [...], [...]");
+        assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
     fn an_untouched_quest_is_as_a_new_game_starts_it() {
         let connection = pack_with_quests();
         let facts = EngineFacts::new(&connection, None, None);
@@ -4266,6 +4323,7 @@ mod tests {
         assert_eq!(number("WaitingForPlayer"), 95);
         assert_eq!(number("health"), 24);
         assert_eq!(actor_value_number("Variable11"), None);
+        assert_eq!(actor_value_number("Variable2147483647"), None);
         for (name, base) in [
             ("Aggression", 1.0),
             ("Confidence", 0.0),
