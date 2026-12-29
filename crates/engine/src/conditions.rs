@@ -282,10 +282,13 @@ pub struct RecordCache {
     /// Memoized authored `start_items` results when `scripts` is `None`.
     start_items: RefCell<HashMap<(u32, u32), Option<u32>>>,
     /// Memoized authored `faction_rank` results when `scripts` is `None`.
-    faction_ranks: RefCell<HashMap<(u32, u32), Option<Option<i8>>>>,
+    faction_ranks: RefCell<HashMap<(u32, u32), KnownRank>>,
     relationships: RefCell<Option<Relationships>>,
     enable_states: RefCell<EnableStateResolver>,
 }
+
+/// The outer `None` is unknown. The inner one is an actor outside the faction.
+type KnownRank = Option<Option<i8>>;
 
 /// Where the player stands.
 #[derive(Clone, Copy, Debug, PartialEq)]
