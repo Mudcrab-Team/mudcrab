@@ -1335,6 +1335,34 @@ fn functions_about_clothes_places_and_doors() {
         ask(584, form(OTHER), number(0)),
         Err(UnknownReason::Unsettled(_))
     ));
+    // Only here an empty reference is the target.
+    let angle = condition(584, number(0), number(i32::from(b'X')));
+    let turned = |target| {
+        let scope = Scope { target, ..SCOPE };
+        Functions(&Yard).function(Call {
+            item: &angle,
+            scope,
+        })
+    };
+    assert_eq!(turned(Some(OTHER)), Ok(355.0));
+    assert!(matches!(turned(None), Err(UnknownReason::Unsettled(_))));
+    // Both changes together leave the actor that runs the package.
+    let mut input = condition(611, number(1), none());
+    let scope = Scope {
+        package: Some(RECORD),
+        ..SCOPE
+    };
+    for (run_on, flags, known) in [
+        (RunOn::Subject, Flags(0), true),
+        (RunOn::Target, Flags::SWAP_SUBJECT_TARGET, true),
+        (RunOn::Target, Flags(0), false),
+        (RunOn::Subject, Flags::SWAP_SUBJECT_TARGET, false),
+    ] {
+        (input.run_on, input.flags) = (run_on, flags);
+        let item = &input;
+        let answer = Functions(&Yard).function(Call { item, scope });
+        assert_eq!(answer.is_ok(), known, "{run_on:?} {flags:?}");
+    }
     let item = condition(487, none(), none());
     assert_eq!(
         Functions(&Yard).function(Call {
@@ -1356,6 +1384,38 @@ fn functions_about_clothes_places_and_doors() {
     assert!(matches!(place, Err(UnknownReason::Fact(_))));
 }
 
+/// Every distance is the number inside.
+struct Apart(f32);
+
+impl GameState for Apart {
+    fn distance(&self, _from: FormId, _to: FormId) -> Option<f32> {
+        Some(self.0)
+    }
+    fn package_number(&self, _package: FormId, _input: i32) -> Option<f32> {
+        Some(f32::NAN)
+    }
+}
+
+#[test]
+fn a_distance_or_limit_that_is_not_finite_has_no_answer() {
+    let ask = |distance: f32, limit: f32| {
+        let limit = Parameter {
+            raw: Some(limit.to_bits()),
+            ..Parameter::default()
+        };
+        let item = condition(639, form(OTHER), limit);
+        Functions(&Apart(distance)).function(Call {
+            item: &item,
+            scope: SCOPE,
+        })
+    };
+    assert_eq!(ask(10.0, 20.0), Ok(1.0));
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(matches!(ask(10.0, value), Err(UnknownReason::Fact(_))));
+        assert!(matches!(ask(value, 20.0), Err(UnknownReason::Fact(_))));
+    }
+}
+
 #[test]
 fn a_distance_can_come_from_package_data() {
     let mut item = condition(639, number(14), number(10));
@@ -1368,14 +1428,15 @@ fn a_distance_can_come_from_package_data() {
 }
 
 #[test]
-fn an_empty_reference_is_the_target() {
+fn an_empty_reference_is_not_taken_for_the_target() {
     let item = condition(1, number(0), Parameter::default());
     let ask = |target| {
         let scope = Scope { target, ..SCOPE };
         Functions(&Yard).function(Call { item: &item, scope })
     };
-    assert_eq!(ask(Some(OTHER)), Ok(100.0));
-    assert!(matches!(ask(None), Err(UnknownReason::Unsettled(_))));
+    for target in [Some(OTHER), None] {
+        assert!(matches!(ask(target), Err(UnknownReason::Unsettled(_))));
+    }
 }
 
 #[test]

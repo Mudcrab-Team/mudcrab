@@ -12,7 +12,7 @@
 //! The vanilla records use it often, so it is answered here.
 
 use crate::evaluate::{Call, Facts, Scope, UnknownReason};
-use crate::item::{Flags, FormId, Parameter, RunOn};
+use crate::item::{ConditionItem, Flags, FormId, Parameter, RunOn};
 
 /// Something that an actor does or that is done to it, which one condition function reports. The
 /// numbers are the ones of the function. 0 always means that nothing of the kind goes on.
@@ -1230,6 +1230,8 @@ pub struct RuntimeQuery<'a> {
     pub uses_aliases: bool,
     /// Reference arguments name package inputs.
     pub uses_package_data: bool,
+    /// Whether the subject is still the actor that runs the package, after run-on and swap.
+    pub subject_runs_package: bool,
 }
 
 /// Answers the functions of [`ConditionFunction`] from a [`GameState`].
@@ -1247,6 +1249,7 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                 parameters: &call.item.parameters,
                 uses_aliases: flags.contains(Flags::USE_ALIASES),
                 uses_package_data: flags.contains(Flags::USE_PACKAGE_DATA),
+                subject_runs_package: subject_runs_package(call.item),
             })?;
             return if value.is_finite() {
                 Ok(value)
@@ -1342,6 +1345,15 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                     f32::from_bits(raw.ok_or(UnknownReason::ParameterMissing(1))?)
                 };
                 let distance = fact(game.distance(subject, other), "the distance")?;
+                // A comparison with NaN or infinity would look like a real answer.
+                let limit = fact(
+                    limit.is_finite().then_some(limit),
+                    "a finite distance limit",
+                )?;
+                let distance = fact(
+                    distance.is_finite().then_some(distance),
+                    "a finite distance",
+                )?;
                 Ok(truth(distance < limit))
             }
             // IsOwner (12478). An omitted owner asks about an unowned reference.
@@ -1355,8 +1367,7 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                 let input = number(call, 0)?;
                 package(call)?;
                 subject(call)?;
-                if call.item.run_on != RunOn::Subject || flags.contains(Flags::SWAP_SUBJECT_TARGET)
-                {
+                if !subject_runs_package(call.item) {
                     return Err(UnknownReason::Fact("the actor running the package"));
                 }
                 yes_no(
@@ -1406,7 +1417,17 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             }
             // GetRelativeAngle (11445) subtracts the target angle and wraps at 360.
             ConditionFunction::GetRelativeAngle => {
-                let other = reference(game, call)?;
+                let named = parameter(call, 0);
+                let is_bound =
+                    flags.contains(Flags::USE_ALIASES) || flags.contains(Flags::USE_PACKAGE_DATA);
+                let other = if named.raw == Some(0) && named.form.is_none() && !is_bound {
+                    // The same page: an empty reference is the target.
+                    call.scope.target.ok_or(UnknownReason::Unsettled(
+                        "what an empty reference gives without a target",
+                    ))?
+                } else {
+                    reference(game, call)?
+                };
                 let axis = axis(call, 1)?;
                 let own = fact(game.angles(subject(call)?), "the subject rotation")?;
                 let target = fact(game.angles(other), "the target rotation")?;
@@ -2083,6 +2104,16 @@ const EMPTY_ALIAS: UnknownReason =
 const EMPTY_PACKAGE_REFERENCE: UnknownReason =
     UnknownReason::Unsettled("what package data without a reference gives");
 
+/// Whether the subject is still the actor that runs the package. A run-on or a swap puts someone else
+/// in its place, except when `RunOn::Target` and `SWAP_SUBJECT_TARGET` cancel each other out.
+fn subject_runs_package(item: &ConditionItem) -> bool {
+    match item.run_on {
+        RunOn::Subject => !item.flags.contains(Flags::SWAP_SUBJECT_TARGET),
+        RunOn::Target => item.flags.contains(Flags::SWAP_SUBJECT_TARGET),
+        _ => false,
+    }
+}
+
 /// The reference that the first parameter names: directly, or by an alias of the quest.
 fn reference(game: &(impl GameState + ?Sized), call: Call<'_>) -> Result<FormId, UnknownReason> {
     let flags = call.item.flags;
@@ -2098,11 +2129,7 @@ fn reference(game: &(impl GameState + ?Sized), call: Call<'_>) -> Result<FormId,
     if flags.contains(Flags::USE_PACKAGE_DATA) {
         let input = number(call, 0)?;
         package(call)?;
-        // A run-on or a swap puts someone else in the place of the actor that runs the package,
-        // except when RunOn::Target and SWAP_SUBJECT_TARGET cancel each other out.
-        let is_owner = (call.item.run_on == RunOn::Subject
-            && !flags.contains(Flags::SWAP_SUBJECT_TARGET))
-            || (call.item.run_on == RunOn::Target && flags.contains(Flags::SWAP_SUBJECT_TARGET));
+        let is_owner = subject_runs_package(call.item);
         let scope = Scope {
             subject: call.scope.subject.filter(|_| is_owner),
             ..call.scope
@@ -2112,10 +2139,8 @@ fn reference(game: &(impl GameState + ?Sized), call: Call<'_>) -> Result<FormId,
     }
     let named = parameter(call, 0);
     if named.raw == Some(0) && named.form.is_none() {
-        // Creation Kit wiki, `GetRelativeAngle` (revision 11445): an empty reference is the target.
-        return call.scope.target.ok_or(UnknownReason::Unsettled(
-            "what an empty reference gives without a target",
-        ));
+        // The Creation Kit wiki tells this only for `GetRelativeAngle` (revision 11445).
+        return Err(UnknownReason::Unsettled("what an empty reference gives"));
     }
     record(call, 0)
 }

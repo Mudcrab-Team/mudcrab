@@ -68,7 +68,8 @@ of the alias is unknown, that can be every reference.
 `Start` and `SetCurrentStageID` start a quest that is not running: its known aliases are filled, and
 its start-up stages are done and run. Setting a stage starts a quest (Quest Stages Tab, 14654). A
 quest that could not fill an alias starts anyway in the script host, and the host does not say so.
-`Stop` runs the shut-down stages (`INDX` flag 4). `CompleteQuest` completes a quest without a stage.
+`Stop` runs the shut-down stages (`INDX` flag 4) and ends the timers of the quest, also those that the
+shut-down stages set. `CompleteQuest` completes a quest without a stage.
 
 `SetCurrentStageID` changes nothing and returns false when the quest does not have the stage
 (SetCurrentStageID, 25862). It does the same for a stage that is done already, unless the quest allows

@@ -165,6 +165,11 @@ impl ConsoleState {
     pub fn has_keys(&self) -> bool {
         self.open || self.closing
     }
+
+    /// Whether the console closes with Escape, which leaves the cursor free.
+    pub fn frees_cursor(&self) -> bool {
+        self.closing && self.restore_capture.is_none()
+    }
 }
 
 /// Run condition: true while the console, the settings menu and a conversation leave the input to the

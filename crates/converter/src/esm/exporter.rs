@@ -764,6 +764,8 @@ fn replace_complete_snapshot(tx: &Transaction<'_>) -> Result<()> {
         DROP TABLE IF EXISTS lod_tree_chunks;
         DROP TABLE IF EXISTS subset_placement_deletions;
         DROP TABLE IF EXISTS reference_link_subset_sources;
+        DROP TABLE IF EXISTS condition_subset_links;
+        DROP TABLE IF EXISTS info_topics_withdrawn;
         DROP TABLE IF EXISTS reference_authored_targets;
         DROP TABLE IF EXISTS reference_authored_changes;
         DROP TABLE IF EXISTS lod_chunks_spatial;
@@ -876,7 +878,7 @@ fn export_records(
     }
     // silent-ok: the legacy reader knows no topics, so no line has a place.
     let line_places = topic_sources
-        .map(crate::esm::info_topics::places)
+        .map(|sources| crate::esm::info_topics::places(sources, master))
         .unwrap_or_default();
     let tx = conn.unchecked_transaction()?;
     // Only a full load-order export writes these; a subset export keeps the stored ones.
@@ -935,7 +937,16 @@ fn export_records(
         order.is_some() || has_tables(&crate::esm::condition_lists::CONDITION_LIST_TABLES)?;
     let has_info_topics_table =
         order.is_some() || has_tables(&crate::esm::info_topics::INFO_TOPIC_TABLES)?;
-    let mut changed_condition_targets: Vec<u32> = Vec::new();
+    if order.is_none() {
+        if has_condition_tables {
+            crate::esm::condition_lists::ensure_subset_links(&tx)?;
+        }
+        if has_info_topics_table {
+            crate::esm::info_topics::ensure_withdrawn(&tx)?;
+        }
+    }
+    // Records that a subset export adds, deletes, restores or gives another type.
+    let mut changed_targets: Vec<u32> = Vec::new();
     if runtime_views && (order.is_some() || subset_sources.is_none()) {
         tx.prepare_cached("DELETE FROM movement_types")?
             .execute([])?;
@@ -1086,9 +1097,7 @@ fn export_records(
                     .execute([form_id])?;
                 }
                 unavailable_link_targets.push(form_id);
-                if has_condition_tables {
-                    changed_condition_targets.push(form_id);
-                }
+                changed_targets.push(form_id);
                 continue;
             }
         }
@@ -1099,18 +1108,19 @@ fn export_records(
             && form_id != 0
             && !record.is_deleted()
             && super::reference_links::target_kind_changed(&tx, form_id, &record.record_type)?;
-        let condition_target_changed = order.is_none()
+        if order.is_none()
             && runtime_views
-            && has_condition_tables
             && form_id != 0
             && (record.is_deleted()
-                || tx
-                    .prepare_cached("SELECT record_type FROM records WHERE form_id=?1")?
-                    .query_row([form_id], |row| row.get::<_, String>(0))
-                    .optional()?
-                    .is_some_and(|stored_type| stored_type != type_str));
-        if condition_target_changed {
-            changed_condition_targets.push(form_id);
+                || !tx
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM records WHERE form_id=?1 AND record_type=?2)
+                            AND NOT EXISTS(
+                                SELECT 1 FROM subset_nonplacement_deletions WHERE form_id=?1)",
+                    )?
+                    .query_row(params![form_id, type_str], |row| row.get::<_, bool>(0))?)
+        {
+            changed_targets.push(form_id);
         }
         let blob = serialize_subrecords(&record.subrecords);
         let insert = records_insert.as_mut().expect("nonempty record loop");
@@ -1190,10 +1200,11 @@ fn export_records(
             }
         }
 
+        if has_condition_tables && order.is_none() {
+            // Also for a `PERK`, which can replace a record of another type.
+            crate::esm::condition_lists::delete_record(&tx, form_id)?;
+        }
         if has_condition_tables && record.record_type != *b"PERK" {
-            if order.is_none() {
-                crate::esm::condition_lists::delete_record(&tx, form_id)?;
-            }
             crate::esm::condition_lists::insert_record(
                 &tx,
                 &crate::esm::gameplay_common::Links::with_stored(
@@ -1204,13 +1215,6 @@ fn export_records(
                 perk_rejections.and_then(|map| map.get(&form_id)),
                 &mut omissions,
             )?;
-        }
-        if order.is_none() && has_info_topics_table && record.is_deleted() {
-            if record.record_type == *b"INFO" {
-                crate::esm::info_topics::delete_info(&tx, form_id)?;
-            } else if record.record_type == *b"DIAL" {
-                crate::esm::info_topics::delete_topic(&tx, form_id)?;
-            }
         }
         if let Some(place) = line_places.get(&form_id) {
             crate::esm::info_topics::insert(&tx, form_id, *place)?;
@@ -1568,11 +1572,15 @@ fn export_records(
             &available_link_targets,
             &master.keys().copied().collect::<Vec<_>>(),
         )?;
-        if runtime_views && has_condition_tables && !changed_condition_targets.is_empty() {
+        if runtime_views && has_info_topics_table {
+            crate::esm::info_topics::refresh(&tx, &changed_targets)?;
+        }
+        if runtime_views && has_condition_tables {
             crate::esm::condition_lists::refresh_incoming(
                 &tx,
                 &crate::esm::gameplay_common::Links::with_stored(master, Some(&tx)),
-                &changed_condition_targets,
+                &changed_targets,
+                &mut omissions,
             )?;
         }
     }
@@ -5211,6 +5219,212 @@ mod tests {
             (owner_before_restore, details(0x880), details(0x881)),
             ((None, 7), (Some(owner), 7), (Some(owner), 7)),
         );
+    }
+
+    const CONDITION_OWNER: u32 = 0x1_0000;
+
+    /// A quest with one condition: function, comparison global, both parameters, named reference.
+    fn quest_with_condition(
+        function: u16,
+        [global, first, second, reference]: [u32; 4],
+    ) -> RawRecord {
+        let mut ctda = vec![0; 32];
+        ctda[0] = if global == 0 { 0 } else { 4 };
+        ctda[4..8].copy_from_slice(&global.to_le_bytes());
+        ctda[8..10].copy_from_slice(&function.to_le_bytes());
+        ctda[12..16].copy_from_slice(&first.to_le_bytes());
+        ctda[16..20].copy_from_slice(&second.to_le_bytes());
+        ctda[20] = if reference == 0 { 0 } else { 2 };
+        ctda[24..28].copy_from_slice(&reference.to_le_bytes());
+        let fields = vec![(b"CTDA".to_vec(), ctda)];
+        record(CONDITION_OWNER, b"QUST", None, None, fields)
+    }
+
+    fn condition_links(db: &Connection) -> [Option<u32>; 4] {
+        db.query_row(
+            "SELECT comparison_global_id, param1_form_id, param2_form_id, reference_id
+             FROM record_conditions WHERE owner_id=?1 AND owner_kind='QUST'",
+            [CONDITION_OWNER],
+            |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?]),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn subset_conditions_get_their_links_back_when_a_target_returns() {
+        let db = Connection::open_in_memory().unwrap();
+        create_tables(&db).unwrap();
+        // HasAssociationType names an actor and an association type.
+        let ids = [0x2_0000, 0x2_0001, 0x2_0002, 0x2_0003];
+        let targets = [
+            record(ids[0], b"GLOB", None, None, Vec::new()),
+            reference(ids[1], 0x100, 0x500, [0.0; 3], [0.0; 3]),
+            record(ids[2], b"ASTP", None, None, Vec::new()),
+            reference(ids[3], 0x100, 0x500, [0.0; 3], [0.0; 3]),
+        ];
+        let quest = || quest_with_condition(258, ids);
+        let export = |records: Vec<RawRecord>| {
+            let records = records.into_iter().map(|record| (record.form_id, record));
+            export_to_db(&db, &records.collect()).unwrap();
+        };
+        let deleted = |target: &RawRecord| RawRecord {
+            flags: 0x20,
+            ..target.clone()
+        };
+        let whole = ids.map(Some);
+        export(targets.iter().cloned().chain([quest()]).collect());
+        assert_eq!(condition_links(&db), whole);
+
+        for (slot, target) in targets.iter().enumerate() {
+            let mut missing = whole;
+            missing[slot] = None;
+            export(vec![deleted(target)]);
+            assert_eq!(condition_links(&db), missing, "slot {slot}");
+            // Another export of the owner keeps the authored target too.
+            if slot % 2 == 0 {
+                export(vec![quest()]);
+                assert_eq!(condition_links(&db), missing, "slot {slot}");
+            }
+            export(vec![target.clone()]);
+            assert_eq!(condition_links(&db), whole, "slot {slot}");
+        }
+        export(targets.iter().map(deleted).collect());
+        assert_eq!(condition_links(&db), [None; 4]);
+        export(targets.to_vec());
+        assert_eq!(condition_links(&db), whole);
+        let kept: i64 = db
+            .query_row("SELECT count(*) FROM condition_subset_links", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(kept, 0);
+    }
+
+    #[test]
+    fn a_subset_counts_the_condition_links_that_it_clears() {
+        let db = Connection::open_in_memory().unwrap();
+        create_tables(&db).unwrap();
+        let target = record(0x2_0000, b"GLOB", None, None, Vec::new());
+        let quest = quest_with_condition(258, [0x2_0000, 0, 0, 0]);
+        let records = [target, quest].map(|record| (record.form_id, record));
+        export_to_db(&db, &records.into()).unwrap();
+        db.execute(
+            "INSERT INTO subset_nonplacement_deletions VALUES (0x20000)",
+            [],
+        )
+        .unwrap();
+
+        let tx = db.unchecked_transaction().unwrap();
+        let nothing = HashMap::new();
+        let links = crate::esm::gameplay_common::Links::with_stored(&nothing, Some(&tx));
+        let mut omissions = ProjectionOmissions::default();
+        let mut refresh = || {
+            crate::esm::condition_lists::refresh_incoming(&tx, &links, &[0x2_0000], &mut omissions)
+                .unwrap();
+        };
+        refresh();
+        // The link is gone now, so it does not count twice.
+        refresh();
+        assert_eq!(condition_links(&tx)[0], None);
+        assert_eq!(omissions.categories["condition_cleared_link"].count, 1);
+    }
+
+    #[test]
+    fn subset_conditions_check_low_ids_against_the_records_that_use_them() {
+        let db = Connection::open_in_memory().unwrap();
+        create_tables(&db).unwrap();
+        let export = |record: RawRecord| {
+            export_to_db(&db, &[(record.form_id, record)].into()).unwrap();
+        };
+        // HasKeyword with an ID that no plugin defines: it belongs to the engine.
+        export(quest_with_condition(560, [0, 0x700, 0, 0]));
+        assert_eq!(condition_links(&db)[1], Some(0x700));
+        export(record(0x700, b"FACT", None, None, Vec::new()));
+        assert_eq!(condition_links(&db)[1], None);
+        export(record(0x700, b"KYWD", None, None, Vec::new()));
+        assert_eq!(condition_links(&db)[1], Some(0x700));
+
+        // A placement with a known identity but no rows was deleted.
+        db.execute(
+            "INSERT INTO formid_map(form_id, plugin_name, internal_id, record_type)
+             VALUES (0x701, 'Skyrim.esm', 0x701, 'REFR')",
+            [],
+        )
+        .unwrap();
+        export(quest_with_condition(560, [0, 0, 0, 0x701]));
+        assert_eq!(condition_links(&db)[3], None);
+        export(quest_with_condition(560, [0, 0, 0, 0x702]));
+        assert_eq!(condition_links(&db)[3], Some(0x702));
+    }
+
+    #[test]
+    fn a_perk_that_replaces_a_quest_leaves_no_quest_conditions() {
+        let db = Connection::open_in_memory().unwrap();
+        create_tables(&db).unwrap();
+        let export = |record: RawRecord| {
+            export_to_db(&db, &[(record.form_id, record)].into()).unwrap();
+        };
+        let rows = || -> (i64, i64) {
+            db.query_row(
+                "SELECT (SELECT count(*) FROM condition_lists),
+                        (SELECT count(*) FROM record_conditions)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        export(quest_with_condition(560, [0, 0x700, 0, 0]));
+        assert_eq!(rows(), (1, 1));
+        export(record(CONDITION_OWNER, b"PERK", None, None, Vec::new()));
+        assert_eq!(rows(), (0, 0));
+    }
+
+    #[test]
+    fn subset_topic_mappings_follow_the_line_and_the_topic() {
+        const LINE: u32 = 0x3_0000;
+        const TOPIC: u32 = 0x3_0001;
+        let db = Connection::open_in_memory().unwrap();
+        create_tables(&db).unwrap();
+        let export = |id, kind: &[u8; 4], flags| {
+            let mut changed = record(id, kind, None, None, Vec::new());
+            changed.flags = flags;
+            export_to_db(&db, &[(id, changed)].into()).unwrap();
+        };
+        let mapped = || -> bool {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM info_topics WHERE info_id=?1 AND topic_id=?2)",
+                [LINE, TOPIC],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        export(LINE, b"INFO", 0);
+        export(TOPIC, b"DIAL", 0);
+        db.execute(
+            "INSERT INTO info_topics(info_id, topic_id, position) VALUES (?1, ?2, 0)",
+            [LINE, TOPIC],
+        )
+        .unwrap();
+        for (id, kind) in [(LINE, b"INFO"), (TOPIC, b"DIAL")] {
+            // An ordinary edit keeps the mapping.
+            export(id, kind, 0);
+            assert!(mapped());
+            export(id, kind, 0x20);
+            assert!(!mapped());
+            export(id, kind, 0);
+            assert!(mapped());
+            export(id, b"MISC", 0);
+            assert!(!mapped());
+            export(id, kind, 0);
+            assert!(mapped());
+        }
+        // Both must be back.
+        export(LINE, b"INFO", 0x20);
+        export(TOPIC, b"DIAL", 0x20);
+        export(TOPIC, b"DIAL", 0);
+        assert!(!mapped());
+        export(LINE, b"INFO", 0);
+        assert!(mapped());
     }
 
     #[test]

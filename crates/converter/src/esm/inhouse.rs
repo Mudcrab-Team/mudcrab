@@ -1229,6 +1229,7 @@ fn convert_plugins_with_text_sources_report_impl(
                     &raw,
                     &record.rejected_fields,
                     record.payload_complete,
+                    opaque_fields.get(&raw.form_id),
                 )
             })
         })
