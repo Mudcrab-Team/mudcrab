@@ -414,6 +414,10 @@ fn conversation_keys(
 ) {
     // An open console keeps the cursor and the keys until it closes.
     if others_have_input(console.as_deref(), menu.as_deref()) {
+        // The player freed the cursor after the conversation ended.
+        if conversation.closing && console.is_some_and(|console| console.frees_cursor()) {
+            conversation.closing = false;
+        }
         return;
     }
     if conversation.closing {
@@ -1083,6 +1087,32 @@ mod tests {
         assert_eq!(click(&mut game), (0, true));
         game.app.insert_resource(ConsoleState::default());
         assert_eq!(click(&mut game), (1, false));
+    }
+
+    #[test]
+    fn escape_in_the_console_leaves_the_cursor_free_after_a_conversation() {
+        for escape in [true, false] {
+            let mut game = Game::new(2);
+            game.person(100.0);
+            game.press(KeyCode::KeyE);
+            game.choices();
+            game.app.insert_resource(ConsoleState {
+                open: true,
+                ..default()
+            });
+            game.app.world_mut().resource_mut::<Conversation>().leave();
+            game.app.update();
+            game.app.insert_resource(ConsoleState {
+                closing: true,
+                restore_capture: (!escape).then_some(CursorCapture::Released),
+                ..default()
+            });
+            game.app.update();
+            game.app.insert_resource(ConsoleState::default());
+            game.app.update();
+            assert_eq!(game.captured(), !escape);
+            assert!(!game.conversation().blocks_gameplay());
+        }
     }
 
     #[test]

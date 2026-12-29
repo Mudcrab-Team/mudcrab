@@ -947,7 +947,8 @@ impl PapyrusHost {
         {
             let mut kept = Vec::new();
             for value in list.sequence_values::<Table>().flatten() {
-                if !value.equals(object).unwrap_or(false) {
+                // Not `equals`: that one takes all scripts of the form for the same.
+                if value != *object {
                     kept.push(value);
                 }
             }
@@ -2469,6 +2470,13 @@ fn start_quest<'a>(
             for (alias, location) in start.filled_locations() {
                 let entry = world.locations.entry((quest, alias));
                 entry.or_insert(Some(location));
+            }
+            for (alias, is_location) in start.empty_aliases() {
+                let aliases = match is_location {
+                    true => &mut world.locations,
+                    false => &mut world.aliases,
+                };
+                aliases.entry((quest, alias)).or_insert(None);
             }
         }
     }
@@ -5713,8 +5721,34 @@ return Script
         // Two scripts have this one, and the engine does not pick.
         assert_eq!(read("Both"), Value::Nil);
         assert!(errors(&host)[0].contains("two scripts of one form have get_Both"));
+        // A write changes neither of them, and does not leave a value behind either.
+        let write: Function = host.runtime().get("set_property").unwrap();
+        for script in [2, 3] {
+            let objects: Table = host.runtime().get("objects").unwrap();
+            let scripts: Table = objects.get(CONTROL_QUEST).unwrap();
+            let class: Table = scripts.get(script).unwrap();
+            let setter = host.lua().create_function(|_, ()| Ok(())).unwrap();
+            class.raw_set("set_Pair", setter).unwrap();
+        }
+        write
+            .call::<()>((host.runtime().clone(), quest.clone(), "Pair", 7))
+            .unwrap();
+        assert_eq!(quest.raw_get::<Value>("Pair").unwrap(), Value::Nil);
         let again = proxy(host.lua(), host.runtime(), CONTROL_QUEST, "Quest").unwrap();
         assert_eq!(again, quest, "a quest stays the same object");
+        // A script compares its quest with itself.
+        let objects: Table = host.runtime().get("objects").unwrap();
+        let scripts: Table = objects.get(CONTROL_QUEST).unwrap();
+        let same: Function = host
+            .lua()
+            .load("local one, other = ... return one == other")
+            .into_function()
+            .unwrap();
+        let other = proxy(host.lua(), host.runtime(), QUEST, "Quest").unwrap();
+        for script in scripts.sequence_values::<Table>().map(Result::unwrap) {
+            assert!(same.call::<bool>((script.clone(), quest.clone())).unwrap());
+            assert!(!same.call::<bool>((script, other.clone())).unwrap());
+        }
     }
 
     #[test]
