@@ -205,12 +205,17 @@ pub(crate) fn water_flow_divisor(weight_x: f32, weight_y: f32) -> f32 {
 }
 
 /// The flow clock in game seconds after `seconds` of real time: the retail clock is the game hour
-/// times 3600 and wraps at midnight (RF-WATER-038); the engine starts it at hour 12 and runs it at
-/// the retail time scale of 20. `speed` is the player's wave-speed multiplier, 1 at its default and
-/// 0 for a frozen phase.
+/// times 3600 and wraps at midnight (RF-WATER-038), starting at `start_seconds` (`GameHour * 3600`)
+/// and advancing at `timescale` (`TimeScale`) game seconds per real second. `speed` is the
+/// player's wave-speed multiplier, 1 at its default and 0 for a frozen phase.
 #[cfg(test)]
-pub(crate) fn water_flow_clock(seconds: f32, speed: f32) -> f32 {
-    (43200.0 + seconds * speed * 20.0) % 86400.0
+pub(crate) fn water_flow_clock(
+    start_seconds: f32,
+    seconds: f32,
+    speed: f32,
+    timescale: f32,
+) -> f32 {
+    (start_seconds + seconds * speed * timescale) % 86400.0
 }
 
 /// The flow program's normal xy after the player's wave settings: the retail value times the
@@ -1293,7 +1298,9 @@ struct WaterSettings {
     /// rgb = the sun colour `S` the terms are multiplied by (linear); the weather's sunlight
     /// colour. The sun intensity `SunDir.w` is not traced and taken as 1 (#698). w unused.
     sun_color: Vec4,
-    /// x = the refraction magnitude in world units (WATR DNAM +0x98; RF-WATER-049); yzw unused.
+    /// x = the refraction magnitude in world units (WATR DNAM +0x98; RF-WATER-049); y = flow
+    /// clock start in game seconds (`GameHour * 3600`, RF-WATER-038); z = flow clock speed
+    /// (`TimeScale`, game seconds per real second); w unused.
     refraction: Vec4,
     /// xy = the cell's grid coordinates, z = 1 when the water runs retail's flow-map program
     /// (FNAM bit 3 with a flow map and a flow normal texture bound), w = the bound neighbour flow
@@ -1330,7 +1337,8 @@ impl Default for WaterExtension {
                 depth_control: Vec4::ZERO,
                 sun_terms: Vec4::ZERO,
                 sun_color: Vec4::ZERO,
-                refraction: Vec4::new(DEFAULT_WATER_REFRACTION_MAGNITUDE, 0.0, 0.0, 0.0),
+                // retail-default: RF-WATER-038 (GameHour 12.0 = 43200s, TimeScale 20.0); overwritten by wanted_water_settings.
+                refraction: Vec4::new(DEFAULT_WATER_REFRACTION_MAGNITUDE, 43200.0, 20.0, 0.0),
                 flow: Vec4::ZERO,
                 sky_elevations: [Vec4::ZERO; 4],
                 sky_colours: [Vec4::ZERO; 16],
@@ -1408,7 +1416,8 @@ impl WaterExtension {
                 depth_control: Vec4::ZERO,
                 sun_terms: Vec4::ZERO,
                 sun_color: Vec4::ZERO,
-                refraction: Vec4::new(DEFAULT_WATER_REFRACTION_MAGNITUDE, 0.0, 0.0, 0.0),
+                // retail-default: RF-WATER-038 (GameHour 12.0 = 43200s, TimeScale 20.0); overwritten by wanted_water_settings.
+                refraction: Vec4::new(DEFAULT_WATER_REFRACTION_MAGNITUDE, 43200.0, 20.0, 0.0),
                 flow: Vec4::ZERO,
                 sky_elevations: [Vec4::ZERO; 4],
                 sky_colours: [Vec4::ZERO; 16],
@@ -1726,15 +1735,34 @@ fn water_phase(config: Option<&crate::config::EngineConfig>) -> Option<f32> {
     })
 }
 
-/// The settings a water material should carry: the resolved phase and the live rendering settings,
-/// with every other field left as the material set it.
+/// The settings a water material should carry: the resolved phase, the flow clock start/speed
+/// from the engine clock/config, and the live rendering settings, with every other field left as
+/// the material set it.
 fn wanted_water_settings(
     current: &WaterExtension,
     phase: f32,
     settings: Option<&crate::settings::RenderingSettings>,
+    config: Option<&crate::config::EngineConfig>,
+    clock: Option<&crate::sun::GameClock>,
 ) -> WaterSettings {
     let mut wanted = current.settings.clone();
     wanted.wave_scale_speed_strength.w = phase;
+    // Pinned phases (e.g. `--shots` / `--water-time`) use the configured timescale so `--shots`
+    // freezing `GameClock.timescale` to 0 does not collapse distinct pinned `--water-time` phases.
+    let pinned = phase >= 0.0;
+    if let Some(config) = config {
+        wanted.refraction.y = (config.game_hour() * 3600.0) as f32;
+        wanted.refraction.z = if pinned {
+            config.timescale() as f32
+        } else {
+            match clock {
+                Some(clock) => clock.timescale as f32,
+                None => config.timescale() as f32,
+            }
+        };
+    } else if !pinned && let Some(clock) = clock {
+        wanted.refraction.z = clock.timescale as f32;
+    }
     if let Some(settings) = settings {
         // The user's wave scale and strength are multipliers on the water's own values, neutral at
         // their defaults.
@@ -1759,6 +1787,7 @@ fn wanted_water_settings(
 /// interactive frame keeps the phase at the sentinel the shader runs on its own clock.
 fn animate_water_materials(
     config: Option<Res<crate::config::EngineConfig>>,
+    clock: Option<Res<crate::sun::GameClock>>,
     mut materials: ResMut<Assets<WaterMaterial>>,
     mut profiler: ResMut<ProfilingState>,
     settings: Option<Res<crate::settings::RenderingSettings>>,
@@ -1774,7 +1803,13 @@ fn animate_water_materials(
         let Some(current) = materials.get(id) else {
             continue;
         };
-        let wanted = wanted_water_settings(&current.extension, phase, settings.as_deref());
+        let wanted = wanted_water_settings(
+            &current.extension,
+            phase,
+            settings.as_deref(),
+            config.as_deref(),
+            clock.as_deref(),
+        );
         if wanted == current.extension.settings {
             continue;
         }
@@ -2982,7 +3017,7 @@ mod tests {
             .extension
             .clone();
         assert_eq!(
-            wanted_water_settings(&current, ANIMATED_WAVE_PHASE, None),
+            wanted_water_settings(&current, ANIMATED_WAVE_PHASE, None, None, None),
             current.settings,
             "a steady interactive frame must not rewrite the material"
         );
@@ -3402,14 +3437,17 @@ mod tests {
         assert!((water_flow_weight(0.25 / 64.0) - 0.5).abs() < 1.0e-6);
         assert!((water_flow_divisor(1.0, 1.0) - 1.0).abs() < 1.0e-6);
         assert!((water_flow_divisor(0.5, 0.5) - 0.5).abs() < 1.0e-6);
-        // RF-WATER-038: hour 12 at the start, 20 game seconds per real second, wrapping at midnight.
-        assert_eq!(water_flow_clock(0.0, 1.0), 43200.0);
-        assert_eq!(water_flow_clock(10.0, 1.0), 43400.0);
-        assert_eq!(water_flow_clock(2160.0, 1.0), 0.0);
+        // RF-WATER-038: hour 12 at the start, 20 game seconds per real second, wrapping at midnight,
+        // and custom GameHour / TimeScale values.
+        assert_eq!(water_flow_clock(43200.0, 0.0, 1.0, 20.0), 43200.0);
+        assert_eq!(water_flow_clock(43200.0, 10.0, 1.0, 20.0), 43400.0);
+        assert_eq!(water_flow_clock(43200.0, 2160.0, 1.0, 20.0), 0.0);
+        assert_eq!(water_flow_clock(28800.0, 10.0, 1.0, 15.0), 28950.0);
+        assert_eq!(water_flow_clock(28800.0, 10.0, 1.0, 0.0), 28800.0);
         // The player's wave settings apply to the flow path and are neutral at their defaults:
         // speed 0 freezes the phase, waves off (strength 0) leaves no ripple tilt, strength scales it.
-        assert_eq!(water_flow_clock(10.0, 0.0), 43200.0);
-        assert_eq!(water_flow_clock(10.0, 2.0), 43600.0);
+        assert_eq!(water_flow_clock(43200.0, 10.0, 0.0, 20.0), 43200.0);
+        assert_eq!(water_flow_clock(43200.0, 10.0, 2.0, 20.0), 43600.0);
         assert_eq!(water_flow_strength([0.2, -0.1], 1.0), [0.2, -0.1]);
         assert_eq!(water_flow_strength([0.2, -0.1], 0.0), [0.0, 0.0]);
         assert_eq!(water_flow_strength([0.2, -0.1], 2.0), [0.4, -0.2]);
@@ -3434,7 +3472,7 @@ mod tests {
             "w.y * (w.x * n_c + (1.0 - w.x) * n_d) + (1.0 - w.y) * (w.x * n_a + (1.0 - w.x) * n_b)",
             "normal_skyrim = normalize(mix(flow_tiled_normal(position, time), flow, dist_t));",
             "let ripple = (cell_uv + vec2<f32>(water.flow.x, -water.flow.y)) * wave_scale;",
-            "let clock = (FLOW_CLOCK_START + seconds * wave_speed * FLOW_CLOCK_SPEED) % FLOW_CLOCK_DAY;",
+            "let clock = (water.refraction.y + seconds * wave_speed * water.refraction.z) % FLOW_CLOCK_DAY;",
             "return renormalised * max(normals_depth, FLOW_DEPTH_FLOOR) * wave_strength;",
             "let wave_strength = water.wave_scale_speed_strength.z;",
         ] {
@@ -3450,7 +3488,7 @@ mod tests {
         let flowing = WaterExtension::with_reflection(Handle::default(), handle())
             .with_flow(IVec2::new(-3, 12), handle());
         let defaults = crate::settings::RenderingSettings::default();
-        let neutral = wanted_water_settings(&flowing, 0.0, Some(&defaults));
+        let neutral = wanted_water_settings(&flowing, 0.0, Some(&defaults), None, None);
         assert_eq!(neutral.wave_scale_speed_strength.xyz(), Vec3::ONE);
         assert_eq!(neutral.flow.z, 1.0);
         let still = crate::settings::RenderingSettings {
@@ -3458,7 +3496,7 @@ mod tests {
             wave_speed: 0.0,
             ..defaults
         };
-        let wanted = wanted_water_settings(&flowing, 0.0, Some(&still));
+        let wanted = wanted_water_settings(&flowing, 0.0, Some(&still), None, None);
         assert_eq!(wanted.wave_scale_speed_strength.y, 0.0);
         assert_eq!(wanted.wave_scale_speed_strength.z, 0.0);
         assert_eq!(wanted.flow.z, 1.0);
@@ -3745,7 +3783,7 @@ mod tests {
     fn the_users_wave_settings_are_multipliers_that_are_neutral_at_their_defaults() {
         let water = WaterExtension::default();
         let defaults = crate::settings::RenderingSettings::default();
-        let wanted = wanted_water_settings(&water, 0.0, Some(&defaults));
+        let wanted = wanted_water_settings(&water, 0.0, Some(&defaults), None, None);
         assert_eq!(wanted.wave_scale_speed_strength.x, 1.0);
         assert_eq!(wanted.wave_scale_speed_strength.y, 1.0);
         assert_eq!(wanted.wave_scale_speed_strength.z, 1.0);
@@ -3755,7 +3793,7 @@ mod tests {
             wave_strength: defaults.wave_strength * 2.0,
             ..defaults
         };
-        let wanted = wanted_water_settings(&water, 0.0, Some(&doubled));
+        let wanted = wanted_water_settings(&water, 0.0, Some(&doubled), None, None);
         assert_eq!(wanted.wave_scale_speed_strength.x, 2.0);
         assert_eq!(wanted.wave_scale_speed_strength.y, 2.0);
         assert_eq!(wanted.wave_scale_speed_strength.z, 2.0);
@@ -3764,10 +3802,84 @@ mod tests {
             ..defaults
         };
         assert_eq!(
-            wanted_water_settings(&water, 0.0, Some(&off))
+            wanted_water_settings(&water, 0.0, Some(&off), None, None)
                 .wave_scale_speed_strength
                 .z,
             0.0
+        );
+    }
+
+    #[test]
+    fn wanted_water_settings_propagates_flow_clock_from_config_and_clock() {
+        let water = WaterExtension::default();
+        assert_eq!(water.settings.refraction.y, 43200.0);
+        assert_eq!(water.settings.refraction.z, 20.0);
+
+        let config = crate::config::EngineConfig {
+            game_hour: 9.5,
+            timescale: 15.0,
+            ..Default::default()
+        };
+        let from_config = wanted_water_settings(&water, 0.0, None, Some(&config), None);
+        assert_eq!(from_config.refraction.y, 9.5 * 3600.0);
+        assert_eq!(from_config.refraction.z, 15.0);
+
+        // Live GameClock timescale (including 0.0 freeze) takes precedence over config.timescale,
+        // while start hour stays pinned to config.game_hour * 3600.0 so steady frames don't
+        // re-upload the material when GameClock.hour advances.
+        let frozen_clock = crate::sun::GameClock {
+            hour: 12.25,
+            timescale: 0.0,
+        };
+        let frozen = wanted_water_settings(
+            &water,
+            ANIMATED_WAVE_PHASE,
+            None,
+            Some(&config),
+            Some(&frozen_clock),
+        );
+        assert_eq!(frozen.refraction.y, 9.5 * 3600.0);
+        assert_eq!(frozen.refraction.z, 0.0);
+
+        // Pinned phases (e.g. `--shots` + `--water-time 10`) keep config.timescale even when
+        // `--shots` freezes GameClock.timescale to 0.0, so distinct `--water-time` values stay
+        // distinct.
+        let pinned_under_frozen_clock =
+            wanted_water_settings(&water, 10.0, None, Some(&config), Some(&frozen_clock));
+        assert_eq!(pinned_under_frozen_clock.refraction.y, 9.5 * 3600.0);
+        assert_eq!(pinned_under_frozen_clock.refraction.z, 15.0);
+
+        // Steady frames in animate_water_materials settle on the first update and do not mark
+        // Assets<WaterMaterial> changed when GameClock.hour ticks forward.
+        let mut app = water_app(Some(config));
+        app.insert_resource(frozen_clock);
+        let handle = add_water(&mut app);
+        app.update();
+        let settled_tick = app
+            .world()
+            .get_resource_change_ticks::<Assets<WaterMaterial>>()
+            .unwrap()
+            .changed;
+        let settings = app
+            .world()
+            .resource::<Assets<WaterMaterial>>()
+            .get(&handle)
+            .unwrap()
+            .extension
+            .settings
+            .clone();
+        assert_eq!(settings.refraction.y, 9.5 * 3600.0);
+        assert_eq!(settings.refraction.z, 0.0);
+
+        app.world_mut().resource_mut::<crate::sun::GameClock>().hour = 14.0;
+        app.update();
+        assert_eq!(
+            app.world()
+                .get_resource_change_ticks::<Assets<WaterMaterial>>()
+                .unwrap()
+                .changed,
+            settled_tick,
+            "advancing GameClock.hour must not rewrite water materials on steady frames"
         );
     }
 

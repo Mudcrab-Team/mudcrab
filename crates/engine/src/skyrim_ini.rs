@@ -50,6 +50,7 @@
 //! | `[Grass]` | `bAllowCreateGrass` | reported legacy cache setting |
 //! | `[Grass]` | `bAllowLoadGrass` | reported legacy cache setting |
 //! | `[Grass]` | `bGenerateGrassDataFiles` | reported legacy cache setting |
+//! | `[Display]` | `fWindGrassMultiplier` | multiplier on the grass wind shader constant (retail default 1.0, RF-GRASS-002; 0 or more) |
 
 use crate::config::{EngineConfig, MAX_STREAM_RADIUS};
 use serde_json::{Value, json};
@@ -148,6 +149,7 @@ fn expected_range(section: &str, key: &str) -> Option<String> {
         ("display", "flightlodstartfade") | ("display", "flightlodrange") => {
             Some("a distance of 0 or more".into())
         }
+        ("display", "fwindgrassmultiplier") => Some("a number of 0 or more".into()),
         ("general", "fflickeringlightdistance") => Some("a distance above 0".into()),
         ("display", "busefilmiccurve")
         | ("display", "buse64bitshdrrendertarget")
@@ -234,9 +236,9 @@ fn is_usable(section: &str, key: &str, raw: &str) -> Option<bool> {
         | ("display", "fglobalbloomthresholdboost") => {
             Some(raw.parse::<f32>().is_ok_and(f32::is_finite))
         }
-        ("display", "flightlodstartfade") | ("display", "flightlodrange") => {
-            Some(parse_non_negative(raw).is_some())
-        }
+        ("display", "flightlodstartfade")
+        | ("display", "flightlodrange")
+        | ("display", "fwindgrassmultiplier") => Some(parse_non_negative(raw).is_some()),
         ("general", "fflickeringlightdistance") => Some(parse_positive(raw).is_some()),
         ("terrainmanager", "fblocklevel0distance")
         | ("terrainmanager", "fblocklevel1distance")
@@ -578,6 +580,14 @@ impl SkyrimIni {
             match parse_non_negative(raw) {
                 Some(value) => *setting = value,
                 None => eprintln!("warning: ignoring {key}={raw:?}; expected 0 or more"),
+            }
+        }
+        if let Some(raw) = self.get("Display", "fWindGrassMultiplier") {
+            match parse_non_negative(raw) {
+                Some(value) => config.grass_wind_multiplier = value,
+                None => {
+                    eprintln!("warning: ignoring fWindGrassMultiplier={raw:?}; expected 0 or more")
+                }
             }
         }
         self.apply_retail_hdr(config);
@@ -1522,5 +1532,38 @@ Display bUseMultipleLuminanceReferences 1 - -
                 "{key}={bad}"
             );
         }
+    }
+
+    #[test]
+    fn wind_grass_multiplier_defaults_and_takes_non_negative_ini() {
+        assert_eq!(EngineConfig::default().grass_wind_multiplier, 1.0);
+        assert_eq!(apply("").grass_wind_multiplier, 1.0);
+        assert_eq!(
+            apply("[Display]\nfWindGrassMultiplier=0\n").grass_wind_multiplier,
+            0.0
+        );
+        assert_eq!(
+            apply("[Display]\nfWindGrassMultiplier=2.5\n").grass_wind_multiplier,
+            2.5
+        );
+
+        for bad in ["-1", "-0.01", "NaN", "inf", "abc"] {
+            let config = apply(&format!("[Display]\nfWindGrassMultiplier={bad}\n"));
+            assert_eq!(
+                config.grass_wind_multiplier, 1.0,
+                "invalid value {bad:?} should keep default"
+            );
+        }
+
+        let mut ini = SkyrimIni::default();
+        ini.merge_str("[Display]\nfWindGrassMultiplier=2.5\n");
+        ini.merge_str("[Display]\nfWindGrassMultiplier=-1\n");
+        ini.merge_str("[Display]\nfWindGrassMultiplier=NaN\n");
+        let mut config = EngineConfig::default();
+        ini.apply(&mut config);
+        assert_eq!(
+            config.grass_wind_multiplier, 2.5,
+            "invalid later values must retain earlier usable value"
+        );
     }
 }
