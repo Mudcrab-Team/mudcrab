@@ -1,0 +1,7 @@
+{
+  "classification": "provenance",
+  "format_version": 1,
+  "owner": "Mudcrab maintainers (#580)",
+  "reason": "Line and topic mappings that a subset export took out of info_topics because the line or the topic is deleted or unusable. A later subset export puts them back when both exist again. Only a subset export creates the table.",
+  "table": "info_topics_withdrawn"
+}
