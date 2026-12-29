@@ -39,6 +39,54 @@ STATE_VALUES = {
 RAW_STRING = re.compile(r'r(#+)?"')
 CHARACTER = re.compile(r"'(?:\\.|[^'\\\n])'")
 WORD = re.compile(r"[A-Za-z_][A-Za-z_0-9]*")
+_METHOD_CALL_RE = re.compile(
+    r"\.\s*(?:prepare|prepare_cached|query_row|query_row_and_then|execute|execute_batch)\s*\("
+)
+_INTERP_NAME = re.compile(r"\{([A-Za-z_][A-Za-z_0-9]*)\}")
+_RUST_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
+_RUST_TOKEN_RE = re.compile(
+    r"\s*(?:"
+    r"(?P<line>//[^\n]*)"
+    r"|(?P<block>/\*)"
+    r'|(?P<raw>r(?P<hashes>#*)")'
+    r'|(?P<str>"[^"\\]*(?:\\(?:\r\n|.)[^"\\]*)*")'
+    r'|(?P<open>")'
+    r"|(?P<code>'(?:\\.|[^'\\\n])'|[A-Za-z_][A-Za-z_0-9]*|[^\s])"
+    r")",
+    re.DOTALL,
+)
+_BLOCK_COMMENT_DELIM = re.compile(r"/\*|\*/")
+_FAST_SCAN_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*"
+    r'|(?<![A-Za-z0-9_])r(?P<hashes>#*)"'
+    r'|"(?:[^"\\]*(?:\\(?:\r\n|.)[^"\\]*)*)"'
+    r'|"'
+    r"|'(?:\\.|[^'\\\n])'"
+    r"|#(?=\s*(?:\[|/[/*]))"
+    r"|\bconst\b"
+    r"|\.\s*(?:/[/*]|(?:prepare|prepare_cached|query_row|query_row_and_then|execute|execute_batch)\b)",
+    re.DOTALL,
+)
+_TEST_SKIP_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*"
+    r'|(?<![A-Za-z0-9_])r(?P<hashes>#*)"'
+    r'|"(?:[^"\\]*(?:\\(?:\r\n|.)[^"\\]*)*)"'
+    r'|"'
+    r"|'(?:\\.|[^'\\\n])'"
+    r"|[{}]|;",
+    re.DOTALL,
+)
+
+
+def _line_starts(source):
+    starts = [0]
+    pos = source.find("\n")
+    while pos != -1:
+        starts.append(pos + 1)
+        pos = source.find("\n", pos + 1)
+    return starts
 
 
 def digest(value):
@@ -52,100 +100,128 @@ def canonical(value):
 def rust_tokens(source):
     """Small lexical scanner, not a Rust parser. Strings/comments never become code."""
     tokens = []
+    append = tokens.append
+    n = len(source)
     i = 0
-    while i < len(source):
-        start = i
-        if source[i].isspace():
-            i += 1
+    match_token = _RUST_TOKEN_RE.match
+    while i < n:
+        m = match_token(source, i)
+        if m is None:
+            break
+        kind = m.lastgroup
+        if kind == "code":
+            append(("code", m.group("code"), m.start("code"), m.end()))
+            i = m.end()
             continue
-        if source.startswith("//", i):
-            end = source.find("\n", i)
-            i = len(source) if end < 0 else end
+        if kind == "line":
+            i = m.end()
             continue
-        if source.startswith("/*", i):
-            depth = 1
-            i += 2
-            while i < len(source) and depth:
-                if source.startswith("/*", i):
-                    depth += 1
-                    i += 2
-                elif source.startswith("*/", i):
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
-            if depth:
-                raise ValueError("unterminated Rust comment")
-            continue
-        raw = RAW_STRING.match(source, i)
-        if raw:
-            hashes = raw.group(1) or ""
-            body = i + len(raw.group())
+        if kind == "str":
+            text = m.group("str")
+            start = m.start("str")
+            if "\\" not in text:
+                append(("string", text[1:-1], start, m.end()))
+                i = m.end()
+                continue
+            i = start + 1
+        elif kind == "open":
+            start = m.start("open")
+            i = start + 1
+        elif kind == "raw":
+            start = m.start("raw")
+            hashes = m.group("hashes") or ""
+            body = m.end()
             end = source.find('"' + hashes, body)
             if end < 0:
                 raise ValueError("unterminated raw string")
             i = end + 1 + len(hashes)
-            tokens.append(("string", source[body:end], start, i))
+            append(("string", source[body:end], start, i))
             continue
-        if source[i] == '"':
-            i += 1
-            value = ""
-            while i < len(source) and source[i] != '"':
-                if source[i] != "\\":
-                    value += source[i]
-                    i += 1
-                    continue
-                i += 1
-                if source[i] == "\n" or source[i:i + 2] == "\r\n":
-                    while i < len(source) and source[i].isspace():
-                        i += 1
-                elif source[i] == "x":
-                    value += chr(int(source[i + 1:i + 3], 16))
-                    i += 3
-                elif source[i:i + 2] == "u{":
-                    end = source.index("}", i)
-                    value += chr(int(source[i + 2:end].replace("_", ""), 16))
-                    i = end + 1
+        elif kind == "block":
+            depth = 1
+            for delim in _BLOCK_COMMENT_DELIM.finditer(source, m.end()):
+                if delim.group() == "/*":
+                    depth += 1
                 else:
-                    escapes = {"n": "\n", "r": "\r", "t": "\t", "0": "\0", "\\": "\\", '"': '"', "'": "'"}
-                    if source[i] not in escapes:
-                        raise ValueError("unsupported Rust string escape")
-                    value += escapes[source[i]]
-                    i += 1
-            if i == len(source):
-                raise ValueError("unterminated Rust string")
-            i += 1
-            tokens.append(("string", value, start, i))
+                    depth -= 1
+                    if depth == 0:
+                        i = delim.end()
+                        break
+            else:
+                raise ValueError("unterminated Rust comment")
             continue
-        char = CHARACTER.match(source, i)
-        word = WORD.match(source, i)
-        part = char.group() if char else word.group() if word else source[i]
-        i += len(part)
-        tokens.append(("code", part, start, i))
+        else:
+            break
+        parts = []
+        while i < n and source[i] != '"':
+            if source[i] != "\\":
+                bs = source.find("\\", i)
+                q = source.find('"', i)
+                if q < 0:
+                    stop = n if bs < 0 else bs
+                elif bs < 0:
+                    stop = q
+                else:
+                    stop = bs if bs < q else q
+                parts.append(source[i:stop])
+                i = stop
+                continue
+            i += 1
+            if i >= n:
+                break
+            if source[i] == "\n" or source[i:i + 2] == "\r\n":
+                while i < n and source[i].isspace():
+                    i += 1
+            elif source[i] == "x":
+                parts.append(chr(int(source[i + 1:i + 3], 16)))
+                i += 3
+            elif source[i:i + 2] == "u{":
+                end = source.index("}", i)
+                parts.append(chr(int(source[i + 2:end].replace("_", ""), 16)))
+                i = end + 1
+            else:
+                escaped = _RUST_ESCAPES.get(source[i])
+                if escaped is None:
+                    raise ValueError("unsupported Rust string escape")
+                parts.append(escaped)
+                i += 1
+        if i == n:
+            raise ValueError("unterminated Rust string")
+        i += 1
+        append(("string", "".join(parts), start, i))
     return tokens
 
 
 def production_tokens(source):
     tokens = rust_tokens(source)
     result = []
+    append = result.append
     i = 0
-    while i < len(tokens):
+    n = len(tokens)
+    while i < n:
         # Skip complete #[cfg(test)] items, including inline modules and helper functions.
-        if [t[1] for t in tokens[i:i + 7]] == ["#", "[", "cfg", "(", "test", ")", "]"]:
+        tok = tokens[i]
+        if (tok[1] == "#" and i + 6 < n and tokens[i + 1][1] == "[" and tokens[i + 2][1] == "cfg"
+                and tokens[i + 3][1] == "(" and tokens[i + 4][1] == "test"
+                and tokens[i + 5][1] == ")" and tokens[i + 6][1] == "]"):
             i += 7
-            while i < len(tokens) and tokens[i][1] not in ("{", ";"):
+            while i < n and tokens[i][1] not in ("{", ";"):
                 i += 1
-            if i < len(tokens) and tokens[i][1] == "{":
+            if i < n and tokens[i][1] == "{":
                 depth = 1
                 i += 1
-                while i < len(tokens) and depth:
+                while i < n and depth:
                     if tokens[i][0] == "code":
-                        depth += (tokens[i][1] == "{") - (tokens[i][1] == "}")
+                        word = tokens[i][1]
+                        if word == "{":
+                            depth += 1
+                        elif word == "}":
+                            depth -= 1
                     i += 1
             else:
                 i += 1
         else:
-            result.append(tokens[i])
+            append(tok)
             i += 1
     return result
 
@@ -156,58 +232,261 @@ def write_text(path, text):
         handle.write(text)
 
 
+def _skip_block_comment(source, pos):
+    depth = 1
+    for delim in _BLOCK_COMMENT_DELIM.finditer(source, pos):
+        if delim.group() == "/*":
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                return delim.end()
+    raise ValueError("unterminated Rust comment")
+
+
+def _next_rust_token(source, i):
+    """Return ((kind, text, start, end), next_pos) for the next non-comment token at or after i, or (None, len)."""
+    n = len(source)
+    match_token = _RUST_TOKEN_RE.match
+    while i < n:
+        m = match_token(source, i)
+        if m is None:
+            return None, n
+        kind = m.lastgroup
+        if kind == "code":
+            end = m.end()
+            return ("code", m.group("code"), m.start("code"), end), end
+        if kind == "line":
+            i = m.end()
+            continue
+        if kind == "block":
+            i = _skip_block_comment(source, m.end())
+            continue
+        if kind == "raw":
+            start = m.start("raw")
+            hashes = m.group("hashes") or ""
+            body = m.end()
+            end = source.find('"' + hashes, body)
+            if end < 0:
+                raise ValueError("unterminated raw string")
+            nxt = end + 1 + len(hashes)
+            return ("string", source[body:end], start, nxt), nxt
+        if kind == "str":
+            text = m.group("str")
+            start = m.start("str")
+            if "\\" not in text:
+                end = m.end()
+                return ("string", text[1:-1], start, end), end
+            i = start + 1
+        elif kind == "open":
+            start = m.start("open")
+            i = start + 1
+        else:
+            return None, n
+        parts = []
+        while i < n and source[i] != '"':
+            if source[i] != "\\":
+                bs = source.find("\\", i)
+                q = source.find('"', i)
+                if q < 0:
+                    stop = n if bs < 0 else bs
+                elif bs < 0:
+                    stop = q
+                else:
+                    stop = bs if bs < q else q
+                parts.append(source[i:stop])
+                i = stop
+                continue
+            i += 1
+            if i >= n:
+                break
+            if source[i] == "\n" or source[i:i + 2] == "\r\n":
+                while i < n and source[i].isspace():
+                    i += 1
+            elif source[i] == "x":
+                parts.append(chr(int(source[i + 1:i + 3], 16)))
+                i += 3
+            elif source[i:i + 2] == "u{":
+                end = source.index("}", i)
+                parts.append(chr(int(source[i + 2:end].replace("_", ""), 16)))
+                i = end + 1
+            else:
+                escaped = _RUST_ESCAPES.get(source[i])
+                if escaped is None:
+                    raise ValueError("unsupported Rust string escape")
+                parts.append(escaped)
+                i += 1
+        if i == n:
+            raise ValueError("unterminated Rust string")
+        i += 1
+        return ("string", "".join(parts), start, i), i
+    return None, n
+
+
+def _skip_cfg_test_item(source, pos):
+    """Advance past the item immediately following `#[cfg(test)]`, skipping strings and comments."""
+    n = len(source)
+    search = _TEST_SKIP_RE.search
+    depth = 0
+    while pos < n:
+        m = search(source, pos)
+        if m is None:
+            return n
+        tok = m.group()
+        if tok == "{":
+            depth += 1
+            pos = m.end()
+        elif tok == "}":
+            if depth:
+                depth -= 1
+                pos = m.end()
+                if depth == 0:
+                    return pos
+            else:
+                pos = m.end()
+        elif tok == ";":
+            pos = m.end()
+            if depth == 0:
+                return pos
+        elif tok == "/*":
+            pos = _skip_block_comment(source, m.end())
+        elif tok.startswith("r") and tok.endswith('"'):
+            hashes = m.group("hashes") or ""
+            end = source.find('"' + hashes, m.end())
+            if end < 0:
+                raise ValueError("unterminated raw string")
+            pos = end + 1 + len(hashes)
+        elif tok == '"':
+            raise ValueError("unterminated Rust string")
+        else:
+            pos = m.end()
+    return n
+
+
+def _scan_file_queries(source, rel):
+    """Scan one Rust file for production SQLite method calls without tokenizing unrelated code."""
+    from bisect import bisect_right
+
+    constants = {}
+    calls = []
+    pos = 0
+    n = len(source)
+    search = _FAST_SCAN_RE.search
+    while pos < n:
+        m = search(source, pos)
+        if m is None:
+            break
+        tok = m.group()
+        if tok.startswith("//") or tok.startswith("'"):
+            pos = m.end()
+            continue
+        if tok == "/*":
+            pos = _skip_block_comment(source, m.end())
+            continue
+        if tok == '"':
+            raise ValueError("unterminated Rust string")
+        if tok.startswith('"'):
+            pos = m.end()
+            continue
+        if tok.startswith("r") and tok.endswith('"'):
+            hashes = m.group("hashes") or ""
+            end = source.find('"' + hashes, m.end())
+            if end < 0:
+                raise ValueError("unterminated raw string")
+            pos = end + 1 + len(hashes)
+            continue
+        if tok == "#":
+            # Check for #[cfg(test)] using the exact token sequence.
+            expected = ("[", "cfg", "(", "test", ")", "]")
+            cur = m.end()
+            matched = True
+            for want in expected:
+                t, cur = _next_rust_token(source, cur)
+                if t is None or t[1] != want:
+                    matched = False
+                    break
+            pos = _skip_cfg_test_item(source, cur) if matched else m.end()
+            continue
+        if tok == "const":
+            cur = m.end()
+            name_tok, cur = _next_rust_token(source, cur)
+            if name_tok is not None:
+                t, cur = _next_rust_token(source, cur)
+                while t is not None and t[1] not in ("=", ";", "{"):
+                    t, cur = _next_rust_token(source, cur)
+                if t is not None and t[1] == "=":
+                    val_tok, cur = _next_rust_token(source, cur)
+                    if val_tok is not None and val_tok[0] == "string":
+                        semi_tok, _ = _next_rust_token(source, cur)
+                        if semi_tok is not None and semi_tok[1] == ";":
+                            constants[name_tok[1]] = val_tok[1]
+            pos = m.end()
+            continue
+        # Candidate `.method(` call (matched starting at `.`).
+        method_tok, cur = _next_rust_token(source, m.start() + 1)
+        if method_tok is None or method_tok[1] not in METHODS:
+            pos = m.start() + 1
+            continue
+        paren_tok, cur = _next_rust_token(source, cur)
+        if paren_tok is None or paren_tok[1] != "(":
+            pos = method_tok[3]
+            continue
+        arg = []
+        stack = []
+        end_pos = n
+        while True:
+            t, cur = _next_rust_token(source, cur)
+            if t is None:
+                end_pos = n
+                break
+            kind, word, t_start, _ = t
+            if kind == "code":
+                if not stack and word in (",", ")"):
+                    end_pos = t_start
+                    break
+                if word in ("(", "[", "{"):
+                    stack.append(word)
+                elif word in (")", "]", "}"):
+                    if stack:
+                        stack.pop()
+            arg.append(t)
+        if arg:
+            calls.append((method_tok[1], method_tok[2], arg, arg[0][2], end_pos))
+        pos = method_tok[3]
+
+    if not calls:
+        return []
+    starts = _line_starts(source)
+    occurrences = {}
+    queries = []
+    for method, method_pos, arg, start, end in calls:
+        sql = None
+        if len(arg) == 1:
+            sql = arg[0][1] if arg[0][0] == "string" else constants.get(arg[0][1])
+        expression = source[start:end].strip()
+        names = {t[1] for t in arg if t[0] == "code"} | {name for t in arg if t[0] == "string"
+                                                          for name in _INTERP_NAME.findall(t[1])}
+        referenced = [constants[name] for name in sorted(names) if name in constants]
+        key = f"{rel}::{method}::{digest(expression)[:16]}"
+        occurrences[key] = occurrences.get(key, 0) + 1
+        queries.append({"id": f"{key}::{occurrences[key]}", "path": rel,
+                        "line": bisect_right(starts, method_pos),
+                        "method": method, "expression": expression, "sql": sql, "constants": referenced,
+                        "status": "literal" if sql is not None and method != "execute_batch" else "unknown",
+                        "reason": "Bounded lexical candidate scan; receiver types are not resolved."})
+    return queries
+
+
 def scan_queries(root):
     queries = []
     for path in sorted((root / "crates/engine/src").rglob("*.rs")):
         if path.stem == "tests" or path.stem.endswith("_tests") or "tests" in path.parts:
             continue
         source = path.read_text(encoding="utf-8")
-        tokens = production_tokens(source)
-        constants = {}
-        for i, token in enumerate(tokens):
-            if token[1] == "const" and i + 1 < len(tokens):
-                j = i + 2
-                while j < len(tokens) and tokens[j][1] not in ("=", ";", "{"):
-                    j += 1
-                if j + 2 < len(tokens) and tokens[j][1] == "=" and tokens[j + 1][0] == "string" and tokens[j + 2][1] == ";":
-                    constants[tokens[i + 1][1]] = tokens[j + 1][1]
-        occurrences = {}
-        for i in range(1, len(tokens) - 2):
-            method = tokens[i][1]
-            if tokens[i - 1][1] != "." or method not in METHODS or tokens[i + 1][1] != "(":
-                continue
-            j = i + 2
-            stack = []
-            while j < len(tokens):
-                kind, word, _, _ = tokens[j]
-                if kind == "code":
-                    if not stack and word in (",", ")"):
-                        break
-                    if word in ("(", "[", "{"):
-                        stack.append(word)
-                    elif word in (")", "]", "}"):
-                        if stack:
-                            stack.pop()
-                j += 1
-            arg = tokens[i + 2:j]
-            sql = None
-            if len(arg) == 1:
-                sql = arg[0][1] if arg[0][0] == "string" else constants.get(arg[0][1])
-            start = tokens[i + 2][2]
-            end = tokens[j][2] if j < len(tokens) else len(source)
-            expression = source[start:end].strip()
-            # Same-file string constants that a dynamic call names or interpolates (`{COLS}`). Their text is
-            # part of the reader's reviewed identity, so an edit to such a constant is reviewed too.
-            names = {t[1] for t in arg if t[0] == "code"} | {n for t in arg if t[0] == "string"
-                                                            for n in re.findall(r"\{([A-Za-z_][A-Za-z_0-9]*)\}", t[1])}
-            referenced = [constants[name] for name in sorted(names) if name in constants]
-            key = f"{path.relative_to(root).as_posix()}::{method}::{digest(expression)[:16]}"
-            occurrences[key] = occurrences.get(key, 0) + 1
-            queries.append({"id": f"{key}::{occurrences[key]}", "path": path.relative_to(root).as_posix(),
-                            "line": source.count("\n", 0, tokens[i][2]) + 1,
-                            "method": method, "expression": expression, "sql": sql, "constants": referenced,
-                            "status": "literal" if sql is not None and method != "execute_batch" else "unknown",
-                            "reason": "Bounded lexical candidate scan; receiver types are not resolved."})
+        if _METHOD_CALL_RE.search(source) is None:
+            continue
+        rel = path.relative_to(root).as_posix()
+        queries.extend(_scan_file_queries(source, rel))
     return queries
 
 
