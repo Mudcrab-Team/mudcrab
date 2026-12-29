@@ -348,15 +348,27 @@ class Workspace:
 
     @staticmethod
     def sccache_path() -> str | None:
-        """The sccache binary, from fixed install paths (not a PATH lookup, so tests stay hermetic)."""
-        candidates = ("/opt/homebrew/bin/sccache", "/usr/local/bin/sccache",
-                      "/usr/bin/sccache", "/run/current-system/sw/bin/sccache",
-                      str(Path.home() / ".nix-profile" / "bin" / "sccache"),
-                      str(Path.home() / ".cargo" / "bin" / "sccache"))
+        """The sccache binary, from fixed install or active devenv profile paths (not PATH, so tests stay hermetic)."""
+        candidates: list[str] = []
+        devenv_profile = os.environ.get("DEVENV_PROFILE", "").strip()
+        if devenv_profile:
+            candidates.append(str(Path(devenv_profile) / "bin" / "sccache"))
+        candidates.extend((
+            "/opt/homebrew/bin/sccache",
+            "/usr/local/bin/sccache",
+            "/usr/bin/sccache",
+            "/run/current-system/sw/bin/sccache",
+            str(Path.home() / ".nix-profile" / "bin" / "sccache"),
+            str(Path.home() / ".cargo" / "bin" / "sccache"),
+        ))
         return next((path for path in candidates if Path(path).is_file()), None)
 
     def active_build_leases(self, current_lock: Path) -> int:
-        """Count build leases currently held under storage, including `current_lock`."""
+        """Count build leases currently held under storage, including `current_lock`.
+
+        Called while `allocation.lock` is held so concurrent launches cannot mistake each other's
+        temporary lease probes for active builds.
+        """
         locks = self.root / "locks"
         if not locks.is_dir():
             return 1
@@ -374,11 +386,87 @@ class Workspace:
                 continue
         return active
 
-    def cap_concurrent_cargo_jobs(self, command: list[str], env: dict[str, str], current_lock: Path) -> None:
+    @staticmethod
+    def _parse_cargo_config_jobs(text: str) -> tuple[bool, int | str | None]:
+        """Return `(found, value)` for `[build] jobs` in a Cargo config file."""
+        try:
+            import tomllib  # Python 3.11+
+        except ModuleNotFoundError:
+            tomllib = None
+        if tomllib is not None:
+            data = tomllib.loads(text)
+            build = data.get("build")
+            if isinstance(build, dict) and "jobs" in build:
+                return True, build["jobs"]
+            return False, None
+        in_build = False
+        for raw_line in text.splitlines():
+            line = raw_line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_build = line[1:-1].strip() == "build"
+                continue
+            if in_build:
+                match = re.fullmatch(r"jobs\s*=\s*(.+)", line)
+                if match:
+                    val = match.group(1).strip()
+                    if re.fullmatch(r"[+-]?\d+", val):
+                        return True, int(val)
+                    return True, val.strip("\"'")
+        return False, None
+
+    def configured_cargo_jobs(self, env: dict[str, str], cpus: int) -> int | None:
+        """Effective `[build] jobs` from Cargo config files, or `None` when unconfigured.
+
+        Returns `0` on parse/read errors or unrecognized values so the automatic cap fails safe
+        and never raises a user's configured job limit.
+        """
+        candidates: list[Path] = []
+        seen: set[Path] = set()
+        for directory in (self.repo, *self.repo.parents):
+            cargo_dir = directory / ".cargo"
+            for name in ("config.toml", "config"):
+                cfg = cargo_dir / name
+                if cfg.is_file():
+                    resolved = cfg.resolve()
+                    if resolved not in seen:
+                        seen.add(resolved)
+                        candidates.append(resolved)
+                    break
+        cargo_home = Path(env["CARGO_HOME"]).expanduser() if env.get("CARGO_HOME") else Path.home() / ".cargo"
+        for name in ("config.toml", "config"):
+            cfg = cargo_home / name
+            if cfg.is_file():
+                resolved = cfg.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    candidates.append(resolved)
+                break
+        for cfg in candidates:
+            try:
+                found, value = self._parse_cargo_config_jobs(cfg.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return 0
+            if not found:
+                continue
+            if isinstance(value, int) and not isinstance(value, bool):
+                if value > 0:
+                    return value
+                if value < 0:
+                    return max(1, cpus + value)
+                return 0
+            if value == "default":
+                return None
+            return 0
+        return None
+
+    def cap_concurrent_cargo_jobs(self, command: list[str], env: dict[str, str], active: int) -> None:
         """Divide Cargo compiler parallelism when multiple managed builds run concurrently.
 
-        Leaves single builds untouched and respects explicit `-j`/`--jobs`, `CARGO_BUILD_JOBS`,
-        `MUDCRAB_CARGO_BUILD_JOBS`, and `MUDCRAB_NO_JOB_CAP=1`.
+        Leaves single builds untouched, never raises an existing Cargo `[build] jobs` limit,
+        and respects explicit `-j`/`--jobs`, `CARGO_BUILD_JOBS`, `MUDCRAB_CARGO_BUILD_JOBS`,
+        and `MUDCRAB_NO_JOB_CAP=1`.
         """
         if command[:1] != ["cargo"] or env.get("MUDCRAB_NO_JOB_CAP") == "1" or env.get("CARGO_BUILD_JOBS"):
             return
@@ -390,10 +478,12 @@ class Workspace:
             if override.isdigit() and int(override) > 0:
                 env["CARGO_BUILD_JOBS"] = override
             return
-        active = self.active_build_leases(current_lock)
         if active > 1:
             cpus = os.cpu_count() or 4
             jobs = max(2, cpus // active)
+            configured = self.configured_cargo_jobs(env, cpus)
+            if configured is not None and configured <= jobs:
+                return
             env["CARGO_BUILD_JOBS"] = str(jobs)
             print(f"workspace: {active} builds active; capping CARGO_BUILD_JOBS={jobs} "
                   "(MUDCRAB_NO_JOB_CAP=1 to disable)", file=sys.stderr, flush=True)
@@ -529,6 +619,10 @@ class Workspace:
                             print(f"workspace: {path.name} last served another checkout; removed {removed} "
                                   "path-package fingerprints so Cargo rebuilds them", file=sys.stderr)
                 write_json(path / "build.json", marker)
+                active_builds = (
+                    self.active_build_leases(self.root / "locks" / f"{path.name}.lock")
+                    if command[:1] == ["cargo"] else 1
+                )
             except BaseException:
                 if not existed and path.is_dir() and not path.is_symlink():
                     try:
@@ -545,7 +639,7 @@ class Workspace:
             env["MUDCRAB_BUILD_LEASE"] = str(path)
             env["MUDCRAB_STORAGE"] = str(self.root)
             if command[:1] == ["cargo"]:
-                self.cap_concurrent_cargo_jobs(command, env, self.root / "locks" / f"{path.name}.lock")
+                self.cap_concurrent_cargo_jobs(command, env, active_builds)
                 if normal_priority:
                     if env.get("RUSTC_WRAPPER"):
                         print(f"workspace: --normal-priority keeps caller RUSTC_WRAPPER={env['RUSTC_WRAPPER']}; "
