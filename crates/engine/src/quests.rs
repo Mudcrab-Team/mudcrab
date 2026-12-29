@@ -291,18 +291,24 @@ impl QuestStart {
             alias.fills.as_slice(),
             [(tag, Some(record))] if tag == b"ALFR" && !alias.is_location && *record != 0
         );
-        let allows_disabled = named_ref || alias.flags.allows_disabled();
-        self.aliases.insert(id, fill);
-        if allows_disabled && matches!(fill, Fill::Reference(_)) {
-            self.allows_disabled.insert(id);
-        }
+        // An alias without a fill of its own keeps what was forced into it, as it was allowed there.
+        let kept = alias.fills.is_empty() && self.allows_disabled.contains(&id);
+        let allows_disabled = named_ref || kept || alias.flags.allows_disabled();
+        self.put(id, fill, allows_disabled);
         if let Some(target) = alias.forces
             && fill != Fill::Empty
         {
-            self.aliases.insert(target, fill);
-            if allows_disabled && matches!(fill, Fill::Reference(_)) {
-                self.allows_disabled.insert(target);
-            }
+            self.put(target, fill, allows_disabled);
+        }
+    }
+
+    /// Put something into an alias. It replaces an earlier fill together with what that one allowed.
+    fn put(&mut self, alias: u16, fill: Fill, allows_disabled: bool) {
+        self.aliases.insert(alias, fill);
+        if allows_disabled && matches!(fill, Fill::Reference(_)) {
+            self.allows_disabled.insert(alias);
+        } else {
+            self.allows_disabled.remove(&alias);
         }
     }
 
@@ -382,9 +388,10 @@ impl QuestStart {
         let may_repeat = matches!(candidate, Candidate::UniqueActor(_))
             || alias.flags.has(AliasFlags::ALLOW_REUSE);
         if !may_repeat
-            && self.aliases.values().any(|other| {
-                *other == fill || matches!(other, Fill::OneOfSeveral | Fill::Unknown)
-            })
+            && self
+                .aliases
+                .values()
+                .any(|other| *other == fill || matches!(other, Fill::OneOfSeveral | Fill::Unknown))
         {
             return Fill::Unknown;
         }
@@ -425,29 +432,33 @@ impl QuestStart {
 
     /// A quest does not start when an alias that is not optional stays empty.
     fn check_needs(&mut self, fields: &[ArchivedSubRecord]) {
-        let mut id = None;
+        // The open alias, and whether it is optional. One without flags is not.
+        let mut open = None;
         for field in fields {
             match &field.tag {
                 b"ALST" | b"ALLS" => {
-                    id = alias_id(&field.data);
-                    self.needs_met &= id.is_some();
+                    self.check_need(open.replace((alias_id(&field.data), false)));
                 }
                 b"FNAM" => {
                     // `FNAM` of an objective comes before the aliases.
-                    let Some(id) = id else { continue };
-                    let optional = field.data.first().is_some_and(|flags| {
-                        AliasFlags(u16::from(*flags)).has(AliasFlags::OPTIONAL)
-                    });
-                    let filled = !matches!(
-                        self.aliases.get(&id),
-                        None | Some(Fill::Empty | Fill::Unknown)
-                    );
-                    self.needs_met &= optional || filled;
+                    if let Some((_, optional)) = &mut open {
+                        *optional = field.data.first().is_some_and(|flags| {
+                            AliasFlags(u16::from(*flags)).has(AliasFlags::OPTIONAL)
+                        });
+                    }
                 }
-                b"ALED" => id = None,
+                b"ALED" => self.check_need(open.take()),
                 _ => {}
             }
         }
+        self.check_need(open);
+    }
+
+    fn check_need(&mut self, alias: Option<(Option<u16>, bool)>) {
+        let Some((id, optional)) = alias else { return };
+        let fill = id.and_then(|id| self.aliases.get(&id));
+        let filled = !matches!(fill, None | Some(Fill::Empty | Fill::Unknown));
+        self.needs_met &= id.is_some() && (optional || filled);
     }
 
     /// Whether the quest starts with a new game.
@@ -702,6 +713,42 @@ mod tests {
         let start = read(&fields);
         assert_eq!(start.alias(1), Some(Fill::Reference(0x201)));
         assert!(start.new_game().is_some());
+    }
+
+    #[test]
+    fn a_forced_fill_brings_its_own_leave_for_disabled_references() {
+        let unique = (b"ALUA", ACTOR);
+        let named = (b"ALFR", 0x201);
+        // The named reference may be disabled, the unique actor may not.
+        for (sources, expected) in [
+            ([named, unique], (1, PLACED, false)),
+            ([unique, named], (1, 0x201, true)),
+        ] {
+            let mut fields = quest(1);
+            for (id, source) in [0, 2].into_iter().zip(sources) {
+                fields.extend(alias(id, 0, &[(b"ALFI", 1), source]));
+            }
+            // It keeps the last fill, and what that one allowed.
+            fields.extend(alias(1, 0, &[]));
+            let start = read(&fields);
+            assert_eq!(
+                start.filled_references().find(|(id, ..)| *id == 1),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn an_alias_without_flags_needs_a_fill() {
+        for more in [vec![], vec![field(b"FNAM", &[0; 4])]] {
+            let mut fields = quest(1);
+            fields.push(field(b"ALST", &[0; 4]));
+            fields.extend(more);
+            // The end of the record ends the alias too.
+            assert_eq!(read(&fields).new_game(), None);
+            fields.push(field(b"ALED", &[]));
+            assert_eq!(read(&fields).new_game(), None);
+        }
     }
 
     #[test]
