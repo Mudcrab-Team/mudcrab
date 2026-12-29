@@ -335,7 +335,12 @@ struct Details {
 }
 
 /// The relationships by their two actor records, the lower id first.
-type Relationships = HashMap<(u32, u32), Relationship>;
+#[derive(Default)]
+struct Relationships {
+    pairs: HashMap<(u32, u32), Relationship>,
+    /// A record could not be read, so a pair that is absent here can still have one.
+    incomplete: bool,
+}
 
 type Givers = HashMap<Gift, Vec<Giver>>;
 
@@ -771,28 +776,7 @@ impl<'a> EngineFacts<'a> {
         if let Some(known) = self.cache.quest_starts.borrow().get(&quest) {
             return known.clone();
         }
-        let incomplete_conditions = self
-            .connection
-            .prepare_cached(
-                "SELECT EXISTS(
-                    SELECT 1 FROM condition_lists
-                    WHERE owner_id = ?1 AND owner_kind = 'QUST' AND complete = 0
-                )",
-            )
-            .and_then(|mut statement| statement.query_row([quest], |row| row.get::<_, bool>(0)));
-        let lost_conditions = match incomplete_conditions {
-            Ok(lost) => lost,
-            Err(error) => {
-                // Minimal test databases without `condition_lists` have no lost condition lists.
-                if error.to_string().contains("no such table: condition_lists") {
-                    false
-                } else {
-                    self.faults.borrow_mut().push(error.to_string());
-                    return None;
-                }
-            }
-        };
-        let start = if lost_conditions {
+        let start = if self.lost_conditions(quest, "QUST")? {
             None
         } else {
             self.fields(quest, "QUST").and_then(|fields| {
@@ -807,6 +791,32 @@ impl<'a> EngineFacts<'a> {
             .borrow_mut()
             .insert(quest, start.clone());
         start
+    }
+
+    /// Whether a record lost condition fields in conversion. `None` after an error of the database.
+    fn lost_conditions(&self, owner: u32, owner_kind: &str) -> Option<bool> {
+        let incomplete = self
+            .connection
+            .prepare_cached(
+                "SELECT EXISTS(
+                    SELECT 1 FROM condition_lists
+                    WHERE owner_id = ?1 AND owner_kind = ?2 AND complete = 0
+                )",
+            )
+            .and_then(|mut statement| {
+                statement.query_row(params![owner, owner_kind], |row| row.get::<_, bool>(0))
+            });
+        match incomplete {
+            Ok(lost) => Some(lost),
+            // Minimal test databases without `condition_lists` have no lost condition lists.
+            Err(error) if error.to_string().contains("no such table: condition_lists") => {
+                Some(false)
+            }
+            Err(error) => {
+                self.faults.borrow_mut().push(error.to_string());
+                None
+            }
+        }
     }
 
     /// The reference for an alias, when it is certain that it can fill the alias in a new game.
@@ -875,16 +885,17 @@ impl<'a> EngineFacts<'a> {
 
     /// The placed reference of an actor record, when there is exactly one.
     fn placed_actor(&self, actor: u32) -> Option<u32> {
-        match self.placed_references(actor).as_slice() {
+        match self.placed_references(actor)?.as_slice() {
             [reference] => Some(*reference),
             _ => None,
         }
     }
 
-    /// The placed references of an actor record.
-    fn placed_references(&self, actor: u32) -> Vec<u32> {
-        let mut placed = self.cache.placed_actors.borrow_mut();
-        let placed = placed.get_or_insert_with(|| {
+    /// The placed references of an actor record. `None` when they could not be read. The next
+    /// question tries again then.
+    fn placed_references(&self, actor: u32) -> Option<Vec<u32>> {
+        let mut known = self.cache.placed_actors.borrow_mut();
+        if known.is_none() {
             let rows = self
                 .connection
                 .prepare(
@@ -898,17 +909,18 @@ impl<'a> EngineFacts<'a> {
                         .collect::<rusqlite::Result<Vec<(u32, u32)>>>()
                 });
             let mut placed = HashMap::<_, Vec<_>>::new();
-            for (actor, reference) in self.read(rows.map(Some)).into_iter().flatten() {
+            for (actor, reference) in self.read(rows.map(Some))? {
                 placed.entry(actor).or_default().push(reference);
             }
-            placed
-        });
+            *known = Some(placed);
+        }
         // silent-ok: an actor that is nowhere placed has no reference.
-        placed.get(&actor).cloned().unwrap_or_default()
+        Some(known.as_ref()?.get(&actor).cloned().unwrap_or_default())
     }
 
     /// The relationship between the actor records of two references. The outer `None` when one of
-    /// them is no actor. Actors get no relationships from a template.
+    /// them is no actor or when not every record could be read. Actors get no relationships from a
+    /// template.
     fn relationship(&self, reference: FormId, other: FormId) -> Option<Option<Relationship>> {
         let actor = |reference| {
             let base = self.authored_base(reference)?;
@@ -917,7 +929,10 @@ impl<'a> EngineFacts<'a> {
         let (one, two) = (actor(reference)?, actor(other)?);
         let mut known = self.cache.relationships.borrow_mut();
         let known = known.get_or_insert_with(|| self.read_relationships());
-        Some(known.get(&(one.min(two), one.max(two))).copied())
+        if known.incomplete {
+            return None;
+        }
+        Some(known.pairs.get(&(one.min(two), one.max(two))).copied())
     }
 
     fn read_relationships(&self) -> Relationships {
@@ -929,14 +944,20 @@ impl<'a> EngineFacts<'a> {
                     .query_map([], |row| row.get(0))?
                     .collect::<rusqlite::Result<Vec<u32>>>()
             });
-        let mut relationships = Relationships::new();
-        for record in self.read(records.map(Some)).into_iter().flatten() {
+        let mut relationships = Relationships::default();
+        let Some(records) = self.read(records.map(Some)) else {
+            relationships.incomplete = true;
+            return relationships;
+        };
+        for record in records {
             let Some(fields) = self.fields(record, "RELA") else {
+                relationships.incomplete = true;
                 continue;
             };
             // Parent, child, rank, two unknown bytes and the association type.
             let data = fields.find(b"DATA").and_then(|data| data.as_array::<16>());
             let Some([a, b, c, d, e, f, g, h, rank, 0, _, _, association @ ..]) = data else {
+                relationships.incomplete = true;
                 let fault = format!("RELA {record:08X} has no usable data");
                 self.faults.borrow_mut().push(fault);
                 continue;
@@ -947,7 +968,14 @@ impl<'a> EngineFacts<'a> {
                 rank: *rank,
                 association: u32::from_le_bytes(*association),
             };
-            relationships.insert((one.min(two), one.max(two)), relationship);
+            // Which one of two records for a pair counts is not known.
+            if relationships
+                .pairs
+                .insert((one.min(two), one.max(two)), relationship)
+                .is_some()
+            {
+                relationships.incomplete = true;
+            }
         }
         relationships
     }
@@ -1221,8 +1249,9 @@ impl<'a> EngineFacts<'a> {
         Some(abilities)
     }
 
-    /// The magic effects of a spell when it is an ability. An ability always works on its owner.
-    fn ability_effects(&self, spell: u32) -> Option<Vec<u32>> {
+    /// The magic effects of a spell when it is an ability, each with whether it has conditions. An
+    /// ability always works on its owner, but an effect with conditions only while they pass.
+    fn ability_effects(&self, spell: u32) -> Option<Vec<(u32, bool)>> {
         match self.record_type(spell)?.as_str() {
             "SPEL" => {}
             "LVSP" => return None,
@@ -1236,21 +1265,39 @@ impl<'a> EngineFacts<'a> {
         if u32::from_le_bytes(*kind) != ABILITY {
             return Some(Vec::new());
         }
-        Some(fields.all(b"EFID").filter_map(linked).collect())
+        // The conditions follow the effect that they belong to. One that was lost can belong to any.
+        let lost = self.lost_conditions(spell, "SPEL")?;
+        let mut effects = Vec::new();
+        for field in fields.0.iter() {
+            match &field.tag {
+                b"EFID" => effects.push((linked(&field.data), lost)),
+                b"CTDA" => {
+                    if let Some((_, conditional)) = effects.last_mut() {
+                        *conditional = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let named = |(effect, conditional)| Some((effect?, conditional));
+        Some(effects.into_iter().filter_map(named).collect())
     }
 
     /// Whether an ability with an effect of this kind works on an actor. `None` when a quest or a
-    /// leveled list may have given it one.
+    /// leveled list may have given it one, and when only an effect with conditions matches.
     fn has_effect(&self, reference: FormId, wanted: impl Fn(u32) -> Option<bool>) -> Option<bool> {
         let mut known = self.known_spells(reference)?;
         known.extend(self.perk_abilities(reference)?);
         let gives = |spell: u32| {
-            for effect in self.ability_effects(spell)? {
-                if wanted(effect)? {
-                    return Some(true);
+            let mut open = false;
+            for (effect, conditional) in self.ability_effects(spell)? {
+                match wanted(effect) {
+                    Some(true) if !conditional => return Some(true),
+                    Some(false) => {}
+                    Some(true) | None => open = true,
                 }
             }
-            Some(false)
+            (!open).then_some(false)
         };
         let mut open = false;
         for spell in known {
@@ -1779,6 +1826,12 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn is_quest_completed(&self, quest: FormId) -> Option<bool> {
+        let changed = self
+            .scripts
+            .and_then(|scripts| scripts.quests.get(&quest.0));
+        if changed.is_some_and(|state| state.completed) {
+            return Some(true);
+        }
         let start = self.quest_start(quest.0)?;
         let Some(state) = self.quest_state(quest) else {
             // Nothing but the start-up stages can have completed it.
@@ -2476,7 +2529,9 @@ impl GameState for EngineFacts<'_> {
 
     fn has_reference_type(&self, reference: FormId, kind: FormId) -> Option<bool> {
         let fields = self.fields(reference.0, &self.record_type(reference.0)?)?;
-        Some(fields.link(b"XLRT") == Some(kind.0))
+        // One subrecord can hold several types, and there can be several subrecords.
+        let mut words = fields.all(b"XLRT").flat_map(|data| data.as_chunks::<4>().0);
+        Some(words.any(|word| u32::from_le_bytes(*word) == kind.0))
     }
 
     fn linked_reference(
@@ -2523,7 +2578,7 @@ impl GameState for EngineFacts<'_> {
         if self.record_type(base.0)? != "NPC_" {
             return None;
         }
-        let placed = self.placed_references(base.0);
+        let placed = self.placed_references(base.0)?;
         let alive = |reference: &u32| self.is_dead(FormId(*reference)) == Some(false);
         placed.iter().all(alive).then_some(0)
     }
@@ -3526,6 +3581,141 @@ mod tests {
         assert_eq!(related(child, Some(0x196)), Some(false));
         assert_eq!(related(follower, None), Some(false));
         assert_eq!(facts.take_faults(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_effect_with_conditions_leaves_the_answer_open() {
+        const ABILITY_SPELL: u32 = 0x7000;
+        const LOST: u32 = 0x7001;
+        const FIGHTER: u32 = 0x7002;
+        const ALWAYS: u32 = 0x7003;
+        const SOMETIMES: u32 = 0x7004;
+        let connection = pack();
+        let mut kind = vec![0; SPELL_TYPE];
+        kind.extend(link(ABILITY));
+        let actor = |spell| {
+            vec![
+                (*b"ACBS", acbs(false, 0)),
+                (*b"RNAM", link(NORD)),
+                (*b"SPLO", link(spell)),
+            ]
+        };
+        insert(&connection, FIGHTER, "NPC_", actor(ABILITY_SPELL));
+        insert(&connection, FIGHTER + 0x100, "NPC_", actor(LOST));
+        let effects = vec![
+            (*b"SPIT", kind.clone()),
+            (*b"EFID", link(SOMETIMES)),
+            (*b"CTDA", vec![0; 32]),
+            (*b"EFID", link(ALWAYS)),
+        ];
+        insert(&connection, ABILITY_SPELL, "SPEL", effects);
+        let effects = vec![(*b"SPIT", kind), (*b"EFID", link(ALWAYS))];
+        insert(&connection, LOST, "SPEL", effects);
+        connection
+            .execute(
+                "INSERT INTO condition_lists VALUES (?1, 'SPEL', 0, 'EFIT', 0, 0)",
+                [LOST],
+            )
+            .unwrap();
+        for (base, reference) in [(FIGHTER, INSIDE), (FIGHTER + 0x100, OUTSIDE)] {
+            insert(&connection, reference, "ACHR", vec![]);
+            connection
+                .execute(
+                    "UPDATE \"references\" SET base_form_id = ?1 WHERE id = ?2",
+                    [base, reference],
+                )
+                .unwrap();
+        }
+        let facts = EngineFacts::new(&connection, None, None);
+        for (reference, effect, answer) in [
+            (INSIDE, ALWAYS, Some(true)),
+            (INSIDE, SOMETIMES, None),
+            (INSIDE, WOMAN, Some(false)),
+            // The converter lost the conditions of this one.
+            (OUTSIDE, ALWAYS, None),
+            (OUTSIDE, WOMAN, Some(false)),
+        ] {
+            assert_eq!(
+                facts.has_magic_effect(FormId(reference), FormId(effect)),
+                answer,
+                "{reference:X} {effect:X}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_scan_that_failed_is_no_answer_and_is_tried_again() {
+        let connection = pack();
+        let facts = EngineFacts::new(&connection, None, None);
+        let rename = |from: &str, to: &str| {
+            let sql = format!("ALTER TABLE \"{from}\" RENAME TO \"{to}\"");
+            connection.execute_batch(&sql).unwrap();
+        };
+        rename("references", "away");
+        assert_eq!(facts.dead_count(FormId(COPY)), None);
+        assert!(!facts.take_faults().is_empty());
+        rename("away", "references");
+        assert_eq!(facts.dead_count(FormId(COPY)), Some(0));
+    }
+
+    #[test]
+    fn a_damaged_or_repeated_relationship_leaves_every_pair_open() {
+        let pair = |one: u32, two: u32| {
+            let mut data = [link(one), link(two)].concat();
+            data.extend([1, 0, 0, 0, 0, 0, 0, 0]);
+            vec![(*b"DATA", data)]
+        };
+        let (woman, copy) = (FormId(OUTSIDE), FormId(INSIDE));
+        for (second, rank) in [
+            (None, Some(3)),
+            (Some(vec![(*b"DATA", vec![0; 3])]), None),
+            (Some(pair(COPY, WOMAN)), None),
+        ] {
+            let connection = pack();
+            insert(&connection, 0x7000, "RELA", pair(WOMAN, COPY));
+            if let Some(fields) = second {
+                insert(&connection, 0x7001, "RELA", fields);
+            }
+            let facts = EngineFacts::new(&connection, None, None);
+            assert_eq!(facts.relationship_rank(woman, copy), rank);
+            assert_eq!(
+                facts.has_association(woman, copy, None),
+                rank.map(|_| false)
+            );
+        }
+    }
+
+    #[test]
+    fn a_placement_can_have_several_reference_types() {
+        let connection = pack();
+        let types = vec![
+            (*b"XLRT", [link(KEYWORD), link(VOICE)].concat()),
+            (*b"XLRT", link(NORD)),
+        ];
+        insert(&connection, OUTSIDE, "ACHR", types);
+        let facts = EngineFacts::new(&connection, None, None);
+        for (kind, answer) in [(KEYWORD, true), (VOICE, true), (NORD, true), (TOWN, false)] {
+            assert_eq!(
+                facts.has_reference_type(FormId(OUTSIDE), FormId(kind)),
+                Some(answer)
+            );
+        }
+    }
+
+    #[test]
+    fn a_script_completes_a_quest_whose_conditions_were_lost() {
+        let connection = pack();
+        let mut scripts = WorldState::default();
+        let quest = FormId(QUEST);
+        let facts = EngineFacts::new(&connection, Some(&scripts), None);
+        assert_eq!(facts.is_quest_completed(quest), None);
+        let done = QuestState {
+            completed: true,
+            ..QuestState::default()
+        };
+        scripts.quests.insert(QUEST, done);
+        let facts = EngineFacts::new(&connection, Some(&scripts), None);
+        assert_eq!(facts.is_quest_completed(quest), Some(true));
     }
 
     #[test]

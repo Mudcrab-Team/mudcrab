@@ -7,7 +7,7 @@
 //! `docs/specs/engine/dialogue.md`.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use bevy::prelude::*;
 use condition_rules::{
