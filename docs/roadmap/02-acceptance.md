@@ -88,7 +88,8 @@ work cannot preempt enough frames to create a false regression; real-time priori
 
 ## Visual evidence
 
-The engine captures a PNG after warm-up for the first repetition of each scenario. `screenshots.json`
+The engine captures a PNG after warm-up in one separate untimed run per scenario (except
+`streaming`, whose fixture verifies moving origin/camera and is skipped). `screenshots.json`
 records its path, byte size and SHA-256. The campaign also writes `visual-review-template.json`.
 Complete it with a named reviewer, signature and `pass` for every captured scenario:
 
@@ -103,7 +104,6 @@ Complete it with a named reviewer, signature and `pass` for every captured scena
     { "scenario": "terrain-water", "status": "pass", "notes": "Terrain and water are coherent." },
     { "scenario": "transform-bounds", "status": "pass", "notes": "Hierarchy and bounds are correct." },
     { "scenario": "renderer", "status": "pass", "notes": "HZB and indirect rendering are stable." },
-    { "scenario": "streaming", "status": "pass", "notes": "No lifecycle artifacts." },
     { "scenario": "synthetic", "status": "pass", "notes": "Synthetic scene is stable." },
     { "scenario": "rural", "status": "pass", "notes": "No terrain seams." },
     { "scenario": "dense", "status": "pass", "notes": "Materials and visibility are stable." },
