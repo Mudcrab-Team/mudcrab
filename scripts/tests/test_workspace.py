@@ -160,6 +160,39 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(kept["RUSTC_WRAPPER"], "/caller/wrapper")
         self.assertIn("RUSTC_WRAPPER=/caller/wrapper", stderr.getvalue())
 
+    def test_low_priority_and_sccache_discover_linux_and_nixos_fixed_paths(self):
+        with patch.object(workspace.sys, "platform", "linux"), \
+                patch.object(workspace.Path, "is_file",
+                             autospec=True,
+                             side_effect=lambda p: str(p) == "/run/current-system/sw/bin/nice"):
+            self.assertEqual(workspace.Workspace.low_priority_prefix(),
+                             ["/run/current-system/sw/bin/nice", "-n", "19"])
+        for candidate in ("/usr/bin/sccache", "/run/current-system/sw/bin/sccache"):
+            with patch.object(workspace.Path, "is_file",
+                              autospec=True,
+                              side_effect=lambda p, target=candidate: str(p) == target):
+                self.assertEqual(workspace.Workspace.sccache_path(), candidate)
+
+    def test_concurrent_cargo_builds_cap_jobs_and_respect_overrides(self):
+        # Single build leaves CARGO_BUILD_JOBS unset.
+        single = self.cargo_env(["check", "--locked"], None)
+        self.assertNotIn("CARGO_BUILD_JOBS", single)
+
+        # Holding a second build lease divides available cores across active builds.
+        other_lock = self.ws.root / "locks" / "slot-1.lock"
+        with workspace.lease(other_lock), patch.object(workspace.os, "cpu_count", return_value=12):
+            capped = self.cargo_env(["check", "--locked"], None)
+            self.assertEqual(capped["CARGO_BUILD_JOBS"], "6")
+            # Explicit opt-out, caller env, explicit -j/--jobs, and explicit override are respected.
+            opted_out = self.cargo_env(["check", "--locked"], None, {"MUDCRAB_NO_JOB_CAP": "1"})
+            self.assertNotIn("CARGO_BUILD_JOBS", opted_out)
+            caller_env = self.cargo_env(["check", "--locked"], None, {"CARGO_BUILD_JOBS": "3"})
+            self.assertEqual(caller_env["CARGO_BUILD_JOBS"], "3")
+            explicit_flag = self.cargo_env(["check", "-j", "4", "--locked"], None)
+            self.assertNotIn("CARGO_BUILD_JOBS", explicit_flag)
+            custom = self.cargo_env(["check", "--locked"], None, {"MUDCRAB_CARGO_BUILD_JOBS": "5"})
+            self.assertEqual(custom["CARGO_BUILD_JOBS"], "5")
+
     def run_build(self, label=None, returncode=0):
         observed = []
         original_run = subprocess.run

@@ -339,8 +339,9 @@ class Workspace:
         prefix = []
         if sys.platform == "darwin" and Path("/usr/sbin/taskpolicy").is_file():
             prefix += ["/usr/sbin/taskpolicy", "-c", "utility"]
-        # A fixed path, not a PATH lookup: `nice` is in /usr/bin on macOS and Linux runners.
-        nice = next((path for path in ("/usr/bin/nice", "/bin/nice") if Path(path).is_file()), None)
+        # Fixed paths, not a PATH lookup: `nice` lives in /usr/bin, /bin, or NixOS's system profile.
+        nice = next((path for path in ("/usr/bin/nice", "/bin/nice", "/run/current-system/sw/bin/nice")
+                     if Path(path).is_file()), None)
         if nice:
             prefix += [nice, "-n", "19"]
         return prefix
@@ -349,8 +350,53 @@ class Workspace:
     def sccache_path() -> str | None:
         """The sccache binary, from fixed install paths (not a PATH lookup, so tests stay hermetic)."""
         candidates = ("/opt/homebrew/bin/sccache", "/usr/local/bin/sccache",
+                      "/usr/bin/sccache", "/run/current-system/sw/bin/sccache",
+                      str(Path.home() / ".nix-profile" / "bin" / "sccache"),
                       str(Path.home() / ".cargo" / "bin" / "sccache"))
         return next((path for path in candidates if Path(path).is_file()), None)
+
+    def active_build_leases(self, current_lock: Path) -> int:
+        """Count build leases currently held under storage, including `current_lock`."""
+        locks = self.root / "locks"
+        if not locks.is_dir():
+            return 1
+        active = 1
+        for entry in locks.iterdir():
+            if entry == current_lock or entry.suffix != ".lock":
+                continue
+            if not MANAGED_BUILD.fullmatch(entry.stem):
+                continue
+            try:
+                with try_lease(entry) as taken:
+                    if not taken:
+                        active += 1
+            except OSError:
+                continue
+        return active
+
+    def cap_concurrent_cargo_jobs(self, command: list[str], env: dict[str, str], current_lock: Path) -> None:
+        """Divide Cargo compiler parallelism when multiple managed builds run concurrently.
+
+        Leaves single builds untouched and respects explicit `-j`/`--jobs`, `CARGO_BUILD_JOBS`,
+        `MUDCRAB_CARGO_BUILD_JOBS`, and `MUDCRAB_NO_JOB_CAP=1`.
+        """
+        if command[:1] != ["cargo"] or env.get("MUDCRAB_NO_JOB_CAP") == "1" or env.get("CARGO_BUILD_JOBS"):
+            return
+        cargo_args = command[1:command.index("--")] if "--" in command else command[1:]
+        if any(a in {"-j", "--jobs"} or a.startswith(("-j", "--jobs=")) for a in cargo_args):
+            return
+        override = env.get("MUDCRAB_CARGO_BUILD_JOBS", "").strip()
+        if override:
+            if override.isdigit() and int(override) > 0:
+                env["CARGO_BUILD_JOBS"] = override
+            return
+        active = self.active_build_leases(current_lock)
+        if active > 1:
+            cpus = os.cpu_count() or 4
+            jobs = max(2, cpus // active)
+            env["CARGO_BUILD_JOBS"] = str(jobs)
+            print(f"workspace: {active} builds active; capping CARGO_BUILD_JOBS={jobs} "
+                  "(MUDCRAB_NO_JOB_CAP=1 to disable)", file=sys.stderr, flush=True)
 
     def share_compile_cache(self, env: dict[str, str]) -> None:
         """Let isolated builds reuse compiled crates through one sccache store in shared storage.
@@ -499,6 +545,7 @@ class Workspace:
             env["MUDCRAB_BUILD_LEASE"] = str(path)
             env["MUDCRAB_STORAGE"] = str(self.root)
             if command[:1] == ["cargo"]:
+                self.cap_concurrent_cargo_jobs(command, env, self.root / "locks" / f"{path.name}.lock")
                 if normal_priority:
                     if env.get("RUSTC_WRAPPER"):
                         print(f"workspace: --normal-priority keeps caller RUSTC_WRAPPER={env['RUSTC_WRAPPER']}; "
