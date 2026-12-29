@@ -1,0 +1,798 @@
+//! The 42 most frequent condition functions, over plain questions about the game state.
+//!
+//! By the counts in Mudcrab-Team/mudcrab#648 they cover 90.18% of the 118,971 conditions in the
+//! vanilla records. Every other function is reported as [`UnknownReason::Function`].
+//!
+//! The rules follow the Creation Kit wiki, whose pages are listed at
+//! <https://ck.uesp.net/wiki/Condition_Functions>. The page of every function was read in full on
+//! 2026-12-26. All rules are unverified: none has been compared with the running game. Cases that
+//! the pages leave open answer with [`UnknownReason::Unsettled`].
+//!
+//! The wiki notes that `GetInFaction` may not work as a condition, for example of a message box.
+//! The vanilla records use it often, so it is answered here.
+
+use crate::evaluate::{Call, Facts, UnknownReason};
+use crate::item::{Flags, FormId, Parameter};
+
+/// A condition function that [`Functions`] answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConditionFunction {
+    /// Number of items in the inventory of the subject.
+    GetItemCount,
+    /// Highest stage that the quest has reached.
+    GetStage,
+    /// Whether a stage of the quest has been done.
+    GetStageDone,
+    /// Whether the subject is in a faction.
+    GetInFaction,
+    /// Whether the subject has a base record.
+    GetIsID,
+    /// Value of a global.
+    GetGlobalValue,
+    /// Whether the subject has a voice type, or one of a list.
+    GetIsVoiceType,
+    /// Whether the subject has a keyword.
+    HasKeyword,
+    /// Whether the subject fills an alias of the quest that owns the conditions.
+    GetIsAliasRef,
+    /// Value of a script variable of a quest.
+    GetVMQuestVariable,
+    /// Distance between the subject and a reference.
+    GetDistance,
+    /// Current value of an actor value, for example health.
+    GetActorValue,
+    /// Hour of the game day.
+    GetCurrentTime,
+    /// Whether the subject is disabled.
+    GetDisabled,
+    /// Whether the subject is dead.
+    GetDead,
+    /// Whether a quest is running.
+    GetQuestRunning,
+    /// Whether the subject is in a cell.
+    GetInCell,
+    /// Whether the subject is of a race.
+    GetIsRace,
+    /// Whether the subject is of a sex.
+    GetIsSex,
+    /// Rank of the subject in a faction.
+    GetFactionRank,
+    /// A random number.
+    GetRandomPercent,
+    /// Whether the player is of a sex.
+    GetPCIsSex,
+    /// Whether the subject is a reference.
+    GetIsReference,
+    /// How far the subject is with sitting down.
+    GetSitting,
+    /// Whether the subject has an item equipped, or one of a list.
+    GetEquipped,
+    /// Whether the subject is talking to the player.
+    IsInDialogueWithPlayer,
+    /// Whether the subject has a spell.
+    HasSpell,
+    /// Whether the subject is in a worldspace, or one of a list.
+    GetInWorldspace,
+    /// Whether the subject is in a location.
+    GetInCurrentLoc,
+    /// Whether the subject is in the location that fills a quest alias.
+    GetInCurrentLocAlias,
+    /// Relationship between the subject and a reference.
+    GetRelationshipRank,
+    /// Whether the subject has a perk.
+    HasPerk,
+    /// Whether a quest is completed.
+    GetQuestCompleted,
+    /// Whether an action of a scene is complete.
+    IsSceneActionComplete,
+    /// Whether the subject has a location reference type.
+    HasRefType,
+    /// Whether the location of the subject has a keyword.
+    LocationHasKeyword,
+    /// Whether the subject was placed in the location that fills a quest alias.
+    GetIsEditorLocAlias,
+    /// Data of the story event.
+    GetEventData,
+    /// Whether the subject has a shout equipped.
+    GetEquippedShout,
+    /// Kind of the item that the subject has equipped.
+    GetEquippedItemType,
+    /// Number that is stored for a keyword of a location.
+    GetKeywordDataForLocation,
+    /// Whether the item that is being tempered is enchanted.
+    EPTemperingItemIsEnchanted,
+}
+
+impl ConditionFunction {
+    /// Find the function by its number in the `CTDA` data.
+    pub fn from_number(number: u16) -> Option<Self> {
+        Some(match number {
+            1 => Self::GetDistance,
+            14 => Self::GetActorValue,
+            18 => Self::GetCurrentTime,
+            35 => Self::GetDisabled,
+            46 => Self::GetDead,
+            47 => Self::GetItemCount,
+            56 => Self::GetQuestRunning,
+            58 => Self::GetStage,
+            59 => Self::GetStageDone,
+            67 => Self::GetInCell,
+            69 => Self::GetIsRace,
+            70 => Self::GetIsSex,
+            71 => Self::GetInFaction,
+            72 => Self::GetIsID,
+            73 => Self::GetFactionRank,
+            74 => Self::GetGlobalValue,
+            77 => Self::GetRandomPercent,
+            131 => Self::GetPCIsSex,
+            136 => Self::GetIsReference,
+            159 => Self::GetSitting,
+            182 => Self::GetEquipped,
+            249 => Self::IsInDialogueWithPlayer,
+            264 => Self::HasSpell,
+            310 => Self::GetInWorldspace,
+            359 => Self::GetInCurrentLoc,
+            360 => Self::GetInCurrentLocAlias,
+            403 => Self::GetRelationshipRank,
+            426 => Self::GetIsVoiceType,
+            448 => Self::HasPerk,
+            543 => Self::GetQuestCompleted,
+            550 => Self::IsSceneActionComplete,
+            560 => Self::HasKeyword,
+            561 => Self::HasRefType,
+            562 => Self::LocationHasKeyword,
+            566 => Self::GetIsAliasRef,
+            567 => Self::GetIsEditorLocAlias,
+            576 => Self::GetEventData,
+            579 => Self::GetEquippedShout,
+            597 => Self::GetEquippedItemType,
+            606 => Self::GetKeywordDataForLocation,
+            629 => Self::GetVMQuestVariable,
+            659 => Self::EPTemperingItemIsEnchanted,
+            _ => return None,
+        })
+    }
+
+    /// Whether the first parameter names a reference.
+    fn takes_reference(self) -> bool {
+        matches!(
+            self,
+            Self::GetDistance | Self::GetIsReference | Self::GetRelationshipRank
+        )
+    }
+}
+
+/// Items of one kind in an inventory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ItemCount {
+    /// Items that are carried but not worn.
+    pub carried: u32,
+    /// Items that are worn.
+    pub worn: u32,
+}
+
+/// Sex of an actor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Sex {
+    /// 0 in the parameter.
+    Male,
+    /// 1 in the parameter.
+    Female,
+}
+
+/// The reference of the player. Every load order has it under this id.
+const PLAYER: FormId = FormId(0x14);
+
+/// Questions about the game state. The engine implements them, and tests use a fake one.
+///
+/// The outer `None` always means "not available", and the condition is then reported as unknown. So
+/// an engine can implement only the systems that it has, and the defaults answer nothing.
+pub trait GameState {
+    /// The base record of a reference. For an actor from a leveled list this is the actor record
+    /// that was picked.
+    fn base_record(&self, _reference: FormId) -> Option<FormId> {
+        None
+    }
+
+    /// The rank of a reference in a faction. `Some(None)` when the faction is not in its list.
+    fn faction_rank(&self, _reference: FormId, _faction: FormId) -> Option<Option<i8>> {
+        None
+    }
+
+    /// The voice type of a reference. `Some(None)` when it has none.
+    fn voice_type(&self, _reference: FormId) -> Option<Option<FormId>> {
+        None
+    }
+
+    /// Whether the base record of a reference has a keyword. The wiki names only the base record.
+    /// Whether an actor also gets the keywords of its race is unverified, so return `None` when
+    /// only the race has it.
+    fn has_keyword(&self, _reference: FormId, _keyword: FormId) -> Option<bool> {
+        None
+    }
+
+    /// How many items of one kind a reference has. The item is never a form list.
+    fn item_count(&self, _reference: FormId, _item: FormId) -> Option<ItemCount> {
+        None
+    }
+
+    /// The entries of a form list, or the record itself when it is no form list.
+    fn form_list(&self, _record: FormId) -> Option<Vec<FormId>> {
+        None
+    }
+
+    /// The highest stage that a quest has reached. A lower stage that is set later does not change
+    /// it.
+    fn quest_stage(&self, _quest: FormId) -> Option<u16> {
+        None
+    }
+
+    /// Whether a stage was set at some time. A stage that was skipped is not done.
+    fn quest_stage_done(&self, _quest: FormId, _stage: i32) -> Option<bool> {
+        None
+    }
+
+    /// The reference that fills an alias of a quest. `Some(None)` when the alias is empty.
+    fn alias_reference(&self, _quest: FormId, _alias: i32) -> Option<Option<FormId>> {
+        None
+    }
+
+    /// The value of a script variable of a quest. The name is passed on exactly as authored.
+    fn quest_variable(&self, _quest: FormId, _name: &str) -> Option<f32> {
+        None
+    }
+
+    /// The current value of a global.
+    fn global_value(&self, _global: FormId) -> Option<f32> {
+        None
+    }
+
+    /// The distance between two references in game units. Whether it is defined between two cells or
+    /// worldspaces is unverified, so return `None` there.
+    fn distance(&self, _from: FormId, _to: FormId) -> Option<f32> {
+        None
+    }
+
+    /// The current value of an actor value, by its number. The wiki says that health stopped working
+    /// in this function with update 1.5, but not what it gives, so return `None` for health.
+    fn actor_value(&self, _reference: FormId, _value: i32) -> Option<f32> {
+        None
+    }
+
+    /// The hour of the game day, from 0 up to 24, with minutes as the fraction.
+    fn hour(&self) -> Option<f32> {
+        None
+    }
+
+    /// The next number for `GetRandomPercent`. The caller chooses the source, so that tests and
+    /// replays can repeat it. The wiki gives a whole number from 0 to 99.
+    fn random_percent(&self) -> Option<f32> {
+        None
+    }
+
+    /// Whether a reference is disabled now.
+    fn is_disabled(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether a reference is dead.
+    fn is_dead(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// The race of a reference. `Some(None)` when it has none.
+    fn race(&self, _reference: FormId) -> Option<Option<FormId>> {
+        None
+    }
+
+    /// The sex of a reference. `None` also for one that is not an actor.
+    fn sex(&self, _reference: FormId) -> Option<Sex> {
+        None
+    }
+
+    /// 0 not sitting, 1 loading the sitting idle, 2 getting ready to sit, 3 sitting, 4 getting ready
+    /// to stand up. On a horse 11 to 14 stand for the same four steps, but the wiki warns that the
+    /// game does not always give them. The player never has 1 or 11.
+    fn sitting(&self, _reference: FormId) -> Option<u8> {
+        None
+    }
+
+    /// Whether a reference is talking to the player.
+    fn is_talking_to_player(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
+    /// The cell that a reference is in now.
+    fn cell(&self, _reference: FormId) -> Option<FormId> {
+        None
+    }
+
+    /// The worldspace that a reference is in now. `Some(None)` inside an interior.
+    fn worldspace(&self, _reference: FormId) -> Option<Option<FormId>> {
+        None
+    }
+
+    /// Whether a reference is in a location now, also when it is in a part of that location.
+    fn is_in_location(&self, _reference: FormId, _location: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether a reference was placed in a location, also when it was placed in a part of it.
+    fn is_placed_in_location(&self, _reference: FormId, _location: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether the location that a reference is in now has a keyword.
+    fn location_has_keyword(&self, _reference: FormId, _keyword: FormId) -> Option<bool> {
+        None
+    }
+
+    /// The number stored for a keyword of a location. The wiki gives 0 when none was stored.
+    fn location_keyword_data(&self, _location: FormId, _keyword: FormId) -> Option<f32> {
+        None
+    }
+
+    /// Whether a reference has a location reference type.
+    fn has_reference_type(&self, _reference: FormId, _kind: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether a reference has an item equipped. The item is never a form list. The wiki says that
+    /// the function misses items in the left hand, so return `None` for an item that is only there.
+    fn is_equipped(&self, _reference: FormId, _item: FormId) -> Option<bool> {
+        None
+    }
+
+    /// The number for the kind of item in a hand, by the number of the casting source: 0 nothing,
+    /// 1 sword, 2 dagger, 3 axe, 4 mace, 5 two-handed sword, 6 two-handed axe or mace, 7 bow,
+    /// 8 staff, 9 spell, 10 shield, 11 torch, 12 crossbow.
+    fn equipped_item_type(&self, _reference: FormId, _source: i32) -> Option<u8> {
+        None
+    }
+
+    /// The shout that a reference has equipped. `Some(None)` when it has none.
+    fn equipped_shout(&self, _reference: FormId) -> Option<Option<FormId>> {
+        None
+    }
+
+    /// Whether a reference has a spell.
+    fn has_spell(&self, _reference: FormId, _spell: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether a reference has a perk.
+    fn has_perk(&self, _reference: FormId, _perk: FormId) -> Option<bool> {
+        None
+    }
+
+    /// The relationship between two references, from 4 (lover) to -4 (archnemesis).
+    fn relationship_rank(&self, _reference: FormId, _other: FormId) -> Option<i8> {
+        None
+    }
+
+    /// Whether a quest is running.
+    fn is_quest_running(&self, _quest: FormId) -> Option<bool> {
+        None
+    }
+
+    /// Whether a quest is completed.
+    fn is_quest_completed(&self, _quest: FormId) -> Option<bool> {
+        None
+    }
+
+    /// The location that fills an alias of a quest. `Some(None)` when the alias is empty.
+    fn alias_location(&self, _quest: FormId, _alias: i32) -> Option<Option<FormId>> {
+        None
+    }
+
+    /// Whether an action of a scene is complete.
+    fn is_scene_action_complete(&self, _scene: FormId, _action: i32) -> Option<bool> {
+        None
+    }
+
+    /// Whether the item that is being tempered is enchanted.
+    fn is_tempering_enchanted_item(&self) -> Option<bool> {
+        None
+    }
+
+    /// The answer of `GetEventData`. The first parameter names the function and the member of the
+    /// story event, the second one is its argument.
+    fn event_data(&self, _parameters: &[Parameter; 2]) -> Option<f32> {
+        None
+    }
+
+    /// Find the reference for a run-on, as [`Facts::run_on`] describes.
+    fn run_on(&self, call: Call<'_>) -> Result<Option<FormId>, UnknownReason> {
+        Err(UnknownReason::RunOn(call.item.run_on))
+    }
+}
+
+/// Answers the functions of [`ConditionFunction`] from a [`GameState`].
+#[derive(Clone, Copy, Debug)]
+pub struct Functions<'a, G: ?Sized>(pub &'a G);
+
+impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
+    fn function(&self, call: Call<'_>) -> Result<f32, UnknownReason> {
+        let game = self.0;
+        let function =
+            ConditionFunction::from_number(call.item.function).ok_or(UnknownReason::Function)?;
+        let flags = call.item.flags;
+        // These flags change only parameters that name a reference; `reference` handles them.
+        if !function.takes_reference()
+            && (flags.contains(Flags::USE_ALIASES) || flags.contains(Flags::USE_PACKAGE_DATA))
+        {
+            return Err(UnknownReason::Unsettled(
+                "whether the alias and package data flags change this function",
+            ));
+        }
+        match function {
+            ConditionFunction::GetItemCount => {
+                let subject = subject(call)?;
+                let mut total = 0_u64;
+                for item in expand(game, record(call, 0)?)? {
+                    let count = fact(game.item_count(subject, item), "the item count")?;
+                    if count.worn > 0 {
+                        return Err(UnknownReason::Unsettled("whether worn items are counted"));
+                    }
+                    total += u64::from(count.carried);
+                }
+                Ok(whole_number(total))
+            }
+            ConditionFunction::GetStage => {
+                fact(game.quest_stage(record(call, 0)?), "the quest stage").map(f32::from)
+            }
+            ConditionFunction::GetStageDone => {
+                let stage = number(call, 1)?;
+                fact(
+                    game.quest_stage_done(record(call, 0)?, stage),
+                    "whether the quest stage is done",
+                )
+                .map(truth)
+            }
+            ConditionFunction::GetInFaction => {
+                let rank = game.faction_rank(subject(call)?, record(call, 0)?);
+                match fact(rank, "the faction rank")? {
+                    Some(rank) if rank < 0 => Err(UnknownReason::Unsettled(
+                        "whether a negative rank is membership",
+                    )),
+                    rank => Ok(truth(rank.is_some())),
+                }
+            }
+            ConditionFunction::GetIsID => {
+                let expected = record(call, 0)?;
+                let base = fact(game.base_record(subject(call)?), "the base record")?;
+                Ok(truth(base == expected))
+            }
+            ConditionFunction::GetGlobalValue => {
+                let global = record(call, 0)?;
+                game.global_value(global)
+                    .ok_or(UnknownReason::Global(global))
+            }
+            ConditionFunction::GetIsVoiceType => {
+                let expected = record(call, 0)?;
+                let voice = fact(game.voice_type(subject(call)?), "the voice type")?;
+                let accepted = expand(game, expected)?;
+                Ok(truth(voice.is_some_and(|voice| accepted.contains(&voice))))
+            }
+            ConditionFunction::HasKeyword => fact(
+                game.has_keyword(subject(call)?, record(call, 0)?),
+                "whether the subject has the keyword",
+            )
+            .map(truth),
+            ConditionFunction::GetIsAliasRef => {
+                let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;
+                let subject = subject(call)?;
+                let filled = fact(
+                    game.alias_reference(quest, number(call, 0)?),
+                    "the reference in the quest alias",
+                )?;
+                Ok(truth(filled == Some(subject)))
+            }
+            ConditionFunction::GetVMQuestVariable => {
+                let name = parameter(call, 1)
+                    .text
+                    .as_deref()
+                    .ok_or(UnknownReason::ParameterMissing(1))?;
+                fact(
+                    game.quest_variable(record(call, 0)?, name),
+                    "the quest variable",
+                )
+            }
+            ConditionFunction::GetDistance => {
+                let subject = subject(call)?;
+                let other = reference(game, call)?;
+                fact(game.distance(subject, other), "the distance")
+            }
+            ConditionFunction::GetActorValue => {
+                let value = number(call, 0)?;
+                fact(game.actor_value(subject(call)?, value), "the actor value")
+            }
+            ConditionFunction::GetCurrentTime => fact(game.hour(), "the game hour"),
+            ConditionFunction::GetRandomPercent => fact(game.random_percent(), "a random number"),
+            ConditionFunction::GetDisabled => yes_no(
+                game.is_disabled(subject(call)?),
+                "whether the subject is disabled",
+            ),
+            ConditionFunction::GetDead => {
+                yes_no(game.is_dead(subject(call)?), "whether the subject is dead")
+            }
+            ConditionFunction::GetIsRace => {
+                let expected = record(call, 0)?;
+                let race = fact(game.race(subject(call)?), "the race")?;
+                Ok(truth(race == Some(expected)))
+            }
+            ConditionFunction::GetIsSex => {
+                let expected = sex(call)?;
+                let actual = fact(game.sex(subject(call)?), "the sex of the subject")?;
+                Ok(truth(actual == expected))
+            }
+            ConditionFunction::GetPCIsSex => {
+                let expected = sex(call)?;
+                let actual = fact(game.sex(PLAYER), "the sex of the player")?;
+                Ok(truth(actual == expected))
+            }
+            ConditionFunction::GetFactionRank => {
+                let faction = record(call, 0)?;
+                fact(
+                    game.faction_rank(subject(call)?, faction),
+                    "the faction rank",
+                )
+                // retail-default: Creation Kit wiki, GetFactionRank: -1 outside the faction.
+                .map(|rank| rank.map_or(-1.0, f32::from))
+            }
+            ConditionFunction::GetIsReference => {
+                let subject = subject(call)?;
+                Ok(truth(subject == reference(game, call)?))
+            }
+            ConditionFunction::GetSitting => {
+                fact(game.sitting(subject(call)?), "the sitting state").map(f32::from)
+            }
+            ConditionFunction::IsInDialogueWithPlayer => yes_no(
+                game.is_talking_to_player(subject(call)?),
+                "whether the subject is talking to the player",
+            ),
+            ConditionFunction::GetInCell => {
+                let expected = record(call, 0)?;
+                let cell = fact(game.cell(subject(call)?), "the current cell")?;
+                Ok(truth(cell == expected))
+            }
+            ConditionFunction::GetInWorldspace => {
+                let expected = record(call, 0)?;
+                let world = fact(game.worldspace(subject(call)?), "the current worldspace")?;
+                let accepted = expand(game, expected)?;
+                Ok(truth(world.is_some_and(|world| accepted.contains(&world))))
+            }
+            ConditionFunction::GetInCurrentLoc => {
+                let location = record(call, 0)?;
+                yes_no(
+                    game.is_in_location(subject(call)?, location),
+                    "the current location",
+                )
+            }
+            ConditionFunction::GetInCurrentLocAlias => {
+                let subject = subject(call)?;
+                let location = alias_location(game, call)?;
+                yes_no(
+                    game.is_in_location(subject, location),
+                    "the current location",
+                )
+            }
+            ConditionFunction::GetIsEditorLocAlias => {
+                let subject = subject(call)?;
+                let location = alias_location(game, call)?;
+                yes_no(
+                    game.is_placed_in_location(subject, location),
+                    "the location where the subject was placed",
+                )
+            }
+            ConditionFunction::LocationHasKeyword => {
+                let keyword = record(call, 0)?;
+                yes_no(
+                    game.location_has_keyword(subject(call)?, keyword),
+                    "whether the current location has the keyword",
+                )
+            }
+            ConditionFunction::GetKeywordDataForLocation => fact(
+                game.location_keyword_data(record(call, 0)?, record(call, 1)?),
+                "the keyword data of the location",
+            ),
+            ConditionFunction::HasRefType => {
+                let kind = record(call, 0)?;
+                yes_no(
+                    game.has_reference_type(subject(call)?, kind),
+                    "the location reference type",
+                )
+            }
+            ConditionFunction::GetEquipped => {
+                let item = record(call, 0)?;
+                let subject = subject(call)?;
+                let mut equipped = Some(false);
+                for item in expand(game, item)? {
+                    match game.is_equipped(subject, item) {
+                        Some(true) => return Ok(truth(true)),
+                        Some(false) => {}
+                        None => equipped = None,
+                    }
+                }
+                yes_no(equipped, "whether the item is equipped")
+            }
+            ConditionFunction::GetEquippedItemType => {
+                let source = number(call, 0)?;
+                fact(
+                    game.equipped_item_type(subject(call)?, source),
+                    "the kind of the equipped item",
+                )
+                .map(f32::from)
+            }
+            ConditionFunction::GetEquippedShout => {
+                // An empty parameter asks for any shout. A lost one has no number at all.
+                let expected = match number(call, 0)? {
+                    0 => None,
+                    _ => Some(record(call, 0)?),
+                };
+                let shout = fact(game.equipped_shout(subject(call)?), "the equipped shout")?;
+                Ok(truth(shout.is_some_and(|shout| {
+                    expected.is_none_or(|expected| shout == expected)
+                })))
+            }
+            ConditionFunction::HasSpell => {
+                let spell = record(call, 0)?;
+                yes_no(
+                    game.has_spell(subject(call)?, spell),
+                    "whether the subject has the spell",
+                )
+            }
+            ConditionFunction::HasPerk => {
+                let perk = record(call, 0)?;
+                if number(call, 1)? != 0 {
+                    return Err(UnknownReason::Unsettled(
+                        "what the second parameter of HasPerk does",
+                    ));
+                }
+                yes_no(
+                    game.has_perk(subject(call)?, perk),
+                    "whether the subject has the perk",
+                )
+            }
+            ConditionFunction::GetRelationshipRank => {
+                let subject = subject(call)?;
+                let other = reference(game, call)?;
+                fact(
+                    game.relationship_rank(subject, other),
+                    "the relationship rank",
+                )
+                .map(f32::from)
+            }
+            ConditionFunction::GetQuestRunning => yes_no(
+                game.is_quest_running(record(call, 0)?),
+                "whether the quest is running",
+            ),
+            ConditionFunction::GetQuestCompleted => yes_no(
+                game.is_quest_completed(record(call, 0)?),
+                "whether the quest is completed",
+            ),
+            ConditionFunction::IsSceneActionComplete => yes_no(
+                game.is_scene_action_complete(record(call, 0)?, number(call, 1)?),
+                "whether the scene action is complete",
+            ),
+            ConditionFunction::EPTemperingItemIsEnchanted => yes_no(
+                game.is_tempering_enchanted_item(),
+                "whether the tempered item is enchanted",
+            ),
+            ConditionFunction::GetEventData => {
+                number(call, 0)?;
+                fact(
+                    game.event_data(&call.item.parameters),
+                    "the story event data",
+                )
+            }
+        }
+    }
+
+    fn global(&self, global: FormId) -> Option<f32> {
+        self.0.global_value(global)
+    }
+
+    fn run_on(&self, call: Call<'_>) -> Result<Option<FormId>, UnknownReason> {
+        self.0.run_on(call)
+    }
+}
+
+/// Name a fact that is not available.
+fn fact<T>(answer: Option<T>, name: &'static str) -> Result<T, UnknownReason> {
+    answer.ok_or(UnknownReason::Fact(name))
+}
+
+/// The reference that the function is about.
+fn subject(call: Call<'_>) -> Result<FormId, UnknownReason> {
+    call.scope.subject.ok_or(UnknownReason::NoSubject)
+}
+
+/// Parameter 0 or 1.
+fn parameter(call: Call<'_>, slot: usize) -> &Parameter {
+    &call.item.parameters[slot]
+}
+
+/// The record that a parameter names.
+fn record(call: Call<'_>, slot: usize) -> Result<FormId, UnknownReason> {
+    parameter(call, slot)
+        .form
+        .ok_or(UnknownReason::ParameterMissing(slot))
+}
+
+/// The signed number in a parameter.
+fn number(call: Call<'_>, slot: usize) -> Result<i32, UnknownReason> {
+    parameter(call, slot)
+        .raw
+        .map(u32::cast_signed)
+        .ok_or(UnknownReason::ParameterMissing(slot))
+}
+
+/// The records that a parameter stands for: itself, or the entries of a form list.
+fn expand(game: &(impl GameState + ?Sized), record: FormId) -> Result<Vec<FormId>, UnknownReason> {
+    fact(game.form_list(record), "the form list")
+}
+
+/// The reference that the first parameter names: directly, or by an alias of the quest.
+fn reference(game: &(impl GameState + ?Sized), call: Call<'_>) -> Result<FormId, UnknownReason> {
+    let flags = call.item.flags;
+    if flags.contains(Flags::USE_ALIASES) {
+        let alias = number(call, 0)?;
+        let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;
+        return fact(
+            game.alias_reference(quest, alias),
+            "the reference in the quest alias",
+        )?
+        .ok_or(UnknownReason::Unsettled(
+            "what an empty alias in a parameter gives",
+        ));
+    }
+    if flags.contains(Flags::USE_PACKAGE_DATA) {
+        return Err(UnknownReason::Fact("the package data"));
+    }
+    record(call, 0)
+}
+
+/// The location in the quest alias that the first parameter names.
+fn alias_location(
+    game: &(impl GameState + ?Sized),
+    call: Call<'_>,
+) -> Result<FormId, UnknownReason> {
+    let alias = number(call, 0)?;
+    let quest = call.scope.quest.ok_or(UnknownReason::NoQuest)?;
+    fact(
+        game.alias_location(quest, alias),
+        "the location in the quest alias",
+    )?
+    .ok_or(UnknownReason::Unsettled(
+        "what an empty location alias gives",
+    ))
+}
+
+/// The sex that the first parameter names.
+fn sex(call: Call<'_>) -> Result<Sex, UnknownReason> {
+    match number(call, 0)? {
+        0 => Ok(Sex::Male),
+        1 => Ok(Sex::Female),
+        _ => Err(UnknownReason::Unsettled("which sex the parameter names")),
+    }
+}
+
+/// Answer a yes or no question, or name the fact that is not available.
+fn yes_no(answer: Option<bool>, name: &'static str) -> Result<f32, UnknownReason> {
+    fact(answer, name).map(truth)
+}
+
+/// Condition functions answer yes with 1 and no with 0.
+fn truth(yes: bool) -> f32 {
+    f32::from(u8::from(yes))
+}
+
+/// The comparison is made on 32-bit floats, so a count above 2^24 is rounded.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the comparison value is a 32-bit float as well"
+)]
+fn whole_number(count: u64) -> f32 {
+    count as f32
+}
