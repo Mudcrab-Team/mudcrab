@@ -956,7 +956,7 @@ def scan_file(
         return []
 
     code, comments = masked if masked is not None else mask_with_comments(raw_text)
-    test_spans = cfg_test_spans(code) if ("cfg" in code and "test" in code) else []
+    test_spans = cfg_test_spans(code)
     prod_raw, skipped, in_comment = _build_prod_raw(raw_text, code, comments, test_spans)
     raw_lines = raw_text.splitlines()
     starts = _line_starts(raw_text)
@@ -997,6 +997,9 @@ def scan_file(
     return findings
 
 
+_MOD_WORD_RE = re.compile(r"\bmod\b")
+
+
 def _scoped_production_entries(
     root: Path, crate_dir: Path, config: dict
 ) -> list[tuple[str, str, str, list[tuple[int, int]]]]:
@@ -1031,7 +1034,7 @@ def _scoped_production_entries(
             rel_path, config["retail_data_modules"]
         )
         text = path.read_text(encoding="utf-8", errors="replace")
-        may_declare_mod = "mod " in text or "mod\t" in text or "mod\n" in text
+        may_declare_mod = _MOD_WORD_RE.search(text) is not None
         if not in_scope and not may_declare_mod:
             seen.add(path)
             continue
@@ -1045,7 +1048,7 @@ def _scoped_production_entries(
         if not may_declare_mod:
             continue
         base = path.parent if path in resolved_roots else child_directory(path, root_files)
-        test_spans = cfg_test_spans(code) if ("cfg" in code and "test" in code) else []
+        test_spans = cfg_test_spans(code)
         inline = []
         for module in inline_module_re.finditer(code):
             opening = module.end() - 1
