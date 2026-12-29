@@ -8,7 +8,7 @@
 
 use super::{
     gameplay_common::{
-        ConditionEntry, Links, condition_link_slots, condition_param_kinds,
+        ConditionEntry, Links, cleared_link_category, condition_link_slots, condition_param_kinds,
         condition_param_targets, insert_conditions, sql_index,
     },
     perks::{PerkRejectedSections, collect_conditions},
@@ -181,13 +181,14 @@ pub(crate) fn refresh_incoming(
     tx: &Transaction<'_>,
     links: &Links<'_>,
     changed_targets: &[u32],
+    omissions: &mut ProjectionOmissions,
 ) -> Result<()> {
     if changed_targets.is_empty() {
         return Ok(());
     }
     let changed_set: HashSet<u32> = changed_targets.iter().copied().collect();
     let targets_json = serde_json::json!(changed_targets).to_string();
-    clear_incoming(tx, links, &changed_set, &targets_json)?;
+    clear_incoming(tx, links, &changed_set, &targets_json, omissions)?;
     restore_incoming(tx, links, &targets_json)
 }
 
@@ -196,6 +197,7 @@ fn clear_incoming(
     links: &Links<'_>,
     changed: &HashSet<u32>,
     targets_json: &str,
+    omissions: &mut ProjectionOmissions,
 ) -> Result<()> {
     struct Row {
         owner_id: u32,
@@ -263,6 +265,16 @@ fn clear_incoming(
             {
                 remember_link(tx, &key, slot, kind, id)?;
                 set_link(tx, &key, slot, None)?;
+                // silent-ok: only the text of the entry; the entry itself is always recorded.
+                let reason = links.mismatch_reason(id, allowed).unwrap_or_default();
+                omissions.record(
+                    cleared_link_category(&row.owner_kind),
+                    row.owner_id,
+                    format!(
+                        "{} {:08X} CTDA[{}] {slot} target {id:08X} {reason}",
+                        row.owner_kind, row.owner_id, row.position
+                    ),
+                );
             }
         }
     }

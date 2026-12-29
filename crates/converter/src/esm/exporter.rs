@@ -1579,6 +1579,7 @@ fn export_records(
                 &tx,
                 &crate::esm::gameplay_common::Links::with_stored(master, Some(&tx)),
                 &changed_targets,
+                &mut omissions,
             )?;
         }
     }
@@ -5296,6 +5297,35 @@ mod tests {
             })
             .unwrap();
         assert_eq!(kept, 0);
+    }
+
+    #[test]
+    fn a_subset_counts_the_condition_links_that_it_clears() {
+        let db = Connection::open_in_memory().unwrap();
+        create_tables(&db).unwrap();
+        let target = record(0x2_0000, b"GLOB", None, None, Vec::new());
+        let quest = quest_with_condition(258, [0x2_0000, 0, 0, 0]);
+        let records = [target, quest].map(|record| (record.form_id, record));
+        export_to_db(&db, &records.into()).unwrap();
+        db.execute(
+            "INSERT INTO subset_nonplacement_deletions VALUES (0x20000)",
+            [],
+        )
+        .unwrap();
+
+        let tx = db.unchecked_transaction().unwrap();
+        let nothing = HashMap::new();
+        let links = crate::esm::gameplay_common::Links::with_stored(&nothing, Some(&tx));
+        let mut omissions = ProjectionOmissions::default();
+        let mut refresh = || {
+            crate::esm::condition_lists::refresh_incoming(&tx, &links, &[0x2_0000], &mut omissions)
+                .unwrap();
+        };
+        refresh();
+        // The link is gone now, so it does not count twice.
+        refresh();
+        assert_eq!(condition_links(&tx)[0], None);
+        assert_eq!(omissions.categories["condition_cleared_link"].count, 1);
     }
 
     #[test]
