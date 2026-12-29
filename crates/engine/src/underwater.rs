@@ -20,6 +20,7 @@
 //! got yet (#698).
 
 use crate::{
+    retail_lighting::LightUnits,
     sky::SkyPalette,
     underwater_pass::UnderwaterPass,
     world::{
@@ -182,11 +183,20 @@ pub(crate) fn underwater_mode(
 }
 
 /// The fog colour `C`: the Shallow Color bytes over 255 times the Water Multiplier bytes over 255,
-/// read as an sRGB colour (RF-WATER-031, RF-SHADER-007).
-pub(crate) fn underwater_fog_color(shallow: [u8; 3], multiplier: [u8; 3]) -> Color {
+/// read as sRGB under `mudcrab` or raw linear floats under `skyrim` (SPEC-1 §1, §8.1; RF-WATER-031,
+/// RF-SHADER-007).
+pub(crate) fn underwater_fog_color(
+    shallow: [u8; 3],
+    multiplier: [u8; 3],
+    units: LightUnits,
+) -> Color {
     let channel =
         |index: usize| f32::from(shallow[index]) / 255.0 * f32::from(multiplier[index]) / 255.0;
-    Color::srgb(channel(0), channel(1), channel(2))
+    match units {
+        // colour-space: mudcrab-only because Mudcrab decodes colour bytes as sRGB
+        LightUnits::Mudcrab => Color::srgb(channel(0), channel(1), channel(2)),
+        LightUnits::Retail => Color::linear_rgb(channel(0), channel(1), channel(2)),
+    }
 }
 
 impl std::fmt::Display for UnderwaterFogSource {
@@ -211,13 +221,14 @@ pub(crate) fn underwater_fog_for(
     form_id: Option<u32>,
     colors: Option<crate::world::database::WaterColors>,
     multiplier: [u8; 3],
+    units: LightUnits,
 ) -> UnderwaterFog {
     let shallow = colors.map_or(crate::render::DEFAULT_WATER_SHALLOW_COLOR, |c| c.shallow);
     let [near, far] = colors
         .and_then(|colors| colors.underwater_fog)
         .unwrap_or(DEFAULT_UNDERWATER_FOG);
     UnderwaterFog {
-        color: underwater_fog_color(shallow, multiplier),
+        color: underwater_fog_color(shallow, multiplier, units),
         near,
         far,
         source: match (form_id, colors) {
@@ -239,7 +250,11 @@ pub(crate) fn update_underwater_state(
     waters: Query<(&GlobalTransform, &FlatWaterBody), With<WaterSurface>>,
     catalog: Option<Res<AssetCatalog>>,
     settings: Option<Res<crate::settings::RenderingSettings>>,
+    profile: Option<Res<crate::visual_profile::VisualProfile>>,
 ) {
+    let units = profile
+        .as_deref()
+        .map_or(LightUnits::Mudcrab, |p| LightUnits::of(*p));
     let found = camera
         .single()
         .ok()
@@ -274,6 +289,7 @@ pub(crate) fn update_underwater_state(
                     form_id,
                     colors,
                     SkyPalette::SKYRIM_CLEAR_DAY_WATER_MULTIPLIER,
+                    units,
                 ),
             ))
         });
@@ -401,6 +417,7 @@ mod tests {
             color: underwater_fog_color(
                 [38, 39, 24],
                 SkyPalette::SKYRIM_CLEAR_DAY_WATER_MULTIPLIER,
+                LightUnits::Mudcrab,
             ),
             near: DEFAULT_UNDERWATER_FOG[0],
             far: DEFAULT_UNDERWATER_FOG[1],
@@ -451,18 +468,21 @@ mod tests {
             Some(0x0100_1232),
             Some(record([38, 39, 24], Some([-1400.0, 2000.0]))),
             day,
+            LightUnits::Mudcrab,
         );
         // DefaultVolcanicWater 0x000713C4: shallow #827422, fog -40 / 140.
         let volcanic = underwater_fog_for(
             Some(0x0007_13C4),
             Some(record([130, 116, 34], Some([-40.0, 140.0]))),
             day,
+            LightUnits::Mudcrab,
         );
         // DefaultWaterFlowBlend 0x01001235: the river's shallow colour with -500 / 1600.
         let blend = underwater_fog_for(
             Some(0x0100_1235),
             Some(record([38, 39, 24], Some([-500.0, 1600.0]))),
             day,
+            LightUnits::Mudcrab,
         );
         assert_eq!(river.source, UnderwaterFogSource::Record(0x0100_1232));
         assert_eq!(river.source.to_string(), "record 01001232");
@@ -497,22 +517,34 @@ mod tests {
     #[test]
     fn a_missing_record_is_reported_not_silently_defaulted() {
         let day = SkyPalette::SKYRIM_CLEAR_DAY_WATER_MULTIPLIER;
-        let missing = underwater_fog_for(Some(77), None, day);
+        let missing = underwater_fog_for(Some(77), None, day, LightUnits::Mudcrab);
         assert_eq!(missing.source, UnderwaterFogSource::RecordMissing(77));
-        let none = underwater_fog_for(None, None, day);
+        let none = underwater_fog_for(None, None, day, LightUnits::Mudcrab);
         assert_eq!(none.source, UnderwaterFogSource::NoRecord);
         for fallback in [missing, none] {
             assert_eq!(
                 fallback.color,
-                underwater_fog_color(crate::render::DEFAULT_WATER_SHALLOW_COLOR, day)
+                underwater_fog_color(
+                    crate::render::DEFAULT_WATER_SHALLOW_COLOR,
+                    day,
+                    LightUnits::Mudcrab
+                )
             );
             assert_eq!([fallback.near, fallback.far], DEFAULT_UNDERWATER_FOG);
         }
         // A record whose DNAM has no readable fog keeps its own colour with DefaultWater's distances.
-        let no_fog = underwater_fog_for(Some(5), Some(record([10, 20, 30], None)), day);
+        let no_fog = underwater_fog_for(
+            Some(5),
+            Some(record([10, 20, 30], None)),
+            day,
+            LightUnits::Mudcrab,
+        );
         assert_eq!(no_fog.source, UnderwaterFogSource::Record(5));
         assert_eq!([no_fog.near, no_fog.far], DEFAULT_UNDERWATER_FOG);
-        assert_eq!(no_fog.color, underwater_fog_color([10, 20, 30], day));
+        assert_eq!(
+            no_fog.color,
+            underwater_fog_color([10, 20, 30], day, LightUnits::Mudcrab)
+        );
     }
 
     #[test]
@@ -716,7 +748,8 @@ mod tests {
                 UnderwaterFog {
                     color: underwater_fog_color(
                         crate::render::DEFAULT_WATER_SHALLOW_COLOR,
-                        SkyPalette::SKYRIM_CLEAR_DAY_WATER_MULTIPLIER
+                        SkyPalette::SKYRIM_CLEAR_DAY_WATER_MULTIPLIER,
+                        LightUnits::Mudcrab,
                     ),
                     near: DEFAULT_UNDERWATER_FOG[0],
                     far: DEFAULT_UNDERWATER_FOG[1],
@@ -733,5 +766,32 @@ mod tests {
             ));
         app.update();
         assert!(app.world().get::<UnderwaterPass>(camera).is_none());
+    }
+
+    #[test]
+    fn underwater_fog_preserves_raw_bytes_under_skyrim_without_srgb_decode() {
+        let day = SkyPalette::SKYRIM_CLEAR_DAY_WATER_MULTIPLIER;
+        let shallow = crate::render::DEFAULT_WATER_SHALLOW_COLOR;
+        let raw = underwater_fog_color(shallow, day, LightUnits::Retail);
+        let expected = LinearRgba::rgb(
+            f32::from(shallow[0]) / 255.0 * f32::from(day[0]) / 255.0,
+            f32::from(shallow[1]) / 255.0 * f32::from(day[1]) / 255.0,
+            f32::from(shallow[2]) / 255.0 * f32::from(day[2]) / 255.0,
+        );
+        let actual = raw.to_linear();
+        assert!((actual.red - expected.red).abs() < 1e-6);
+        assert!((actual.green - expected.green).abs() < 1e-6);
+        assert!((actual.blue - expected.blue).abs() < 1e-6);
+
+        let fog = UnderwaterFog {
+            color: raw,
+            near: DEFAULT_UNDERWATER_FOG[0],
+            far: DEFAULT_UNDERWATER_FOG[1],
+            source: UnderwaterFogSource::NoRecord,
+        };
+        assert_eq!(
+            format!("{:?}", fog.pass(0.1)),
+            format!("{:?}", UnderwaterPass::new(expected, -500.0, 1600.0, 0.1))
+        );
     }
 }

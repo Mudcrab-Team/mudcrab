@@ -2,6 +2,7 @@ use crate::streaming::near_terrain_blend::{NearTerrainBlend, NearTerrainBlendSet
 use crate::{
     color_pipeline::{DEFAULT_SCENE_EV100, SceneColorPipeline},
     profiling::ProfilingState,
+    retail_lighting::LightUnits,
     world::{
         cache::TerrainSnapshot,
         database::{AssetCatalog, WaterFog},
@@ -340,15 +341,35 @@ fn water_srgb(rgb: [u8; 3], multiplier: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-fn linear_rgb(rgb: [f32; 3]) -> Vec4 {
-    let linear = Color::srgb(rgb[0], rgb[1], rgb[2]).to_linear();
-    Vec4::new(linear.red, linear.green, linear.blue, 0.0)
+fn water_rgb(rgb: [f32; 3], units: LightUnits) -> Vec4 {
+    match units {
+        LightUnits::Mudcrab => {
+            let linear = Color::srgb(rgb[0], rgb[1], rgb[2]).to_linear();
+            Vec4::new(linear.red, linear.green, linear.blue, 0.0)
+        }
+        LightUnits::Retail => Vec4::new(rgb[0], rgb[1], rgb[2], 0.0),
+    }
+}
+
+fn default_water_colours(multiplier: [f32; 3], units: LightUnits) -> (Vec4, Vec4) {
+    // retail-default: DefaultWater (0x00000018) WATR record colours
+    let reflection_rgb = water_srgb(DEFAULT_WATER_REFLECTION_COLOR, multiplier);
+    // retail-default: DefaultWater (0x00000018) WATR record colours
+    let shallow_rgb = water_srgb(DEFAULT_WATER_SHALLOW_COLOR, multiplier);
+    (
+        water_rgb(reflection_rgb, units),
+        water_rgb(shallow_rgb, units),
+    )
 }
 
 /// A water's Deep Color times the weather's Water Multiplier, as the material base colour.
-pub fn water_deep_color(deep: [u8; 3], multiplier: [u8; 3]) -> Color {
+pub fn water_deep_color(deep: [u8; 3], multiplier: [u8; 3], units: LightUnits) -> Color {
     let [r, g, b] = water_srgb(deep, multiplier.map(|byte| f32::from(byte) / 255.0));
-    Color::srgb(r, g, b)
+    match units {
+        // colour-space: mudcrab-only because Mudcrab decodes colour bytes as sRGB
+        LightUnits::Mudcrab => Color::srgb(r, g, b),
+        LightUnits::Retail => Color::linear_rgb(r, g, b),
+    }
 }
 
 /// The above-water fog terms as the retail material copy writes them (RF-SHADER-006,
@@ -1244,6 +1265,9 @@ pub struct WaterExtension {
     flow_map_south_east: Option<Handle<Image>>,
     /// The weather's Water Multiplier as 0..1 values, applied to the colours set after it.
     multiplier: [f32; 3],
+    /// Colour encoding applied to water colours: sRGB-decoded (`Mudcrab`) or raw (`Retail` / `skyrim`).
+    #[reflect(ignore)]
+    units: LightUnits,
 }
 
 #[derive(ShaderType, Reflect, Debug, Clone, PartialEq)]
@@ -1306,10 +1330,15 @@ struct WaterSettings {
     sky_colours: [Vec4; 16],
     /// x = the dome's linear brightness scale.
     sky_brightness: Vec4,
+    /// The `skyrim` profile's sky pixel (SPEC-1 section 2.4): `x` is 1 to draw it, `y` is `k` and
+    /// `z` is `SkyScale`. All zero for the `mudcrab` dome.
+    sky_retail: Vec4,
 }
 
 impl Default for WaterExtension {
     fn default() -> Self {
+        let (reflection_color, shallow_color) =
+            default_water_colours([1.0; 3], LightUnits::Mudcrab);
         Self {
             settings: WaterSettings {
                 wave_scale_speed_strength: Vec4::new(1.0, 1.0, 1.0, ANIMATED_WAVE_PHASE),
@@ -1321,8 +1350,8 @@ impl Default for WaterExtension {
                     1.0,
                     crate::world::database::DEFAULT_WATER_REFLECTION_MAGNITUDE,
                 ),
-                reflection_color: linear_rgb(water_srgb(DEFAULT_WATER_REFLECTION_COLOR, [1.0; 3])),
-                shallow_color: linear_rgb(water_srgb(DEFAULT_WATER_SHALLOW_COLOR, [1.0; 3])),
+                reflection_color,
+                shallow_color,
                 body: default_water_body(),
                 depth_params: Vec4::new(0.0, DEFAULT_WATER_NOISE_FALLOFF, 0.0, 0.0),
                 noise_uv_scale: Vec4::ZERO,
@@ -1335,6 +1364,7 @@ impl Default for WaterExtension {
                 sky_elevations: [Vec4::ZERO; 4],
                 sky_colours: [Vec4::ZERO; 16],
                 sky_brightness: Vec4::ZERO,
+                sky_retail: Vec4::ZERO,
             },
             reflection: None,
             flow_normal: None,
@@ -1347,6 +1377,7 @@ impl Default for WaterExtension {
             flow_map_south: None,
             flow_map_south_east: None,
             multiplier: [1.0; 3],
+            units: LightUnits::Mudcrab,
         }
     }
 }
@@ -1385,6 +1416,8 @@ impl WaterExtension {
         fresnel: f32,
         reflectivity: f32,
     ) -> Self {
+        let (reflection_color, shallow_color) =
+            default_water_colours([1.0; 3], LightUnits::Mudcrab);
         Self {
             reflection: Some(reflection),
             flow_normal,
@@ -1399,8 +1432,8 @@ impl WaterExtension {
                     1.0,
                     crate::world::database::DEFAULT_WATER_REFLECTION_MAGNITUDE,
                 ),
-                reflection_color: linear_rgb(water_srgb(DEFAULT_WATER_REFLECTION_COLOR, [1.0; 3])),
-                shallow_color: linear_rgb(water_srgb(DEFAULT_WATER_SHALLOW_COLOR, [1.0; 3])),
+                reflection_color,
+                shallow_color,
                 body: default_water_body(),
                 depth_params: Vec4::new(0.0, DEFAULT_WATER_NOISE_FALLOFF, 0.0, 0.0),
                 noise_uv_scale: Vec4::ZERO,
@@ -1413,6 +1446,7 @@ impl WaterExtension {
                 sky_elevations: [Vec4::ZERO; 4],
                 sky_colours: [Vec4::ZERO; 16],
                 sky_brightness: Vec4::ZERO,
+                sky_retail: Vec4::ZERO,
             },
             bed_depth: None,
             noise_normal_0: None,
@@ -1423,7 +1457,18 @@ impl WaterExtension {
             flow_map_south: None,
             flow_map_south_east: None,
             multiplier: [1.0; 3],
+            units: LightUnits::Mudcrab,
         }
+    }
+
+    /// Sets the light-unit colour encoding and updates default water colours to match. Call before
+    /// setting sun, reflection or shallow body colours.
+    pub fn with_light_units(mut self, units: LightUnits) -> Self {
+        self.units = units;
+        let (reflection_color, shallow_color) = default_water_colours(self.multiplier, units);
+        self.settings.reflection_color = reflection_color;
+        self.settings.shallow_color = shallow_color;
+        self
     }
 
     /// x = opacity 0..1, y/z = above-water fog near and far, w = fog amount, as the shader reads them.
@@ -1494,6 +1539,9 @@ impl WaterExtension {
             self.settings.sky_elevations = sky.elevations;
             self.settings.sky_colours = sky.colours;
             self.settings.sky_brightness = sky.brightness;
+            self.settings.sky_retail = sky.retail;
+        } else {
+            self.settings.sky_retail = Vec4::ZERO;
         }
         self
     }
@@ -1509,6 +1557,7 @@ impl WaterExtension {
             && self.settings.sky_elevations == sky.elevations
             && self.settings.sky_colours == sky.colours
             && self.settings.sky_brightness == sky.brightness
+            && self.settings.sky_retail == sky.retail
     }
 
     /// Gives the water its three noise normal maps and the DNAM values that shape and move them.
@@ -1567,7 +1616,13 @@ impl WaterExtension {
     /// Sets the sun colour the sun terms are multiplied by: the weather's sunlight colour
     /// (RF-WATER-010, `S = SunDir.w * SunColor`, with `SunDir.w` taken as 1).
     pub fn with_sun_color(mut self, color: Color) -> Self {
-        let linear = color.to_linear();
+        let linear = if self.units.is_retail() {
+            // colour-space: SPEC-1 section 1, raw bytes already in LinearRgba
+            crate::retail_lighting::raw_colour(color).to_linear()
+        } else {
+            // colour-space: mudcrab-only because Mudcrab decodes colour bytes as sRGB
+            color.to_linear()
+        };
         self.settings.sun_color = Vec4::new(linear.red, linear.green, linear.blue, 0.0);
         self
     }
@@ -1594,13 +1649,13 @@ impl WaterExtension {
 
     /// Sets the water's own Reflection Color (WATR DNAM, as stored bytes).
     pub fn with_reflection_color(mut self, rgb: [u8; 3]) -> Self {
-        self.settings.reflection_color = linear_rgb(water_srgb(rgb, self.multiplier));
+        self.settings.reflection_color = water_rgb(water_srgb(rgb, self.multiplier), self.units);
         self
     }
 
-    /// Sets the water's Shallow Color (stored sRGB bytes), opacity (0-100) and above-water fog.
+    /// Sets the water's Shallow Color (stored bytes), opacity (0-100) and above-water fog.
     pub fn with_body(mut self, shallow: [u8; 3], opacity: u8, fog: WaterFog) -> Self {
-        self.settings.shallow_color = linear_rgb(water_srgb(shallow, self.multiplier));
+        self.settings.shallow_color = water_rgb(water_srgb(shallow, self.multiplier), self.units);
         self.settings.body = water_body(opacity, fog);
         self
     }
@@ -3156,7 +3211,7 @@ mod tests {
         assert!((linear.y - expected.green).abs() < 1.0e-6);
         assert!((linear.z - expected.blue).abs() < 1.0e-6);
         // The deep colour takes the same product as the material base colour.
-        let deep = water_deep_color([5, 14, 18], multiplier).to_linear();
+        let deep = water_deep_color([5, 14, 18], multiplier, LightUnits::Mudcrab).to_linear();
         let expected = Color::srgb(
             5.0 / 255.0 * 175.0 / 255.0,
             14.0 / 255.0 * 237.0 / 255.0,
@@ -3171,6 +3226,41 @@ mod tests {
                 .abs()
                 < 1.0e-6
         );
+    }
+
+    #[test]
+    fn retail_water_colours_preserve_raw_bytes_without_srgb_decode() {
+        let deep = water_deep_color(
+            DEFAULT_WATER_DEEP_COLOR,
+            [255, 255, 255],
+            LightUnits::Retail,
+        )
+        .to_linear();
+        assert!((deep.red - 5.0 / 255.0).abs() < 1.0e-6);
+        assert!((deep.green - 14.0 / 255.0).abs() < 1.0e-6);
+        assert!((deep.blue - 18.0 / 255.0).abs() < 1.0e-6);
+
+        let retail = WaterExtension::default()
+            .with_light_units(LightUnits::Retail)
+            .with_sun_color(Color::srgb_u8(190, 181, 171))
+            .with_reflection_color([200, 100, 50])
+            .with_body(DEFAULT_WATER_SHALLOW_COLOR, 50, WaterFog::default());
+        let (shallow, reflection, sun, _) = retail.colours();
+        assert!((shallow.x - 38.0 / 255.0).abs() < 1.0e-6);
+        assert!((shallow.y - 39.0 / 255.0).abs() < 1.0e-6);
+        assert!((shallow.z - 24.0 / 255.0).abs() < 1.0e-6);
+        assert!((reflection.x - 200.0 / 255.0).abs() < 1.0e-6);
+        assert!((reflection.y - 100.0 / 255.0).abs() < 1.0e-6);
+        assert!((reflection.z - 50.0 / 255.0).abs() < 1.0e-6);
+        assert!((sun.x - 190.0 / 255.0).abs() < 1.0e-6);
+        assert!((sun.y - 181.0 / 255.0).abs() < 1.0e-6);
+        assert!((sun.z - 171.0 / 255.0).abs() < 1.0e-6);
+
+        let mudcrab_sky = crate::sky::SkyUniform::new(&crate::sky::SkyPalette::default());
+        let retail_sky = mudcrab_sky.clone().with_retail_sky_scale(0.5);
+        let synced = retail.with_sky(Some(&retail_sky));
+        assert!(synced.sky_matches(&retail_sky));
+        assert!(!synced.sky_matches(&mudcrab_sky));
     }
 
     #[test]
@@ -3805,7 +3895,10 @@ mod tests {
         assert_eq!(water.settings.body.yzw(), Vec3::new(160.0, 150.0, 2.8));
         assert_eq!(
             water.settings.shallow_color,
-            linear_rgb(water_srgb(DEFAULT_WATER_SHALLOW_COLOR, [1.0; 3]))
+            water_rgb(
+                water_srgb(DEFAULT_WATER_SHALLOW_COLOR, [1.0; 3]),
+                LightUnits::Mudcrab
+            )
         );
         // A WATR ANAM above 100 must not push the body past fully opaque.
         let clamped = WaterExtension::default().with_body(

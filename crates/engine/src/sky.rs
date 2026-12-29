@@ -583,6 +583,11 @@ impl SkyUniform {
         self.retail = Vec4::new(1.0, crate::retail_lighting::OUTPUT_SCALE, sky_scale, 0.0);
         self
     }
+
+    /// The `skyrim` dome of the same table using the constructor image-space `SkyScale`.
+    pub fn with_default_retail_sky_scale(self) -> Self {
+        self.with_retail_sky_scale(crate::retail_hdr::scene_block(None).sky_scale)
+    }
 }
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
@@ -790,7 +795,19 @@ fn apply_sky(
         .is_none_or(|settings| settings.fog)
         .then(|| underwater.fog())
         .flatten();
-    let clear = below.map_or(sky_clear, |fog| fog.color);
+    let clear = below.map_or(sky_clear, |fog| match look {
+        FogLook::Mudcrab => fog.color,
+        FogLook::Retail => {
+            // colour-space: SPEC-1 section 1, raw bytes already in LinearRgba
+            let linear = fog.color.to_linear();
+            let scale = crate::retail_lighting::CLEAR_COLOUR_SCALE;
+            Color::LinearRgba(LinearRgba::rgb(
+                linear.red * scale,
+                linear.green * scale,
+                linear.blue * scale,
+            ))
+        }
+    });
     for mut camera in &mut cameras {
         let current = match camera.clear_color {
             ClearColorConfig::Custom(colour) => Some(colour),
@@ -1035,13 +1052,17 @@ fn sky_systems() -> ScheduleConfigs<ScheduleSystem> {
 fn sync_water_sky(
     palette: Res<SkyPalette>,
     settings: Option<Res<crate::settings::RenderingSettings>>,
+    retail: RetailSkyInputs,
     materials: Option<ResMut<Assets<crate::render::WaterMaterial>>>,
     mut ids: Local<Vec<AssetId<crate::render::WaterMaterial>>>,
 ) {
     let Some(mut materials) = materials else {
         return;
     };
-    let sky = SkyUniform::new(&scaled_palette(&palette, settings.as_deref()));
+    let mut sky = SkyUniform::new(&scaled_palette(&palette, settings.as_deref()));
+    if retail.look() == FogLook::Retail {
+        sky = sky.with_retail_sky_scale(retail.sky_scale());
+    }
     ids.clear();
     ids.extend(materials.ids());
     for &id in ids.iter() {
@@ -1506,6 +1527,63 @@ mod tests {
         app.insert_resource(UnderwaterState::default());
         app.update();
         assert_eq!(clear(&app), above);
+    }
+
+    #[test]
+    fn exterior_waters_follow_retail_sky_scale_under_skyrim() {
+        use crate::render::{WaterExtension, WaterMaterial};
+        let mut app = App::new();
+        app.init_resource::<Assets<WaterMaterial>>()
+            .init_resource::<SkyPalette>()
+            .insert_resource(crate::visual_profile::VisualProfile::Skyrim)
+            .add_systems(Update, sync_water_sky);
+        let stale = SkyUniform::new(&SkyPalette::default());
+        let water = app
+            .world_mut()
+            .resource_mut::<Assets<WaterMaterial>>()
+            .add(WaterMaterial {
+                base: StandardMaterial::default(),
+                extension: WaterExtension::default().with_sky(Some(&stale)),
+            });
+        app.update();
+        let expected_scale = crate::retail_hdr::scene_block(None).sky_scale;
+        let expected =
+            SkyUniform::new(&SkyPalette::default()).with_retail_sky_scale(expected_scale);
+        let materials = app.world().resource::<Assets<WaterMaterial>>();
+        assert!(
+            materials
+                .get(&water)
+                .unwrap()
+                .extension
+                .sky_matches(&expected)
+        );
+    }
+
+    #[test]
+    fn below_the_surface_under_skyrim_scales_raw_fog_by_clear_colour_scale() {
+        use crate::underwater::{UnderwaterFog, UnderwaterFogSource, UnderwaterState};
+        let mut app = sky_app();
+        app.insert_resource(crate::visual_profile::VisualProfile::Skyrim);
+        let camera = app
+            .world_mut()
+            .spawn((Camera::default(), Transform::default(), SkyCamera))
+            .id();
+        let fog = UnderwaterFog {
+            color: Color::linear_rgb(0.12, 0.18, 0.09),
+            near: -500.0,
+            far: 1600.0,
+            source: UnderwaterFogSource::NoRecord,
+        };
+        app.insert_resource(UnderwaterState::below(fog));
+        app.update();
+        let clear = match app.world().get::<Camera>(camera).unwrap().clear_color {
+            ClearColorConfig::Custom(colour) => colour.to_linear(),
+            _ => panic!("the sky camera clears to a colour"),
+        };
+        let scale = crate::retail_lighting::CLEAR_COLOUR_SCALE;
+        assert!((clear.red - 0.12 * scale).abs() < 1e-6);
+        assert!((clear.green - 0.18 * scale).abs() < 1e-6);
+        assert!((clear.blue - 0.09 * scale).abs() < 1e-6);
     }
 
     /// Resurfacing restores the exterior sky and fog in the frame the camera moves.

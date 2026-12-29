@@ -737,7 +737,7 @@
       ],
       "sink": [
         {
-          "anchor": "let base_color = crate::render::water_deep_color([r, g, b], multiplier);",
+          "anchor": "let base_color = crate::render::water_deep_color([r, g, b], multiplier, units);",
           "path": "crates/engine/src/streaming.rs"
         }
       ],
