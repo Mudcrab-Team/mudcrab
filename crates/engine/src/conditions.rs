@@ -757,6 +757,15 @@ impl<'a> EngineFacts<'a> {
         (self.record_type(quest)? == "QUST").then_some(FormId(quest))
     }
 
+    /// The stages of a quest and how it handles them. The conditions that a quest lost in conversion
+    /// say nothing about these, but the aliases in the answer can be wrong then.
+    pub(crate) fn quest_stages(&self, quest: u32) -> Option<Rc<QuestStart>> {
+        self.quest_start(quest).or_else(|| {
+            let fields = self.fields(quest, "QUST")?;
+            QuestStart::read(&fields.0, |_, _| None).map(Rc::new)
+        })
+    }
+
     /// How a quest starts. `None` when the record is no quest or lost condition fields in conversion.
     pub(crate) fn quest_start(&self, quest: u32) -> Option<Rc<QuestStart>> {
         if let Some(known) = self.cache.quest_starts.borrow().get(&quest) {
@@ -1063,11 +1072,7 @@ impl<'a> EngineFacts<'a> {
     /// leveled list, an outfit or a quest can add one.
     pub(crate) fn start_items(&self, reference: FormId, item: FormId) -> Option<u32> {
         if self.scripts.is_none()
-            && let Some(&cached) = self
-                .cache
-                .start_items
-                .borrow()
-                .get(&(reference.0, item.0))
+            && let Some(&cached) = self.cache.start_items.borrow().get(&(reference.0, item.0))
         {
             return cached;
         }

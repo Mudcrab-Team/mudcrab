@@ -269,9 +269,9 @@ fn menu_keyboard(
         menu.closing = false;
         *capture = menu.previous_capture;
     }
-    // Escape leaves a conversation first.
+    // Escape leaves a conversation first, but the settings can be open in front of one.
     if console.is_some_and(|console| console.open || console.closing)
-        || conversation.is_some_and(|conversation| conversation.blocks_gameplay())
+        || !menu.open && conversation.is_some_and(|conversation| conversation.blocks_gameplay())
     {
         return;
     }

@@ -118,6 +118,8 @@ pub struct Step {
     /// The line after which the conversation goes on when the scripts ran, because they can change
     /// what comes next.
     pub goes_on: Option<u32>,
+    /// The lines since the last choice. None of them is said again before the next one.
+    pub told: Vec<u32>,
     /// What is missing to be certain, and why nothing was said.
     pub notes: Vec<String>,
 }
@@ -303,7 +305,7 @@ impl<'a> Dialogue<'a> {
             return Err(format!("{:08X} is dead", self.speaker.0));
         }
         let menu = self.menu()?;
-        let mut step = self.tell_answer(self.greeting(&menu)?, true)?;
+        let mut step = self.tell_answer(self.greeting(&menu)?)?;
         if !step.ends && step.choices.is_empty() && step.goes_on.is_none() {
             let menu = if step.said.is_empty() {
                 menu
@@ -317,18 +319,29 @@ impl<'a> Dialogue<'a> {
 
     /// The player chooses a topic.
     pub fn say(&self, topic: u32) -> Result<Step, String> {
-        let step = self.tell_answer(self.answer(topic)?, true)?;
+        let step = self.tell_answer(self.answer(topic)?)?;
         self.with_topics(step)
     }
 
-    /// The scripts of a line ran.
-    pub fn go_on(&self, line: u32) -> Result<Step, String> {
-        let mut step = Step::default();
-        let next = self.follow(line, &mut step)?;
-        if let Some(next) = next {
-            self.tell_from(next, true, &mut step)?;
+    /// The scripts of a line ran. `told` has the lines before them.
+    pub fn go_on(&self, line: u32, told: Vec<u32>) -> Result<Step, String> {
+        self.with_topics(self.after_scripts(line, told)?)
+    }
+
+    /// The scripts of a line ran that the actor said when the player left.
+    pub fn go_on_leaving(&self, line: u32, told: Vec<u32>) -> Result<Step, String> {
+        Ok(self.left(self.after_scripts(line, told)?))
+    }
+
+    fn after_scripts(&self, line: u32, told: Vec<u32>) -> Result<Step, String> {
+        let mut step = Step {
+            told,
+            ..Step::default()
+        };
+        if let Some(next) = self.follow(line, &mut step)? {
+            self.tell_from(next, &mut step)?;
         }
-        self.with_topics(step)
+        Ok(step)
     }
 
     /// Offer the topics of the menu when the lines leave no choice.
@@ -345,17 +358,22 @@ impl<'a> Dialogue<'a> {
             Some(topic) => self.answer(topic)?,
             None => self.farewell()?,
         };
-        Ok(self.finished(Step {
+        Ok(self.left(self.tell_answer(answer)?))
+    }
+
+    /// After the player left there is nothing to choose, but scripts can still wait to run.
+    fn left(&self, step: Step) -> Step {
+        self.finished(Step {
             choices: Vec::new(),
             walk_away: None,
             ends: true,
-            ..self.tell_answer(answer, false)?
-        }))
+            ..step
+        })
     }
 
     /// Remember a conversation that is over.
     fn finished(&self, step: Step) -> Step {
-        if step.ends {
+        if step.ends && step.goes_on.is_none() {
             let mut memory = self.facts.memory().borrow_mut();
             memory.end_conversation(self.speaker.0);
         }
@@ -422,10 +440,10 @@ impl<'a> Dialogue<'a> {
             .extend(maybe.map(|(topic, open)| note(*topic, open)));
     }
 
-    fn tell_answer(&self, answer: Answer, stops: bool) -> Result<Step, String> {
+    fn tell_answer(&self, answer: Answer) -> Result<Step, String> {
         match answer {
             Answer::Nothing => Ok(Step::default()),
-            Answer::Lines(lines) => self.tell(&lines, stops),
+            Answer::Lines(lines) => self.tell(&lines),
             Answer::Unknown(Open { line, reason }) => Ok(Step {
                 notes: vec![format!("line {line:08X}: {reason}")],
                 ..Step::default()
@@ -439,18 +457,18 @@ impl<'a> Dialogue<'a> {
     }
 
     /// Say one of these lines and those that follow without a choice.
-    fn tell(&self, lines: &[u32], stops: bool) -> Result<Step, String> {
+    fn tell(&self, lines: &[u32]) -> Result<Step, String> {
         let mut step = Step::default();
-        self.tell_from(self.pick(lines)?, stops, &mut step)?;
+        self.tell_from(self.pick(lines)?, &mut step)?;
         Ok(step)
     }
 
-    /// Say a line and those that follow without a choice. With `stops`, a line with scripts is the
-    /// last one until they ran.
-    fn tell_from(&self, first: u32, stops: bool, step: &mut Step) -> Result<(), String> {
-        let mut told = HashSet::new();
+    /// Say a line and those that follow without a choice. A line with scripts is the last one until
+    /// they ran.
+    fn tell_from(&self, first: u32, step: &mut Step) -> Result<(), String> {
         let mut next = Some(first);
-        while let Some(id) = next.filter(|id| told.insert(*id)) {
+        while let Some(id) = next.filter(|id| !step.told.contains(id)) {
+            step.told.push(id);
             let line = self.line(id)?;
             self.remember(id)?;
             step.said.extend(line.responses);
@@ -470,7 +488,7 @@ impl<'a> Dialogue<'a> {
                 step.ends = true;
                 break;
             }
-            if has_script && stops {
+            if has_script {
                 step.goes_on = Some(id);
                 break;
             }
@@ -1300,13 +1318,63 @@ mod tests {
         assert_eq!((step.said, step.goes_on), (vec!["302".into()], Some(0x302)));
         assert_eq!(step.scripts.len(), 1);
         assert!(step.choices.is_empty() && !step.ends);
-        let step = ask(Some(&world), |dialogue| dialogue.go_on(0x302));
+        let step = ask(Some(&world), |dialogue| dialogue.go_on(0x302, vec![0x302]));
         assert_eq!(outcome(&step), ("312".into(), vec![0x301], false));
         assert!(step.scripts.is_empty() && step.goes_on.is_none());
         // Nothing to wait for when no scripts run.
         let step = ask(None, |dialogue| dialogue.say(0x301));
         assert_eq!(step.said, ["302", "312"]);
         assert!(step.scripts.is_empty() && step.goes_on.is_none());
+    }
+
+    #[test]
+    fn scripts_do_not_restart_a_circle_of_lines() {
+        use crate::line_scripts::test_script_data;
+        let pack = Pack::new();
+        pack.branch(0x300, TOP_LEVEL, RUNNING, 50.0);
+        let scripts = (*b"VMAD", test_script_data("TIF", ["Begin", "End"]));
+        let next = (*b"TCLT", link(0x301));
+        let circle = spoken(0x302, INVISIBLE_CONTINUE, vec![next, scripts]);
+        pack.line(0x302, 0x301, 0, circle);
+        let world = crate::papyrus_host::WorldState::default();
+        let facts = EngineFacts::new(&pack.0, Some(&world), None);
+        let dialogue = Dialogue::new(facts, FormId(ACTOR));
+        let first = dialogue.say(0x301).unwrap();
+        assert_eq!((first.goes_on, &first.told), (Some(0x302), &vec![0x302]));
+        let step = dialogue.go_on(0x302, first.told).unwrap();
+        assert_eq!(outcome(&step), (String::new(), vec![0x301], false));
+        assert!(step.scripts.is_empty() && step.goes_on.is_none());
+    }
+
+    #[test]
+    fn a_line_after_the_player_left_waits_for_scripts_too() {
+        use crate::line_scripts::test_script_data;
+        let pack = Pack::new();
+        pack.branch(0x300, TOP_LEVEL, RUNNING, 50.0);
+        let scripts = (*b"VMAD", test_script_data("TIF", ["Begin", "End"]));
+        let next = (*b"TCLT", link(0x311));
+        let first = spoken(0x302, INVISIBLE_CONTINUE, vec![next, scripts]);
+        pack.line(0x302, 0x301, 0, first);
+        pack.branch(0x310, 0, RUNNING, 50.0);
+        pack.line(0x312, 0x311, 0, spoken(0x312, 0, vec![]));
+        pack.passes(0x312, false);
+        let world = crate::papyrus_host::WorldState::default();
+        let facts = EngineFacts::new(&pack.0, Some(&world), None);
+        let dialogue = Dialogue::new(facts, FormId(ACTOR));
+        let left = dialogue.leave(Some(0x301)).unwrap();
+        assert_eq!(outcome(&left), ("302".into(), vec![], true));
+        assert_eq!(left.goes_on, Some(0x302));
+        // The conversation is over after the last line.
+        assert!(!dialogue.memory().has_talked(ACTOR));
+        // The scripts make the next line possible.
+        pack.0
+            .execute("DELETE FROM record_conditions WHERE owner_id = 786", [])
+            .unwrap();
+        let facts = EngineFacts::new(&pack.0, Some(&world), None).with_memory(dialogue.memory());
+        let dialogue = Dialogue::new(facts, FormId(ACTOR));
+        let last = dialogue.go_on_leaving(0x302, left.told).unwrap();
+        assert_eq!(outcome(&last), ("312".into(), vec![], true));
+        assert!(last.goes_on.is_none() && dialogue.memory().has_talked(ACTOR));
     }
 
     #[test]
