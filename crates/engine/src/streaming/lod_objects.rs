@@ -21,8 +21,9 @@
 //! runtime releases the old block and shows available chunks.
 //!
 //! **Loaded cells.** A tier-4 chunk splits its geometry into cell-local pieces. Each piece stays
-//! visible until the cell's full-detail models are ready, then stays hidden until the cell unloads.
-//! Marked pieces also yield to ready large references beyond the ordinary grid.
+//! visible while its cell's full-detail models are loading and across the 1,200 ms hide delay
+//! (bypassed during [`super::LoadingPhase`]), then stays hidden until the cell unloads or gains
+//! pending models. Marked pieces also yield to ready large references beyond the ordinary grid.
 //!
 //! The system runs before `update_render_origin`, so a root spawned in the frame the origin shifts
 //! is rebased in that frame. Spawns follow the streaming controls and the commit budget that
@@ -1044,7 +1045,8 @@ pub(super) struct ObjectCellReadinessState {
     root_to_cell: HashMap<Entity, CellKey>,
     pending_by_cell: HashMap<CellKey, HashSet<Entity>>,
     pending_owner: HashMap<Entity, CellKey>,
-    loaded_cells: HashMap<CellKey, bool>,
+    hide_deadlines: HashMap<CellKey, Duration>,
+    ordinary_hidden: HashSet<CellKey>,
     managed_visibility: HashMap<CellKey, Visibility>,
     dirty_cells: HashSet<CellKey>,
     pieces_by_cell: HashMap<CellKey, Vec<Entity>>,
@@ -1073,7 +1075,29 @@ impl ObjectCellReadinessState {
         }
     }
 
-    fn detach_pending_entity(&mut self, entity: Entity) {
+    fn mark_cell_loaded(&mut self, key: CellKey, now: Option<Duration>, bypass_delay: bool) {
+        if !bypass_delay && let Some(now) = now {
+            if !self.ordinary_hidden.contains(&key) {
+                self.hide_deadlines
+                    .entry(key)
+                    .or_insert(now + super::large_references::LOD_DELAY);
+            }
+        } else {
+            self.hide_deadlines.remove(&key);
+            if self.ordinary_hidden.insert(key) {
+                self.dirty_cells.insert(key);
+            }
+        }
+    }
+
+    fn mark_cell_unloaded(&mut self, key: CellKey) {
+        self.hide_deadlines.remove(&key);
+        if self.ordinary_hidden.remove(&key) {
+            self.dirty_cells.insert(key);
+        }
+    }
+
+    fn detach_pending_entity(&mut self, entity: Entity, now: Option<Duration>, bypass_delay: bool) {
         let Some(key) = self.pending_owner.remove(&entity) else {
             return;
         };
@@ -1081,10 +1105,8 @@ impl ObjectCellReadinessState {
             set.remove(&entity);
             if set.is_empty() {
                 self.pending_by_cell.remove(&key);
-                if self.cell_roots.contains_key(&key)
-                    && self.loaded_cells.insert(key, true) != Some(true)
-                {
-                    self.dirty_cells.insert(key);
+                if self.cell_roots.contains_key(&key) {
+                    self.mark_cell_loaded(key, now, bypass_delay);
                 }
             }
         }
@@ -1093,16 +1115,14 @@ impl ObjectCellReadinessState {
     fn attach_pending_entity(&mut self, entity: Entity, key: CellKey) {
         self.pending_owner.insert(entity, key);
         self.pending_by_cell.entry(key).or_default().insert(entity);
-        if self.loaded_cells.insert(key, false) != Some(false) {
-            self.dirty_cells.insert(key);
-        }
+        self.mark_cell_unloaded(key);
     }
 
     fn desired_visibility(&self, key: CellKey, marked: bool) -> Visibility {
         if marked && let Some(visibility) = self.managed_visibility.get(&key) {
             return *visibility;
         }
-        if matches!(self.loaded_cells.get(&key), Some(true)) {
+        if self.ordinary_hidden.contains(&key) {
             Visibility::Hidden
         } else {
             Visibility::Inherited
@@ -1116,6 +1136,12 @@ pub(super) fn hide_loaded_object_cells(
     streaming: Res<StreamingWorld>,
     space: Option<Res<ActiveSpace>>,
     config: Option<Res<EngineConfig>>,
+    (time, loading_phase, large, mut metrics): (
+        Option<Res<Time>>,
+        Option<Res<super::LoadingPhase>>,
+        Option<Res<LargeReferences>>,
+        Option<ResMut<StreamingMetrics>>,
+    ),
     children: Query<&Children>,
     parents: Query<&ChildOf>,
     pending: Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
@@ -1133,9 +1159,10 @@ pub(super) fn hide_loaded_object_cells(
     removed_pending_model: RemovedComponents<PendingModel>,
     removed_pending_profile: RemovedComponents<PendingAssetProfile>,
     removed_parent: RemovedComponents<ChildOf>,
-    large: Option<Res<LargeReferences>>,
-    removed_pieces: RemovedComponents<LodObjectCell>,
-    removed_large_pieces: RemovedComponents<LargeReferencePiece>,
+    (removed_pieces, removed_large_pieces): (
+        RemovedComponents<LodObjectCell>,
+        RemovedComponents<LargeReferencePiece>,
+    ),
     changed_pieces: Query<
         (Entity, &LodObjectCell),
         Or<(
@@ -1152,9 +1179,16 @@ pub(super) fn hide_loaded_object_cells(
             s.exterior_worldspace(config.worldspace_id)
         })
     });
+    let now = time.as_deref().map(Time::elapsed);
+    let bypass_delay = loading_phase
+        .as_deref()
+        .is_some_and(super::LoadingPhase::is_active)
+        || now.is_none();
     reconcile_loaded_object_cells(
         &streaming,
         active_world,
+        now,
+        bypass_delay,
         &children,
         &parents,
         &pending,
@@ -1169,12 +1203,21 @@ pub(super) fn hide_loaded_object_cells(
         pieces,
         &mut state,
     );
+    if let Some(metrics) = metrics.as_deref_mut() {
+        metrics.pending_object_lod_hides = state
+            .hide_deadlines
+            .keys()
+            .filter(|key| state.pieces_by_cell.contains_key(key))
+            .count();
+    }
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn reconcile_loaded_object_cells(
     streaming: &StreamingWorld,
     active_world: Option<u32>,
+    now: Option<Duration>,
+    bypass_delay: bool,
     children: &Query<&Children>,
     parents: &Query<&ChildOf>,
     pending: &Query<(), Or<(With<PendingModel>, With<PendingAssetProfile>)>>,
@@ -1224,9 +1267,7 @@ fn reconcile_loaded_object_cells(
             state.root_to_cell.remove(&old_root);
         }
         state.clear_cell_pending(key);
-        if state.loaded_cells.remove(&key) == Some(true) {
-            state.dirty_cells.insert(key);
-        }
+        state.mark_cell_unloaded(key);
     }
 
     for (&key, status) in &streaming.cells {
@@ -1256,8 +1297,10 @@ fn reconcile_loaded_object_cells(
         if !pending_entities.is_empty() {
             state.pending_by_cell.insert(key, pending_entities);
         }
-        if state.loaded_cells.insert(key, loaded) != Some(loaded) {
-            state.dirty_cells.insert(key);
+        if loaded {
+            state.mark_cell_loaded(key, now, bypass_delay);
+        } else {
+            state.mark_cell_unloaded(key);
         }
     }
 
@@ -1267,12 +1310,12 @@ fn reconcile_loaded_object_cells(
         .chain(removed_pending_profile.read())
     {
         if !pending.contains(entity) {
-            state.detach_pending_entity(entity);
+            state.detach_pending_entity(entity, now, bypass_delay);
         }
     }
     for entity in removed_parent.read() {
         if state.pending_owner.contains_key(&entity) && parents.get(entity).is_err() {
-            state.detach_pending_entity(entity);
+            state.detach_pending_entity(entity, now, bypass_delay);
         }
     }
 
@@ -1284,7 +1327,7 @@ fn reconcile_loaded_object_cells(
         let old_key = state.pending_owner.get(&entity).copied();
         if old_key != new_key {
             if old_key.is_some() {
-                state.detach_pending_entity(entity);
+                state.detach_pending_entity(entity, now, bypass_delay);
             }
             if let Some(key) = new_key {
                 state.attach_pending_entity(entity, key);
@@ -1292,7 +1335,25 @@ fn reconcile_loaded_object_cells(
         }
     }
 
-    // 4. Diff `LargeReferences::marked_visibility` (only active cells in the large-ref window).
+    // 4. Promote ready cells once their hide deadline passes (strict `<` matching
+    //    `large_references.rs`), or flush immediately when `bypass_delay` is active.
+    if !state.hide_deadlines.is_empty() {
+        let expired: Vec<CellKey> = state
+            .hide_deadlines
+            .iter()
+            .filter_map(|(&key, &deadline)| {
+                (bypass_delay || now.is_some_and(|now| deadline < now)).then_some(key)
+            })
+            .collect();
+        for key in expired {
+            state.hide_deadlines.remove(&key);
+            if state.ordinary_hidden.insert(key) {
+                state.dirty_cells.insert(key);
+            }
+        }
+    }
+
+    // 5. Diff `LargeReferences::marked_visibility` (only active cells in the large-ref window).
     match large {
         Some(large) => {
             let stale_managed: Vec<CellKey> = state
@@ -1333,7 +1394,7 @@ fn reconcile_loaded_object_cells(
         }
     }
 
-    // 5. Maintain the cell -> piece index and update newly added/changed pieces.
+    // 6. Maintain the cell -> piece index and update newly added/changed pieces.
     if state.active_world != active_world {
         state.active_world = active_world;
         let previous = std::mem::take(&mut state.pieces_by_cell);
@@ -1388,7 +1449,7 @@ fn reconcile_loaded_object_cells(
         }
     }
 
-    // 6. Update only pieces belonging to dirty cells.
+    // 7. Update only pieces belonging to dirty cells.
     if state.dirty_cells.is_empty() {
         return;
     }
@@ -1789,6 +1850,8 @@ mod tests {
             reconcile_loaded_object_cells(
                 &streaming,
                 None,
+                None,
+                true,
                 &children,
                 &parents,
                 &pending,
@@ -1898,6 +1961,287 @@ mod tests {
             app.world().resource::<TestReadinessState>().0.subtree_scans,
             1
         );
+    }
+
+    fn ordinary_delay_test_app(
+        loading_phase: super::super::LoadingPhase,
+    ) -> (App, CellKey, Entity) {
+        let mut app = App::new();
+        app.init_resource::<StreamingWorld>()
+            .init_resource::<StreamingMetrics>()
+            .init_resource::<Time>()
+            .insert_resource(loading_phase)
+            .add_systems(Update, hide_loaded_object_cells);
+        let key = CellKey::Exterior {
+            worldspace_id: 60,
+            grid_x: 5,
+            grid_y: -12,
+        };
+        let piece = app
+            .world_mut()
+            .spawn((LodObjectCell(key), Visibility::Inherited))
+            .id();
+        (app, key, piece)
+    }
+
+    fn advance_time_ms(app: &mut App, ms: u64) {
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(Duration::from_millis(ms));
+    }
+
+    #[test]
+    fn ordinary_object_cell_hide_waits_strictly_past_lod_delay() {
+        let (mut app, key, piece) = ordinary_delay_test_app(super::super::LoadingPhase::default());
+        let root = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(key, CellStatus::Resident { root });
+
+        // t = 0 ms: cell becomes ready and arms a deadline at 1,200 ms.
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+
+        // t = 1,200 ms: strict `<` comparison keeps LOD visible at the exact boundary.
+        advance_time_ms(&mut app, 1_200);
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+
+        // t = 1,201 ms: deadline has passed, so the cell hides.
+        advance_time_ms(&mut app, 1);
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+    }
+
+    #[test]
+    fn late_object_cell_piece_respects_pending_delay_and_hides_after_expiry() {
+        let (mut app, key, piece) = ordinary_delay_test_app(super::super::LoadingPhase::default());
+        let root = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(key, CellStatus::Resident { root });
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+
+        // Piece added mid-delay stays Inherited until the cell's 1,200 ms deadline expires.
+        advance_time_ms(&mut app, 600);
+        let during_delay = app
+            .world_mut()
+            .spawn((LodObjectCell(key), Visibility::Inherited))
+            .id();
+        app.update();
+        assert_eq!(app.world().get(during_delay), Some(&Visibility::Inherited));
+
+        advance_time_ms(&mut app, 600);
+        app.update();
+        assert_eq!(app.world().get(during_delay), Some(&Visibility::Inherited));
+
+        advance_time_ms(&mut app, 1);
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+        assert_eq!(app.world().get(during_delay), Some(&Visibility::Hidden));
+
+        // Piece added after the delay already expired hides immediately.
+        let after_delay = app
+            .world_mut()
+            .spawn((LodObjectCell(key), Visibility::Inherited))
+            .id();
+        app.update();
+        assert_eq!(app.world().get(after_delay), Some(&Visibility::Hidden));
+    }
+
+    #[test]
+    fn ordinary_object_cell_delay_cancels_on_unload_and_rearms_on_pending_child() {
+        let (mut app, key, piece) = ordinary_delay_test_app(super::super::LoadingPhase::default());
+        let root = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(key, CellStatus::Resident { root });
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+
+        // Unload mid-delay at t = 600 ms, then reload at t = 800 ms: the old 1,200 ms deadline
+        // must be cancelled and replaced by a fresh 800 + 1,200 = 2,000 ms deadline.
+        advance_time_ms(&mut app, 600);
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .remove(&key);
+        app.world_mut().despawn(root);
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+
+        advance_time_ms(&mut app, 200);
+        let root2 = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(key, CellStatus::Resident { root: root2 });
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+
+        // Past original 1,200 ms (t = 1,201 ms), still Inherited because the timer restarted at 800 ms.
+        advance_time_ms(&mut app, 401);
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+
+        // Reach t = 2,000 ms (still Inherited) then t = 2,001 ms (Hidden).
+        advance_time_ms(&mut app, 799);
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+        advance_time_ms(&mut app, 1);
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+
+        // Adding a pending child resets visibility to Inherited and restarts a fresh 1,200 ms delay
+        // once that pending child finishes.
+        let late_model = app
+            .world_mut()
+            .spawn((ChildOf(root2), PendingAssetProfile::test_actor()))
+            .id();
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+
+        app.world_mut()
+            .entity_mut(late_model)
+            .remove::<PendingAssetProfile>();
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+
+        advance_time_ms(&mut app, 1_200);
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+
+        advance_time_ms(&mut app, 1);
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+    }
+
+    #[test]
+    fn loading_phase_bypasses_and_flushes_ordinary_object_cell_hide_delay() {
+        // Initial startup loading phase hides loaded cells immediately even with Time present.
+        let (mut startup_app, startup_key, startup_piece) =
+            ordinary_delay_test_app(super::super::LoadingPhase::initial_startup());
+        let startup_root = startup_app.world_mut().spawn_empty().id();
+        startup_app
+            .world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(startup_key, CellStatus::Resident { root: startup_root });
+        startup_app.update();
+        assert_eq!(
+            startup_app.world().get(startup_piece),
+            Some(&Visibility::Hidden)
+        );
+
+        // Door-crossing landing activating LoadingPhase flushes any pending hide deadline immediately.
+        let (mut app, key, piece) = ordinary_delay_test_app(super::super::LoadingPhase::default());
+        let root = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(key, CellStatus::Resident { root });
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+
+        advance_time_ms(&mut app, 500);
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+
+        app.world_mut()
+            .resource_mut::<super::super::LoadingPhase>()
+            .active = true;
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+    }
+
+    #[test]
+    fn pending_object_lod_hides_tracks_waiting_cells_across_expiry_unload_and_loading_phase() {
+        let pending_hides = |app: &App| {
+            app.world()
+                .resource::<StreamingMetrics>()
+                .object_lod_hides_pending()
+        };
+
+        // Waiting cell with a LodObjectCell piece reports 1, then drops to 0 on expiry.
+        let (mut app, key, piece) = ordinary_delay_test_app(super::super::LoadingPhase::default());
+        let no_piece_key = CellKey::Exterior {
+            worldspace_id: 60,
+            grid_x: 6,
+            grid_y: -12,
+        };
+        let root = app.world_mut().spawn_empty().id();
+        let no_piece_root = app.world_mut().spawn_empty().id();
+        {
+            let mut streaming = app.world_mut().resource_mut::<StreamingWorld>();
+            streaming.cells.insert(key, CellStatus::Resident { root });
+            streaming.cells.insert(
+                no_piece_key,
+                CellStatus::Resident {
+                    root: no_piece_root,
+                },
+            );
+        }
+
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Inherited));
+        assert_eq!(pending_hides(&app), 1);
+
+        advance_time_ms(&mut app, 1_201);
+        app.update();
+        assert_eq!(app.world().get(piece), Some(&Visibility::Hidden));
+        assert_eq!(pending_hides(&app), 0);
+
+        // Unloading a cell mid-delay cancels its deadline and drops pending hides to 0.
+        let (mut unload_app, unload_key, unload_piece) =
+            ordinary_delay_test_app(super::super::LoadingPhase::default());
+        let unload_root = unload_app.world_mut().spawn_empty().id();
+        unload_app
+            .world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(unload_key, CellStatus::Resident { root: unload_root });
+        unload_app.update();
+        assert_eq!(pending_hides(&unload_app), 1);
+
+        unload_app
+            .world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .remove(&unload_key);
+        unload_app.world_mut().despawn(unload_root);
+        unload_app.update();
+        assert_eq!(
+            unload_app.world().get(unload_piece),
+            Some(&Visibility::Inherited)
+        );
+        assert_eq!(pending_hides(&unload_app), 0);
+
+        // Activating LoadingPhase flushes the hide delay and drops pending hides to 0.
+        let (mut phase_app, phase_key, phase_piece) =
+            ordinary_delay_test_app(super::super::LoadingPhase::default());
+        let phase_root = phase_app.world_mut().spawn_empty().id();
+        phase_app
+            .world_mut()
+            .resource_mut::<StreamingWorld>()
+            .cells
+            .insert(phase_key, CellStatus::Resident { root: phase_root });
+        phase_app.update();
+        assert_eq!(pending_hides(&phase_app), 1);
+
+        phase_app
+            .world_mut()
+            .resource_mut::<super::super::LoadingPhase>()
+            .active = true;
+        phase_app.update();
+        assert_eq!(
+            phase_app.world().get(phase_piece),
+            Some(&Visibility::Hidden)
+        );
+        assert_eq!(pending_hides(&phase_app), 0);
     }
 
     // ---- The real `update_lod_objects` system -------------------------------------------------

@@ -448,6 +448,9 @@ pub struct SettleCounts {
     /// Cells whose land fade still runs, so the LOD land lowering rectangle can still move.
     #[serde(skip_serializing_if = "is_zero")]
     pub pending_land_fades: usize,
+    /// Cells with visible object LOD pieces still waiting on the post-load hide delay.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub pending_object_lod_hides: usize,
 }
 
 /// Omit idle room-graph counters from capture receipts.
@@ -536,6 +539,7 @@ impl SettleCounts {
             pending_lod_queries: streaming.pending_lod_queries,
             pending_lod_chunks: streaming.pending_lod_chunks,
             pending_land_fades: streaming.land_fades_pending(),
+            pending_object_lod_hides: streaming.object_lod_hides_pending(),
             failed_lod_work: now.failed_lod_work.saturating_sub(baseline.failed_lod_work),
             ..default()
         }
@@ -597,6 +601,7 @@ impl SettleCounts {
             && self.pending_tree_lod == 0
             && self.failed_tree_lod == 0
             && self.pending_land_fades == 0
+            && self.pending_object_lod_hides == 0
             && self.renderer_ready
     }
 
@@ -619,7 +624,7 @@ impl SettleCounts {
             self.grass_failures,
             self.renderer_ready
         ) + &format!(
-            " lod_queries={} lod_chunks={} lod_failures={} terrain_transfers={} batch_cpu={} initial_uploads={} selection_uploads={} specializations={:?} render_transfers={:?} room_graphs={} room_graph_failures={} tree_lod={} tree_lod_failures={} land_fades={}",
+            " lod_queries={} lod_chunks={} lod_failures={} terrain_transfers={} batch_cpu={} initial_uploads={} selection_uploads={} specializations={:?} render_transfers={:?} room_graphs={} room_graph_failures={} tree_lod={} tree_lod_failures={} land_fades={} object_lod_hides={}",
             self.pending_lod_queries,
             self.pending_lod_chunks,
             self.failed_lod_work,
@@ -633,7 +638,8 @@ impl SettleCounts {
             self.failed_room_graphs,
             self.pending_tree_lod,
             self.failed_tree_lod,
-            self.pending_land_fades
+            self.pending_land_fades,
+            self.pending_object_lod_hides
         )
     }
 }
@@ -2522,6 +2528,7 @@ mod tests {
             transform_bounds_validation_failures: 1,
             failed_lod_queries: 2,
             failed_lod_chunks: 3,
+            pending_object_lod_hides: 2,
             ..StreamingMetrics::default()
         };
         let renderer = RendererMetrics {
@@ -2540,6 +2547,7 @@ mod tests {
             asset_load_failures: 2,
             validation_failures: 5,
             failed_lod_work: 5,
+            pending_object_lod_hides: 2,
             grass_pending: false,
             grass_failures: 0,
             renderer_ready: true,
@@ -2636,6 +2644,10 @@ mod tests {
             },
             SettleCounts {
                 pending_land_fades: 1,
+                ..ready
+            },
+            SettleCounts {
+                pending_object_lod_hides: 1,
                 ..ready
             },
             SettleCounts {
