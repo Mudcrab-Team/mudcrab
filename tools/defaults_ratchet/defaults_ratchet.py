@@ -38,7 +38,7 @@ import json
 import re
 import subprocess
 import sys
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -146,6 +146,15 @@ STRING_OR_CHAR_LIT_RE = re.compile(
 CONST_IDENT_RE = re.compile(
     r"^-?(?:(?:[A-Za-z_][A-Za-z0-9_]*::)+[A-Z][A-Z0-9_]*|[A-Z][A-Z0-9_]{1,})$"
 )
+_USE_KW_RE = re.compile(r"\buse\b")
+_PUB_PREFIX_RE = re.compile(r"(?:pub(?:\([^)]*\))?)?")
+_CONST_DECL_RE = re.compile(r"\b(?:const|static)\s+(?:mut\s+)?([A-Z_][A-Z0-9_]*)\b")
+_FN_DECL_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_LET_DESTRUCTURE_RE = re.compile(r"^(?:if\s+let|while\s+let|let)\b")
+_PATH_PREFIX_RE = re.compile(r"(?:[A-Za-z_][A-Za-z0-9_]*::)+$")
+_NON_NL_RE = re.compile(r"[^\n]+")
+_PUNCT_RE = re.compile(r"[{}()\[\],;]")
+_MOD_PATH_ATTR_RE = re.compile(r'#\[\s*path\s*=\s*"([^"]+)"\s*\]')
 
 
 class RatchetError(Exception):
@@ -254,9 +263,10 @@ def matches_module_scope(rel_path: str, entries: list[str]) -> bool:
 
 def _line_starts(text: str) -> list[int]:
     starts = [0]
-    for idx, ch in enumerate(text):
-        if ch == "\n":
-            starts.append(idx + 1)
+    pos = text.find("\n")
+    while pos != -1:
+        starts.append(pos + 1)
+        pos = text.find("\n", pos + 1)
     return starts
 
 
@@ -335,26 +345,52 @@ def _has_exemption(
     return False, problem
 
 
-def _build_prod_raw(raw_text: str, code: str, comments: list[tuple[int, int]], test_spans: list[tuple[int, int]]) -> tuple[str, list[bool], list[bool]]:
+def _build_prod_raw(
+    raw_text: str,
+    code: str,
+    comments: list[tuple[int, int]],
+    test_spans: list[tuple[int, int]],
+) -> tuple[str, bytearray, bytearray]:
     """Return `(prod_raw, skipped, in_comment)` preserving string literals but blanking comments and tests."""
     n = len(raw_text)
-    in_comment = [False] * n
-    skipped = [False] * n
-    chars = list(raw_text)
+    in_comment = bytearray(n)
+    skipped = bytearray(n)
+    intervals: list[tuple[int, int]] = []
 
     for start, end in comments:
-        for idx in range(start, min(end, n)):
-            in_comment[idx] = True
-            if chars[idx] != "\n":
-                chars[idx] = " "
+        hi = min(end, n)
+        if start < hi:
+            in_comment[start:hi] = b"\x01" * (hi - start)
+            intervals.append((start, hi))
 
     for start, end in test_spans:
-        for idx in range(start, min(end + 1, n)):
-            skipped[idx] = True
-            if chars[idx] != "\n":
-                chars[idx] = " "
+        hi = min(end + 1, n)
+        if start < hi:
+            skipped[start:hi] = b"\x01" * (hi - start)
+            intervals.append((start, hi))
 
-    return "".join(chars), skipped, in_comment
+    if not intervals:
+        return raw_text, skipped, in_comment
+
+    intervals.sort()
+    parts: list[str] = []
+    cursor = 0
+    for start, end in intervals:
+        if end <= cursor:
+            continue
+        if start > cursor:
+            parts.append(raw_text[cursor:start])
+        else:
+            start = cursor
+        chunk = raw_text[start:end]
+        if "\n" in chunk:
+            parts.append(_NON_NL_RE.sub(lambda m: " " * (m.end() - m.start()), chunk))
+        else:
+            parts.append(" " * (end - start))
+        cursor = end
+    if cursor < n:
+        parts.append(raw_text[cursor:])
+    return "".join(parts), skipped, in_comment
 
 
 def _is_in_string_literal(code: str, in_comment: list[bool], pos: int) -> bool:
@@ -503,7 +539,7 @@ def _first_top_level_comma(code: str, start: int, end: int) -> int:
 def _use_statement_spans(code: str) -> list[tuple[int, int]]:
     """Character spans of `use ...;` items in masked `code`."""
     spans = []
-    for match in re.finditer(r"\buse\b", code):
+    for match in _USE_KW_RE.finditer(code):
         prev = match.start() - 1
         while prev >= 0 and code[prev].isspace():
             prev -= 1
@@ -512,7 +548,7 @@ def _use_statement_spans(code: str) -> list[tuple[int, int]]:
             # Could follow `pub` / `pub(crate)` visibility.
             line_start = code.rfind("\n", 0, match.start()) + 1
             prefix = code[line_start : match.start()].strip()
-            if not re.fullmatch(r"(?:pub(?:\([^)]*\))?)?", prefix):
+            if not _PUB_PREFIX_RE.fullmatch(prefix):
                 continue
         semi = code.find(";", match.end())
         if semi >= 0:
@@ -523,17 +559,94 @@ def _use_statement_spans(code: str) -> list[tuple[int, int]]:
 def _const_decl_name_positions(code: str) -> set[int]:
     """Start positions of declared constant/static names (`const NAME: ... = ...`)."""
     positions = set()
-    for match in re.finditer(r"\b(?:const|static)\s+(?:mut\s+)?([A-Z_][A-Z0-9_]*)\b", code):
+    for match in _CONST_DECL_RE.finditer(code):
         positions.add(match.start(1))
     return positions
+
+
+def _fn_name_index(code: str) -> tuple[list[int], list[str]]:
+    positions: list[int] = []
+    names: list[str] = []
+    for match in _FN_DECL_RE.finditer(code):
+        positions.append(match.end())
+        names.append(match.group(1))
+    return positions, names
+
+
+def _enclosing_fn_name_at(fn_positions: list[int], fn_names: list[str], pos: int) -> str:
+    idx = bisect_right(fn_positions, pos) - 1
+    return fn_names[idx] if idx >= 0 else ""
 
 
 def _enclosing_fn_name(code: str, pos: int) -> str:
     """Return the nearest preceding `fn <name>` identifier before `pos`, or ''."""
     best = ""
-    for match in re.finditer(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\b", code[:pos]):
+    for match in _FN_DECL_RE.finditer(code, 0, pos):
         best = match.group(1)
     return best
+
+
+def _punct_index(code: str) -> tuple[list[int], list[str]]:
+    positions: list[int] = []
+    chars: list[str] = []
+    for m in _PUNCT_RE.finditer(code):
+        positions.append(m.start())
+        chars.append(m.group())
+    return positions, chars
+
+
+def _last_arm_or_stmt_boundary_indexed(
+    punct_pos: list[int], punct_ch: list[str], start: int, end: int
+) -> int:
+    """Return index of the last depth-0 `,`, `;`, or `}` in `code[start:end]`, or `start - 1`."""
+    boundary = start - 1
+    depth = 0
+    lo = bisect_left(punct_pos, start)
+    hi = bisect_left(punct_pos, end)
+    for k in range(lo, hi):
+        ch = punct_ch[k]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            if depth == 0 and ch == "}":
+                boundary = punct_pos[k]
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            boundary = punct_pos[k]
+    return boundary
+
+
+def _enclosing_open_brace_indexed(punct_pos: list[int], punct_ch: list[str], before_pos: int) -> int:
+    depth = 0
+    idx = bisect_left(punct_pos, before_pos) - 1
+    while idx >= 0:
+        ch = punct_ch[idx]
+        if ch == "}":
+            depth += 1
+        elif ch == "{":
+            if depth == 0:
+                return punct_pos[idx]
+            depth -= 1
+        idx -= 1
+    return -1
+
+
+def _in_fallback_branch_context_indexed(
+    code: str, open_brace: int, punct_pos: list[int], punct_ch: list[str]
+) -> bool:
+    enclosing = _enclosing_open_brace_indexed(punct_pos, punct_ch, open_brace)
+    last_boundary = _last_arm_or_stmt_boundary_indexed(punct_pos, punct_ch, enclosing + 1, open_brace)
+    if FALLBACK_BRANCH_RE.search(code, last_boundary + 1, open_brace):
+        return True
+    if enclosing > 0:
+        outer_enclosing = _enclosing_open_brace_indexed(punct_pos, punct_ch, enclosing)
+        header_start = _last_arm_or_stmt_boundary_indexed(
+            punct_pos, punct_ch, outer_enclosing + 1, enclosing
+        ) + 1
+        header_start = max(header_start, enclosing - 200)
+        if FALLBACK_BRANCH_RE.search(code, header_start, enclosing + 1):
+            return True
+    return False
 
 
 def _last_arm_or_stmt_boundary(code: str, start: int, end: int) -> int:
@@ -645,7 +758,20 @@ def _scan_db_rules(
         if any(SQL_LITERAL_RE.match(arg) for arg in args[1:]):
             emit(match.start(), "sql-coalesce-literal")
 
-    # 3. Fallback struct writes with `0` / `""` / `"male"` / `"female"` when unresolved/None.
+    fn_positions, fn_names = _fn_name_index(code)
+    has_fallback_branch = FALLBACK_BRANCH_RE.search(code) is not None
+    punct_pos: list[int] | None = None
+    punct_ch: list[str] | None = None
+
+    def in_fallback_branch(at_pos: int) -> bool:
+        nonlocal punct_pos, punct_ch
+        if not has_fallback_branch:
+            return False
+        if punct_pos is None:
+            punct_pos, punct_ch = _punct_index(code)
+        return _in_fallback_branch_context_indexed(code, at_pos, punct_pos, punct_ch)
+
+    # 3. Fallback struct writes with `0` / `""` / `"male" / "female"` when unresolved/None.
     for match in STRUCT_OPEN_RE.finditer(code):
         pos = match.start()
         if skipped[pos]:
@@ -663,37 +789,40 @@ def _scan_db_rules(
         # Ensure it isn't a `let Foo { ... } =` destructuring pattern.
         stmt_begin = statement_start(code, pos)
         before_in_stmt = code[stmt_begin:pos].strip()
-        if re.match(r"^(?:if\s+let|while\s+let|let)\b", before_in_stmt) and "=" not in before_in_stmt:
+        if _LET_DESTRUCTURE_RE.match(before_in_stmt) and "=" not in before_in_stmt:
             continue
 
         raw_body = prod_raw[open_brace + 1 : close_brace]
         is_row_struct = (
             short_name.endswith(("Row", "Record")) and short_name != "RawRecord"
         )
-        has_unresolved_field = UNRESOLVED_MARKER_RE.search(raw_body) is not None
-        fn_name = _enclosing_fn_name(code, pos)
-        in_fallback_fn = FALLBACK_FN_NAME_RE.search(fn_name) is not None
-        in_fallback_branch = _in_fallback_branch_context(code, open_brace)
-
-        if not (is_row_struct or has_unresolved_field or in_fallback_fn or in_fallback_branch):
+        if not (
+            is_row_struct
+            or UNRESOLVED_MARKER_RE.search(raw_body) is not None
+            or FALLBACK_FN_NAME_RE.search(_enclosing_fn_name_at(fn_positions, fn_names, pos)) is not None
+            or in_fallback_branch(open_brace)
+        ):
             continue
 
         # Scan direct fields at struct brace depth 0 (using `code` to skip nested `{}`).
         code_body = code[open_brace + 1 : close_brace]
-        depth = 0
-        top_chars = []
-        for idx, ch in enumerate(code_body):
-            if ch in "([{":
-                depth += 1
-                top_chars.append(" ")
-            elif ch in ")]}":
-                depth = max(0, depth - 1)
-                top_chars.append(" ")
-            elif depth == 0:
-                top_chars.append(raw_body[idx])
-            else:
-                top_chars.append(" ")
-        top_raw = "".join(top_chars)
+        if "(" not in code_body and "[" not in code_body and "{" not in code_body:
+            top_raw = raw_body
+        else:
+            depth = 0
+            top_chars = []
+            for idx, ch in enumerate(code_body):
+                if ch in "([{":
+                    depth += 1
+                    top_chars.append(" ")
+                elif ch in ")]}":
+                    depth = max(0, depth - 1)
+                    top_chars.append(" ")
+                elif depth == 0:
+                    top_chars.append(raw_body[idx])
+                else:
+                    top_chars.append(" ")
+            top_raw = "".join(top_chars)
         for fmatch in STRUCT_FIELD_RE.finditer(top_raw):
             field_name = fmatch.group(1)
             field_val = fmatch.group(2).strip()
@@ -709,10 +838,9 @@ def _scan_db_rules(
             continue
         open_bracket = match.end() - 1
         close_bracket = matching_bracket(code, open_bracket)
-        fn_name = _enclosing_fn_name(code, pos)
         if not (
-            FALLBACK_FN_NAME_RE.search(fn_name)
-            or _in_fallback_branch_context(code, pos)
+            FALLBACK_FN_NAME_RE.search(_enclosing_fn_name_at(fn_positions, fn_names, pos)) is not None
+            or in_fallback_branch(pos)
         ):
             continue
         raw_inner = prod_raw[open_bracket + 1 : close_bracket]
@@ -806,7 +934,7 @@ def _scan_retail_data_rules(
         before = code[max(0, pos - 64) : pos].rstrip()
         after = code[end : min(len(code), end + 32)].lstrip()
         # Walk back over path prefix (`shared::terrain_mesh::`).
-        path_before = re.sub(r"(?:[A-Za-z_][A-Za-z0-9_]*::)+$", "", before).rstrip()
+        path_before = _PATH_PREFIX_RE.sub("", before).rstrip()
         if path_before.endswith(("==", "!=")) or after.startswith(("==", "!=")):
             continue
         emit(pos, "fallback-constant")
@@ -814,14 +942,20 @@ def _scan_retail_data_rules(
     return findings
 
 
-def scan_file(rel_path: str, raw_text: str, config: dict) -> list[Finding]:
+def scan_file(
+    rel_path: str,
+    raw_text: str,
+    config: dict,
+    *,
+    masked: tuple[str, list[tuple[int, int]]] | None = None,
+) -> list[Finding]:
     """Scan one Rust file according to its membership in `db_write_modules` and `retail_data_modules`."""
     in_db = matches_module_scope(rel_path, config["db_write_modules"])
     in_retail = matches_module_scope(rel_path, config["retail_data_modules"])
     if not in_db and not in_retail:
         return []
 
-    code, comments = mask_with_comments(raw_text)
+    code, comments = masked if masked is not None else mask_with_comments(raw_text)
     test_spans = cfg_test_spans(code)
     prod_raw, skipped, in_comment = _build_prod_raw(raw_text, code, comments, test_spans)
     raw_lines = raw_text.splitlines()
@@ -863,19 +997,89 @@ def scan_file(rel_path: str, raw_text: str, config: dict) -> list[Finding]:
     return findings
 
 
+_MOD_WORD_RE = re.compile(r"\bmod\b")
+
+
+def _scoped_production_entries(
+    root: Path, crate_dir: Path, config: dict
+) -> list[tuple[str, str, str, list[tuple[int, int]]]]:
+    """Walk the crate's production module tree, masking each scoped file once and skipping non-scoped leaves."""
+    src = crate_dir / "src"
+    roots = [src / name for name in ("lib.rs", "main.rs") if (src / name).is_file()]
+    roots += sorted((src / "bin").glob("*.rs")) if (src / "bin").is_dir() else []
+    root_files = {"lib.rs", "main.rs"}
+    resolved_roots = {r.resolve() for r in roots}
+    seen: set[Path] = set()
+    stack = list(roots)
+    collected: dict[Path, tuple[str, str, str, list[tuple[int, int]]]] = {}
+
+    is_test_file = _unwrap.is_test_file
+    inner_cfg_requires_test = _unwrap.inner_cfg_requires_test
+    child_directory = _unwrap.child_directory
+    inline_module_re = _unwrap.INLINE_MODULE
+    mod_declaration_re = _unwrap.MOD_DECLARATION
+
+    while stack:
+        path = stack.pop().resolve()
+        if path in seen or not path.is_file():
+            continue
+        if is_test_file(crate_dir, path):
+            seen.add(path)
+            continue
+        try:
+            rel_path = path.relative_to(root).as_posix()
+        except ValueError:
+            rel_path = path.as_posix()
+        in_scope = matches_module_scope(rel_path, config["db_write_modules"]) or matches_module_scope(
+            rel_path, config["retail_data_modules"]
+        )
+        text = path.read_text(encoding="utf-8", errors="replace")
+        may_declare_mod = _MOD_WORD_RE.search(text) is not None
+        if not in_scope and not may_declare_mod:
+            seen.add(path)
+            continue
+        code, comments = mask_with_comments(text)
+        if inner_cfg_requires_test(code):
+            seen.add(path)
+            continue
+        seen.add(path)
+        if in_scope:
+            collected[path] = (rel_path, text, code, comments)
+        if not may_declare_mod:
+            continue
+        base = path.parent if path in resolved_roots else child_directory(path, root_files)
+        test_spans = cfg_test_spans(code)
+        inline = []
+        for module in inline_module_re.finditer(code):
+            opening = module.end() - 1
+            custom = _MOD_PATH_ATTR_RE.search(text[module.start(1) : module.end(1)])
+            inline.append(
+                (opening, matching_bracket(code, opening), custom.group(1) if custom else module.group(2))
+            )
+        for declaration in mod_declaration_re.finditer(code):
+            if any(start <= declaration.start() <= end for start, end in test_spans):
+                continue
+            attributes = text[declaration.start(1) : declaration.end(1)]
+            parts = [name for opening, closing, name in inline if opening < declaration.start() < closing]
+            custom = _MOD_PATH_ATTR_RE.search(attributes)
+            if custom:
+                candidates = [path.parent.joinpath(*parts) / custom.group(1)]
+            else:
+                name = declaration.group(2)
+                directory = base.joinpath(*parts)
+                candidates = [directory / f"{name}.rs", directory / name / "mod.rs"]
+            stack.extend(candidate for candidate in candidates if candidate.is_file())
+    return [collected[path] for path in sorted(collected)]
+
+
 def scan_crate(root: Path, crate_name: str, crate_rel: str, config: dict) -> list[Finding]:
     """Scan all production files of `crate_name` under `root / crate_rel`."""
     crate_dir = root / crate_rel
     if not (crate_dir / "src").is_dir():
         return []
     findings: list[Finding] = []
-    for path in production_files(crate_dir):
-        try:
-            rel_path = path.relative_to(root).as_posix()
-        except ValueError:
-            rel_path = path.as_posix()
-        raw_text = path.read_text(encoding="utf-8", errors="replace")
-        findings.extend(scan_file(rel_path, raw_text, config))
+    for rel_path, raw_text, code, comments in _scoped_production_entries(root, crate_dir, config):
+        findings.extend(scan_file(rel_path, raw_text, config, masked=(code, comments)))
     return findings
 
 

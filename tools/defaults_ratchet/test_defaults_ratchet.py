@@ -495,6 +495,36 @@ class DefaultsRatchetTests(unittest.TestCase):
             self.assertEqual(baseline_data["counts"]["engine"], 0)
             self.assertEqual(baseline_data["revision"], 3)
 
+    def test_standalone_test_fn_ignored_and_comment_separated_mod_discovered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._make_repo(Path(tmp))
+            self._commit_change(
+                root,
+                "crates/converter/src/lib.rs",
+                "pub mod/*comment*/actor_models;\npub mod esm;\n",
+            )
+            self._commit_change(
+                root,
+                "crates/engine/src/color_pipeline.rs",
+                "pub fn sky(has: bool) -> Option<f32> {\n"
+                "    if has { Some(1.0) } else { None }\n"
+                "}\n"
+                "#[test]\n"
+                "fn standalone_test() {\n"
+                "    let _: f32 = None.unwrap_or(9.9);\n"
+                "}\n",
+            )
+            cfg = defaults_ratchet.load_config(root / "tools/defaults_ratchet/config.json")
+            counts, findings = defaults_ratchet.count_crates(root, cfg)
+            self.assertEqual(findings, [])
+            self.assertEqual(counts, {"converter": 0, "engine": 0})
+            entries = defaults_ratchet._scoped_production_entries(
+                root, root / "crates/converter", cfg
+            )
+            self.assertIn(
+                "crates/converter/src/actor_models.rs", [rel for rel, *_ in entries]
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
