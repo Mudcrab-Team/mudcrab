@@ -24,6 +24,24 @@ pub(crate) const EXTERIOR_CELL_ID_SQL: &str = "SELECT c.id FROM cells c
      ORDER BY (l.cell_id IS NOT NULL) DESC, c.id DESC
      LIMIT 1";
 
+/// Resolves the winning exterior `CELL` FormID for `(worldspace_id, grid_x, grid_y)` on an open
+/// read-only connection, preferring rows with terrain when multiple `CELL` records share a grid.
+pub fn exterior_cell_id_at(
+    connection: &Connection,
+    worldspace_id: u32,
+    grid_x: i32,
+    grid_y: i32,
+) -> rusqlite::Result<Option<u32>> {
+    use rusqlite::OptionalExtension as _;
+    connection
+        .query_row(
+            EXTERIOR_CELL_ID_SQL,
+            params![worldspace_id, grid_x, grid_y],
+            |row| row.get::<_, u32>(0),
+        )
+        .optional()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CellKey {
     Exterior {
