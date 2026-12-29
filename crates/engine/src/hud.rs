@@ -146,6 +146,8 @@ mod tests {
         assert_eq!(prompt_text(&door(None, None)), "E  Open");
         assert_eq!(prompt_text(&door(Some(""), None)), "E  Open");
         assert_eq!(prompt_text(&door(Some("Skyrim"), Some(0x02))), "");
+        // Hidden (`FNAM` 0x04) doors still activate, so they keep their prompt.
+        assert_eq!(prompt_text(&door(None, Some(0x04))), "E  Open");
     }
 
     fn shown(app: &mut App) -> (Visibility, String) {
