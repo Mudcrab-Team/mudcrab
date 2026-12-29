@@ -1047,15 +1047,25 @@ class Workspace:
         valid_name(name)
         path = path.resolve(strict=True)
         hashes = {}
+        documents = {}
         for filename, gate in (("conversion-manifest.json", "complete"), ("integration-report.json", "passed")):
             manifest = path / filename
-            if read_json(manifest).get(gate) is not True:
+            document = read_json(manifest)
+            if document.get(gate) is not True:
                 raise ValueError(f"Pack has not passed its {gate} gate: {manifest}")
             hashes[filename] = digest(manifest)
+            documents[filename] = document
+        entry = {"path": str(path), "manifests": hashes}
+        # Converter provenance (#974): copy the identity the manifest records, when it records
+        # one. Manifests written before those fields existed register exactly as before.
+        conversion = documents["conversion-manifest.json"]
+        for key in ("converter_revision", "converter_program_sha256"):
+            value = conversion.get(key)
+            if isinstance(value, str) and value:
+                entry[key] = value
         with lease(self.root / "locks" / "registry.lock", wait=10.0):
             registry_path = self.root / "packs.json"
             registry = read_json(registry_path) if registry_path.exists() else {}
-            entry = {"path": str(path), "manifests": hashes}
             if name in registry and registry[name] != entry:
                 raise ValueError("Pack names are immutable; register changed inputs/settings under a new name")
             registry[name] = entry

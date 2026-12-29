@@ -435,6 +435,26 @@ pub struct ConversionManifest {
     pub intended_omissions: Vec<IntendedOmission>,
     #[serde(default)]
     pub configuration_hash: String,
+    /// Git head of the checkout that compiled the producing converter, when it could be
+    /// determined.
+    ///
+    /// The head is read from that checkout's git files when the run starts, so a checkout
+    /// that advanced after compilation records its current head rather than the producing
+    /// commit; `converter_program_sha256` below is the exact producing identity. Reviewer
+    /// provenance only (#974): this never joins `configuration_hash`, the per-kind asset
+    /// settings proofs or any content hash, so recording it cannot change reuse decisions.
+    /// Absent in manifests written before this field existed and when the build checkout
+    /// could not be determined (a packaged binary whose checkout is gone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converter_revision: Option<String>,
+    /// SHA-256 of the converter binary that produced this pack, when it could be read.
+    ///
+    /// Reviewer provenance only (#974), produced by the same digest code the database cache
+    /// identity uses ([`crate::pipeline::database_cache::program_digest`]). Never part of a
+    /// content or configuration hash. Absent in older manifests and when the running executable
+    /// could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converter_program_sha256: Option<String>,
     /// Ordered identities of the runtime schema add-ons used by this pack.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_addons: Vec<crate::records::addons::SchemaAddonIdentity>,
@@ -624,6 +644,189 @@ impl ConversionManifest {
         fs::rename(&temporary, path)
             .wrap_err_with(|| format!("failed to publish {}", path.display()))
     }
+}
+
+/// Provenance identity of the running converter, recorded in pack manifests and derive
+/// receipts (#974). Both halves are best-effort: an unreadable executable or an
+/// undeterminable git head records `None` rather than failing the run, and neither value ever
+/// joins a content or configuration hash.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConverterIdentity {
+    /// Git head of the checkout that compiled this binary, when it could be determined.
+    pub revision: Option<String>,
+    /// SHA-256 of the running converter binary, when it could be read.
+    pub program_sha256: Option<String>,
+}
+
+/// The running converter's provenance identity, probed once per process.
+///
+/// The revision is the git head of the checkout that compiled this binary, anchored at the
+/// compile-time `CARGO_MANIFEST_DIR` and read directly from that checkout's git files: a
+/// binary launched from a different checkout never records that checkout's head as its own
+/// provenance, and no git subprocess is spawned, so no PATH lookup can forge a result
+/// (#974 review). The head is read when the run starts, so a checkout that advanced since the
+/// build records its current head, not the producing commit — the program digest below is
+/// the exact producing identity, and embedding the head at build time (a build.rs change)
+/// remains the follow-up for exact revision attribution. A binary whose build checkout no
+/// longer exists records no revision rather than a guessed one. The program digest reuses
+/// the database cache's own machinery
+/// ([`crate::pipeline::database_cache::program_digest`]).
+pub fn converter_identity() -> &'static ConverterIdentity {
+    static IDENTITY: std::sync::OnceLock<ConverterIdentity> = std::sync::OnceLock::new();
+    IDENTITY.get_or_init(|| ConverterIdentity {
+        revision: probe_git_head(),
+        // silent-ok: an unreadable executable records no digest rather than failing the run; the absent field is the visible limitation (#974).
+        program_sha256: crate::pipeline::database_cache::program_digest().ok(),
+    })
+}
+
+/// Best-effort git head of the checkout that compiled this binary; `None` when that checkout
+/// no longer exists or its head cannot be read. Read directly from the git files — no git
+/// subprocess, so no PATH lookup can forge a result or execute anything (#974 review).
+fn probe_git_head() -> Option<String> {
+    probe_git_head_from(Path::new(env!("CARGO_MANIFEST_DIR")))
+}
+
+/// The head of the checkout containing `manifest_dir`; `None` when no checkout anchors the
+/// directory or the head cannot be read. Parameterized so tests can pin the anchoring
+/// behavior on synthetic git fixtures without depending on the host checkout.
+fn probe_git_head_from(manifest_dir: &Path) -> Option<String> {
+    head_sha_of(&build_checkout(manifest_dir)?)
+}
+
+/// The checkout that contains `start`: the nearest ancestor holding a `.git` entry — a
+/// directory in the main checkout, a file in a linked worktree. This anchors provenance at
+/// the compiling checkout instead of the directory the command happens to run from.
+pub(crate) fn build_checkout(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// The git directory behind a `.git` entry: a directory is the git dir itself; a file (a
+/// linked worktree) names the git dir on its first `gitdir:` line, relative paths resolving
+/// against the directory holding the `.git` file.
+pub(crate) fn git_dir_of(dotgit: &Path) -> Option<PathBuf> {
+    // silent-ok: an absent .git entry means no checkout anchor, so no head is attributed rather than guessed; the absent field reports it (#974).
+    let metadata = fs::symlink_metadata(dotgit).ok()?;
+    if metadata.is_dir() {
+        return Some(dotgit.to_path_buf());
+    }
+    if !metadata.is_file() {
+        return None;
+    }
+    // silent-ok: an unreadable .git file means no worktree git dir, so no head is attributed; the absent field reports it (#974).
+    let text = fs::read_to_string(dotgit).ok()?;
+    let path = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(path);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        dotgit.parent()?.join(path)
+    };
+    Some(fs::canonicalize(&path).unwrap_or(path))
+}
+
+/// The common git directory: the git dir itself, or the target of its `commondir` file
+/// (linked worktrees keep their refs in the common dir).
+pub(crate) fn common_git_dir(gitdir: &Path) -> Option<PathBuf> {
+    let commondir = gitdir.join("commondir");
+    if !commondir.is_file() {
+        return Some(gitdir.to_path_buf());
+    }
+    // silent-ok: an unreadable commondir file means no common dir is derived; callers record None and report it (#974).
+    let path = fs::read_to_string(&commondir).ok()?;
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(path);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        gitdir.join(path)
+    };
+    Some(fs::canonicalize(&path).unwrap_or(path))
+}
+
+/// The shared storage root for a run directory, read directly from the git files the way
+/// `scripts/workspace.py` derives it from `git rev-parse --git-common-dir`: the parent of the
+/// common git directory, where `.mudcrab-local` lives. `GIT_DIR` is honored like git honors
+/// it; relative values resolve against `start`. `None` when no checkout can be found.
+pub(crate) fn shared_storage_root(start: &Path) -> Option<PathBuf> {
+    let gitdir = match std::env::var_os("GIT_DIR") {
+        Some(value) if !value.is_empty() => {
+            let path = PathBuf::from(value);
+            if path.is_absolute() {
+                path
+            } else {
+                start.join(path)
+            }
+        }
+        _ => {
+            let dotgit = start
+                .ancestors()
+                .map(|dir| dir.join(".git"))
+                .find(|path| path.exists())?;
+            git_dir_of(&dotgit)?
+        }
+    };
+    common_git_dir(&gitdir)?
+        .parent()
+        .map(|parent| parent.join(".mudcrab-local"))
+}
+
+/// The HEAD sha of a checkout, read directly from its git files: a detached HEAD is the sha
+/// itself; `ref: <name>` resolves through the common dir's loose refs, then packed-refs.
+pub(crate) fn head_sha_of(checkout: &Path) -> Option<String> {
+    let gitdir = git_dir_of(&checkout.join(".git"))?;
+    let common = common_git_dir(&gitdir)?;
+    // silent-ok: an unreadable HEAD means no head is attributed; the absent revision field is the visible limitation (#974).
+    let head = fs::read_to_string(gitdir.join("HEAD")).ok()?;
+    let head = head.trim();
+    match head.strip_prefix("ref:") {
+        Some(refname) => resolve_ref(&common, refname.trim()),
+        None if is_hex_sha(head) => Some(head.to_owned()),
+        None => None,
+    }
+}
+
+/// Resolve a ref name to its sha: a loose ref file in the common dir, else packed-refs.
+/// Names that could escape the git dir are refused.
+fn resolve_ref(common: &Path, refname: &str) -> Option<String> {
+    if refname.is_empty() || refname.starts_with('/') || refname.contains("..") {
+        return None;
+    }
+    if let Ok(text) = fs::read_to_string(common.join(refname)) {
+        let sha = text.trim();
+        if is_hex_sha(sha) {
+            return Some(sha.to_owned());
+        }
+    }
+    // silent-ok: repos without packed-refs keep refs loose, so absence is normal; the ref simply does not resolve (#974).
+    let packed = fs::read_to_string(common.join("packed-refs")).ok()?;
+    for line in packed.lines() {
+        if line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(sha), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if name == refname && is_hex_sha(sha) {
+            return Some(sha.to_owned());
+        }
+    }
+    None
+}
+
+/// A full git object name: 40 hex chars (sha-1) or 64 (sha-256).
+fn is_hex_sha(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Full configuration identity for metadata provenance and older manifests.
@@ -3102,6 +3305,112 @@ mod tests {
         assert_eq!(manifest.configuration_hash, "configuration");
         assert_eq!(manifest.inputs_by_kind.get("nif"), Some(&4));
         assert!(manifest.pruned_texture_references.is_empty());
+    }
+
+    #[test]
+    fn the_revision_probe_anchors_at_the_compiling_checkout_not_the_run_directory() {
+        let root = tempfile::tempdir().unwrap();
+        const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+        // A main checkout: .git is a directory; HEAD names a ref resolved from loose refs.
+        let main = root.path().join("main");
+        fs::create_dir_all(main.join(".git/refs/heads")).unwrap();
+        fs::write(main.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(main.join(".git/refs/heads/main"), format!("{SHA}\n")).unwrap();
+        let krate = main.join("crates/converter");
+        fs::create_dir_all(&krate).unwrap();
+        assert_eq!(build_checkout(&krate), Some(main.clone()));
+        assert_eq!(probe_git_head_from(&krate).as_deref(), Some(SHA));
+        // A linked worktree: .git is a file naming the worktree git dir, whose commondir
+        // file points at the common dir holding the refs.
+        let common = root.path().join("common/.git");
+        fs::create_dir_all(common.join("refs/heads")).unwrap();
+        fs::write(common.join("refs/heads/main"), format!("{SHA}\n")).unwrap();
+        let worktree_git = common.join("worktrees/wt");
+        fs::create_dir_all(&worktree_git).unwrap();
+        fs::write(worktree_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(worktree_git.join("commondir"), "../..\n").unwrap();
+        let linked = root.path().join("linked");
+        fs::create_dir_all(linked.join("crates/converter")).unwrap();
+        fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", worktree_git.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            probe_git_head_from(&linked.join("crates/converter")).as_deref(),
+            Some(SHA)
+        );
+        // A detached HEAD is the sha itself; a ref living only in packed-refs still resolves.
+        let detached = root.path().join("detached");
+        fs::create_dir_all(detached.join(".git")).unwrap();
+        fs::write(detached.join(".git/HEAD"), format!("{SHA}\n")).unwrap();
+        assert_eq!(head_sha_of(&detached).as_deref(), Some(SHA));
+        let packed = root.path().join("packed");
+        fs::create_dir_all(packed.join(".git")).unwrap();
+        fs::write(packed.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            packed.join(".git/packed-refs"),
+            format!("# pack-refs with: peeled fully-peeled sorted\n{SHA} refs/heads/main\n"),
+        )
+        .unwrap();
+        assert_eq!(head_sha_of(&packed).as_deref(), Some(SHA));
+        // No checkout anywhere above: no anchor, so no attribution — and a missing anchor
+        // never reads the directory the command happens to run from (#974 review).
+        let plain = root.path().join("plain/crates/converter");
+        fs::create_dir_all(&plain).unwrap();
+        assert_eq!(build_checkout(&plain), None);
+        assert_eq!(probe_git_head_from(&plain), None);
+        assert_eq!(
+            probe_git_head_from(&root.path().join("absent/crates/converter")),
+            None
+        );
+        // A ref name that could escape the git dir is refused.
+        assert_eq!(resolve_ref(&main.join(".git"), "../outside"), None);
+    }
+
+    #[test]
+    fn manifest_converter_identity_is_optional_provenance() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("conversion-manifest.json");
+        // A manifest written before the identity fields existed still loads, with no identity.
+        fs::write(
+            &path,
+            format!(
+                r#"{{
+                    "schema_version": {CONVERTER_SCHEMA_VERSION},
+                    "complete": true,
+                    "configuration_hash": "configuration",
+                    "inputs_by_kind": {{}},
+                    "failures": {{}},
+                    "archives": {{}},
+                    "entries": {{}}
+                }}"#
+            ),
+        )
+        .unwrap();
+        let manifest = ConversionManifest::load(&path).unwrap();
+        assert_eq!(manifest.converter_revision, None);
+        assert_eq!(manifest.converter_program_sha256, None);
+
+        // The identity round-trips through save and load when present (#974).
+        let mut manifest = manifest;
+        manifest.converter_revision = Some("abc123".to_owned());
+        manifest.converter_program_sha256 = Some("deadbeef".to_owned());
+        manifest.save(&path).unwrap();
+        let loaded = ConversionManifest::load(&path).unwrap();
+        assert_eq!(loaded.converter_revision.as_deref(), Some("abc123"));
+        assert_eq!(loaded.converter_program_sha256.as_deref(), Some("deadbeef"));
+
+        // Without an identity the fields are omitted entirely, so older readers keep seeing
+        // the old manifest shape.
+        let mut manifest = loaded;
+        manifest.converter_revision = None;
+        manifest.converter_program_sha256 = None;
+        manifest.save(&path).unwrap();
+        let document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(document.get("converter_revision").is_none());
+        assert!(document.get("converter_program_sha256").is_none());
     }
 
     #[test]

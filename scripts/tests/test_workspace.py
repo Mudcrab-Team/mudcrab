@@ -420,6 +420,33 @@ with module.lease(pathlib.Path(sys.argv[2])):
         with self.assertRaises(ValueError):
             self.ws.register_pack("incomplete", pack)
 
+    def test_pack_registration_copies_the_converter_identity_when_present(self):
+        pack = self.base / "identified pack"
+        pack.mkdir()
+        workspace.write_json(pack / "conversion-manifest.json", {
+            "complete": True,
+            "converter_revision": "abc123",
+            "converter_program_sha256": "deadbeef",
+        })
+        workspace.write_json(pack / "integration-report.json", {"passed": True})
+        self.ws.register_pack("identified", pack)
+        entry = workspace.read_json(self.store / "packs.json")["identified"]
+        self.assertEqual(entry["converter_revision"], "abc123")
+        self.assertEqual(entry["converter_program_sha256"], "deadbeef")
+        self.assertEqual(self.ws.pack_path("identified"), pack.resolve())
+        # Re-registering the same pack is idempotent, identity included.
+        self.ws.register_pack("identified", pack)
+        # A manifest without the identity fields registers exactly as before (#974).
+        legacy = self.base / "legacy pack"
+        legacy.mkdir()
+        workspace.write_json(legacy / "conversion-manifest.json", {"complete": True})
+        workspace.write_json(legacy / "integration-report.json", {"passed": True})
+        self.ws.register_pack("legacy", legacy)
+        entry = workspace.read_json(self.store / "packs.json")["legacy"]
+        self.assertNotIn("converter_revision", entry)
+        self.assertNotIn("converter_program_sha256", entry)
+        self.assertEqual(self.ws.pack_path("legacy"), legacy.resolve())
+
     def test_bootstrap_never_overwrites_existing_agent_instructions(self):
         (self.store / "bin/AGENTS.md").write_text("storage policy")
         self.ws.bootstrap_guidance()

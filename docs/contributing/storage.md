@@ -123,6 +123,29 @@ reference registry, not a content-addressed asset store or a full artifact check
 Use the converter's full package validation when file integrity needs proving. Published
 packs remain immutable by workflow policy; the tool does not chmod a user's existing pack.
 
+The converter enforces that policy itself: conversion and `repair-failed` refuse an output
+that is, lies inside, or contains a registered pack — before any lock or directory is created,
+again under the output locks, and once more at publication. A registered path still protects
+its name even when the pack directory is missing, because recreated content can satisfy
+`pack-path`'s manifest hashes while the assets differ. The registry is `--registry
+<packs.json>`, else `$MUDCRAB_WORKSPACE_ROOT/packs.json`, else `.mudcrab-local/packs.json`
+beside the common git directory of the checkout the command runs from — the same
+shared-storage rule as above, read directly from the git files rather than by spawning git.
+When no registry file exists, no pack is registered; when no storage root can be determined,
+the command says so on stderr and protection is inactive — pass `--registry` to enforce it.
+`--allow-registered-output` is the explicit override every refusal names; both options are
+rejected with `--reuse-assets`, whose metadata rebuild publishes to a new disjoint directory
+under the same shared-storage guard at publication. Registration also copies the manifest's
+converter provenance when the manifest records it: `converter_revision` (the git head of the
+checkout that compiled the binary, read from its git files when the run starts — never the
+directory the command runs from; if that checkout advanced after compilation the recorded
+head is newer than the producing commit) and `converter_program_sha256` (the SHA-256 of the
+converter binary, the same digest the database cache identity uses and the exact producing
+identity). Both are reviewer provenance only — they never join content or configuration
+hashes — and manifests written before those fields existed register exactly as before. The
+command-line front end stamps the identity into manifests it publishes; library callers opt
+in through `ConversionProvenance`, and derive receipts record the same identity additively.
+
 Before reuse, compare the source inventory, plugin order, MO2 selection, converter revision,
 schema, and encoding settings with the intended run. Retain those details and the conversion
 command beside each new pack. Branch names alone do not establish compatibility.

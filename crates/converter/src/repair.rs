@@ -133,17 +133,192 @@ impl OutputOwnership {
     }
 }
 
+/// One `packs.json` entry, as the write guard reads it. Only the path matters here; the
+/// manifest hashes and any converter provenance identity are recorded for other tools and are
+/// ignored by this guard.
+#[derive(Debug, Deserialize)]
+struct RegisteredPackEntry {
+    path: PathBuf,
+}
+
+/// The override flag every registered-pack refusal names (#973).
+pub const ALLOW_REGISTERED_OUTPUT_FLAG: &str = "--allow-registered-output";
+
+/// Registered-pack protection shared by conversion publish and repair (#973).
+///
+/// `packs.json` of the shared storage names packs that must stay immutable: the storage guide
+/// forbids converting, repairing or writing runtime outputs into a registered pack, and only
+/// the derive tools used to read that registry. This guard makes the converter enforce it.
+/// Every refusal names the explicit override, [`ALLOW_REGISTERED_OUTPUT_FLAG`].
+#[derive(Debug, Clone, Default)]
+pub struct PackRegistry {
+    /// The resolved `packs.json` path. `None` means the guard is vacuous: either no registry
+    /// file exists (nothing is registered) or no storage root could be determined — the
+    /// latter is reported at resolution time, never silently assumed (#973 review).
+    pub path: Option<PathBuf>,
+    /// The explicit [`ALLOW_REGISTERED_OUTPUT_FLAG`] override: permit writing into a
+    /// registered pack anyway.
+    pub allow_registered_output: bool,
+}
+
+impl PackRegistry {
+    /// The guard for the shared storage: the registry resolved by the shared-storage rule
+    /// ([`resolve_pack_registry`]) with the given override. The library entry points use this
+    /// so every conversion and repair is protected by default; a caller that explicitly wants
+    /// no guard passes [`PackRegistry::default`] to the `*_with_registry` entry points.
+    /// When no storage root can be determined, protection is inactive and a warning is logged
+    /// rather than silently assumed (#973 review).
+    pub fn shared_storage(explicit: Option<&Path>, allow_registered_output: bool) -> Self {
+        let resolution = resolve_pack_registry(explicit);
+        if matches!(resolution, RegistryResolution::Unresolvable) {
+            log::warn!(
+                "registered-pack protection is inactive: no shared storage could be resolved from the current directory; pass --registry <packs.json> to enforce it"
+            );
+        }
+        Self::from_resolution(resolution, allow_registered_output)
+    }
+
+    /// The guard for an already-resolved registry outcome. [`RegistryResolution::Empty`] and
+    /// [`RegistryResolution::Unresolvable`] both yield no registry path; only the former means
+    /// nothing is registered, and callers are expected to have reported the latter.
+    pub fn from_resolution(resolution: RegistryResolution, allow_registered_output: bool) -> Self {
+        let path = match resolution {
+            RegistryResolution::Enforced(path) => Some(path),
+            RegistryResolution::Empty | RegistryResolution::Unresolvable => None,
+        };
+        Self {
+            path,
+            allow_registered_output,
+        }
+    }
+
+    /// Refuse an `output` that is, lies inside, or contains a registered pack, unless the
+    /// caller supplied the explicit override. A registry that cannot be read or parsed is an
+    /// error either way: the guard fails closed rather than guessing what is registered.
+    ///
+    /// A registered pack missing on disk still protects its path: recreating content under a
+    /// registered name can satisfy `pack-path`'s manifest hashes while the assets differ, so
+    /// the write guard fails closed on the registry entry itself rather than on what happens
+    /// to be on disk. The explicit override, or removing the stale entry, is the remedy.
+    pub fn check_output(&self, output: &Path) -> Result<()> {
+        let Some(registry_path) = &self.path else {
+            return Ok(());
+        };
+        let registry_bytes = fs::read(registry_path)
+            .wrap_err_with(|| format!("cannot read pack registry {}", registry_path.display()))?;
+        let registry: BTreeMap<String, RegisteredPackEntry> =
+            serde_json::from_slice(&registry_bytes).wrap_err_with(|| {
+                format!("pack registry {} is not valid", registry_path.display())
+            })?;
+        if self.allow_registered_output {
+            return Ok(());
+        }
+        // Both sides resolve existing prefixes and keep missing final components, so a
+        // first-time output, a temporarily renamed one and a deleted registered pack compare
+        // the same way `OutputOwnership` names them.
+        let candidate = shared::asset_lock::resolve_asset_path(output)
+            .wrap_err_with(|| format!("refused: cannot resolve output {}", output.display()))?;
+        for (name, registered) in &registry {
+            let path = shared::asset_lock::resolve_asset_path(&registered.path)
+                .wrap_err_with(|| format!("refused: cannot resolve registered pack `{name}`"))?;
+            ensure!(
+                candidate != path,
+                "refused: output {} is the registered pack `{name}` ({}); registered packs are immutable, so convert to a different folder or pass {ALLOW_REGISTERED_OUTPUT_FLAG} to write into it anyway",
+                output.display(),
+                path.display()
+            );
+            ensure!(
+                !candidate.starts_with(&path),
+                "refused: output {} lies inside the registered pack `{name}` ({}); registered packs are immutable, so convert to a different folder or pass {ALLOW_REGISTERED_OUTPUT_FLAG} to write into it anyway",
+                output.display(),
+                path.display()
+            );
+            ensure!(
+                !path.starts_with(&candidate),
+                "refused: output {} contains the registered pack `{name}` ({}); publishing there would move the registered pack aside, so choose a different folder or pass {ALLOW_REGISTERED_OUTPUT_FLAG}",
+                output.display(),
+                path.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The storage root for the process run directory; `None` when no checkout can be found.
+fn run_directory_storage_root() -> Option<PathBuf> {
+    // silent-ok: an unreadable cwd means no storage root, reported as Unresolvable so the CLI warns protection is inactive (#973).
+    let dir = std::env::current_dir().ok()?;
+    crate::cache::shared_storage_root(&dir)
+}
+
+/// How shared-storage registry resolution ended. Protection is never silently inactive:
+/// [`RegistryResolution::Unresolvable`] is reported by the caller (the command line prints a
+/// warning, library entry points log one) instead of returning a quiet ok (#973 review).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RegistryResolution {
+    /// A registry file exists at this path; the guard enforces it.
+    Enforced(PathBuf),
+    /// The storage root was determined but holds no `packs.json`: no pack is registered, so
+    /// there is nothing to protect.
+    Empty,
+    /// No storage root could be determined (outside any checkout, no `MUDCRAB_WORKSPACE_ROOT`,
+    /// unreadable git files): protection is inactive and must be reported, not assumed.
+    Unresolvable,
+}
+
+/// Resolve the pack registry by the same shared-storage rule as `scripts/workspace.py`
+/// (#973): an explicit `--registry` path wins; otherwise `MUDCRAB_WORKSPACE_ROOT`, then the
+/// `.mudcrab-local` directory beside the common git directory of the checkout the process
+/// runs in. The git files are read directly — no git subprocess, so no PATH lookup can forge
+/// a result or execute anything. An explicit path is always [`RegistryResolution::Enforced`]
+/// as given; the guard reports it when it cannot be read.
+pub fn resolve_pack_registry(explicit: Option<&Path>) -> RegistryResolution {
+    if let Some(path) = explicit {
+        return RegistryResolution::Enforced(path.to_path_buf());
+    }
+    let root = match std::env::var_os("MUDCRAB_WORKSPACE_ROOT") {
+        Some(value) if !value.is_empty() => Some(PathBuf::from(value)),
+        _ => run_directory_storage_root(),
+    };
+    let Some(root) = root else {
+        return RegistryResolution::Unresolvable;
+    };
+    let registry = root.join("packs.json");
+    if registry.is_file() {
+        RegistryResolution::Enforced(registry)
+    } else {
+        RegistryResolution::Empty
+    }
+}
+
 /// Without `apply`, only a repair directory inside the output is written. Keep it for inspection.
+/// The guard resolves the shared-storage registry, so a repair refuses a registered output
+/// unless the caller uses [`repair_failed_with_registry`] with an explicit scope (#973).
 pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairReport> {
+    repair_failed_with_registry(config, apply, &PackRegistry::shared_storage(None, false))
+}
+
+/// Repair with the registered-pack guard (#973): refuses an output registered in `packs.json`
+/// before any lock is taken for writing, checks again under the output locks before any repair
+/// write, and once more at publication, unless the explicit override was supplied.
+pub fn repair_failed_with_registry(
+    config: &PipelineConfig,
+    apply: bool,
+    registry: &PackRegistry,
+) -> Result<RepairReport> {
     config.validate()?;
     ensure!(
         config.resume_staging.is_none() && !config.invalidate_cache,
         "repair cannot resume staging or invalidate the pack"
     );
+    registry.check_output(&config.output_dir)?;
     let _asset_lock = shared::asset_lock::AssetLock::acquire_exclusive(&config.output_dir)
         .wrap_err("cannot repair an asset directory in use")?;
     let ownership = OutputOwnership::acquire(&config.output_dir)?;
     let output = ownership.output().to_path_buf();
+    // The registry can change while the locks are taken; check again under them, before the
+    // manifest is read and any repair directory or write happens (#973).
+    registry.check_output(&output)?;
     let mut pinned_config = config.clone();
     pinned_config.output_dir = output.clone();
     let config = &pinned_config;
@@ -918,7 +1093,13 @@ pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairRepor
             "repaired pack failed full validation: {:?}",
             check.problems
         );
-        publish(&output, &staged, &directory.join("backup"), &changed)?;
+        publish(
+            &output,
+            &staged,
+            &directory.join("backup"),
+            &changed,
+            registry,
+        )?;
         report.published = true;
         fs::write(
             directory.join("repair-report.json"),
@@ -1463,7 +1644,16 @@ thread_local! {
 
 /// Write and sync all backups and rollback intents before changing any published path.
 /// The caller holds the output lock; an interrupted transaction is recovered on next repair.
-fn publish(output: &Path, staged: &Path, backup: &Path, changed: &BTreeSet<String>) -> Result<()> {
+/// The registry is checked once more here, under the lock and before any published path
+/// changes, so a pack registered while the repair ran is still protected (#973).
+fn publish(
+    output: &Path,
+    staged: &Path,
+    backup: &Path,
+    changed: &BTreeSet<String>,
+    registry: &PackRegistry,
+) -> Result<()> {
+    registry.check_output(output)?;
     fs::create_dir(backup)?;
     let mut paths: Vec<_> = changed
         .iter()
@@ -1531,6 +1721,282 @@ fn publish(output: &Path, staged: &Path, backup: &Path, changed: &BTreeSet<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A registry file naming one existing pack, and the guard that reads it.
+    fn registry_naming(pack: &Path, root: &Path) -> PackRegistry {
+        let registry_path = root.join("packs.json");
+        fs::write(
+            &registry_path,
+            serde_json::to_vec(&serde_json::json!({
+                "base": { "path": pack, "manifests": { "conversion-manifest.json": "abc" } },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        PackRegistry {
+            path: Some(registry_path),
+            allow_registered_output: false,
+        }
+    }
+
+    /// An existing pack directory with a manifest that passes the repair schema gate.
+    fn write_pack(pack: &Path) {
+        fs::create_dir_all(pack).unwrap();
+        fs::write(
+            pack.join("conversion-manifest.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": CONVERTER_SCHEMA_VERSION,
+                "complete": false,
+                "failures": { "meshes/one.nif": "synthetic failure" },
+                "entries": {},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn registered_output_is_refused_and_every_refusal_names_the_override() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        write_pack(&pack);
+        let registry = registry_naming(&pack, root.path());
+        // The pack itself, a folder inside it, and a folder containing it are all refused.
+        for output in [pack.clone(), pack.join("inner"), root.path().to_path_buf()] {
+            let error = registry.check_output(&output).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(ALLOW_REGISTERED_OUTPUT_FLAG),
+                "refusal must name the override: {message}"
+            );
+            assert!(message.contains("registered pack"), "{message}");
+        }
+        // An unrelated output passes, and the explicit override permits the registered one.
+        assert!(registry.check_output(&root.path().join("other")).is_ok());
+        let override_registry = PackRegistry {
+            allow_registered_output: true,
+            ..registry
+        };
+        assert!(override_registry.check_output(&pack).is_ok());
+    }
+
+    #[test]
+    fn no_registry_leaves_the_output_alone_but_a_missing_registered_pack_still_protects_its_path() {
+        let root = tempfile::tempdir().unwrap();
+        // No registry resolved: the guard is vacuous.
+        assert!(
+            PackRegistry::default()
+                .check_output(&root.path().join("anything"))
+                .is_ok()
+        );
+        // A registered pack missing on disk still protects its path: recreating content under
+        // a registered name can satisfy pack-path's manifest hashes while the assets differ,
+        // so the write guard fails closed on the registry entry itself (#973).
+        let registry_path = root.path().join("packs.json");
+        fs::write(
+            &registry_path,
+            serde_json::to_vec(&serde_json::json!({
+                "gone": { "path": root.path().join("missing"), "manifests": {} },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let registry = PackRegistry {
+            path: Some(registry_path),
+            allow_registered_output: false,
+        };
+        for output in [
+            root.path().join("missing"),
+            root.path().join("missing/inner"),
+            root.path().to_path_buf(),
+        ] {
+            let error = registry.check_output(&output).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains(ALLOW_REGISTERED_OUTPUT_FLAG),
+                "refusal must name the override: {message}"
+            );
+        }
+        // An unrelated output still passes, and the explicit override permits the registered path.
+        assert!(registry.check_output(&root.path().join("other")).is_ok());
+        let override_registry = PackRegistry {
+            allow_registered_output: true,
+            ..registry
+        };
+        assert!(
+            override_registry
+                .check_output(&root.path().join("missing"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn an_explicit_registry_path_wins_over_the_shared_storage_rule() {
+        let root = tempfile::tempdir().unwrap();
+        let explicit = root.path().join("elsewhere.json");
+        assert_eq!(
+            resolve_pack_registry(Some(&explicit)),
+            RegistryResolution::Enforced(explicit.clone())
+        );
+        // The explicit path is enforced as given, even when the file does not exist: the
+        // guard reports an unreadable explicit registry instead of silently ignoring it.
+        assert!(!explicit.exists());
+    }
+
+    #[test]
+    fn shared_storage_root_reads_the_git_files_directly() {
+        let root = tempfile::tempdir().unwrap();
+        // Main checkout: a .git directory; the root is its parent's .mudcrab-local.
+        let main = root.path().join("main");
+        fs::create_dir_all(main.join(".git")).unwrap();
+        let nested = main.join("crates/converter");
+        fs::create_dir_all(&nested).unwrap();
+        assert_eq!(
+            crate::cache::shared_storage_root(&nested),
+            Some(main.join(".mudcrab-local"))
+        );
+        // Linked worktree: a .git file naming the worktree git dir, whose commondir file
+        // points at the common dir; the root is the common dir's parent's .mudcrab-local.
+        let common = root.path().join("common/.git");
+        fs::create_dir_all(common.join("worktrees/wt")).unwrap();
+        fs::write(common.join("worktrees/wt/commondir"), "../..\n").unwrap();
+        let linked = root.path().join("linked");
+        fs::create_dir_all(&linked).unwrap();
+        fs::write(
+            linked.join(".git"),
+            format!("gitdir: {}\n", common.join("worktrees/wt").display()),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::cache::shared_storage_root(&linked),
+            Some(root.path().join("common/.mudcrab-local"))
+        );
+        // No checkout anywhere above: unresolvable, never a silent guess.
+        let plain = root.path().join("plain");
+        fs::create_dir(&plain).unwrap();
+        assert_eq!(crate::cache::shared_storage_root(&plain), None);
+    }
+
+    #[test]
+    fn repair_publication_refuses_a_pack_registered_while_the_repair_ran() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("pack");
+        let staged = root.path().join("staged");
+        fs::create_dir(&output).unwrap();
+        fs::create_dir(&staged).unwrap();
+        fs::write(output.join("a.luau"), "original").unwrap();
+        fs::write(staged.join("a.luau"), "repaired").unwrap();
+        fs::write(output.join("conversion-manifest.json"), "original manifest").unwrap();
+        fs::write(staged.join("conversion-manifest.json"), "repaired manifest").unwrap();
+        let changed = BTreeSet::from(["a.luau".into(), "conversion-manifest.json".into()]);
+        // The pack was registered after the repair's earlier checks; publication re-checks
+        // under the lock and refuses before any published path changes (#973).
+        let registry = registry_naming(&output, root.path());
+        let error = publish(
+            &output,
+            &staged,
+            &root.path().join("backup"),
+            &changed,
+            &registry,
+        )
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(ALLOW_REGISTERED_OUTPUT_FLAG),
+            "refusal must name the override: {message}"
+        );
+        assert_eq!(
+            fs::read_to_string(output.join("a.luau")).unwrap(),
+            "original"
+        );
+        assert!(!root.path().join("backup").exists());
+    }
+
+    #[test]
+    fn an_unreadable_or_invalid_registry_fails_closed_even_with_the_override() {
+        let root = tempfile::tempdir().unwrap();
+        let output = root.path().join("out");
+        let missing = PackRegistry {
+            path: Some(root.path().join("absent.json")),
+            allow_registered_output: false,
+        };
+        let error = missing.check_output(&output).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("cannot read pack registry"),
+            "{error:#}"
+        );
+        let registry_path = root.path().join("packs.json");
+        fs::write(&registry_path, b"not json").unwrap();
+        let invalid = PackRegistry {
+            path: Some(registry_path),
+            allow_registered_output: false,
+        };
+        let error = invalid.check_output(&output).unwrap_err();
+        assert!(format!("{error:#}").contains("is not valid"), "{error:#}");
+        // The override permits writing into a registered pack; it does not excuse a registry
+        // that cannot be read, because then nothing is known about what is registered.
+        let override_registry = PackRegistry {
+            allow_registered_output: true,
+            ..invalid
+        };
+        assert!(override_registry.check_output(&output).is_err());
+    }
+
+    #[test]
+    fn repair_refuses_a_registered_output_before_taking_any_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        write_pack(&pack);
+        let registry = registry_naming(&pack, root.path());
+        let data = root.path().join("Data");
+        fs::create_dir(&data).unwrap();
+        let config = PipelineConfig::new(&data, &pack);
+        let error = repair_failed_with_registry(&config, true, &registry).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(ALLOW_REGISTERED_OUTPUT_FLAG),
+            "refusal must name the override: {message}"
+        );
+        assert!(message.contains("registered pack"), "{message}");
+        // The refusal precedes any lock or write: only Data, the pack and the registry exist.
+        let mut names: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Data", "pack", "packs.json"]);
+        // Missing intermediate parents inside the pack are refused before any creation too:
+        // no directory and no lock may appear inside the pack (#973 review).
+        let nested = pack.join("a/b/out");
+        let nested_config = PipelineConfig::new(&data, &nested);
+        let error = repair_failed_with_registry(&nested_config, true, &registry).unwrap_err();
+        assert!(
+            format!("{error:#}").contains(ALLOW_REGISTERED_OUTPUT_FLAG),
+            "{error:#}"
+        );
+        assert!(!pack.join("a").exists());
+        let mut names: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Data", "pack", "packs.json"]);
+        // The explicit override gets past the guard and fails on the pack's own merits.
+        let override_registry = PackRegistry {
+            allow_registered_output: true,
+            ..registry
+        };
+        let error = repair_failed_with_registry(&config, true, &override_registry).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains(ALLOW_REGISTERED_OUTPUT_FLAG),
+            "the override passed the guard: {message}"
+        );
+        assert!(
+            message.contains("repair configuration differs"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn invalid_asset_failure_key_does_not_abort_repair_selection() {
@@ -1650,7 +2116,16 @@ mod tests {
         fs::write(output.join("conversion-manifest.json"), "original manifest").unwrap();
         fs::write(staged.join("a.luau"), "repaired").unwrap();
         let changed = BTreeSet::from(["a.luau".into(), "missing.luau".into()]);
-        assert!(publish(&output, &staged, &root.path().join("backup"), &changed).is_err());
+        assert!(
+            publish(
+                &output,
+                &staged,
+                &root.path().join("backup"),
+                &changed,
+                &PackRegistry::default(),
+            )
+            .is_err()
+        );
         assert_eq!(
             fs::read_to_string(output.join("a.luau")).unwrap(),
             "original"
@@ -1688,6 +2163,7 @@ mod tests {
             &staged,
             &root.path().join("backup"),
             &artifacts.into_iter().map(str::to_owned).collect(),
+            &PackRegistry::default(),
         )
         .unwrap_err();
         FAIL_PUBLICATION.with(|flag| flag.set(false));

@@ -168,7 +168,11 @@ pub fn run(options: &DeriveTreeLodOptions) -> Result<DeriveTreeLodReport> {
     let elapsed_ms = started.elapsed().as_millis();
     let world_entry = serde_json::json!({
         "command": options.command,
-        "converter_head": options.converter_head,
+        "converter_head": options
+            .converter_head
+            .clone()
+            .or_else(|| crate::cache::converter_identity().revision.clone()),
+        "converter_program_sha256": crate::cache::converter_identity().program_sha256.clone(),
         "tree_compiler_version": TREE_COMPILER_VERSION,
         "clone_of": {
             "name": clone.name,
