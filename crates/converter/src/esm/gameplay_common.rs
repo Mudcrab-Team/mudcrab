@@ -389,7 +389,7 @@ struct ConditionParam<'a> {
 }
 
 /// Perk links keep their own category, because other perk fields count there too.
-fn cleared_link_category(owner_kind: &str) -> OmissionCategory {
+pub(super) fn cleared_link_category(owner_kind: &str) -> OmissionCategory {
     match owner_kind {
         "PERK" | "PERK_EFFECT" => OmissionCategory::PerkClearedLink,
         _ => OmissionCategory::ConditionClearedLink,
