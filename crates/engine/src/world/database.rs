@@ -2272,7 +2272,11 @@ fn door_destination_name_column(connection: &Connection) -> Result<&'static str>
                  WHERE id=d.destination_worldspace_id),d.destination_name)"
             }
             (true, false) => "d.destination_name",
-            (false, _) => "NULL",
+            (false, true) => {
+                "(SELECT NULLIF(full_name,'') FROM worldspaces \
+                 WHERE id=d.destination_worldspace_id)"
+            }
+            (false, false) => "NULL",
         },
     )
 }
@@ -6016,6 +6020,25 @@ pub(crate) mod tests {
             Some("Skyrim")
         );
         assert_eq!(door_of(&payload, 32).destination_name, None);
+    }
+
+    #[test]
+    fn a_door_link_takes_the_worldspace_name_without_a_link_name_column() {
+        let connection = Connection::open_in_memory().unwrap();
+        fixture(&connection);
+        add_door_links(&connection);
+        connection
+            .execute_batch(
+                "CREATE TABLE worldspaces(id INTEGER PRIMARY KEY,full_name TEXT);
+                 INSERT INTO worldspaces VALUES(60,'Skyrim');",
+            )
+            .unwrap();
+        let payload = exterior_payload(&connection);
+        assert_eq!(door_of(&payload, 30).destination_name, None);
+        assert_eq!(
+            door_of(&payload, 31).destination_name.as_deref(),
+            Some("Skyrim")
+        );
     }
 
     /// A `records` table with archived `DOOR` data for base 20, the base of references 30 and 31.
