@@ -43,6 +43,13 @@ impl WorldPosition {
 #[derive(Component, Debug, Clone, Copy, PartialEq)]
 pub struct WorldTransform(pub Mat4);
 
+impl WorldTransform {
+    /// Updates a placed reference's `Transform` and `WorldTransform` snapshot together.
+    pub fn apply_to(entity: &mut bevy::ecs::system::EntityCommands<'_>, transform: Transform) {
+        entity.insert((transform, Self(transform.to_matrix())));
+    }
+}
+
 #[derive(Component, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MeshHandle(pub String);
 

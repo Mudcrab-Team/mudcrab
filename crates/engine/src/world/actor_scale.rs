@@ -132,6 +132,15 @@ fn usable_uniform_scale(scale: f32) -> bool {
     scale.is_finite() && scale > 1.0e-6 && (scale * scale * scale).abs() > 1.0e-8
 }
 
+/// Whether a uniform actor root scale keeps every descendant node's global determinant above
+/// `validate_transform`'s `1e-8` floor when scaled by `min_relative_det` (#1101).
+pub fn usable_actor_hierarchy_scale(scale: f32, min_relative_det: f32) -> bool {
+    usable_uniform_scale(scale)
+        && min_relative_det.is_finite()
+        && min_relative_det > 0.0
+        && ((scale * scale * scale).abs() * min_relative_det) > 1.0e-8
+}
+
 /// Computes the placed scale with `retail_rules::scale::placed_reference_scale` and keeps an
 /// actor reference visible if its NPC height factor would push a usable reference scale past the
 /// engine's transform validation floor or overflow it.
@@ -951,5 +960,17 @@ mod tests {
         let child_global_scale = root_scale * 0.999_999;
         assert!(child_global_scale > 1.0e-6);
         assert!((child_global_scale * child_global_scale * child_global_scale) > 1.0e-8);
+    }
+
+    #[test]
+    fn usable_actor_hierarchy_scale_accounts_for_descendant_determinant() {
+        // Root scale 0.003 passes root floor (2.7e-8 > 1e-8), but child scale 0.5
+        // (relative_det = 0.125) pushes global_det to ~3.375e-9 <= 1e-8.
+        assert!(usable_uniform_scale(0.003));
+        assert!(!usable_actor_hierarchy_scale(0.003, 0.125));
+        // Uncomposed reference_scale 0.01 keeps the child above 1e-8 (1.25e-7 > 1e-8).
+        assert!(usable_actor_hierarchy_scale(0.01, 0.125));
+        assert!(!usable_actor_hierarchy_scale(0.01, 0.0));
+        assert!(!usable_actor_hierarchy_scale(0.01, f32::NAN));
     }
 }
