@@ -2691,9 +2691,24 @@ impl GameState for EngineFacts<'_> {
         self.observed_hour().map(single)
     }
 
-    // Apart from conversations, nothing in the engine makes an actor act yet. The player moves, but
-    // not through this module.
+    fn ignores_combat(&self, reference: FormId) -> Option<bool> {
+        self.binding(|c| c.references.get(&reference)?.ignores_combat)
+    }
+
     fn activity(&self, reference: FormId, activity: Activity) -> Option<f32> {
+        // The player's combat state and current opponent can change independently.
+        if matches!(activity, Activity::InCombat | Activity::CombatState)
+            && let Some(value) = self.binding(|c| {
+                let actor = c.references.get(&reference)?;
+                if activity == Activity::InCombat {
+                    actor.in_combat.map(|v| f32::from(u8::from(v)))
+                } else {
+                    actor.combat_state.filter(|v| *v <= 2).map(f32::from)
+                }
+            })
+        {
+            return Some(value);
+        }
         if self.opponent(reference).flatten().is_some() {
             match activity {
                 Activity::InCombat | Activity::CombatState => return Some(1.0),
@@ -3030,6 +3045,11 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn is_in_location(&self, reference: FormId, location: FormId) -> Option<bool> {
+        if let Some(answer) =
+            self.binding(|c| c.current_matches.get(&(reference, location)).copied())
+        {
+            return Some(answer);
+        }
         self.location_matches(self.current_location(reference)?, location)
     }
 
@@ -3048,6 +3068,11 @@ impl GameState for EngineFacts<'_> {
     }
 
     fn is_placed_in_location(&self, reference: FormId, location: FormId) -> Option<bool> {
+        if let Some(answer) =
+            self.binding(|c| c.editor_matches.get(&(reference, location)).copied())
+        {
+            return Some(answer);
+        }
         let placed = self.placed_location(reference)?.map(|id| id.0);
         self.location_matches(placed, location)
     }

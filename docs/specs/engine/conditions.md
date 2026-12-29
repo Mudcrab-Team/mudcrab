@@ -514,6 +514,19 @@ specified reference and location reference type. A missing player placement
 does not establish a negative tag reading. See Creation Kit revisions 10911,
 10922, 23300, 25120 and 23134. Refresh session-only IDs after loading a save.
 
+Combat participation, combat state and target identity are independent.
+For example, `in-combat.14=1 combat-state.14=1 combat.14=none` represents
+a player in combat with no selected opponent. GetCombatState accepts 0
+(inactive), 1 (in combat) and 2 (searching). For IsInCombat with a nonzero
+argument, `ignoring-combat.14=1` excludes an ignored fight. An active fight
+without that observation leaves the filtered test unknown. See Creation Kit
+wiki revisions 10538, 23447 and 23448.
+
+`editor-match.14.106=0` and `current-match.14.106=1` record independent
+containment checks. Each applies to one reference and one location, including
+when a filled location alias supplies that location. Neither identifies an
+exact location or resolves an empty alias (10901, 22895 and 23300).
+
 Use `combat.200=none` to clear a captured opponent for actor 200. This does
 not supply a replacement target. Use `link.200=201` for a default link and
 `link.200.333=none` to clear just the link with keyword 333. Observed links

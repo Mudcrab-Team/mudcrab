@@ -16,6 +16,12 @@ fn valid_shout_variation(code: i32) -> bool {
 /// Axis arrays follow X, Y, Z. No component is implied by the presence of another.
 #[derive(Clone, Debug, Default)]
 pub struct ReferenceActivity {
+    /// IsInCombat without its package filter (289).
+    pub in_combat: Option<bool>,
+    /// GetCombatState (323), including searching.
+    pub combat_state: Option<u8>,
+    /// Whether the active package ignores combat.
+    pub ignores_combat: Option<bool>,
     /// Dangerous water (332).
     pub dangerous_water: Option<bool>,
     /// Emotion (434).
@@ -114,6 +120,10 @@ pub struct ActivityContext {
     pub current_locations: HashMap<FormId, Option<FormId>>,
     /// Explicit absence of a placement differs from a missing observation.
     pub editor_locations: HashMap<FormId, Option<FormId>>,
+    /// Direct editor-location tests, including containment in a parent location.
+    pub editor_matches: HashMap<(FormId, FormId), bool>,
+    /// Direct current-location tests, kept distinct from original placement.
+    pub current_matches: HashMap<(FormId, FormId), bool>,
     /// Individual location reference tags, keyed by reference and type.
     pub reference_types: HashMap<(FormId, FormId), bool>,
     /// Measured range in game units for the ordered caller and target.
@@ -230,6 +240,8 @@ impl ActivityContext {
         self.actor_sexes.remove(&id);
         self.current_locations.remove(&id);
         self.editor_locations.remove(&id);
+        self.editor_matches.retain(|(who, _), _| *who != id);
+        self.current_matches.retain(|(who, _), _| *who != id);
         self.reference_types
             .retain(|(reference, _), _| *reference != id);
         for r in self.references.values_mut() {
@@ -492,6 +504,14 @@ impl ActivityContext {
                 .reference_types
                 .insert((id(who)?, id(kind)?), flag()?)
                 .is_some(),
+            ["editor-match", who, location] => self
+                .editor_matches
+                .insert((id(who)?, id(location)?), flag()?)
+                .is_some(),
+            ["current-match", who, location] => self
+                .current_matches
+                .insert((id(who)?, id(location)?), flag()?)
+                .is_some(),
             ["link", source] => self
                 .links
                 .insert((id(source)?, None), optional()?)
@@ -572,6 +592,15 @@ impl ActivityContext {
                         .used_type
                         .replace(value.parse().map_err(|_| ())?)
                         .is_some(),
+                    "in-combat" => r.in_combat.replace(flag()?).is_some(),
+                    "ignoring-combat" => r.ignores_combat.replace(flag()?).is_some(),
+                    "combat-state" => {
+                        let state = value.parse::<u8>().map_err(|_| ())?;
+                        if state > 2 {
+                            return Err(());
+                        }
+                        r.combat_state.replace(state).is_some()
+                    }
                     "dangerous-water" => r.dangerous_water.replace(flag()?).is_some(),
                     "emotion" => r.emotion.replace(value.parse().map_err(|_| ())?).is_some(),
                     "emotion-value" => r.emotion_value.replace(number()?).is_some(),

@@ -873,6 +873,11 @@ pub trait GameState {
         None
     }
 
+    /// Whether the actor ignores combat under its active package.
+    fn ignores_combat(&self, _reference: FormId) -> Option<bool> {
+        None
+    }
+
     /// What a reference is doing, as the number that the function gives.
     fn activity(&self, _reference: FormId, _activity: Activity) -> Option<f32> {
         None
@@ -1882,9 +1887,13 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
                     "what the subject is doing",
                 )?;
                 if not_ignored && state != 0.0 {
-                    return Err(UnknownReason::Fact(
+                    // IsInCombat (23447), IsIgnoringCombat (23448).
+                    if fact(
+                        game.ignores_combat(subject(call)?),
                         "whether the subject ignores the combat",
-                    ));
+                    )? {
+                        return Ok(0.0);
+                    }
                 }
                 Ok(state)
             }

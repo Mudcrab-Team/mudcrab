@@ -838,6 +838,89 @@ fn explicit_greetings_and_hit_forecasts_have_independent_scopes() {
 }
 
 #[test]
+fn combat_flags_and_package_filter_are_independent_of_a_selected_target() {
+    use condition_rules::Facts;
+    let sources = sources();
+    let mut live = RuntimeConditions::default();
+    let actor = FormId(INSIDE);
+    let c = live.inputs_mut().activity_mut();
+    c.set_opponent(actor, Some(FormId(OUTSIDE)));
+    c.references.entry(actor).or_default().in_combat = Some(true);
+    let scenario = scenario::console_scenario(&[
+        "combat.200=none",
+        "combat-state.200=1",
+        "ignoring-combat.200=1",
+        "combat-state.201=2",
+        "in-combat.201=0",
+        "in-combat.14=1",
+        "ignoring-combat.14=0",
+    ])
+    .unwrap()
+    .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None)
+        .with_providers(&live)
+        .with_scenario(scenario);
+    let ask = |who, arg| {
+        let mut test = item(289);
+        test.parameters[0].raw = Some(arg);
+        Functions(&facts).function(Call {
+            item: &test,
+            scope: Scope {
+                subject: Some(FormId(who)),
+                ..Scope::default()
+            },
+        })
+    };
+    assert_eq!(facts.opponent(actor), Some(None));
+    assert_eq!(facts.activity(actor, Activity::CombatState), Some(1.0));
+    assert_eq!(ask(INSIDE, 0), Ok(1.0));
+    assert_eq!(ask(INSIDE, 1), Ok(0.0));
+    assert_eq!(ask(PLAYER_REFERENCE, 1), Ok(1.0));
+    assert_eq!(
+        facts.activity(FormId(OUTSIDE), Activity::CombatState),
+        Some(2.0)
+    );
+    assert_eq!(ask(OUTSIDE, 1), Ok(0.0));
+    for bad in [
+        "in-combat.200=2",
+        "combat-state.14=3",
+        "ignoring-combat.201=-1",
+    ] {
+        assert!(scenario::console_scenario(&[bad]).is_err());
+    }
+    assert!(scenario::console_scenario(&["combat-state.14=1", "combat-state.14=0"]).is_err());
+}
+
+#[test]
+fn location_comparisons_are_scoped_to_the_actor_kind_and_location() {
+    let sources = sources();
+    let mut live = RuntimeConditions::default();
+    let player = FormId(PLAYER_REFERENCE);
+    let location = FormId(TOWN);
+    let c = live.inputs_mut().activity_mut();
+    c.editor_matches.insert((player, location), true);
+    c.current_matches.insert((player, location), true);
+    let scenario = scenario::console_scenario(&["editor-match.14.106=0", "current-match.14.107=0"])
+        .unwrap()
+        .unwrap();
+    let facts = EngineFacts::new(&sources.connection, None, None)
+        .with_providers(&live)
+        .with_scenario(scenario);
+    assert_eq!(facts.is_placed_in_location(player, location), Some(false));
+    assert_eq!(facts.is_in_location(player, location), Some(true));
+    assert_eq!(facts.is_in_location(player, FormId(HOLD)), Some(false));
+    assert_eq!(facts.is_placed_in_location(player, FormId(HOLD)), None);
+    assert_eq!(facts.placed_location(player), None);
+    assert_eq!(
+        facts.is_placed_in_location(FormId(INSIDE), location),
+        Some(true)
+    );
+    live.inputs_mut().remove_reference(player);
+    let c = live.inputs_mut().activity_mut();
+    assert!(c.current_matches.is_empty() && c.editor_matches.is_empty());
+}
+
+#[test]
 fn a_supplied_combat_target_changes_only_the_observed_actors_activity() {
     let sources = sources();
     insert(&sources.connection, OUTSIDE, "ACHR", vec![]);
