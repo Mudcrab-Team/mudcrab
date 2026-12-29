@@ -156,6 +156,99 @@ struct SlotLighting {
     ambient_cube: [[u8; 3]; 6],
 }
 
+/// One value a weather record did not publish: the row and the day part.
+pub type LightingGap = (&'static str, TimeOfDay);
+
+/// `row (DayPart)`, as the reports name a gap.
+pub fn gap_label((row, time): LightingGap) -> String {
+    format!("{row} ({time:?})")
+}
+
+/// The gate of the weather's sun and ambient colour: the `NAM0` Sunlight colour and the `DALC`
+/// block of all four day parts, or every one the record lacks. Nothing is mixed from a part of
+/// them. [`WeatherSky::lighting_at`] and [`distant_tree_light`] both pass through it.
+// STAND-IN(#1007): one missing value drops the sun and the ambient together.
+fn slot_lighting(weather: &Weather) -> Result<[SlotLighting; 4], Vec<LightingGap>> {
+    let mut gaps = Vec::new();
+    let slots = TimeOfDay::ALL.map(|time| {
+        let sunlight = weather.color("sunlight", time);
+        let dalc = weather.directional_ambient.get(&time);
+        if sunlight.is_none() {
+            gaps.push(("sunlight", time));
+        }
+        if dalc.is_none() {
+            gaps.push(("DALC", time));
+        }
+        Some(SlotLighting {
+            sunlight: sunlight?,
+            ambient_cube: dalc?.colors,
+        })
+    });
+    match slots {
+        [Some(sunrise), Some(day), Some(sunset), Some(night)] => Ok([sunrise, day, sunset, night]),
+        _ => Err(gaps),
+    }
+}
+
+/// Four colours in the order of [`TimeOfDay::ALL`], mixed by the day-part weights as 8-bit sRGB.
+fn mix_colours(colours: [[u8; 3]; 4], weights: SlotWeights) -> Color {
+    let channel = |index: usize| {
+        let sum: f32 = colours
+            .iter()
+            .zip(weights)
+            .map(|(colour, weight)| weight * f32::from(colour[index]))
+            .sum();
+        sum / 255.0
+    };
+    Color::srgb(channel(0), channel(1), channel(2))
+}
+
+/// The two colours the `DistantTree` billboards read, mixed at one hour.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DistantTreeLight {
+    /// `NAM0` Sunlight (RF-S9-B3-26).
+    pub sunlight: Color,
+    /// `NAM0` Ambient (RF-S9-B3-27).
+    pub ambient: Color,
+}
+
+/// The `DistantTree` light of `weather` at a game hour. It passes the same gate as the near sun and
+/// ambient, and it also needs the `NAM0` Ambient colour of all four day parts. A record that lacks
+/// any of these values gives no light, and the error names each one, so no caller can show a mix of
+/// only a part of the rows.
+pub fn distant_tree_light(
+    weather: &Weather,
+    timing: SunTiming,
+    hour: f64,
+) -> Result<DistantTreeLight, Vec<LightingGap>> {
+    let near = slot_lighting(weather);
+    let ambient = TimeOfDay::ALL.map(|time| weather.color("ambient", time));
+    match (near, ambient) {
+        (Ok(slots), [Some(sunrise), Some(day), Some(sunset), Some(night)]) => {
+            let weights = slot_weights(hour, timing);
+            Ok(DistantTreeLight {
+                sunlight: mix_colours(slots.map(|slot| slot.sunlight), weights),
+                ambient: mix_colours([sunrise, day, sunset, night], weights),
+            })
+        }
+        (near, ambient) => {
+            let mut gaps = match near {
+                // Only an Ambient colour is missing.
+                Ok(_) => Vec::new(),
+                Err(gaps) => gaps,
+            };
+            gaps.extend(
+                TimeOfDay::ALL
+                    .into_iter()
+                    .zip(ambient)
+                    .filter(|(_, colour)| colour.is_none())
+                    .map(|(time, _)| ("ambient", time)),
+            );
+            Err(gaps)
+        }
+    }
+}
+
 /// One `FNAM` fog distance set (day or night).
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct FogSet {
@@ -250,28 +343,9 @@ impl WeatherSky {
             (true, Some(day), Some(night)) => Some([day, night]),
             _ => None,
         };
-        let mut lighting_omissions = Vec::new();
-        let mut lighting = Vec::with_capacity(4);
-        for time in TimeOfDay::ALL {
-            let sunlight = weather.color("sunlight", time);
-            let dalc = weather.directional_ambient.get(&time);
-            if sunlight.is_none() {
-                lighting_omissions.push(format!("sunlight ({time:?})"));
-            }
-            if dalc.is_none() {
-                lighting_omissions.push(format!("DALC ({time:?})"));
-            }
-            if let (Some(sunlight), Some(dalc)) = (sunlight, dalc) {
-                lighting.push(SlotLighting {
-                    sunlight,
-                    ambient_cube: dalc.colors,
-                });
-            }
-        }
-        // All four slots are present exactly when no value was omitted.
-        let lighting = match lighting.as_slice() {
-            &[sunrise, day, sunset, night] => Some([sunrise, day, sunset, night]),
-            _ => None,
+        let (lighting, lighting_omissions) = match slot_lighting(weather) {
+            Ok(slots) => (Some(slots), Vec::new()),
+            Err(gaps) => (None, gaps.into_iter().map(gap_label).collect()),
         };
         Ok(Self {
             form_id,
@@ -344,15 +418,7 @@ impl WeatherSky {
         let slots = self.lighting.as_ref()?;
         let weights = slot_weights(hour, self.timing);
         let mix = |pick: &dyn Fn(&SlotLighting) -> [u8; 3]| {
-            let channel = |index: usize| {
-                let sum: f32 = slots
-                    .iter()
-                    .zip(weights)
-                    .map(|(slot, weight)| weight * f32::from(pick(slot)[index]))
-                    .sum();
-                sum / 255.0
-            };
-            Color::srgb(channel(0), channel(1), channel(2))
+            mix_colours(slots.map(|slot| pick(&slot)), weights)
         };
         Some(WeatherLighting {
             sunlight: mix(&|slot| slot.sunlight),

@@ -17,7 +17,7 @@ use crate::{
         IngestionSelection, StagedOutput, StagingJournal, asset_configuration_hash_for_schema,
         body_compose_inputs, can_reuse_meshes, can_reuse_scripts_and_archives, configuration_hash,
         configuration_hash_for_schema, current_configuration_hash_for_schema, default_gait_inputs,
-        hash_bytes, hash_file, link_or_copy, load_staged_outputs,
+        hard_link_warning, hash_bytes, hash_file, link_or_copy, load_staged_outputs,
     },
     compose::{self, BodyPart, BodyPartKind},
     config::{PipelineConfig, TextureEncoder},
@@ -118,6 +118,12 @@ pub struct PipelineReport {
     /// Wall time of the object LOD stage, included in `lod_elapsed_ms`.
     #[serde(default)]
     pub object_lod_elapsed_ms: u128,
+    /// Retail tree LOD chunks published this run (separate from terrain and object chunks).
+    #[serde(default)]
+    pub tree_lod_chunks: u64,
+    /// Wall time of the tree LOD stage, included in `lod_elapsed_ms`.
+    #[serde(default)]
+    pub tree_lod_elapsed_ms: u128,
     /// Wall time of package publication, including seals/verification when replacing
     /// an output. Excludes subsequent ingestion-cache persistence and pruning.
     #[serde(default)]
@@ -485,6 +491,16 @@ impl AssetPipeline {
             .wrap_err_with(|| format!("failed to create {}", staging.join("vfs").display()))?;
         if config.resume_staging.is_some() {
             invalidate_staged_generated_outputs(&staging)?;
+        }
+        // Publication links staging into a sibling of the output, and cache persistence links it
+        // into the cache directory. One warning covers both.
+        if let Some(output_parent) = config.output_dir.parent()
+            && let Some(message) = [output_parent, &config.ingestion_cache_dir()]
+                .into_iter()
+                .find_map(|destination| hard_link_warning(&staging, destination))
+        {
+            send_notice(&progress_tx, ProgressStage::Discovering, None, &message).await;
+            manifest_notices.push(message);
         }
 
         // A run that stops keeps its staging folder, whether it failed or was interrupted: the
@@ -1911,27 +1927,6 @@ impl AssetPipeline {
         report.phase_elapsed_ms.insert(
             "database_asset_integration".into(),
             integration_started.elapsed().as_millis(),
-        );
-        let runtime_support_started = Instant::now();
-        let runtime_path = staging.join("scripts/papyrus_runtime.luau");
-        if let Some(parent) = runtime_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        // The output tree holds hard links (a `vfs` entry and its cache blob, a runtime texture
-        // and its sRGB alias), so every writer replaces its path instead of writing through it.
-        if runtime_path.exists() {
-            fs::remove_file(&runtime_path)?;
-        }
-        fs::write(
-            &runtime_path,
-            include_str!("../../shared/src/papyrus_runtime.luau"),
-        )?;
-        report
-            .artifacts
-            .push(PathBuf::from("scripts/papyrus_runtime.luau"));
-        report.phase_elapsed_ms.insert(
-            "runtime_support".into(),
-            runtime_support_started.elapsed().as_millis(),
         );
         let artifact_validation_started = Instant::now();
         send(
@@ -4138,7 +4133,8 @@ pub(crate) fn validate_artifacts(
     // A listed object LOD chunk that is missing or damaged fails the package, as a damaged
     // terrain chunk does. A pack without object LOD reads nothing here beyond the database table
     // list.
-    crate::lod::objects::validate_object_lod_package(staging)
+    crate::lod::objects::validate_object_lod_package(staging)?;
+    crate::lod::trees::validate_tree_lod_package(staging)
 }
 
 /// Checks one generated artifact. `lua` is the compiler for Luau scripts, created on first use so
@@ -4231,6 +4227,16 @@ pub(crate) fn validate_artifact(
         {
             crate::lod::objects::validate_object_glb(&fs::read(&path)?)
                 .wrap_err_with(|| format!("invalid object LOD chunk {}", path.display()))?;
+        }
+        Some("bin")
+            if relative.starts_with("lod")
+                && relative
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("trees_")) =>
+        {
+            shared::lod::decode_tree_block(&fs::read(&path)?)
+                .wrap_err_with(|| format!("invalid tree LOD chunk {}", path.display()))?;
         }
         Some("glb") => {
             // Only the 12-byte GLB header is checked, so only the header is read.
@@ -5993,6 +5999,23 @@ async fn compile_lod_chunks_inline(
     } else {
         crate::lod::object_stage::ObjectLodStage::default()
     };
+    let tree_lod = if compiled_worlds > 0 {
+        let started = Instant::now();
+        let stage = crate::lod::tree_stage::build_tree_lod(config, staging, &connection, plugins)?;
+        report.tree_lod_chunks = stage.chunks.len() as u64;
+        report.tree_lod_elapsed_ms = started.elapsed().as_millis();
+        report.notices.extend(stage.notices.iter().cloned());
+        report.lod_warnings.extend(stage.warnings.iter().cloned());
+        report
+            .artifacts
+            .extend(stage.chunks.iter().map(|(path, _)| PathBuf::from(path)));
+        report
+            .artifacts
+            .extend(stage.atlases.iter().map(|(path, _)| PathBuf::from(path)));
+        stage
+    } else {
+        crate::lod::tree_stage::TreeLodStage::default()
+    };
     if compiled_worlds > 0 {
         report.artifacts.push(PathBuf::from("lod-manifest.json"));
         terrain_reconciliation.objects_recorded_worlds =
@@ -6036,6 +6059,10 @@ async fn compile_lod_chunks_inline(
             object_chunk_inputs: object_lod.chunks.iter().cloned().collect(),
             object_atlases: object_lod.atlases.iter().cloned().collect(),
             object_normal_atlases: object_lod.normal_atlases.iter().cloned().collect(),
+            tree_chunks: tree_lod.chunks.len() as u64,
+            trees_compiler_version: tree_lod.compiler_version,
+            tree_chunk_inputs: tree_lod.chunks.iter().cloned().collect(),
+            tree_atlases: tree_lod.atlases.iter().cloned().collect(),
             reconciliation,
         };
         let bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -6073,12 +6100,13 @@ fn prune_stale_ingestion_blobs(cache_root: &Path, manifest: &ConversionManifest)
     }
     let mut live = BTreeSet::new();
     let mut live_sources = BTreeSet::new();
-    let mut live_reader_sources = BTreeMap::new();
+    let mut live_reader_sources: BTreeMap<String, u32> = BTreeMap::new();
     for entry in manifest.archives.values() {
         live_sources.insert(entry.source_hash.clone());
-        if entry.reader_version > 0 {
-            live_reader_sources.insert(entry.source_hash.clone(), entry.reader_version);
-        }
+        live_reader_sources
+            .entry(entry.source_hash.clone())
+            .and_modify(|version| *version = (*version).max(entry.reader_version))
+            .or_insert(entry.reader_version);
         for file in &entry.files {
             live.insert(file.hash.clone());
         }
@@ -6747,6 +6775,9 @@ fn verify_package_seal(
 
 /// Most stale backups one destination keeps a name for; past this, publication stops and asks
 /// for them to be deleted instead of growing the list without bound.
+/// Runtime copy that packs published before #787 carry. The engine embeds its own, so it is
+/// never written, hashed or copied; old packs may keep it.
+pub(crate) const LEGACY_PACK_RUNTIME: &str = "scripts/papyrus_runtime.luau";
 const MAX_PUBLICATION_LEFTOVERS: usize = 64;
 
 /// Previous packs a run published over and then could not delete. They are owned (this
@@ -6897,10 +6928,6 @@ fn validate_publication_package(backup: &Path) -> Result<()> {
             .contains(&manifest.schema_version),
         "backup has an unsupported conversion manifest"
     );
-    ensure!(
-        !manifest.entries.is_empty() || root.join("scripts/papyrus_runtime.luau").is_file(),
-        "backup has no converted or generated runtime artifacts"
-    );
     for entry in manifest.entries.values() {
         let path = resolve_asset_uri(&root, &root.join("conversion-manifest.json"), &entry.output)?;
         ensure!(
@@ -6920,6 +6947,16 @@ fn validate_publication_package(backup: &Path) -> Result<()> {
         ]
         .iter()
         .any(|name| root.join(name).exists());
+    // Packs published before #787 carry a runtime copy, which alone counted as an artifact.
+    // An incomplete asset-only pack may have no converted entries when every conversion failed
+    // with `fail_fast` disabled.
+    ensure!(
+        !manifest.entries.is_empty()
+            || has_world
+            || !manifest.complete
+            || root.join(LEGACY_PACK_RUNTIME).is_file(),
+        "backup has no converted or generated runtime artifacts"
+    );
     if has_world {
         let database = Connection::open_with_flags(
             root.join("skyrim_world.db"),
@@ -7943,6 +7980,10 @@ mod tests {
                 object_chunk_inputs: BTreeMap::new(),
                 object_atlases: BTreeMap::new(),
                 object_normal_atlases: BTreeMap::new(),
+                tree_chunks: 0,
+                trees_compiler_version: 0,
+                tree_chunk_inputs: BTreeMap::new(),
+                tree_atlases: BTreeMap::new(),
                 reconciliation: None,
             };
             Proof {
@@ -8784,12 +8825,42 @@ mod tests {
         let terrain_textures = data.join("textures/terrain").join(&world);
         fs::write(terrain_textures.join(format!("{stem}.dds")), &map).unwrap();
         fs::write(terrain_textures.join(format!("{stem}_n.dds")), &map).unwrap();
+        let tree_meshes = data.join(format!("meshes/terrain/{world}/trees"));
+        let tree_textures = data.join(format!("textures/terrain/{world}/trees"));
+        fs::create_dir_all(&tree_meshes).unwrap();
+        fs::create_dir_all(&tree_textures).unwrap();
+        let mut lst = Vec::new();
+        lst.extend_from_slice(&1i32.to_le_bytes());
+        lst.extend_from_slice(&9i32.to_le_bytes());
+        for value in [400.0f32, 1200.0, 0.1, 0.2, 0.3, 0.4] {
+            lst.extend_from_slice(&value.to_le_bytes());
+        }
+        lst.extend_from_slice(&0u32.to_le_bytes());
+        fs::write(tree_meshes.join(format!("{world}.lst")), lst).unwrap();
+        let mut btt = Vec::new();
+        btt.extend_from_slice(&1i32.to_le_bytes());
+        btt.extend_from_slice(&9i32.to_le_bytes());
+        btt.extend_from_slice(&1i32.to_le_bytes());
+        for value in [
+            x as f32 * 4096.0 + 100.0,
+            y as f32 * 4096.0 + 200.0,
+            10.0,
+            0.5,
+            1.0,
+        ] {
+            btt.extend_from_slice(&value.to_le_bytes());
+        }
+        btt.extend_from_slice(&0x0001_37C9u32.to_le_bytes());
+        btt.extend_from_slice(&[0u8; 8]);
+        fs::write(tree_meshes.join(format!("{world}.4.{x}.{y}.btt")), btt).unwrap();
+        fs::write(tree_textures.join(format!("{world}treelod.dds")), &map).unwrap();
         config.terrain_lod_source = crate::config::TerrainLodSource::Retail;
 
         let check = |root: &Path, report: &PipelineReport| {
             assert!(report.complete, "{:?}", report.warnings);
             assert!(!root.join(CHECKPOINT_DIR).exists());
             assert_eq!(report.object_lod_chunks, 1, "{:?}", report.lod_warnings);
+            assert_eq!(report.tree_lod_chunks, 1, "{:?}", report.lod_warnings);
             let manifest: LodManifest =
                 serde_json::from_slice(&fs::read(root.join("lod-manifest.json")).unwrap()).unwrap();
             assert_eq!(manifest.object_chunks, 1);
@@ -8821,6 +8892,18 @@ mod tests {
                 manifest.objects_compiler_version,
                 crate::lod::objects::OBJECT_COMPILER_VERSION
             );
+            assert_eq!(manifest.tree_chunks, 1);
+            assert_eq!(manifest.tree_chunk_inputs.len(), 1);
+            assert_eq!(manifest.tree_atlases.len(), 1);
+            let (tree_atlas_path, tree_atlas_hash) = manifest.tree_atlases.iter().next().unwrap();
+            assert_eq!(
+                &hash_file(&root.join(tree_atlas_path)).unwrap(),
+                tree_atlas_hash
+            );
+            assert_eq!(
+                manifest.trees_compiler_version,
+                crate::lod::trees::TREE_COMPILER_VERSION
+            );
             let database = Connection::open(root.join("skyrim_world.db")).unwrap();
             let (path, hash): (String, String) = database
                 .query_row(
@@ -8830,8 +8913,17 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(hash_file(&root.join(&path)).unwrap(), hash);
+            let (tree_path, tree_hash): (String, String) = database
+                .query_row(
+                    "SELECT payload_path, content_hash FROM lod_tree_chunks",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(hash_file(&root.join(&tree_path)).unwrap(), tree_hash);
             // The package check the pipeline ran passes now and fails on a damaged chunk.
             crate::lod::objects::validate_object_lod_package(root).unwrap();
+            crate::lod::trees::validate_tree_lod_package(root).unwrap();
             let mut bytes = fs::read(root.join(&path)).unwrap();
             let last = bytes.len() - 1;
             bytes[last] ^= 0xff;
@@ -8852,6 +8944,24 @@ mod tests {
             fs::create_dir_all(target.parent().unwrap()).unwrap();
             fs::write(target, bytes).unwrap();
             assert!(crate::lod::objects::validate_object_lod_package(&damaged).is_err());
+
+            let tree_atlas_path: String = database
+                .query_row("SELECT payload_path FROM lod_tree_atlases", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            let tree_atlas_target = damaged.join(&tree_atlas_path);
+            fs::create_dir_all(tree_atlas_target.parent().unwrap()).unwrap();
+            fs::copy(root.join(&tree_atlas_path), &tree_atlas_target).unwrap();
+            let mut tree_bytes = fs::read(root.join(&tree_path)).unwrap();
+            let tree_target = damaged.join(&tree_path);
+            fs::create_dir_all(tree_target.parent().unwrap()).unwrap();
+            fs::write(&tree_target, &tree_bytes).unwrap();
+            crate::lod::trees::validate_tree_lod_package(&damaged).unwrap();
+            let tree_last = tree_bytes.len() - 1;
+            tree_bytes[tree_last] ^= 0xff;
+            fs::write(&tree_target, tree_bytes).unwrap();
+            assert!(crate::lod::trees::validate_tree_lod_package(&damaged).is_err());
         };
 
         // A normal conversion of the same Data builds the chunks.
@@ -12544,7 +12654,7 @@ mod tests {
         drain.await.unwrap();
         assert_eq!(first.converted, 2);
         assert!(output.join("scripts/one.luau").is_file());
-        assert!(output.join("scripts/papyrus_runtime.luau").is_file());
+        assert!(!output.join("scripts/papyrus_runtime.luau").exists());
 
         let (tx, mut rx) = mpsc::channel(64);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -16159,6 +16269,21 @@ mod tests {
         fs::create_dir_all(&dead_packs).unwrap();
         fs::write(live_packs.join(format!("{dead}.pack")), b"live pack").unwrap();
         fs::write(dead_packs.join(format!("{dead}.pack")), b"stale pack").unwrap();
+        let cache_root = directory.path().join(".ingestion-cache");
+        let retired_ba2_v2 = crate::archive::legacy_recipe_pack(
+            &cache_root,
+            &"00".repeat(32),
+            "runtime-english-v2",
+            0,
+            b"retired ba2 pack",
+        );
+        let current_ba2_v4 = crate::archive::legacy_recipe_pack(
+            &cache_root,
+            &"00".repeat(32),
+            IngestionSelection::RuntimeEnglishV1.recipe(),
+            0,
+            b"current ba2 pack",
+        );
 
         let mut manifest = ConversionManifest::default();
         manifest.archives.insert(
@@ -16175,11 +16300,7 @@ mod tests {
                 reader_version: 0,
             },
         );
-        prune_stale_ingestion_blobs(
-            directory.path().join(".ingestion-cache").as_path(),
-            &manifest,
-        )
-        .unwrap();
+        prune_stale_ingestion_blobs(cache_root.as_path(), &manifest).unwrap();
 
         assert!(cache.join(&live).is_file());
         assert!(cache.join(format!("{live}.1")).is_file());
@@ -16188,6 +16309,14 @@ mod tests {
         assert!(cache.join("probe.tmp").is_file());
         assert!(live_packs.join(format!("{dead}.pack")).is_file());
         assert!(!dead_packs.parent().unwrap().exists());
+        assert!(
+            !retired_ba2_v2.exists(),
+            "retired BA2 v2 pack should be pruned for live reader_version == 0"
+        );
+        assert!(
+            current_ba2_v4.is_file(),
+            "current BA2 v4 pack should be kept"
+        );
     }
 
     #[tokio::test]

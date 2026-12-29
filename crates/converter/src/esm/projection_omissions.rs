@@ -31,6 +31,8 @@ pub enum OmissionCategory {
     LightMissingData,
     /// A `LIGH` whose `DATA` is too short for the row's required fields gets no `lights` row.
     LightShortData,
+    /// A `LIGH` whose `DATA` falloff is NaN or infinite gets no `lights` row.
+    LightNonFiniteFalloff,
     /// A GRAS with missing or short DATA keeps its readable scalars and identity/model.
     GrassUnusableData,
     /// A placed record without a readable DATA transform keeps only its canonical row.
@@ -68,8 +70,17 @@ pub enum OmissionCategory {
     EmittanceRegionNoWeather,
     /// An `XEMI` target `REGN` whose weather has no Effect Lighting colours.
     EmittanceWeatherNoLighting,
+    /// A `CELL`'s `XCLW` held an unset or non-finite marker (non-finite or `>= +2^31`, such as `FLT_MAX`), so `water_height` was omitted as `NULL`.
+    CellWaterHeightMarker,
     /// An `XEMI` target that is neither a `LIGH` nor a `REGN`.
     EmittanceTargetWrongType,
+    /// A `PERK` whose top-level `DATA` is present with a length other than 5 bytes gets no perk row.
+    PerkUnusableData,
+    /// A `PERK` effect (`PRKE`..`PRKF`) whose payload or entry-point parameters could not be decoded.
+    PerkEffectUndecoded,
+    /// An authored non-zero FormID link in a `PERK` (`NNAM`, quest/ability `DATA`, or `CTDA`)
+    /// cleared to `NULL` because its target was absent, deleted, or had the wrong record type.
+    PerkClearedLink,
 }
 
 impl OmissionCategory {
@@ -78,6 +89,7 @@ impl OmissionCategory {
         match self {
             Self::LightMissingData => "light_missing_data",
             Self::LightShortData => "light_short_data",
+            Self::LightNonFiniteFalloff => "light_non_finite_falloff",
             Self::GrassUnusableData => "grass_unusable_data",
             Self::ReferenceUnusableData => "reference_unusable_data",
             Self::ReferenceMissingBase => "reference_missing_base",
@@ -92,11 +104,15 @@ impl OmissionCategory {
             Self::OccluderUnusableLinks => "occluder_unusable_links",
             Self::LightingTemplateUnusableData => "lighting_template_unusable_data",
             Self::RaceUnreadableAuthoring => "race_unreadable_authoring",
+            Self::CellWaterHeightMarker => "cell_water_height_marker",
             Self::EmittanceTargetAbsent => "emittance_target_absent",
             Self::EmittanceLightUnusableData => "emittance_light_unusable_data",
             Self::EmittanceRegionNoWeather => "emittance_region_no_weather",
             Self::EmittanceWeatherNoLighting => "emittance_weather_no_lighting",
             Self::EmittanceTargetWrongType => "emittance_target_wrong_type",
+            Self::PerkUnusableData => "perk_unusable_data",
+            Self::PerkEffectUndecoded => "perk_effect_undecoded",
+            Self::PerkClearedLink => "perk_cleared_link",
         }
     }
 
@@ -109,9 +125,12 @@ impl OmissionCategory {
     /// race stay data loss until retail evidence shows they are authored absences (unverified).
     pub fn severity(self) -> Severity {
         match self {
-            Self::LandMissingHeights | Self::WorldspaceMissingEditorId => Severity::Omitted,
+            Self::LandMissingHeights
+            | Self::WorldspaceMissingEditorId
+            | Self::CellWaterHeightMarker => Severity::Omitted,
             Self::LightMissingData
             | Self::LightShortData
+            | Self::LightNonFiniteFalloff
             | Self::GrassUnusableData
             | Self::ReferenceUnusableData
             | Self::ReferenceMissingBase
@@ -123,7 +142,10 @@ impl OmissionCategory {
             | Self::OccluderUnusableGeometry
             | Self::OccluderUnusableLinks
             | Self::LightingTemplateUnusableData
-            | Self::RaceUnreadableAuthoring => Severity::DataLoss,
+            | Self::RaceUnreadableAuthoring
+            | Self::PerkUnusableData
+            | Self::PerkEffectUndecoded
+            | Self::PerkClearedLink => Severity::DataLoss,
             Self::EmittanceTargetAbsent
             | Self::EmittanceLightUnusableData
             | Self::EmittanceRegionNoWeather

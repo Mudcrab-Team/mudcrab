@@ -1682,8 +1682,9 @@ async fn adapter10_metadata_rebuild_preserves_original_assets_and_saved_addons_a
     let source_database_hash =
         converter::cache::hash_file(&source.join("skyrim_world.db")).unwrap();
     let runtime_path = "scripts/papyrus_runtime.luau";
-    let original_runtime = fs::read(source.join(runtime_path)).unwrap();
-    let original_runtime_hash = converter::cache::hash_bytes(&original_runtime);
+    let original_runtime: &[u8] = b"-- stale pre-#787 pack copy\n";
+    fs::create_dir_all(source.join("scripts")).unwrap();
+    fs::write(source.join(runtime_path), original_runtime).unwrap();
     let original_documents = json!([original_bytes]);
     fs::write(
         &addon,
@@ -1722,14 +1723,8 @@ async fn adapter10_metadata_rebuild_preserves_original_assets_and_saved_addons_a
         );
         assert_eq!(provenance["retained_asset_record_reader"], identity);
         assert_eq!(provenance["retained_asset_schema_json"], original_documents);
-        assert_eq!(
-            provenance["retained_asset_hashes"][runtime_path],
-            original_runtime_hash
-        );
-        assert_eq!(
-            fs::read(output.join(runtime_path)).unwrap(),
-            original_runtime
-        );
+        assert!(provenance["retained_asset_hashes"][runtime_path].is_null());
+        assert!(!output.join(runtime_path).exists());
         assert_eq!(
             canonical_fields(output, 0x0300_1820),
             custom_fields("CustomBefore", 0x1801u32.to_le_bytes().to_vec())
@@ -1772,8 +1767,7 @@ async fn metadata_rebuilds_replay_saved_addons_and_preserve_original_asset_produ
     );
     let original_reader = json_artifact(&original, "record-reader.json");
     let runtime_path = "scripts/papyrus_runtime.luau";
-    let original_runtime = fs::read(original.join(runtime_path)).unwrap();
-    let original_runtime_hash = converter::cache::hash_bytes(&original_runtime);
+    assert!(!original.join(runtime_path).exists());
     let original_schema_json = serde_json::to_value(vec![original_bytes]).unwrap();
 
     // Invocation files may change after publication; replay must use saved producing bytes.
@@ -1854,14 +1848,8 @@ async fn metadata_rebuilds_replay_saved_addons_and_preserve_original_asset_produ
             manifest["asset_configuration_hashes"],
             original_manifest["asset_configuration_hashes"]
         );
-        assert_eq!(
-            fs::read(output.join(runtime_path)).unwrap(),
-            original_runtime
-        );
-        assert_eq!(
-            provenance["retained_asset_hashes"][runtime_path],
-            original_runtime_hash
-        );
+        assert!(!output.join(runtime_path).exists());
+        assert!(provenance["retained_asset_hashes"][runtime_path].is_null());
     }
     assert!(
         json_artifact(&opaque, "conversion-manifest.json")["schema_addons"]

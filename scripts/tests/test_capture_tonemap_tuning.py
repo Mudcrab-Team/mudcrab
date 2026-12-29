@@ -59,7 +59,7 @@ class CaptureEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
-        self.root = Path(self.temporary.name)
+        self.root = Path(self.temporary.name).resolve()
         self.image = self.root / "capture.png"
         self.image.write_bytes(png())
         self.camera, self.receipt = camera_and_receipt()

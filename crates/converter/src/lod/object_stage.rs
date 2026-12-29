@@ -159,18 +159,25 @@ pub(crate) enum Provider {
 }
 
 /// Normalises an archive entry path: lowercase, forward slashes.
-fn normal(path: &Path) -> String {
+pub(crate) fn normal(path: &Path) -> String {
     path.to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase()
 }
 
 /// Whether an archive entry (by its original name) is under a terrain folder, the only place retail
-/// object LOD files live. Filtering by name first keeps an archive whose unrelated entries collide
-/// searchable.
-fn is_terrain_entry_name(name: &str) -> bool {
+/// object and tree LOD files live. Filtering by name first keeps an archive whose unrelated entries
+/// collide searchable.
+pub(crate) fn is_terrain_entry_name(name: &str) -> bool {
     let name = name.replace('\\', "/").to_ascii_lowercase();
     name.starts_with("meshes/terrain/") || name.starts_with("textures/terrain/")
+}
+
+fn is_reconcile_entry_name(name: &str) -> bool {
+    let name = name.replace('\\', "/").to_ascii_lowercase();
+    name.starts_with("meshes/terrain/")
+        || name.starts_with("textures/terrain/")
+        || name.starts_with("lodsettings/")
 }
 
 /// Finds the files `wanted` accepts in loose files and archives of `data`. Loose files win over
@@ -180,8 +187,30 @@ pub(crate) fn providers(
     data: &Path,
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<(BTreeMap<String, Vec<Provider>>, FileIndex)> {
-    let mut found: BTreeMap<String, Vec<Provider>> = BTreeMap::new();
-    let mut index = FileIndex::default();
+    providers_in(data, wanted, is_terrain_entry_name, &["meshes", "textures"])
+}
+
+/// Like [`providers`], also searching `lodsettings/` in archives and loose files so
+/// reconciliation can detect shipped `.lod` settings files alongside terrain blocks.
+pub(crate) fn reconcile_providers(
+    data: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<(BTreeMap<String, Vec<Provider>>, FileIndex)> {
+    providers_in(
+        data,
+        wanted,
+        is_reconcile_entry_name,
+        &["meshes", "textures", "lodsettings"],
+    )
+}
+
+/// Lists every BSA in `data` in name order, then searches them and the loose `roots`.
+fn providers_in(
+    data: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+    archive_filter: fn(&str) -> bool,
+    roots: &[&str],
+) -> Result<(BTreeMap<String, Vec<Provider>>, FileIndex)> {
     let mut archives: Vec<PathBuf> = fs::read_dir(data)
         .wrap_err_with(|| format!("cannot read the game data folder {}", data.display()))?
         .map(|entry| entry.map(|entry| entry.path()))
@@ -193,6 +222,33 @@ pub(crate) fn providers(
         })
         .collect();
     archives.sort();
+    providers_in_archives_with(data, &archives, wanted, archive_filter, roots)
+}
+
+/// Like [`providers`], restricted to the given active BSA list plus loose files under `data`.
+pub(crate) fn providers_in_archives(
+    data: &Path,
+    archives: &[PathBuf],
+    wanted: &dyn Fn(&str) -> bool,
+) -> Result<(BTreeMap<String, Vec<Provider>>, FileIndex)> {
+    providers_in_archives_with(
+        data,
+        archives,
+        wanted,
+        is_terrain_entry_name,
+        &["meshes", "textures"],
+    )
+}
+
+fn providers_in_archives_with(
+    data: &Path,
+    archives: &[PathBuf],
+    wanted: &dyn Fn(&str) -> bool,
+    archive_filter: fn(&str) -> bool,
+    roots: &[&str],
+) -> Result<(BTreeMap<String, Vec<Provider>>, FileIndex)> {
+    let mut found: BTreeMap<String, Vec<Provider>> = BTreeMap::new();
+    let mut index = FileIndex::default();
     for archive in archives {
         let name = archive
             .file_name()
@@ -200,7 +256,7 @@ pub(crate) fn providers(
             .ok_or_else(|| {
                 color_eyre::eyre::eyre!("archive path {} has no file name", archive.display())
             })?;
-        let paths = ArchiveExtractor::list_paths_with_filter(&archive, is_terrain_entry_name)
+        let paths = ArchiveExtractor::list_paths_with_filter(archive, archive_filter)
             .wrap_err_with(|| format!("cannot list archive {name}"))?;
         index.note_archive();
         for path in paths {
@@ -214,8 +270,8 @@ pub(crate) fn providers(
             }
         }
     }
-    // Loose files: walk the two terrain folders (found case-insensitively).
-    for root in ["meshes", "textures"] {
+    // Loose files: walk the selected roots (found case-insensitively).
+    for &root in roots {
         let mut stack = vec![(PathBuf::from(root), child_ci(data, root)?)];
         while let Some((relative, Some(directory))) = stack.pop() {
             for entry in fs::read_dir(&directory)? {
@@ -224,8 +280,12 @@ pub(crate) fn providers(
                 let relative = relative.join(&name);
                 let path = entry.path();
                 if path.is_dir() {
-                    // Only terrain trees can hold object LOD files.
-                    if relative.components().count() == 2 && name != "terrain" {
+                    // Settings files are direct children of `lodsettings`. A folder below it
+                    // holds none, and an unreadable one must not fail the whole listing. Only
+                    // terrain trees under `meshes`/`textures` can hold retail LOD files.
+                    if root == "lodsettings"
+                        || (relative.components().count() == 2 && name != "terrain")
+                    {
                         continue;
                     }
                     stack.push((relative, Some(path)));
@@ -264,7 +324,7 @@ type CopyRead = std::result::Result<(Vec<u8>, Vec<Provider>), String>;
 
 /// Reads the bytes of `relative` from its providers. `Ok(Err(..))` is a conflict: several
 /// providers hold different bytes, which this command does not resolve by guessing.
-fn read_provider_bytes(
+pub(crate) fn read_provider_bytes(
     relative: &str,
     options: &[Provider],
     extracted: &BTreeMap<PathBuf, PathBuf>,
@@ -303,11 +363,88 @@ fn read_provider_bytes(
     )))
 }
 
-fn describe(provider: &Provider) -> String {
+pub(crate) fn describe(provider: &Provider) -> String {
     match provider {
         Provider::Loose(_) => "a loose file".to_owned(),
         Provider::Archive { name, .. } => format!("archive {name}"),
     }
+}
+
+/// Extracts all archive providers in `found` into `scratch`, calling `verify_archive` first.
+pub(crate) fn extract_archive_providers(
+    found: &BTreeMap<String, Vec<Provider>>,
+    scratch: &Path,
+    verify_archive: &mut dyn FnMut(&str, &Path) -> Result<serde_json::Value>,
+) -> Result<(Vec<serde_json::Value>, BTreeMap<PathBuf, PathBuf>)> {
+    let used: BTreeSet<(String, PathBuf)> = found
+        .values()
+        .flatten()
+        .filter_map(|provider| match provider {
+            Provider::Archive { name, path } => Some((name.clone(), path.clone())),
+            Provider::Loose(_) => None,
+        })
+        .collect();
+    let mut sources = Vec::new();
+    let mut extracted: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for (name, path) in &used {
+        sources.push(verify_archive(name, path)?);
+        let root = scratch.join(format!("archive-{}", extracted.len()));
+        let wanted_here: BTreeSet<String> = found
+            .iter()
+            .filter(|(_, options)| {
+                options.iter().any(
+                    |provider| matches!(provider, Provider::Archive { path: p, .. } if p == path),
+                )
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        ArchiveExtractor::extract_matching_with_name_filter(
+            path,
+            &root,
+            is_terrain_entry_name,
+            |entry| wanted_here.contains(&normal(entry)),
+        )
+        .wrap_err_with(|| format!("failed to read from archive {name}"))?;
+        extracted.insert(path.clone(), root);
+    }
+    Ok((sources, extracted))
+}
+
+/// Reads and header-validates one retail DDS atlas file from `found`, recording its source receipt.
+pub(crate) fn read_valid_dds_from_providers(
+    found: &BTreeMap<String, Vec<Provider>>,
+    extracted: &BTreeMap<PathBuf, PathBuf>,
+    atlas_path: &str,
+    label: &str,
+    sources: &mut Vec<serde_json::Value>,
+) -> Result<Vec<u8>> {
+    let atlas_options = found
+        .get(atlas_path)
+        .ok_or_else(|| color_eyre::eyre::eyre!("{atlas_path} was listed and then lost"))?;
+    let (atlas_dds, atlas_providers) =
+        match read_provider_bytes(atlas_path, atlas_options, extracted)? {
+            Ok(read) => read,
+            Err(conflict) => bail!("refused: the {label} is ambiguous: {conflict}"),
+        };
+    let info = read_dds_info(&atlas_dds).map_err(|error| {
+        color_eyre::eyre::eyre!("refused: the {label} is not a valid DDS: {error}")
+    })?;
+    let atlas_length =
+        u64::try_from(atlas_dds.len()).wrap_err_with(|| format!("the {label} is too large"))?;
+    let header_length = u64::try_from(info.data_offset)
+        .wrap_err_with(|| format!("the {label} header is too large"))?;
+    ensure!(
+        info.expected_payload_bytes()
+            .and_then(|payload| header_length.checked_add(payload))
+            == Some(atlas_length),
+        "refused: the {label} DDS has the wrong length for its header"
+    );
+    sources.push(serde_json::json!({
+        "file": atlas_path,
+        "providers": atlas_providers.iter().map(describe).collect::<Vec<_>>(),
+        "sha256": hash_bytes(&atlas_dds),
+    }));
+    Ok(atlas_dds)
 }
 
 /// Reads the level-16 blocks and the object atlas of `world_file` from the game data.
@@ -383,73 +520,27 @@ pub(crate) fn read_retail(
     };
 
     // Every archive that provides a wanted file is checked by the caller before it is read.
-    let used: BTreeSet<(String, PathBuf)> = found
-        .values()
-        .flatten()
-        .filter_map(|provider| match provider {
-            Provider::Archive { name, path } => Some((name.clone(), path.clone())),
-            Provider::Loose(_) => None,
-        })
-        .collect();
-    let mut sources = Vec::new();
-    let mut extracted: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-    for (name, path) in &used {
-        sources.push(verify_archive(name, path)?);
-        let root = scratch.join(format!("archive-{}", extracted.len()));
-        let wanted_here: BTreeSet<String> = found
-            .iter()
-            .filter(|(_, options)| {
-                options.iter().any(
-                    |provider| matches!(provider, Provider::Archive { path: p, .. } if p == path),
-                )
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        ArchiveExtractor::extract_matching_with_name_filter(
-            path,
-            &root,
-            is_terrain_entry_name,
-            |entry| wanted_here.contains(&normal(entry)),
-        )
-        .wrap_err_with(|| format!("failed to read from archive {name}"))?;
-        extracted.insert(path.clone(), root);
-    }
+    let (mut sources, extracted) = extract_archive_providers(&found, scratch, verify_archive)?;
 
-    let mut read_atlas = |atlas_path: &str| -> Result<Vec<u8>> {
-        let atlas_options = found
-            .get(atlas_path)
-            .ok_or_else(|| color_eyre::eyre::eyre!("{atlas_path} was listed and then lost"))?;
-        let (atlas_dds, atlas_providers) =
-            match read_provider_bytes(atlas_path, atlas_options, &extracted)? {
-                Ok(read) => read,
-                Err(conflict) => bail!("refused: the object atlas is ambiguous: {conflict}"),
-            };
-        let info = read_dds_info(&atlas_dds).map_err(|error| {
-            color_eyre::eyre::eyre!("refused: the object atlas is not a valid DDS: {error}")
-        })?;
-        let atlas_length =
-            u64::try_from(atlas_dds.len()).wrap_err("the object atlas is too large")?;
-        let header_length =
-            u64::try_from(info.data_offset).wrap_err("the object atlas header is too large")?;
-        ensure!(
-            info.expected_payload_bytes()
-                .and_then(|payload| header_length.checked_add(payload))
-                == Some(atlas_length),
-            "refused: the object atlas DDS has the wrong length for its header"
-        );
-        sources.push(serde_json::json!({
-            "file": atlas_path,
-            "providers": atlas_providers.iter().map(describe).collect::<Vec<_>>(),
-            "sha256": hash_bytes(&atlas_dds),
-        }));
-
-        Ok(atlas_dds)
-    };
-    let atlas_dds = read_atlas(&atlas_path)?;
+    let atlas_dds = read_valid_dds_from_providers(
+        &found,
+        &extracted,
+        &atlas_path,
+        "object atlas",
+        &mut sources,
+    )?;
     let mut normal_paths = normal_names.iter().filter(|path| found.contains_key(*path));
     let normal_atlas_dds = normal_paths
         .next()
-        .map(|path| read_atlas(path))
+        .map(|path| {
+            read_valid_dds_from_providers(
+                &found,
+                &extracted,
+                path,
+                "object normal atlas",
+                &mut sources,
+            )
+        })
         .transpose()?;
     ensure!(
         normal_paths.next().is_none(),
@@ -654,14 +745,45 @@ pub(crate) fn build_object_lod(
         );
         return Ok(stage);
     }
-    let worlds: Vec<(u32, Option<String>, i32, i32)> = connection
-        .prepare(
-            "SELECT w.id, w.editor_id, w.lod_origin_x, w.lod_origin_y FROM worldspaces w \
-             WHERE w.lod_origin_x IS NOT NULL AND w.lod_origin_y IS NOT NULL \
-             AND EXISTS(SELECT 1 FROM lod_chunks c WHERE c.worldspace_id = w.id) ORDER BY w.id",
-        )?
+    const WRLD_PNAM_USE_LOD_DATA: i64 = 0x2;
+    let has_env_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='worldspace_environment')",
+        [],
+        |row| row.get(0),
+    )?;
+    // Child worldspaces with WRLD PNAM bit 0x2 (Use LOD Data, CommonLibSSE-NG
+    // TESWorldSpace::GetTerrainManager) inherit their parent's LOD at runtime.
+    let worlds_sql = if has_env_table {
+        "SELECT w.id, w.editor_id, w.lod_origin_x, w.lod_origin_y, w.parent_world, e.parent_flags \
+         FROM worldspaces w \
+         LEFT JOIN worldspace_environment e ON e.worldspace_id = w.id \
+         WHERE w.lod_origin_x IS NOT NULL AND w.lod_origin_y IS NOT NULL \
+         AND EXISTS(SELECT 1 FROM lod_chunks c WHERE c.worldspace_id = w.id) ORDER BY w.id"
+    } else {
+        "SELECT w.id, w.editor_id, w.lod_origin_x, w.lod_origin_y, w.parent_world, NULL AS parent_flags \
+         FROM worldspaces w \
+         WHERE w.lod_origin_x IS NOT NULL AND w.lod_origin_y IS NOT NULL \
+         AND EXISTS(SELECT 1 FROM lod_chunks c WHERE c.worldspace_id = w.id) ORDER BY w.id"
+    };
+    struct ObjectWorldRow {
+        id: u32,
+        editor_id: Option<String>,
+        origin_x: i32,
+        origin_y: i32,
+        parent_world: Option<u32>,
+        parent_flags: Option<i64>,
+    }
+    let mut statement = connection.prepare(worlds_sql)?;
+    let worlds: Vec<ObjectWorldRow> = statement
         .query_map([], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok(ObjectWorldRow {
+                id: row.get(0)?,
+                editor_id: row.get(1)?,
+                origin_x: row.get(2)?,
+                origin_y: row.get(3)?,
+                parent_world: row.get(4)?,
+                parent_flags: row.get(5)?,
+            })
         })?
         .collect::<std::result::Result<_, _>>()?;
     let scratch =
@@ -670,7 +792,20 @@ pub(crate) fn build_object_lod(
     let mut verify = |name: &str, path: &Path| -> Result<serde_json::Value> {
         Ok(serde_json::json!({ "archive": name, "path": path }))
     };
-    for (id, editor_id, origin_x, origin_y) in worlds {
+    for ObjectWorldRow {
+        id,
+        editor_id,
+        origin_x,
+        origin_y,
+        parent_world,
+        parent_flags,
+    } in worlds
+    {
+        if parent_world.is_some()
+            && matches!(parent_flags, Some(flags) if (flags & WRLD_PNAM_USE_LOD_DATA) != 0)
+        {
+            continue;
+        }
         let Some(editor_id) = editor_id else {
             stage.warnings.push(format!(
                 "object LOD skipped for worldspace {id:08X}: it has no editor id"
@@ -1343,5 +1478,47 @@ mod tests {
             )
             .unwrap();
         assert_eq!(tables, 0, "no object table for a pack without object LOD");
+    }
+
+    #[test]
+    fn child_worldspace_with_pnam_use_lod_data_skips_own_object_lod() {
+        let data = data_with(&[((0, -16), bto(0, -16, &[(0, 0, 1)]))]);
+        let child_meshes = data.path().join("Meshes/Terrain/ChildWorld/Objects");
+        let child_textures = data.path().join("textures/terrain/childworld/objects");
+        fs::create_dir_all(&child_meshes).unwrap();
+        fs::create_dir_all(&child_textures).unwrap();
+        fs::write(
+            child_meshes.join("ChildWorld.16.0.0.bto"),
+            bto(0, 0, &[(0, 0, 1)]),
+        )
+        .unwrap();
+        let dds = dummy_content::dds::generate(
+            &dummy_content::dds::Spec::new(dummy_content::dds::Format::X8R8G8B8, 8, 8),
+            &mut dummy_content::rng::Rng::new(0),
+        )
+        .unwrap();
+        fs::write(child_textures.join("childworld.objects.dds"), dds).unwrap();
+
+        let staging = tempfile::tempdir().unwrap();
+        let connection = staged(staging.path());
+        connection
+            .execute_batch(
+                "INSERT INTO worldspaces(id, editor_id, parent_world, flags, lod_origin_x, lod_origin_y) \
+                 VALUES (62, 'ChildWorld', 60, 0, 0, 0);
+                 INSERT INTO worldspace_environment(worldspace_id, parent_flags) VALUES (62, 2);
+                 INSERT INTO lod_chunks(worldspace_id, tier, anchor_x, anchor_y, payload_path, content_hash, bounds_min_x, bounds_min_y, bounds_min_z, bounds_max_x, bounds_max_y, bounds_max_z, source_cells) \
+                 VALUES (62, 16, 0, 0, 'lod/0000003e/16/cell_0_0.glb', 'h', 0, 0, 0, 1, 1, 1, '0,0');",
+            )
+            .unwrap();
+        let stage = build_object_lod(&config(data.path()), staging.path(), &connection).unwrap();
+        assert_eq!(stage.chunks.len(), 1);
+        let child_chunks: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM lod_object_chunks WHERE worldspace_id = 62",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(child_chunks, 0);
     }
 }

@@ -1,4 +1,6 @@
+import contextlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -42,6 +44,17 @@ class WorkspaceTests(unittest.TestCase):
     def git(self, *args):
         return workspace.git(self.repo, *args)
 
+    def test_git_status_in_a_build_leaves_the_index_unchanged(self):
+        # The engine build script watches the index and runs `git status`. A rewrite during
+        # the build makes the next `cargo run` recompile the engine (#1146).
+        index = self.repo / ".git" / "index"
+        os.utime(self.repo / "Cargo.toml", (1, 1))  # Stale stat data: git wants to refresh the index.
+        before = index.read_bytes()
+        with patch.dict(os.environ, {"GIT_OPTIONAL_LOCKS": "1"}), \
+                patch.object(self.ws, "build_key", return_value="compatible"):
+            self.assertEqual(self.ws.run_task(["git", "status", "--porcelain"], "campaign", 0), 0)
+        self.assertEqual(index.read_bytes(), before)
+
     def run_cargo(self, args, **kwargs):
         observed = []
         original_run = subprocess.run
@@ -56,7 +69,8 @@ class WorkspaceTests(unittest.TestCase):
             self.ws.cargo(args, None, 0, **kwargs)
         return observed[-1]
 
-    def cargo_env(self, args, label, extra_env=None, sccache="/fake/sccache", server_ok=True):
+    def cargo_env(self, args, label, extra_env=None, sccache="/fake/sccache", server_ok=True,
+                  normal_priority=False):
         """The environment the cargo child process receives."""
         # A developer's own wrapper or opt-out must not leak into these tests.
         clean = {key: value for key, value in os.environ.items()
@@ -76,7 +90,7 @@ class WorkspaceTests(unittest.TestCase):
                 patch.object(workspace.Workspace, "sccache_server_uses", return_value=server_ok), \
                 patch.object(self.ws, "build_key", return_value="compatible"), \
                 patch.object(workspace.subprocess, "run", side_effect=run):
-            self.ws.cargo(args, label, 0)
+            self.ws.cargo(args, label, 0, normal_priority=normal_priority)
         return seen[-1]
 
     def test_isolated_builds_share_compiled_crates_through_sccache(self):
@@ -129,6 +143,22 @@ class WorkspaceTests(unittest.TestCase):
     def test_run_and_opt_out_keep_normal_priority(self):
         self.assertEqual(self.run_cargo(["run", "--locked"])[:2], ["cargo", "run"])
         self.assertEqual(self.run_cargo(["test", "--locked"], normal_priority=True)[:2], ["cargo", "test"])
+
+    def test_normal_priority_clears_rustc_wrapper_and_skips_sccache(self):
+        isolated = self.cargo_env(["check", "--locked"], "share", normal_priority=True)
+        self.assertEqual(isolated["RUSTC_WRAPPER"], "")
+        self.assertNotIn("SCCACHE_DIR", isolated)
+        shared = self.cargo_env(["check", "--locked"], None, normal_priority=True)
+        self.assertEqual(shared["RUSTC_WRAPPER"], "")
+        no_sccache = self.cargo_env(["check", "--locked"], "share", {"MUDCRAB_NO_SCCACHE": "1"},
+                                    normal_priority=True)
+        self.assertEqual(no_sccache["RUSTC_WRAPPER"], "")
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            kept = self.cargo_env(["check", "--locked"], "share", {"RUSTC_WRAPPER": "/caller/wrapper"},
+                                  normal_priority=True)
+        self.assertEqual(kept["RUSTC_WRAPPER"], "/caller/wrapper")
+        self.assertIn("RUSTC_WRAPPER=/caller/wrapper", stderr.getvalue())
 
     def run_build(self, label=None, returncode=0):
         observed = []

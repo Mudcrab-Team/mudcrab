@@ -126,6 +126,7 @@ fn scan_bytes_observed(
     let mut topic = None;
     let mut parents = Vec::new();
     let mut damage = ScanDamage::default();
+    let mut last_position = None;
     loop {
         if position == end {
             let Some((parent_end, parent_cell, parent_world, parent_topic)) = parents.pop() else {
@@ -137,6 +138,13 @@ fn scan_bytes_observed(
             topic = parent_topic;
             continue;
         }
+        // Every frame must consume input (leaving a group above does not). Fail on a broken
+        // bound or offset step instead of looping forever.
+        debug_assert!(
+            last_position.is_none_or(|last| position > last),
+            "scanner made no progress at byte {position}"
+        );
+        last_position = Some(position);
         diagnostics.set_record(position as u64, None, None, None, "framing");
         if end - position < 24 {
             diagnostics.note("record", || {
@@ -412,6 +420,46 @@ mod tests {
     }
 
     /// Deflate validation checks its trailer as well as declared output length.
+    /// Group ends, short tails and bad group sizes must each leave the loop.
+    #[test]
+    fn group_boundaries_terminate_and_keep_siblings() {
+        let group = |size: usize, body: &[u8]| {
+            let mut bytes = frame(b"GRUP", 0, 0, body);
+            bytes[4..8].copy_from_slice(&u32::try_from(size).unwrap().to_le_bytes());
+            bytes
+        };
+        let record = frame(b"STAT", 1, 0, &[]);
+        let sibling = frame(b"STAT", 2, 0, &[]);
+        let ids = |bytes: &[u8]| {
+            let mut ids = Vec::new();
+            scan_bytes(
+                bytes,
+                &mut PluginDiagnostics::default(),
+                &mut |record, _| {
+                    ids.push(record.source_form_id);
+                },
+            );
+            ids
+        };
+
+        // An exact group, and an empty one, return to the parent.
+        let mut bytes = group(48, &record);
+        bytes.extend(group(24, &[]));
+        bytes.extend(&sibling);
+        assert_eq!(ids(&bytes), [1, 2]);
+
+        // A tail shorter than a header drops only the rest of its group.
+        let mut body = record.clone();
+        body.extend([0; 23]);
+        let mut bytes = group(24 + body.len(), &body);
+        bytes.extend(&sibling);
+        assert_eq!(ids(&bytes), [1, 2]);
+
+        // A group size below the header or past the end stops that level.
+        assert_eq!(ids(&group(23, &record)), [0; 0]);
+        assert_eq!(ids(&group(49, &record)), [0; 0]);
+    }
+
     #[test]
     fn compression_requires_complete_single_stream() {
         let mut encoder =

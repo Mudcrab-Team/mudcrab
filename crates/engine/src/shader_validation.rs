@@ -306,6 +306,13 @@ fn with_flags(mut defs: Definitions, names: &[&str]) -> Definitions {
     defs
 }
 
+fn without_flags(mut defs: Definitions, names: &[&str]) -> Definitions {
+    for name in names {
+        defs.remove(*name);
+    }
+    defs
+}
+
 fn variant(label: &str, defs: Definitions) -> (String, Definitions) {
     (label.to_owned(), defs)
 }
@@ -382,6 +389,77 @@ fn variants(relative: &str) -> Vec<(String, Definitions)> {
                 ],
             ),
         )],
+        "crates/engine/src/shaders/lod_tree_prepass.wgsl" => vec![
+            variant(
+                "depth prepass with alpha cutout and stipple fade (uv a)",
+                with_flags(
+                    without_flags(
+                        base.clone(),
+                        &["VERTEX_UVS_B", "STANDARD_MATERIAL_BASE_COLOR_UV_B"],
+                    ),
+                    &[
+                        "MAY_DISCARD",
+                        "PREPASS_FRAGMENT",
+                        "NORMAL_PREPASS",
+                        "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+                        "VERTEX_COLORS",
+                        "VERTEX_UVS_A",
+                    ],
+                ),
+            ),
+            variant(
+                "depth prepass with alpha cutout and stipple fade (uv b)",
+                with_flags(
+                    base.clone(),
+                    &[
+                        "MAY_DISCARD",
+                        "PREPASS_FRAGMENT",
+                        "NORMAL_PREPASS",
+                        "NORMAL_PREPASS_OR_DEFERRED_PREPASS",
+                        "VERTEX_COLORS",
+                        "VERTEX_UVS_B",
+                        "STANDARD_MATERIAL_BASE_COLOR_UV_B",
+                    ],
+                ),
+            ),
+            variant(
+                "shadow prepass without depth output",
+                with_flags(
+                    without_flags(base, &["VERTEX_UVS_B", "STANDARD_MATERIAL_BASE_COLOR_UV_B"]),
+                    &["MAY_DISCARD", "VERTEX_COLORS", "VERTEX_UVS_A"],
+                ),
+            ),
+        ],
+        "crates/engine/src/shaders/lod_tree.wgsl" => vec![
+            variant(
+                "tree billboard uncoloured",
+                without_flags(
+                    base.clone(),
+                    &[
+                        "VERTEX_COLORS",
+                        "VERTEX_UVS_B",
+                        "STANDARD_MATERIAL_BASE_COLOR_UV_B",
+                        "VERTEX_TANGENTS",
+                        "STANDARD_MATERIAL_NORMAL_MAP",
+                    ],
+                ),
+            ),
+            variant(
+                "tree billboard with uv and stipple fade",
+                with_flags(
+                    without_flags(
+                        base,
+                        &[
+                            "VERTEX_UVS_B",
+                            "STANDARD_MATERIAL_BASE_COLOR_UV_B",
+                            "VERTEX_TANGENTS",
+                            "STANDARD_MATERIAL_NORMAL_MAP",
+                        ],
+                    ),
+                    &["VERTEX_COLORS", "VERTEX_UVS_A"],
+                ),
+            ),
+        ],
         "crates/engine/src/shaders/effect_palette_functions.wgsl" => vec![
             variant("palette lookup", base.clone()),
             variant(
@@ -1159,4 +1237,113 @@ fn known_exceptions_are_real_files_with_reasons() {
             "the exception for {relative} names a file that does not exist"
         );
     }
+}
+
+/// Composes `power_ramp_fog` through `naga_oil` and verifies that `FOG_MODE_POWER_RAMP_BLENDED`
+/// (`6u`) scales `fog_rgb` by `0.8333333` (`1 / FramebufferRange`) while `FOG_MODE_POWER_RAMP`
+/// stays unscaled (#1091).
+#[test]
+fn power_ramp_blended_scales_fog_rgb_in_compiled_naga_ir() {
+    use wgpu::naga::{BinaryOperator, Expression, Literal, Statement};
+
+    fn expr_contains_u32(
+        module: &wgpu::naga::Module,
+        func: &wgpu::naga::Function,
+        expr: wgpu::naga::Handle<Expression>,
+        expected: u32,
+    ) -> bool {
+        match &func.expressions[expr] {
+            Expression::Literal(Literal::U32(value)) => *value == expected,
+            Expression::Constant(handle) => matches!(
+                module.global_expressions[module.constants[*handle].init],
+                Expression::Literal(Literal::U32(value)) if value == expected
+            ),
+            Expression::Binary { left, right, .. } => {
+                expr_contains_u32(module, func, *left, expected)
+                    || expr_contains_u32(module, func, *right, expected)
+            }
+            _ => false,
+        }
+    }
+
+    fn expr_contains_approx_f32(
+        module: &wgpu::naga::Module,
+        func: &wgpu::naga::Function,
+        expr: wgpu::naga::Handle<Expression>,
+        expected: f32,
+    ) -> bool {
+        match &func.expressions[expr] {
+            Expression::Literal(Literal::F32(value)) => (*value - expected).abs() < 1.0e-6,
+            Expression::Constant(handle) => matches!(
+                module.global_expressions[module.constants[*handle].init],
+                Expression::Literal(Literal::F32(value)) if (value - expected).abs() < 1.0e-6
+            ),
+            Expression::Splat { value, .. } => {
+                expr_contains_approx_f32(module, func, *value, expected)
+            }
+            Expression::Compose { components, .. } => components
+                .iter()
+                .any(|component| expr_contains_approx_f32(module, func, *component, expected)),
+            Expression::Binary { left, right, .. } => {
+                expr_contains_approx_f32(module, func, *left, expected)
+                    || expr_contains_approx_f32(module, func, *right, expected)
+            }
+            _ => false,
+        }
+    }
+
+    let source = r#"
+#import bevy_pbr::{fog::power_ramp_fog, mesh_view_types::Fog}
+
+@fragment
+fn fragment() -> @location(0) vec4<f32> {
+    var f: Fog;
+    return power_ramp_fog(f, vec4<f32>(1.0), 100.0, vec3<f32>(0.0));
+}
+"#;
+    let module = compose(source, "power_ramp_blended_probe.wgsl", base_defs())
+        .unwrap_or_else(|error| panic!("{error}"));
+    let (_, func) = module
+        .functions
+        .iter()
+        .find(|(_, f)| {
+            f.name
+                .as_deref()
+                .is_some_and(|name| name.starts_with("power_ramp_fog"))
+        })
+        .expect("power_ramp_fog in composed module");
+    let has_scaled_blended_branch = func.body.iter().any(|statement| {
+        let Statement::If {
+            condition,
+            accept,
+            reject,
+        } = statement
+        else {
+            return false;
+        };
+        let is_eq_6 = matches!(
+            func.expressions[*condition],
+            Expression::Binary {
+                op: BinaryOperator::Equal,
+                ..
+            }
+        ) && expr_contains_u32(&module, func, *condition, 6);
+        let scales_k = accept.iter().any(|stmt| match stmt {
+            Statement::Store { value, .. } => {
+                matches!(
+                    func.expressions[*value],
+                    Expression::Binary {
+                        op: BinaryOperator::Multiply,
+                        ..
+                    }
+                ) && expr_contains_approx_f32(&module, func, *value, 0.833_333_3)
+            }
+            _ => false,
+        });
+        is_eq_6 && scales_k && reject.is_empty()
+    });
+    assert!(
+        has_scaled_blended_branch,
+        "power_ramp_fog must branch on FOG_MODE_POWER_RAMP_BLENDED (6u) and scale fog_rgb by 0.8333333"
+    );
 }

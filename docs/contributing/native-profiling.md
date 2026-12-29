@@ -188,6 +188,43 @@ See [measurement validity and optional draw counters](../research/profiling-meas
 for diagnostic timestamps, GPU validity and completed-frame submission counts, and
 [the resulting fixes](../research/metal-performance-fixes-20261008.md) for implementation and validation.
 
+## See which system or render pass is slow (Tracy)
+
+Engine spans and Samply say a frame is slow and where its CPU time goes by stage. For one zone per
+Bevy system, with the engine's own phases nested inside, build with the opt-in `tracy` feature:
+
+```bash
+cargo run --profile quick -p engine --bin engine --features tracy -- --assets <pack>
+# or, for a synthetic capture with no game data:
+cargo run --profile quick -p engine --bin engine --features tracy -- --benchmark-only
+```
+
+The package has two binaries (`engine`, `world-inspect`), so `--bin engine` is required.
+
+The `tracy` build connects to the profiler on this computer only (`tracy-client`'s
+`only-localhost`), so span data, which includes the assets path, is not broadcast to the LAN.
+
+Tracy also creates a GPU timing context when Bevy's render diagnostics start. That code writes a
+timestamp without checking `TIMESTAMP_QUERY` support, so on a device that lacks it (or under
+`WGPU_SETTINGS_PRIO=webgpu`) the engine fails at startup. Add `--no-render-diagnostics` for a
+CPU-only capture on such a device.
+
+Then start the Tracy profiler GUI and connect. The build bundles **Tracy 0.14.0**
+(`tracy-client` 0.18.5 in `Cargo.lock`); the GUI must be the same 0.14 release or it refuses the
+connection. Bevy's own system and schedule zones appear without further setup. `perf_span!("name")`
+(`crates/engine/src/perf_span.rs`) adds a zone for the rest of the enclosing block and compiles to
+nothing without the feature. Reuse the names the profiling report already records, such as
+`streaming/plan_cells`, and keep zones out of per-entity loops: a zone per entity changes the frame
+it measures.
+
+- A Tracy capture never gives a number to quote. The profiler slows the engine. Take frame times
+  and percentiles from an unprofiled run, as above.
+- Only Linux has been tried so far; Windows and macOS are untested. On macOS, Metal System Trace
+  (see above) remains the tool for GPU timelines.
+- RenderDoc (Windows, Linux) and PIX (Windows) need no engine support: *launch* the engine from
+  the tool (its hook must be in place before the device is created; attaching to a running engine
+  captures no frames), capture one frame of a settled scene, and inspect its draws and passes.
+
 ## Check mesh preparation and missing terrain
 
 CPU selection counts and successful upload acknowledgments do not prove that every surface reached

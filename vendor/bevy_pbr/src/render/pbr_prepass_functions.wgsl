@@ -61,7 +61,9 @@ fn prepass_alpha_discard(in: VertexOutput) {
 #endif // VERTEX_UVS
 
     let alpha_mode = flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
-    if alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_MASK {
+    // mudcrab: a blended retail surface with an alpha test discards at its authored cutoff in shadows.
+    if alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_MASK
+        || (flags & pbr_types::STANDARD_MATERIAL_FLAGS_RETAIL_ALPHA_TEST_BIT) != 0u {
 #ifdef BINDLESS
         let alpha_cutoff = pbr_bindings::material_array[material_indices[slot].material].alpha_cutoff;
 #else   // BINDLESS

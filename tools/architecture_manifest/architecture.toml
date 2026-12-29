@@ -1,0 +1,2008 @@
+# Mudcrab target architecture: single source of truth (ADR-0016).
+#
+# State: design proposal. Nothing here is implemented. Check with check_manifest.py.
+# `provisional = true` marks an entry that no approved document fixes.
+# `conflict = "Cn"` marks an entry that depends on an open conflict.
+# `proposal = "..."` marks an owner choice that waits for review.
+#
+# This file holds no names that come from a converted game pack and no event source names that come
+# from a copyleft header tree. It holds counts and checksums of them. The names and their owners are
+# in a local overlay that is not committed. See README.md.
+
+schema = 1
+
+[meta]
+code_head = "2cd9e20e8997420a2cc9bff0984a2b36c38881e6"
+native_inventory = "Native function declarations in the scripts of a converted pack (conversion manifest schema 28)"
+event_inventory = "ScriptEventSourceHolder sources, CommonLibSSE-NG 73dcfe6"
+condition_inventory = "crates/converter/src/records/deciders/conditions.rs"
+
+[inventory]
+condition_functions = 402
+papyrus_natives = 686
+event_sources = 54
+
+# SHA-256 of each list. `local_ownership` is the local overlay that names the owners.
+[inventory_sha256]
+condition_functions = "ac16ba92e8980860711576d93405a717a90168816976cc0c70baaf50ccd454a4"
+papyrus_natives = "133c99cf0b060a83ee5cce38c4a06526f337f17f6e10edcbcde02995ccf593a2"
+event_sources = "bd0ccceb12bfa8e4113c14a434431b574fb8d55a33d63960c0c57a8a031aac6d"
+local_ownership = "87300772a2456aad91823a0a2cfff8be5bb3cff17641ab7cc7a6764e6140bd30"
+
+[external]
+# L0 crates must name none of these.
+bevy_family = ["bevy", "bevy_*", "bevy_rapier3d", "rapier3d", "wgpu", "naga"]
+
+# ---------------------------------------------------------------------------------------------
+# Crates. `deps` lists allowed workspace dependencies. For L2 crates, `deps` holds L0 and L1 only;
+# the L2 names come from [l2_direction].
+# ---------------------------------------------------------------------------------------------
+
+[[crate]]
+name = "shared"
+layer = 0
+status = "existing"
+line_ratchet = true
+bevy_free = true
+deps = []
+external = ["color-eyre", "rkyv", "rusqlite", "serde", "serde_json", "sha2"]
+note = "Converter-to-engine contracts, form identity types, decoded condition lists and the function table."
+
+[[crate]]
+name = "retail-rules"
+layer = 0
+status = "existing"
+bevy_free = true
+deps = []
+note = "Pure retail rules."
+
+[[crate]]
+name = "config-core"
+layer = 0
+status = "extract"
+bevy_free = true
+deps = []
+note = "Config sections, flag specs, INI values."
+
+[[crate]]
+name = "grass-rules"
+layer = 0
+status = "extract"
+bevy_free = true
+deps = ["shared"]
+note = "Pure grass placement rules."
+
+[[crate]]
+name = "script-api"
+layer = 0
+status = "new"
+bevy_free = true
+deps = ["shared"]
+note = "Value-only, WIT-shaped script host ports, tickets, event envelopes and their saved record types."
+
+[[crate]]
+name = "scripting"
+layer = 0
+status = "new"
+bevy_free = true
+deps = ["shared", "script-api"]
+note = "Pure-Rust Papyrus VM, its scheduler and its saved record types."
+
+[[crate]]
+name = "condition-rules"
+layer = 0
+status = "new"
+bevy_free = true
+deps = ["shared"]
+note = "Pure condition evaluation over a fact port."
+
+[[crate]]
+name = "save-format"
+layer = 0
+status = "new"
+bevy_free = true
+deps = ["shared"]
+note = "Save container, plugin table, on-disk form key encoding, system ids, hashing."
+
+[[crate]]
+name = "save-importer"
+layer = 0
+status = "new"
+bevy_free = true
+deps = [
+    "shared", "save-format", "script-api", "scripting",
+    "forms-rules", "world-state-rules", "sky-rules", "audio-rules", "inventory-rules",
+    "animation-rules", "actor-rules", "magic-rules", "ai-rules", "quests-rules", "ui-rules",
+    "physics-rules", "effects-rules", "doors-rules",
+]
+note = "Imports retail saves one way, into L0 record types only."
+
+# Saved record types live in L0 `<system>-rules` crates.
+
+[[crate]]
+name = "forms-rules"
+layer = 0
+status = "new"
+bevy_free = true
+deps = ["shared"]
+note = "Saved record types of `forms`: created ids and directory, 32-bit view bindings, base-form overlays."
+
+[[crate]]
+name = "world-state-rules"
+layer = 0
+status = "new"
+bevy_free = true
+deps = ["shared"]
+note = "Saved record types of `world-state`."
+
+[[crate]]
+name = "sky-rules"
+layer = 0
+status = "new"
+provisional = true
+bevy_free = true
+deps = ["shared"]
+note = "Pure sky rules and saved record types."
+
+[[crate]]
+name = "audio-rules"
+layer = 0
+status = "new"
+provisional = true
+bevy_free = true
+deps = ["shared"]
+note = "Saved record types of `audio`."
+
+[[crate]]
+name = "physics-rules"
+layer = 0
+status = "new"
+provisional = true
+bevy_free = true
+deps = ["shared"]
+note = "Saved record types of `physics` (player control flags, camera, projectiles and hazards)."
+
+[[crate]]
+name = "effects-rules"
+layer = 0
+status = "new"
+provisional = true
+proposal = "C5-name"
+bevy_free = true
+deps = ["shared"]
+note = "Saved record types of temporary effects."
+
+[[crate]]
+name = "doors-rules"
+layer = 0
+status = "new"
+provisional = true
+proposal = "Q3"
+bevy_free = true
+deps = ["shared"]
+note = "Saved record types of `doors` (fast travel)."
+
+[[crate]]
+name = "inventory-rules"
+layer = 0
+status = "new"
+provisional = true
+bevy_free = true
+deps = ["shared"]
+note = "Pure inventory rules and saved record types."
+
+[[crate]]
+name = "animation-rules"
+layer = 0
+status = "new"
+provisional = true
+bevy_free = true
+deps = ["shared"]
+note = "Saved record types of `animation`."
+
+[[crate]]
+name = "actor-rules"
+layer = 0
+status = "new"
+provisional = true
+bevy_free = true
+deps = ["shared", "retail-rules"]
+note = "Actor value formulas and saved record types of `actors`."
+
+[[crate]]
+name = "magic-rules"
+layer = 0
+status = "new"
+provisional = true
+bevy_free = true
+deps = ["shared"]
+note = "Pure magic rules and saved record types."
+
+[[crate]]
+name = "ai-rules"
+layer = 0
+status = "new"
+provisional = true
+bevy_free = true
+deps = ["shared"]
+note = "Pure AI rules and saved record types."
+
+[[crate]]
+name = "quests-rules"
+layer = 0
+status = "new"
+provisional = true
+bevy_free = true
+deps = ["shared"]
+note = "Pure quest rules and saved record types."
+
+[[crate]]
+name = "ui-rules"
+layer = 0
+status = "new"
+provisional = true
+bevy_free = true
+deps = ["shared"]
+note = "Saved record types of `ui`."
+
+# L1 foundation.
+
+[[crate]]
+name = "diagnostics"
+layer = 1
+bevy_free = false
+status = "extract"
+deps = []
+note = "Profiler counters only."
+
+[[crate]]
+name = "save-core"
+layer = 1
+bevy_free = false
+status = "new"
+deps = ["shared", "save-format"]
+note = "SaveContributor, registry, load contexts, save requests and save-allowed holds."
+
+[[crate]]
+name = "host-api"
+layer = 1
+bevy_free = false
+status = "extract"
+deps = ["config-core"]
+note = "Console and settings registries."
+
+[[crate]]
+name = "forms"
+layer = 1
+bevy_free = false
+status = "new"
+line_ratchet = true
+deps = ["shared", "forms-rules", "save-format", "save-core", "diagnostics", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Record store, shared record aspects, reference index, created-form allocator, 32-bit view pool, base-form overlays and globals."
+
+[[crate]]
+name = "world-data"
+layer = 1
+bevy_free = false
+status = "extract"
+line_ratchet = true
+deps = ["shared", "forms", "diagnostics"]
+note = "Cells, worldspaces, reference tables, database, caches, catalogs."
+
+[[crate]]
+name = "collision"
+layer = 1
+bevy_free = false
+status = "extract"
+line_ratchet = true
+deps = ["shared"]
+note = "Collider construction, no ECS systems."
+
+[[crate]]
+name = "render-core"
+layer = 1
+bevy_free = false
+status = "extract"
+provisional = true
+deps = ["shared", "diagnostics"]
+note = "Shared render registration and types."
+
+[[crate]]
+name = "script-registry"
+layer = 1
+bevy_free = false
+status = "new"
+provisional = true
+deps = ["shared", "script-api", "save-format", "save-core"]
+note = "Native registry, script event inbox, completion inbox, subscriptions, script sets."
+
+[[crate]]
+name = "conditions"
+layer = 1
+bevy_free = false
+status = "new"
+provisional = true
+deps = ["shared", "condition-rules", "save-format"]
+note = "Fact provider port, registry, evaluation entry points, unknown report."
+
+[[crate]]
+name = "test-support"
+layer = 1
+bevy_free = false
+status = "extract"
+dev_only = true
+deps = ["shared", "forms", "world-data", "save-core"]
+note = "Shared test app and builders. Dev-dependency only."
+
+# L2 systems. `deps` = L0 and L1.
+
+[[crate]]
+name = "world-state"
+layer = 2
+bevy_free = false
+status = "new"
+line_ratchet = true
+deps = ["shared", "world-state-rules", "forms", "world-data", "diagnostics", "host-api", "save-format", "save-core", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Persistent reference state, game clock, locations, encounter zones, pause holds."
+
+[[crate]]
+name = "materials"
+layer = 2
+bevy_free = false
+status = "extract"
+provisional = true
+deps = ["shared", "forms", "world-data", "render-core", "diagnostics"]
+note = "Surface, water and light types."
+
+[[crate]]
+name = "audio"
+layer = 2
+bevy_free = false
+status = "new"
+deps = ["shared", "audio-rules", "forms", "world-data", "diagnostics", "host-api", "save-format", "save-core", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Sound and music."
+
+[[crate]]
+name = "script-host"
+layer = 2
+bevy_free = false
+status = "new"
+deps = ["shared", "script-api", "scripting", "script-registry", "forms", "world-data", "diagnostics", "host-api", "save-format", "save-core", "condition-rules", "conditions"]
+note = "Runs the VM, script clocks and timers, engine-level natives, VM save state."
+
+[[crate]]
+name = "sky"
+layer = 2
+bevy_free = false
+status = "extract"
+deps = ["shared", "sky-rules", "forms", "world-data", "render-core", "diagnostics", "host-api", "save-format", "save-core", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Climate, weather, ambient, sun, fog values, image space modifiers, sky objects."
+
+[[crate]]
+name = "streaming"
+layer = 2
+bevy_free = false
+status = "extract"
+deps = ["shared", "forms", "world-data", "collision", "render-core", "diagnostics", "host-api", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Cell residency, spawn and retire, level of detail, terrain."
+
+[[crate]]
+name = "effects"
+layer = 2
+bevy_free = false
+status = "new"
+provisional = true
+proposal = "C5-name"
+deps = ["shared", "effects-rules", "forms", "world-data", "render-core", "diagnostics", "host-api", "save-format", "save-core", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Temporary effects: effect shaders, visual effects, impact effects and decals. `render` draws them."
+
+[[crate]]
+name = "physics"
+layer = 2
+bevy_free = false
+status = "extract"
+deps = ["shared", "physics-rules", "retail-rules", "forms", "world-data", "collision", "diagnostics", "host-api", "save-format", "save-core", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Physics world, character controller, player control flags, camera control, projectiles and hazards."
+
+[[crate]]
+name = "room-culling"
+layer = 2
+bevy_free = false
+status = "extract"
+deps = ["shared", "world-data", "render-core", "diagnostics", "host-api"]
+note = "Interior room and portal visibility."
+
+[[crate]]
+name = "grass"
+layer = 2
+bevy_free = false
+status = "extract"
+deps = ["shared", "grass-rules", "forms", "world-data", "render-core", "diagnostics", "host-api"]
+note = "Grass providers, placement and drawing."
+
+[[crate]]
+name = "render"
+layer = 2
+bevy_free = false
+status = "extract"
+deps = ["shared", "forms", "world-data", "render-core", "diagnostics", "host-api", "script-api", "script-registry"]
+note = "Frame, HDR, shadows, fog pass, composite."
+
+[[crate]]
+name = "inventory"
+layer = 2
+bevy_free = false
+status = "new"
+provisional = true
+deps = ["shared", "inventory-rules", "forms", "world-data", "diagnostics", "host-api", "save-format", "save-core", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Item containers and inventory changes."
+
+[[crate]]
+name = "animation"
+layer = 2
+bevy_free = false
+status = "new"
+provisional = true
+deps = ["shared", "animation-rules", "forms", "world-data", "diagnostics", "host-api", "save-format", "save-core", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Animation graphs and animation events."
+
+[[crate]]
+name = "actors"
+layer = 2
+bevy_free = false
+status = "extract"
+deps = ["shared", "actor-rules", "retail-rules", "forms", "world-data", "collision", "render-core", "diagnostics", "host-api", "save-format", "save-core", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Actor core, life state, actor values, factions, equipment, process tier."
+
+[[crate]]
+name = "doors"
+layer = 2
+bevy_free = false
+status = "extract"
+provisional = true
+deps = ["shared", "doors-rules", "forms", "world-data", "diagnostics", "host-api", "save-format", "save-core", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Door activation, crossing and fast travel."
+
+[[crate]]
+name = "magic"
+layer = 2
+bevy_free = false
+status = "new"
+provisional = true
+deps = ["shared", "magic-rules", "forms", "world-data", "render-core", "diagnostics", "host-api", "save-format", "save-core", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Spells, active effects, perks, created magic items."
+
+[[crate]]
+name = "ai"
+layer = 2
+bevy_free = false
+status = "new"
+provisional = true
+deps = ["shared", "ai-rules", "forms", "world-data", "diagnostics", "host-api", "save-format", "save-core", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Packages, combat, detection, crime."
+
+[[crate]]
+name = "quests"
+layer = 2
+bevy_free = false
+status = "new"
+provisional = true
+deps = ["shared", "quests-rules", "forms", "world-data", "diagnostics", "host-api", "save-format", "save-core", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Quests, aliases, scenes, dialogue, story manager."
+
+[[crate]]
+name = "ui"
+layer = 2
+bevy_free = false
+status = "new"
+provisional = true
+deps = ["shared", "ui-rules", "forms", "world-data", "diagnostics", "host-api", "save-format", "save-core", "script-api", "script-registry", "condition-rules", "conditions"]
+note = "Menus and HUD."
+
+# L3 tools. They may read every API below.
+
+[[crate]]
+name = "shots"
+layer = 3
+bevy_free = false
+status = "extract"
+deps = ["shared", "world-data", "diagnostics", "host-api", "sky", "streaming", "render"]
+note = "Shot capture runs and the settle counts that other capture tools read."
+
+[[crate]]
+name = "capture"
+layer = 3
+bevy_free = false
+status = "extract"
+deps = ["shared", "diagnostics", "host-api", "script-api", "script-registry", "render", "shots"]
+note = "Frame capture and its natives."
+
+[[crate]]
+name = "metrics"
+layer = 3
+bevy_free = false
+status = "extract"
+deps = ["shared", "diagnostics", "host-api", "streaming", "physics", "render", "grass"]
+note = "Reports from per-system counters."
+
+[[crate]]
+name = "bug-report"
+layer = 3
+bevy_free = false
+status = "extract"
+deps = ["shared", "diagnostics", "host-api", "conditions", "script-registry"]
+note = "Bug report bundle."
+
+[[crate]]
+name = "console"
+layer = 3
+bevy_free = false
+status = "extract"
+deps = ["shared", "diagnostics", "host-api", "forms", "world-data", "conditions", "shots"]
+note = "Developer console."
+
+[[crate]]
+name = "save-orchestrator"
+layer = 3
+bevy_free = false
+status = "new"
+deps = ["shared", "save-format", "save-core", "save-importer", "script-api", "script-registry", "diagnostics", "host-api"]
+note = "Save and load I/O. Names no L2 crate."
+
+# L4.
+
+[[crate]]
+name = "engine"
+layer = 4
+bevy_free = false
+status = "existing"
+deps = ["*"]
+note = "Binary, app wiring, command line."
+
+# Workspace crates that are not engine runtime layers.
+
+[[tool_crate]]
+name = "converter"
+deps = ["shared", "mo2"]
+
+[[tool_crate]]
+name = "launcher"
+deps = ["shared", "converter", "mo2"]
+
+[[tool_crate]]
+name = "mo2"
+deps = ["shared"]
+
+[[tool_crate]]
+name = "dummy-content"
+deps = []
+
+# ---------------------------------------------------------------------------------------------
+# L2 direction table. A crate may name only the `api` of the L2 crates in its row.
+# ---------------------------------------------------------------------------------------------
+
+[l2_direction]
+world-state = []
+materials = []
+audio = ["world-state"]
+script-host = ["world-state"]
+sky = ["world-state", "materials", "audio"]
+streaming = ["world-state", "materials", "audio", "sky"]
+effects = ["world-state", "streaming"]
+physics = ["world-state", "streaming", "effects"]
+room-culling = ["streaming"]
+grass = ["world-state", "materials", "sky", "streaming"]
+render = ["world-state", "materials", "sky", "streaming", "room-culling", "effects"]
+inventory = ["world-state", "streaming"]
+animation = ["world-state", "audio", "streaming"]
+actors = ["world-state", "materials", "audio", "sky", "streaming", "physics", "effects", "inventory", "animation"]
+doors = ["world-state", "audio", "sky", "streaming", "physics", "actors"]
+magic = ["world-state", "materials", "audio", "sky", "streaming", "physics", "effects", "inventory", "animation", "actors"]
+ai = ["world-state", "streaming", "physics", "inventory", "actors", "doors", "magic"]
+quests = ["world-state", "audio", "streaming", "inventory", "actors", "doors", "magic", "ai"]
+ui = ["world-state", "materials", "audio", "sky", "streaming", "effects", "physics", "room-culling", "grass", "render", "inventory", "animation", "actors", "doors", "magic", "ai", "quests"]
+
+# ---------------------------------------------------------------------------------------------
+# State. One entry per published component or resource, or per group of them with one owner and one
+# class. `writer` is the one writing system. Names are target names and are provisional unless the
+# item exists on main.
+# ---------------------------------------------------------------------------------------------
+
+# forms (L1)
+[[state]]
+name = "RecordStore"
+writer = "forms"
+class = "derived"
+[[state]]
+name = "ReferenceIndex"
+writer = "forms"
+class = "derived"
+[[state]]
+name = "CreatedFormAllocator"
+writer = "forms"
+class = "persistent"
+[[state]]
+name = "CreatedFormDirectory"
+writer = "forms"
+class = "persistent"
+[[state]]
+name = "ViewPoolBindings"
+writer = "forms"
+class = "persistent"
+[[state]]
+name = "BaseFormOverlays"
+writer = "forms"
+class = "persistent"
+
+# world-data (L1)
+[[state]]
+name = "CellDataCaches"
+writer = "world-data"
+class = "derived"
+
+# diagnostics, host-api, save-core, script-registry, conditions (L1)
+[[state]]
+name = "ProfilerCounters"
+writer = "diagnostics"
+class = "transient"
+[[state]]
+name = "ConsoleRegistry"
+writer = "host-api"
+class = "derived"
+[[state]]
+name = "SettingsRegistry"
+writer = "host-api"
+class = "derived"
+[[state]]
+name = "SaveRegistry"
+writer = "save-core"
+class = "derived"
+[[state]]
+name = "SaveRequestQueue"
+writer = "save-core"
+class = "transient"
+[[state]]
+name = "SaveAllowedHolds"
+writer = "save-core"
+class = "transient"
+kind = "request-resource"
+[[state]]
+name = "NativeRegistry"
+writer = "script-registry"
+class = "derived"
+[[state]]
+name = "ScriptEventInbox"
+writer = "script-registry"
+class = "persistent"
+[[state]]
+name = "ScriptCompletionInbox"
+writer = "script-registry"
+class = "persistent"
+[[state]]
+name = "QueuedHostCalls"
+writer = "script-registry"
+class = "persistent"
+[[state]]
+name = "ScriptSubscriptions"
+writer = "script-registry"
+class = "persistent"
+[[state]]
+name = "FactProviderRegistry"
+writer = "conditions"
+class = "derived"
+[[state]]
+name = "UnknownFactReport"
+writer = "conditions"
+class = "transient"
+[[state]]
+name = "ConditionRandomSource"
+writer = "conditions"
+class = "transient"
+provisional = true
+
+# Save ordering counters and proposals Q2 to Q5
+[[state]]
+name = "ScriptTicketCounter"
+writer = "script-registry"
+class = "persistent"
+[[state]]
+name = "ScheduleRunCounter"
+writer = "script-registry"
+class = "persistent"
+[[state]]
+name = "ExtensionScriptData"
+writer = "script-registry"
+class = "persistent"
+provisional = true
+proposal = "Q2"
+[[state]]
+name = "SettingOverrideRequests"
+writer = "host-api"
+class = "transient"
+kind = "request-resource"
+provisional = true
+proposal = "Q4"
+[[state]]
+name = "ProjectilesAndHazards"
+writer = "physics"
+class = "persistent"
+provisional = true
+proposal = "Q2"
+[[state]]
+name = "CameraState"
+writer = "physics"
+class = "persistent"
+provisional = true
+proposal = "Q2"
+[[state]]
+name = "FastTravelState"
+writer = "doors"
+class = "persistent"
+provisional = true
+proposal = "Q3"
+[[state]]
+name = "ActorLightLevel"
+writer = "actors"
+class = "derived"
+provisional = true
+proposal = "Q5"
+
+# world-state
+[[state]]
+name = "ReferenceChangeLog"
+writer = "world-state"
+class = "persistent"
+[[state]]
+name = "PublishedReferenceState"
+writer = "world-state"
+class = "derived"
+provisional = true
+[[state]]
+name = "GameClock"
+writer = "world-state"
+class = "persistent"
+[[state]]
+name = "LocationState"
+writer = "world-state"
+class = "persistent"
+[[state]]
+name = "EncounterZoneState"
+writer = "world-state"
+class = "persistent"
+[[state]]
+name = "CellResetState"
+writer = "world-state"
+class = "persistent"
+provisional = true
+[[state]]
+name = "VisitedWorldspaces"
+writer = "world-state"
+class = "persistent"
+provisional = true
+[[state]]
+name = "PauseHolds"
+writer = "world-state"
+class = "transient"
+kind = "request-resource"
+
+# materials, audio
+[[state]]
+name = "MaterialCaches"
+writer = "materials"
+class = "derived"
+[[state]]
+name = "AudioPersistentState"
+writer = "audio"
+class = "persistent"
+provisional = true
+[[state]]
+name = "AudioPlayback"
+writer = "audio"
+class = "transient"
+
+# script-host
+[[state]]
+name = "ScriptVmState"
+writer = "script-host"
+class = "persistent"
+[[state]]
+name = "ScriptTimers"
+writer = "script-host"
+class = "persistent"
+provisional = true
+[[state]]
+name = "LoadedScriptPrograms"
+writer = "script-host"
+class = "derived"
+[[state]]
+name = "ScriptFrameBudget"
+writer = "script-host"
+class = "transient"
+
+# sky
+[[state]]
+name = "WeatherState"
+writer = "sky"
+class = "persistent"
+[[state]]
+name = "ImageSpaceModifierList"
+writer = "sky"
+class = "persistent"
+[[state]]
+name = "SkyEnvironment"
+writer = "sky"
+class = "derived"
+[[state]]
+name = "SkyCurrentSpace"
+writer = "sky"
+class = "derived"
+kind = "request-resource"
+
+# streaming
+[[state]]
+name = "ResidencyState"
+writer = "streaming"
+class = "derived"
+[[state]]
+name = "ActiveSpace"
+writer = "streaming"
+class = "derived"
+[[state]]
+name = "RenderOrigin"
+writer = "streaming"
+class = "derived"
+[[state]]
+name = "CommittedSurface"
+writer = "streaming"
+class = "derived"
+[[state]]
+name = "CoverageRequests"
+writer = "streaming"
+class = "transient"
+kind = "request-resource"
+[[state]]
+name = "LoadingHolds"
+writer = "streaming"
+class = "transient"
+kind = "request-resource"
+[[state]]
+name = "StreamingCounters"
+writer = "streaming"
+class = "transient"
+
+# physics
+[[state]]
+name = "PhysicsWorld"
+writer = "physics"
+class = "derived"
+[[state]]
+name = "CharacterControllerState"
+writer = "physics"
+class = "derived"
+provisional = true
+[[state]]
+name = "PlayerControlFlags"
+writer = "physics"
+class = "persistent"
+provisional = true
+[[state]]
+name = "PhysicsCounters"
+writer = "physics"
+class = "transient"
+
+# room-culling, grass, render
+[[state]]
+name = "RoomVisibility"
+writer = "room-culling"
+class = "derived"
+[[state]]
+name = "GrassInstances"
+writer = "grass"
+class = "derived"
+[[state]]
+name = "GrassProviders"
+writer = "grass"
+class = "transient"
+[[state]]
+name = "FrameResources"
+writer = "render"
+class = "derived"
+[[state]]
+name = "ExposureAdaptation"
+writer = "render"
+class = "transient"
+provisional = true
+[[state]]
+name = "TemporaryEffects"
+writer = "effects"
+class = "persistent"
+provisional = true
+proposal = "C5-name"
+
+# inventory, animation
+[[state]]
+name = "InventoryChanges"
+writer = "inventory"
+class = "persistent"
+[[state]]
+name = "AnimatedObjectAttachments"
+writer = "animation"
+class = "persistent"
+provisional = true
+[[state]]
+name = "AnimationGraphState"
+writer = "animation"
+class = "transient"
+provisional = true
+
+# actors, doors
+[[state]]
+name = "ActorRuntimeState"
+writer = "actors"
+class = "persistent"
+[[state]]
+name = "ActorValues"
+writer = "actors"
+class = "persistent"
+[[state]]
+name = "LeveledActorRolls"
+writer = "actors"
+class = "persistent"
+[[state]]
+name = "FactionState"
+writer = "actors"
+class = "persistent"
+provisional = true
+[[state]]
+name = "ActorVisuals"
+writer = "actors"
+class = "derived"
+[[state]]
+name = "DoorTransition"
+writer = "doors"
+class = "transient"
+provisional = true
+
+# magic, ai, quests, ui
+[[state]]
+name = "ActiveEffects"
+writer = "magic"
+class = "persistent"
+[[state]]
+name = "KnownSpellsAndPerks"
+writer = "magic"
+class = "persistent"
+provisional = true
+[[state]]
+name = "CreatedMagicDefinitions"
+writer = "magic"
+class = "persistent"
+[[state]]
+name = "IngredientKnowledge"
+writer = "magic"
+class = "persistent"
+provisional = true
+[[state]]
+name = "PackageRuntimeState"
+writer = "ai"
+class = "persistent"
+provisional = true
+[[state]]
+name = "CombatState"
+writer = "ai"
+class = "persistent"
+provisional = true
+[[state]]
+name = "DetectionState"
+writer = "ai"
+class = "persistent"
+provisional = true
+[[state]]
+name = "CrimeState"
+writer = "ai"
+class = "persistent"
+provisional = true
+[[state]]
+name = "QuestState"
+writer = "quests"
+class = "persistent"
+[[state]]
+name = "AliasMembership"
+writer = "quests"
+class = "persistent"
+[[state]]
+name = "SceneState"
+writer = "quests"
+class = "persistent"
+[[state]]
+name = "DialogueState"
+writer = "quests"
+class = "persistent"
+provisional = true
+[[state]]
+name = "StoryManagerQueue"
+writer = "quests"
+class = "persistent"
+[[state]]
+name = "MiscStats"
+writer = "quests"
+class = "persistent"
+provisional = true
+[[state]]
+name = "InterfaceState"
+writer = "ui"
+class = "persistent"
+provisional = true
+[[state]]
+name = "MenuStack"
+writer = "ui"
+class = "transient"
+
+# L3
+[[state]]
+name = "SaveFence"
+writer = "save-orchestrator"
+class = "transient"
+[[state]]
+name = "CleanChunkCache"
+writer = "save-orchestrator"
+class = "derived"
+[[state]]
+name = "ShotRunState"
+writer = "shots"
+class = "transient"
+[[state]]
+name = "CaptureState"
+writer = "capture"
+class = "transient"
+[[state]]
+name = "MetricsReport"
+writer = "metrics"
+class = "transient"
+[[state]]
+name = "BugReportState"
+writer = "bug-report"
+class = "transient"
+[[state]]
+name = "ConsoleSession"
+writer = "console"
+class = "transient"
+
+# Data that the save keeps verbatim without a system contributor.
+[[passthrough]]
+name = "SavePluginTable"
+carrier = "save-orchestrator"
+[[passthrough]]
+name = "UnclaimedSections"
+carrier = "save-orchestrator"
+[[passthrough]]
+name = "ModifiedOrDamagedFlag"
+carrier = "save-orchestrator"
+
+# Persistent retail state with no agreed owner goes in [[unassigned_state]]. None is left; the
+# former entries are provisional proposals above (Q2).
+
+# ---------------------------------------------------------------------------------------------
+# Save contributors. One per persistent owner. `depends_on` is load order, not crate order.
+# ---------------------------------------------------------------------------------------------
+
+[[save_contributor]]
+system = "mudcrab.forms"
+crate = "forms"
+records = "forms-rules"
+depends_on = []
+items = ["CreatedFormAllocator", "CreatedFormDirectory", "ViewPoolBindings", "BaseFormOverlays"]
+
+[[save_contributor]]
+system = "mudcrab.world-state"
+crate = "world-state"
+records = "world-state-rules"
+depends_on = ["mudcrab.forms"]
+items = ["ReferenceChangeLog", "GameClock", "LocationState", "EncounterZoneState", "CellResetState", "VisitedWorldspaces"]
+
+[[save_contributor]]
+system = "mudcrab.script-registry"
+crate = "script-registry"
+records = "script-api"
+provisional = true
+depends_on = ["mudcrab.forms"]
+items = ["ScriptEventInbox", "ScriptCompletionInbox", "QueuedHostCalls", "ScriptSubscriptions", "ScriptTicketCounter", "ScheduleRunCounter", "ExtensionScriptData"]
+
+[[save_contributor]]
+system = "mudcrab.script-host"
+crate = "script-host"
+records = "scripting"
+depends_on = ["mudcrab.world-state", "mudcrab.actors", "mudcrab.quests", "mudcrab.magic", "mudcrab.script-registry"]
+items = ["ScriptVmState", "ScriptTimers"]
+
+[[save_contributor]]
+system = "mudcrab.sky"
+crate = "sky"
+records = "sky-rules"
+depends_on = ["mudcrab.world-state"]
+items = ["WeatherState", "ImageSpaceModifierList"]
+
+[[save_contributor]]
+system = "mudcrab.audio"
+crate = "audio"
+records = "audio-rules"
+depends_on = ["mudcrab.world-state"]
+items = ["AudioPersistentState"]
+
+[[save_contributor]]
+system = "mudcrab.physics"
+crate = "physics"
+records = "physics-rules"
+provisional = true
+depends_on = ["mudcrab.forms", "mudcrab.world-state"]
+items = ["PlayerControlFlags", "CameraState", "ProjectilesAndHazards"]
+
+[[save_contributor]]
+system = "mudcrab.effects"
+crate = "effects"
+records = "effects-rules"
+provisional = true
+proposal = "C5-name"
+depends_on = ["mudcrab.world-state"]
+items = ["TemporaryEffects"]
+
+[[save_contributor]]
+system = "mudcrab.doors"
+crate = "doors"
+records = "doors-rules"
+provisional = true
+proposal = "Q3"
+depends_on = ["mudcrab.world-state"]
+items = ["FastTravelState"]
+
+[[save_contributor]]
+system = "mudcrab.inventory"
+crate = "inventory"
+records = "inventory-rules"
+depends_on = ["mudcrab.forms", "mudcrab.world-state"]
+items = ["InventoryChanges"]
+
+[[save_contributor]]
+system = "mudcrab.animation"
+crate = "animation"
+records = "animation-rules"
+provisional = true
+depends_on = ["mudcrab.world-state"]
+items = ["AnimatedObjectAttachments"]
+
+[[save_contributor]]
+system = "mudcrab.actors"
+crate = "actors"
+records = "actor-rules"
+depends_on = ["mudcrab.world-state", "mudcrab.inventory"]
+items = ["ActorRuntimeState", "ActorValues", "LeveledActorRolls", "FactionState"]
+
+[[save_contributor]]
+system = "mudcrab.magic"
+crate = "magic"
+records = "magic-rules"
+depends_on = ["mudcrab.actors"]
+items = ["ActiveEffects", "KnownSpellsAndPerks", "CreatedMagicDefinitions", "IngredientKnowledge"]
+
+[[save_contributor]]
+system = "mudcrab.ai"
+crate = "ai"
+records = "ai-rules"
+depends_on = ["mudcrab.actors", "mudcrab.magic"]
+items = ["PackageRuntimeState", "CombatState", "DetectionState", "CrimeState"]
+
+[[save_contributor]]
+system = "mudcrab.quests"
+crate = "quests"
+records = "quests-rules"
+depends_on = ["mudcrab.actors", "mudcrab.inventory", "mudcrab.magic", "mudcrab.ai"]
+items = ["QuestState", "AliasMembership", "SceneState", "DialogueState", "StoryManagerQueue", "MiscStats"]
+
+[[save_contributor]]
+system = "mudcrab.ui"
+crate = "ui"
+records = "ui-rules"
+provisional = true
+depends_on = ["mudcrab.quests"]
+items = ["InterfaceState"]
+
+# ---------------------------------------------------------------------------------------------
+# Retail save global data types -> Mudcrab persistent item. Covers all 30 known types.
+# ---------------------------------------------------------------------------------------------
+
+[importer]
+crate = "save-importer"
+writes = [
+    "script-api", "scripting", "forms-rules", "world-state-rules", "sky-rules", "audio-rules",
+    "physics-rules", "effects-rules", "doors-rules", "inventory-rules", "animation-rules", "actor-rules",
+    "magic-rules", "ai-rules", "quests-rules", "ui-rules",
+]
+
+[[ess_global]]
+type = 0
+name = "Misc Stats"
+items = ["MiscStats"]
+[[ess_global]]
+type = 1
+name = "Player Location"
+items = ["ReferenceChangeLog", "CreatedFormAllocator"]
+[[ess_global]]
+type = 2
+name = "TES"
+items = ["ActorRuntimeState"]
+provisional = true
+[[ess_global]]
+type = 3
+name = "Global Variables"
+items = ["BaseFormOverlays", "GameClock"]
+[[ess_global]]
+type = 4
+name = "Created Objects"
+items = ["CreatedFormDirectory", "CreatedMagicDefinitions"]
+[[ess_global]]
+type = 5
+name = "Effects"
+items = ["ImageSpaceModifierList"]
+[[ess_global]]
+type = 6
+name = "Weather"
+items = ["WeatherState"]
+[[ess_global]]
+type = 7
+name = "Audio"
+items = ["AudioPersistentState"]
+[[ess_global]]
+type = 8
+name = "SkyCells"
+skip = "Consumer unverified. Kept unclaimed."
+[[ess_global]]
+type = 100
+name = "Process Lists"
+items = ["CrimeState"]
+[[ess_global]]
+type = 101
+name = "Combat"
+items = ["CombatState"]
+[[ess_global]]
+type = 102
+name = "Interface"
+items = ["InterfaceState"]
+[[ess_global]]
+type = 103
+name = "Actor Causes"
+items = ["CombatState"]
+provisional = true
+[[ess_global]]
+type = 104
+name = "Unknown 104"
+skip = "Undocumented."
+[[ess_global]]
+type = 105
+name = "Detection Manager"
+items = ["DetectionState"]
+[[ess_global]]
+type = 106
+name = "Location MetaData"
+items = ["LocationState"]
+[[ess_global]]
+type = 107
+name = "Quest Static Data"
+items = ["QuestState"]
+[[ess_global]]
+type = 108
+name = "StoryTeller"
+items = ["StoryManagerQueue"]
+[[ess_global]]
+type = 109
+name = "Magic Favorites"
+items = ["InterfaceState"]
+provisional = true
+[[ess_global]]
+type = 110
+name = "PlayerControls"
+items = ["PlayerControlFlags"]
+[[ess_global]]
+type = 111
+name = "Story Event Manager"
+items = ["StoryManagerQueue"]
+[[ess_global]]
+type = 112
+name = "Ingredient Shared"
+items = ["IngredientKnowledge"]
+[[ess_global]]
+type = 113
+name = "MenuControls"
+items = ["InterfaceState"]
+[[ess_global]]
+type = 114
+name = "MenuTopicManager"
+items = ["DialogueState"]
+[[ess_global]]
+type = 1000
+name = "Temp Effects"
+items = ["TemporaryEffects"]
+[[ess_global]]
+type = 1001
+name = "Papyrus"
+items = ["ScriptVmState", "ScriptTimers", "ScriptEventInbox", "ScriptSubscriptions", "QueuedHostCalls"]
+[[ess_global]]
+type = 1002
+name = "Anim Objects"
+items = ["AnimatedObjectAttachments"]
+[[ess_global]]
+type = 1003
+name = "Timer"
+skip = "Owner unverified. Kept unclaimed."
+[[ess_global]]
+type = 1004
+name = "Synchronized Animations"
+skip = "Layout unverified. Cannot import."
+[[ess_global]]
+type = 1005
+name = "Main"
+skip = "Always empty."
+
+# ---------------------------------------------------------------------------------------------
+# Papyrus natives. Counts only: the names come from a converted pack and are not committed.
+# The local overlay assigns each native to one owner. check_manifest.py demands that the overlay
+# gives exactly these counts. `unassigned` natives have no owner yet.
+# ---------------------------------------------------------------------------------------------
+
+[native_summary]
+classes = 44
+condition_twin_pairs = 52
+
+[native_counts]
+actors = 167
+ai = 72
+animation = 28
+audio = 12
+capture = 1
+doors = 3
+effects = 7
+forms = 19
+inventory = 25
+magic = 46
+physics = 31
+quests = 63
+render = 4
+script-host = 73
+sky = 22
+streaming = 12
+ui = 25
+unassigned = 2
+world-state = 74
+
+# ---------------------------------------------------------------------------------------------
+# Condition functions. All 402 decoded rows: each is in one owner group or one unassigned group.
+# `reads` lists the other systems whose api the provider needs. Owner choice is by meaning and is
+# provisional.
+# ---------------------------------------------------------------------------------------------
+
+[[condition_group]]
+group = "forms"
+owner = "forms"
+functions = ["Exists", "DoesNotExist", "GetIsID", "GetIsReference", "GetIsObjectType", "IsActor", "HasKeyword", "IsInList", "GetGlobalValue", "IsWaterObject", "GetDefaultOpen", "IsCarryable", "HasRefType"]
+
+[[condition_group]]
+group = "evaluator"
+owner = "conditions"
+functions = ["GetRandomPercent"]
+
+[[condition_group]]
+group = "perk entry payload"
+owner = "conditions"
+functions = ["EPAlchemyGetMakingPoison", "EPAlchemyEffectHasKeyword", "EPTemperingItemIsEnchanted", "EPTemperingItemHasKeyword", "EPMagic_IsAdvanceSkill", "EPModSkillUsage_AdvanceObjectHasKeyword", "EPModSkillUsage_IsAdvanceAction", "EPMagic_SpellHasKeyword", "EPMagic_SpellHasSkill"]
+
+[[condition_group]]
+group = "reference state"
+owner = "world-state"
+functions = ["GetDistance", "GetLocked", "GetPos", "GetAngle", "GetStartingPos", "GetStartingAngle", "GetInSameCell", "GetDisabled", "GetInCell", "GetHeadingAngle", "GetOpenState", "GetDestroyed", "GetDestructionStage", "GetLockLevel", "GetLockIsBroken", "IsUnlockedDoor", "GetInCellParam", "IsInInterior", "GetInWorldspace", "IsPlayerInRegion", "IsCellOwner", "GetMapMarkerVisible", "HasLinkedRef", "IsLinkedTo", "GetRelativeAngle", "IsCloserToAThanB", "GetWithinDistance"]
+
+[[condition_group]]
+group = "locations"
+owner = "world-state"
+functions = ["GetLocationCleared", "GetInZone", "HasSameEditorLocAsRef", "HasSameEditorLocAsRefAlias", "GetInCurrentLoc", "GetInCurrentLocAlias", "GetInCurrentLocFormList", "LocationHasKeyword", "LocationHasRefType", "GetIsEditorLocation", "GetIsEditorLocAlias", "GetLocationAliasCleared", "IsInSameCurrentLocAsRef", "IsInSameCurrentLocAsRefAlias", "LocAliasIsLocation", "GetKeywordDataForLocation", "GetKeywordDataForAlias", "LocAliasHasKeyword", "GetKeywordDataForCurrentLocation"]
+
+[[condition_group]]
+group = "calendar"
+owner = "world-state"
+functions = ["GetCurrentTime", "GetDayOfWeek", "GetRealHoursPassed", "IsTimePassing", "GetSecondsPassed"]
+
+[[condition_group]]
+group = "residency"
+owner = "streaming"
+reads = ["world-state"]
+functions = ["HasLoaded3D", "IsLocationLoaded", "IsLocAliasLoaded"]
+
+[[condition_group]]
+group = "sky"
+owner = "sky"
+reads = ["world-state"]
+functions = ["IsRaining", "IsSnowing", "IsPleasant", "IsCloudy", "GetWindSpeed", "GetCurrentWeatherPercent", "GetIsCurrentWeather"]
+
+[[condition_group]]
+group = "physics and player controls"
+owner = "physics"
+reads = ["world-state"]
+functions = ["GetVelocity", "IsPlayerGrabbedRef", "GetPlayerControlsDisabled", "IsPC1stPerson"]
+
+[[condition_group]]
+group = "animation"
+owner = "animation"
+reads = ["world-state"]
+functions = ["IsIdlePlaying", "GetIdleDoneOnce", "IsLastIdlePlayed", "GetAnimAction", "GetPairedAnimation", "GetGraphVariableFloat", "GetGraphVariableInt"]
+
+[[condition_group]]
+group = "light level"
+owner = "actors"
+reads = ["world-state", "sky", "materials"]
+provisional = true
+proposal = "Q5"
+functions = ["GetLightLevel"]
+
+[[condition_group]]
+group = "inventory"
+owner = "inventory"
+reads = ["world-state"]
+functions = ["GetItemCount", "GetGold", "GetEquipped", "GetKeywordItemCount", "GetClothingValue", "WornHasKeyword", "WornApparelHasKeywordCount", "IsWeaponInList", "GetItemHealthPercent", "IsWeaponSkillType", "GetWeaponAnimType", "HasTwoHandedWeaponEquipped", "GetInContainer", "GetHasNote"]
+
+[[condition_group]]
+group = "actors"
+owner = "actors"
+reads = ["world-state", "inventory", "physics", "animation"]
+functions = ["GetScale", "IsMoving", "IsTurning", "IsRotating", "SameRace", "SameSex", "GetDisease", "GetDead", "GetSleeping", "GetIsCreature", "GetIsCreatureType", "GetLastHitCritical", "GetIsClass", "GetIsRace", "GetIsSex", "GetLevel", "GetDeadCount", "IsTorchOut", "IsShieldOut", "IsWeaponMagicOut", "GetActorWarmth", "IsInCriticalStage", "IsPCSleeping", "IsFacingUp", "GetKnockedState", "GetStaminaPercentage", "GetPCIsClass", "GetPCIsRace", "GetPCIsSex", "SameRaceAsPC", "SameSexAsPC", "GetWalkSpeed", "IsGuard", "GetSitting", "IsCurrentFurnitureRef", "IsCurrentFurnitureObj", "IsSwimming", "IsWeaponOut", "IsSmallBump", "IsLeftUp", "IsSneaking", "IsRunning", "IsActorUsingATorch", "GetPlayerAction", "IsRidingMount", "IsInDangerousWater", "IsPlayersLastRiddenMount", "IsEssential", "IsPlayerMovingIntoNewSpace", "GetTimeDead", "IsChild", "GetLastPlayerAction", "IsPlayerActionActive", "IsKiller", "IsKillerObject", "GetIsVoiceType", "GetHealthPercentage", "GetIsUsedItem", "GetIsUsedItemType", "GetIsUsedItemEquipType", "GetUnconscious", "GetRestrained", "GetIsGhost", "GetIsPlayableRace", "GetCauseofDeath", "IsLimbGone", "GetHitLocation", "GetKillingBlowLimb", "IsProtected", "GetConcussed", "IsSprinting", "IsBlocking", "GetAttackState", "IsBleedingOut", "GetMovementDirection", "GetIsFlying", "GetMovementSpeed", "IsInFurnitureState", "IsFurnitureAnimType", "IsFurnitureEntryType", "IsUnique", "GetLastBumpDirection", "GetIsInjured", "GetIsCrashLandRequest", "GetIsHastyLandRequest", "IsEnteringInteractionQuick", "IsExitingInstant", "IsExitingInteractionQuick", "GetFlyingState", "IsAttacking", "IsPowerAttacking", "GetActivatorHeight", "GetNoBleedoutRecovery", "IsAllowedToFly", "IsCommandedActor", "IsStaggered", "IsRecoiling", "IsBeingRidden", "IsUndead", "IsPoison", "GetKnockedStateEnum", "IsOnFlyingMount", "CanFlyHere", "IsFlyingMountPatrolQueud", "IsFlyingMountFastTravelling", "IsOverEncumbered", "GetXPForNextLevel", "IsAttackType", "GetTargetHeight", "GetIsAlignment"]
+
+[[condition_group]]
+group = "ownership"
+owner = "actors"
+reads = ["world-state"]
+functions = ["IsOwner", "IsInMyOwnedCell"]
+
+[[condition_group]]
+group = "actor values"
+owner = "actors"
+functions = ["GetActorValue", "GetBaseActorValue", "GetPermanentActorValue", "GetActorValuePercent"]
+
+[[condition_group]]
+group = "factions and relationships"
+owner = "actors"
+functions = ["SameFaction", "GetFactionRankDifference", "GetInFaction", "GetFactionRank", "GetPCInFaction", "SameFactionAsPC", "GetPCExpelled", "GetFactionCombatReaction", "GetFactionRelation", "GetRelationshipRank", "HasAssociationType", "HasFamilyRelationship", "HasParentRelationship", "HasAssociationTypeAny", "HasFamilyRelationshipAny", "GetHighestRelationshipRank", "GetLowestRelationshipRank", "GetInSharedCrimeFaction", "GetIsCrimeFaction", "IsInFriendStateWithPlayer", "GetPlayerTeammate", "GetPlayerTeammateCount"]
+
+[[condition_group]]
+group = "location population"
+owner = "actors"
+reads = ["world-state"]
+functions = ["GetRefTypeDeadCount", "GetRefTypeAliveCount", "GetLocAliasRefTypeDeadCount", "GetLocAliasRefTypeAliveCount", "GetActorsInHigh"]
+
+[[condition_group]]
+group = "magic and perks"
+owner = "magic"
+reads = ["actors", "inventory"]
+functions = ["HasMagicEffect", "IsSpellTarget", "HasShout", "HasSpell", "HasPerk", "GetSpellUsageNum", "HasEquippedSpell", "GetCurrentCastingType", "GetCurrentDeliveryType", "GetEquippedShout", "IsCurrentSpell", "SpellHasKeyword", "GetEquippedItemType", "IsWardState", "IsDualCasting", "IsCasting", "GetReplacedItemType", "GetCurrentShoutVariation", "HasMagicEffectKeyword", "HasBoundWeaponEquipped", "SpellHasCastingPerk", "EffectWasDualCast", "PlayerKnows"]
+
+[[condition_group]]
+group = "ai: packages, combat, detection"
+owner = "ai"
+reads = ["actors", "physics", "doors"]
+functions = ["GetWantBlocking", "GetLineOfSight", "GetDetected", "GetAlarmed", "GetAttacked", "GetShouldAttack", "GetIsAlerted", "GetCurrentAIPackage", "IsWaiting", "IsIntimidatedbyPlayer", "GetActorAggroRadiusViolated", "GetCurrentAIProcedure", "IsContinuingPackagePCNear", "GetIsCurrentPackage", "GetOffersServicesNow", "GetFriendHit", "IsInCombat", "GetCombatState", "GetWithinPackageLocation", "IsFleeing", "GetIgnoreFriendlyHits", "GetNoRumors", "GetGroupMemberCount", "GetGroupTargetCount", "GetAllowWorldInteractions", "IsCombatTarget", "GetThreatRatio", "IsNullPackageData", "GetNumericPackageData", "GetPathingTargetOffset", "GetPathingTargetAngleOffset", "GetPathingTargetSpeed", "GetPathingTargetSpeedAngle", "IsInFavorState", "IsLastHostileActor", "ShouldAttackKill", "GetPathingCurrentSpeed", "GetPathingCurrentSpeedAngle", "IsPathing", "GetShouldHelp", "GetCombatTargetHasKeyword", "GetCombatGroupMemberCount", "IsIgnoringCombat", "IsHostileToActor", "IsWarningAbout"]
+
+[[condition_group]]
+group = "crime"
+owner = "ai"
+reads = ["actors", "inventory", "world-state"]
+provisional = true
+functions = ["GetCrime", "GetAmountSoldStolen", "GetTrespassWarningLevel", "IsTrespassing", "IsPCAMurderer", "GetIgnoreCrime", "GetPCFactionMurder", "GetPCEnemyofFaction", "GetPCFactionAttack", "GetStolenItemValueNoCrime", "IsHorseStolen", "GetStolenItemValue", "GetCrimeGoldViolent", "GetCrimeGoldNonviolent", "GetActorCrimePlayerEnemy", "GetCrimeGold", "CanPayCrimeGold", "GetDaysInJail", "GetInfamy", "GetInfamyViolent", "GetInfamyNonViolent", "GetArrestedState", "GetArrestingActor"]
+
+[[condition_group]]
+group = "quests, scenes, dialogue"
+owner = "quests"
+reads = ["actors", "ai"]
+functions = ["GetTalkedToPC", "GetQuestRunning", "GetStage", "GetStageDone", "IsGreetingPlayer", "IsTalking", "GetTalkedToPCParam", "IsScenePlaying", "IsInDialogueWithPlayer", "IsTalkingActivatorActor", "IsBribedbyPlayer", "IsScenePackageRunning", "GetDialogueEmotion", "GetDialogueEmotionValue", "GetQuestCompleted", "IsSceneActionComplete", "GetIsAliasRef", "GetEventData", "IsInScene", "GetBribeSuccess", "GetIntimidateSuccess", "GetPCMiscStat"]
+
+[[condition_group]]
+group = "ui"
+owner = "ui"
+reads = ["physics"]
+functions = ["MenuMode"]
+
+[[condition_group]]
+group = "script variables"
+owner = "script-host"
+functions = ["GetVMQuestVariable", "GetVMScriptVariable", "GetScriptVariable", "GetQuestVariable"]
+
+[[condition_unassigned]]
+reason = "Platform queries. The Mudcrab answer needs a retail check."
+functions = ["IsXBox", "IsPS3", "IsWin32"]
+
+[[condition_unassigned]]
+reason = "SKSE functions. Extension scope belongs to the mod support plan."
+functions = ["GetSKSEVersion", "GetSKSEVersionMinor", "GetSKSEVersionBeta", "GetSKSERelease", "ClearInvalidRegistrations"]
+
+[[condition_unassigned]]
+reason = "Names from earlier engine games (VATS, persuasion, alignment-era functions). Use by Skyrim records is unverified. A report on pack usage will decide."
+functions = ["GetVATSValue", "GetVATSRightAreaFree", "GetVATSLeftAreaFree", "GetVATSBackAreaFree", "GetVATSFrontAreaFree", "GetVATSRightTargetVisible", "GetVATSLeftTargetVisible", "GetVATSBackTargetVisible", "GetVATSFrontTargetVisible", "GetVATSMode", "GetVatsTargetHeight", "GetPersuasionNumber", "GetTotalPersuasionNumber", "GetVampireFeed", "GetCannibal", "HasBeenEaten", "IsActorAVictim", "GetPlantedExplosive", "CanHaveFlames", "HasFlames", "GetClassDefaultMatch", "GetIsClassDefault"]
+
+[[condition_unassigned]]
+reason = "A settings fact. No document names the owner of the gore setting."
+functions = ["IsGoreDisabled"]
+
+# ---------------------------------------------------------------------------------------------
+# Event families and raisers. Each central retail event source has one raiser. The source names are
+# in the local overlay, so a public [[event]] entry holds its raiser and counts: `sources`, and
+# `script_sources` (sources that the retail script VM receives). `consumers` lists systems that
+# react in Rust; each must be able to name the raiser. Script delivery goes through script-registry
+# and is not listed. [[extra_event]] entries are families outside the central holder.
+# ---------------------------------------------------------------------------------------------
+
+[[event]]
+id = "world-state"
+raiser = "world-state"
+sources = 7
+script_sources = 5
+consumers = ["doors", "actors", "inventory", "quests"]
+provisional = true
+
+[[event]]
+id = "streaming"
+raiser = "streaming"
+sources = 5
+script_sources = 4
+consumers = ["actors", "physics", "effects"]
+
+[[event]]
+id = "physics"
+raiser = "physics"
+sources = 6
+script_sources = 6
+provisional = true
+
+[[event]]
+id = "actors"
+raiser = "actors"
+sources = 10
+script_sources = 10
+consumers = ["magic", "ai", "quests"]
+
+[[event]]
+id = "inventory"
+raiser = "inventory"
+sources = 4
+script_sources = 4
+consumers = ["actors", "ai", "quests"]
+provisional = true
+
+[[event]]
+id = "magic"
+raiser = "magic"
+sources = 5
+script_sources = 5
+consumers = ["ai", "quests"]
+
+[[event]]
+id = "ai"
+raiser = "ai"
+sources = 2
+script_sources = 2
+consumers = ["quests"]
+
+[[event]]
+id = "quests"
+raiser = "quests"
+sources = 10
+script_sources = 7
+consumers = ["ui"]
+
+[[event]]
+id = "forms"
+raiser = "forms"
+sources = 1
+script_sources = 1
+
+[[event]]
+id = "script-host"
+raiser = "script-host"
+sources = 1
+script_sources = 1
+
+[[event]]
+id = "save-orchestrator"
+raiser = "save-orchestrator"
+sources = 1
+script_sources = 1
+provisional = true
+
+# Proposed raisers (Q3). Hit application sits in `actors`: it is the lowest crate that weapons,
+# projectiles (physics) and spells (magic) can all reach.
+[[event]]
+id = "actors-hit"
+raiser = "actors"
+sources = 1
+script_sources = 1
+consumers = ["magic", "ai", "quests"]
+provisional = true
+proposal = "Q3"
+
+[[event]]
+id = "doors-fast-travel"
+raiser = "doors"
+sources = 1
+script_sources = 1
+consumers = ["quests"]
+provisional = true
+proposal = "Q3"
+
+# Families that are not sources of the central retail holder.
+[[extra_event]]
+family = "AnimationGraphEvent"
+raiser = "animation"
+consumers = ["actors", "magic"]
+retail = "header: reference, actor and actor magic caster sink it. Behaviour unverified."
+[[extra_event]]
+family = "MenuOpenCloseAndModeChange"
+raiser = "ui"
+vm_sink = true
+retail = "header"
+[[extra_event]]
+family = "PlayerCellAndPositionEvents"
+raiser = "streaming"
+vm_sink = true
+retail = "header"
+[[extra_event]]
+family = "StoryEvents"
+raiser = "quests"
+retail = "header"
+[[extra_event]]
+family = "ScriptUpdateTimers"
+raiser = "script-host"
+vm_sink = true
+retail = "header"
+[[extra_event]]
+family = "LineOfSightResults"
+raiser = "ai"
+vm_sink = true
+retail = "header"
+provisional = true
+[[extra_event]]
+family = "SaveLoaded"
+raiser = "save-orchestrator"
+mudcrab = true
+type_in = "save-core"
+[[extra_event]]
+family = "SaveDurable"
+raiser = "save-orchestrator"
+mudcrab = true
+type_in = "save-core"
+[[extra_event]]
+family = "CellCommitted"
+raiser = "streaming"
+mudcrab = true
+consumers = ["physics", "room-culling", "grass", "actors", "doors"]
+[[extra_event]]
+family = "CellRetired"
+raiser = "streaming"
+mudcrab = true
+consumers = ["physics", "grass"]
+[[extra_event]]
+family = "OriginShifted"
+raiser = "streaming"
+mudcrab = true
+consumers = ["physics"]
+[[extra_event]]
+family = "ModelReady"
+raiser = "streaming"
+mudcrab = true
+consumers = ["physics"]
+
+# ---------------------------------------------------------------------------------------------
+# Requests against the read direction and known cross-system needs. `from` must be able to name
+# `to`. A need that the direction table forbids stays here with `open = true` and a conflict id.
+# ---------------------------------------------------------------------------------------------
+
+[[request]]
+from = "script-host"
+to = "host-api"
+via = "SettingOverrideRequests"
+[[request]]
+from = "magic"
+to = "effects"
+via = "effect shader and visual effect requests"
+[[request]]
+from = "actors"
+to = "effects"
+via = "impact effect and decal requests"
+[[request]]
+from = "physics"
+to = "effects"
+via = "projectile and hazard visuals"
+[[request]]
+from = "magic"
+to = "actors"
+via = "hit application"
+[[request]]
+from = "grass"
+to = "streaming"
+via = "CoverageRequests"
+[[request]]
+from = "physics"
+to = "streaming"
+via = "LoadingHolds"
+[[request]]
+from = "doors"
+to = "streaming"
+via = "SwitchSpace command"
+[[request]]
+from = "shots"
+to = "streaming"
+via = "SwitchSpace command"
+[[request]]
+from = "streaming"
+to = "sky"
+via = "SkyCurrentSpace"
+[[request]]
+from = "magic"
+to = "actors"
+via = "actor value and package commands"
+[[request]]
+from = "magic"
+to = "sky"
+via = "image space modifier request"
+[[request]]
+from = "magic"
+to = "forms"
+via = "create enchantment or potion"
+[[request]]
+from = "world-state"
+to = "forms"
+via = "calendar global writes"
+[[request]]
+from = "quests"
+to = "actors"
+via = "alias packages and factions (retail alias data carries packages)"
+[[request]]
+from = "quests"
+to = "magic"
+via = "alias spells and perks"
+[[request]]
+from = "quests"
+to = "inventory"
+via = "alias items"
+[[request]]
+from = "ai"
+to = "actors"
+via = "package slot and movement intent"
+[[request]]
+from = "ui"
+to = "save-core"
+via = "save request"
+[[request]]
+from = "script-host"
+to = "save-core"
+via = "save request"
+[[request]]
+from = "ui"
+to = "world-state"
+via = "PauseHolds"
+[[request]]
+from = "world-state"
+to = "save-core"
+via = "SaveAllowedHolds"
+[[request]]
+from = "animation"
+to = "audio"
+via = "animation sounds"
+
+[[need]]
+from = "magic"
+to = "animation"
+why = "Retail actor magic casters sink animation graph events (header evidence; behaviour unverified)."
+[[need]]
+from = "doors"
+to = "actors"
+why = "Retail lock data names a key item. `doors` asks for the key through the `actors` api."
+[[need]]
+from = "actors"
+to = "inventory"
+why = "`actors` answers the lock key query from inventory."
+[[need]]
+from = "render"
+to = "effects"
+why = "`render` draws the temporary effect list."
+[[need]]
+from = "actors"
+to = "sky"
+why = "The proposed gameplay light level reads sky light values (Q5; retail method unverified)."
+
+# ---------------------------------------------------------------------------------------------
+# Provider points: ports and registries. `implementers` must be able to name `defined_in`.
+# ---------------------------------------------------------------------------------------------
+
+[[provider_point]]
+name = "SaveContributor"
+defined_in = "save-core"
+implementers = ["@contributors"]
+[[provider_point]]
+name = "NativeRegistry"
+defined_in = "script-registry"
+implementers = ["@native-registrars"]
+[[provider_point]]
+name = "GlobalValueSource"
+defined_in = "conditions"
+implementers = ["forms"]
+[[provider_point]]
+name = "FactProvider"
+defined_in = "conditions"
+implementers = ["@condition-registrars"]
+[[provider_point]]
+name = "ScriptHostPort"
+defined_in = "script-api"
+implementers = ["script-host"]
+[[provider_point]]
+name = "ScriptFormReadPort"
+defined_in = "script-api"
+implementers = ["script-host"]
+[[provider_point]]
+name = "ScriptEventRelay"
+defined_in = "script-registry"
+implementers = ["quests", "magic"]
+[[provider_point]]
+name = "RunOnCombatTarget"
+defined_in = "conditions"
+implementers = ["ai"]
+[[provider_point]]
+name = "RunOnLinkedReference"
+defined_in = "conditions"
+implementers = ["world-state"]
+[[provider_point]]
+name = "RunOnQuestAlias"
+defined_in = "conditions"
+implementers = ["quests"]
+[[provider_point]]
+name = "RunOnPackageData"
+defined_in = "conditions"
+implementers = ["ai"]
+[[provider_point]]
+name = "RunOnEventData"
+defined_in = "conditions"
+implementers = ["quests"]
+[[provider_point]]
+name = "ConsoleAndSettings"
+defined_in = "host-api"
+implementers = ["streaming", "physics", "grass", "render", "room-culling", "sky", "effects"]
+[[provider_point]]
+name = "GrassProvider"
+defined_in = "grass"
+kind = "feature"
+default = "Skyrim"
+implementers = ["grass"]
+
+# ---------------------------------------------------------------------------------------------
+# Conflicts between design documents, or between a document and these invariants. All twelve have a
+# decision (2026-12-02). `rejected_edges` is the shape that the decision rejects; the checker
+# proves that adding it still breaks an invariant, so a later edit cannot undo a decision silently.
+# An open conflict has no `status = "resolved"`.
+# ---------------------------------------------------------------------------------------------
+
+[[conflict]]
+id = "C1"
+status = "resolved"
+title = "`forms` cannot register its own natives, facts or events"
+detail = "The binding and condition designs require the state owner to register its natives, facts and events. The first layout also made `conditions` depend on `forms`, and `script-registry` depend on `world-data`, which depends on `forms`."
+decision = "Accepted. `script-registry` and `conditions` do not depend on `world-data` or `forms`. `forms` registers its natives, facts and delete event through them. A spike must prove that the registries need no record reads (unverified)."
+rejected_edges = [["script-registry", "forms"], ["script-registry", "world-data"], ["conditions", "forms"], ["conditions", "world-data"]]
+
+[[conflict]]
+id = "C2"
+status = "resolved"
+title = "Game clock and global variables have two claimed owners"
+detail = "One design put game time and global variables in `world-state`. Another put global overlays in `forms` and sent calendar writes to `forms`."
+decision = "Accepted. Globals live in `forms`; the game clock lives in `world-state`."
+
+[[conflict]]
+id = "C3"
+status = "resolved"
+title = "Some `world-state` contents have no home if it keeps reference state only"
+detail = "One rule says that `world-state` keeps persistent reference state only. Another design also gives it locations, encounter zones, the clock, pause state and calendar facts. No other crate is named for them."
+decision = "Only the created-form allocator moved to `forms`. `world-state` keeps reference state, locations, encounter zones, the clock and pause."
+
+[[conflict]]
+id = "C4"
+status = "resolved"
+title = "Emitters cannot push story events into a queue that `quests` owns"
+detail = "The script design makes story events typed requests into the story manager queue, and puts shared payload types in `script-api` only when a script receives them. `actors`, `inventory`, `magic` and `ai` are below `quests` and cannot name it."
+decision = "Accepted. `quests` observes lower-system events and builds story events itself. This replaces the push model."
+rejected_edges = [["actors", "quests"]]
+
+[[conflict]]
+id = "C5"
+status = "resolved"
+title = "Temporary effects in `render` cannot be requested by their producers"
+detail = "The first layout placed temporary effects in `render` until a design existed. Retail saves them. `magic`, `actors` and `physics` cannot name `render`."
+decision = "Accepted. The temporary effect list moves below `actors`; `render` reads it. The crate name `effects` is a proposal."
+rejected_edges = [["magic", "render"], ["actors", "render"]]
+
+[[conflict]]
+id = "C6"
+status = "resolved"
+title = "Record crates are named `<system>-rules`, but `forms` is L1 and has saved state"
+detail = "No design listed a record crate for `forms`. `save-importer` must write created ids, view bindings and global overlays without Bevy."
+decision = "Accepted. Add L0 `forms-rules`."
+
+[[conflict]]
+id = "C7"
+status = "resolved"
+title = "Live pose and persistent placement have different writers"
+detail = "`world-state` owns the persistent move of a reference. `physics`, `animation` and `actors` move loaded references each frame through the engine transform, which many systems write."
+decision = "Accepted. `world-state` folds the live pose into the placement record before cell retire and immediately before the save barrier, with a placement generation. A load despawns old entities. A TLA+ model checks this (not in the repository)."
+
+[[conflict]]
+id = "C8"
+status = "resolved"
+title = "The save keeps data that no contributor writes"
+detail = "ADR section 9 says a persistent item with no contributor is a defect. The save design keeps the plugin table, unclaimed sections and the damaged flag in the orchestrator, which is L3."
+decision = "Accepted. The save orchestrator owns pass-through data of a missing plugin. ADR section 9 changes."
+
+[[conflict]]
+id = "C9"
+status = "resolved"
+title = "Perk entry functions have no single owning system"
+detail = "The condition design assigns `EP...` functions to the calling host, but also requires exactly one owner and rejects a second registration."
+decision = "Accepted. The evaluator owns the `EP...` functions."
+
+[[conflict]]
+id = "C10"
+status = "resolved"
+title = "`magic` cannot read animation events"
+detail = "Retail actor magic casters sink animation graph events. The first direction table did not let `magic` name `animation`."
+decision = "Accepted. Add `animation` to the `magic` row. Header evidence; behaviour unverified."
+
+[[conflict]]
+id = "C11"
+status = "resolved"
+title = "`doors` cannot query inventory for a key"
+detail = "Retail lock data names a key item. The `doors` row of the direction table has no `inventory`."
+decision = "Accepted. `doors` asks for lock keys through the `actors` api."
+rejected_edges = [["doors", "inventory"]]
+
+[[conflict]]
+id = "C12"
+status = "resolved"
+title = "Equipment state has no agreed owner"
+detail = "One design gives `GetEquipped` to inventory. The layout did not place equipped state. Retail headers show a worn flag as extra data on inventory entries (runtime use unverified), and equip actions run on actors. `inventory` is below `actors` and cannot read state that `actors` owns."
+decision = "Accepted. Worn flags live in `inventory`; `actors` owns the equip action."
+rejected_edges = [["inventory", "actors"]]
+
+# ---------------------------------------------------------------------------------------------
+# Owner proposals. Provisional until reviewed. Retail behaviour behind
+# each one is unverified unless the text says otherwise.
+# ---------------------------------------------------------------------------------------------
+
+[[proposal]]
+id = "Q2"
+title = "Owners of projectiles and hazards, camera state and extension data"
+text = "`physics` owns the flight and hazard state of projectiles and hazards, and camera state. `forms` keeps their created ids. `script-registry` owns a script-only store per extension provider; extension data that is gameplay state belongs to the system that owns that state."
+risk = "`physics` grows. A later `camera` or `projectiles` crate is possible without a change of the save item names."
+
+[[proposal]]
+id = "Q3"
+title = "Owners of hit application, fast travel, camera control and the weapon fire native"
+text = "`actors` applies hits and raises the hit event. `doors` owns fast travel, its natives, its enable state and its end event. `physics` owns camera control and the weapon fire native."
+risk = "A hit on a reference that is not an actor also goes through `actors`. Whether retail keeps the fast travel enable flag in the save is unverified."
+
+[[proposal]]
+id = "Q4"
+title = "Script writes of INI settings"
+text = "`script-host` registers the natives that write INI settings. They add a request to `host-api`. The system that declared the setting applies it, so each setting keeps one writer. A key that no system declares is logged."
+risk = "Retail applies such a write at once (unverified). A request applies at the owner's next run. If a script must read the new value at once, `host-api` must hold the override value itself."
+
+[[proposal]]
+id = "Q5"
+title = "Light level for detection"
+text = "`actors` publishes a gameplay light level per actor as derived state, from sky light values and placed lights, not from the rendered frame. `actors` may name `sky`. `ai` reads it through the `actors` api."
+risk = "The retail method is unverified. If retail reads the renderer's light result, this proposal is wrong."
+
+[[proposal]]
+id = "C5-name"
+title = "Crate for temporary effects"
+text = "A new L2 crate `effects` below `physics`, `actors`, `magic` and `render` holds the temporary effect list, its requests, its natives and its save contributor. `effects-rules` holds the saved records."
+risk = "One more crate. `materials` or `render-core` are the alternatives; both would put saved gameplay state in a render support crate."

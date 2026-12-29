@@ -45,8 +45,8 @@ use crate::{
     world::{actor_scale::race_heights_at_offsets, components::StreamingCamera},
 };
 use retail_rules::scale::{
-    DEFAULT_NPC_HEIGHT, NpcHeights, RaceHeights, SEX_INDEX_FEMALE, npc_scale, race_height,
-    sex_index,
+    DEFAULT_NPC_HEIGHT, NPC_FORM_TYPE, NpcHeights, RaceHeights, SEX_INDEX_FEMALE, npc_scale,
+    placed_reference_scale, race_height, sex_index,
 };
 
 /// Fixed physics step: 60 Hz Rapier simulation (V15, V18).
@@ -121,7 +121,8 @@ pub struct MovementTuning {
     pub walk_speed: f32,
     /// Forward run speed of the run slot's `MOVT`, before [`Self::speed_multiplier`].
     pub run_speed: f32,
-    /// Player `NPC_.ACBS` speed multiplier. [`Self::target_speed`] applies it to every gait.
+    /// Player `NPC_.ACBS` speed multiplier. [`Self::target_speed`] applies it, and the player's
+    /// actor scale, to every gait.
     pub speed_multiplier: SpeedMultiplier,
     /// Provisional sprint factor applied to the selected directional run speed.
     pub sprint_multiplier: f32,
@@ -603,10 +604,21 @@ impl MovementTuning {
         Ok(())
     }
 
-    /// The wish speed for one input. `NPC_.ACBS` speed multiplier scales the result, whichever
-    /// gait and source (record speeds or the stand-in constants) chose the base speed.
+    /// The wish speed for one input. `NPC_.ACBS` speed multiplier and the player's actor scale
+    /// both scale the result, whichever gait and source (record speeds or the stand-in constants)
+    /// chose the base speed (RF-MOVE-001: `MOVT base * scale * SpeedMult / 100`).
     fn target_speed(&self, strafe: Vec2, slow: bool, sprint: bool) -> f32 {
-        self.unscaled_target_speed(strafe, slow, sprint) * self.speed_multiplier.factor()
+        self.unscaled_target_speed(strafe, slow, sprint)
+            * self.speed_multiplier.factor()
+            * self.actor_scale()
+    }
+
+    /// The player's `TESObjectREFR::GetScale` (RF-REFR-002, RF-NPC-004): the runtime reference
+    /// scale of 1 times `race_height[sex] * NAM6`, the same factor that sizes the capsule, eye
+    /// and jump height in [`Self::apply_player_sizing`].
+    fn actor_scale(&self) -> f32 {
+        let reference_scale = 1.0_f32;
+        placed_reference_scale(NPC_FORM_TYPE, reference_scale, self.player_sizing.heights)
     }
 
     fn unscaled_target_speed(&self, strafe: Vec2, slow: bool, sprint: bool) -> f32 {
@@ -1549,6 +1561,10 @@ mod tests {
         bytes
     }
 
+    /// Actor scale of the player in [`generated_player_database`]: female, so the race's female
+    /// height 1.25 times `NAM6` 1.2.
+    const GENERATED_PLAYER_SCALE: f32 = 1.25_f32 * 1.2_f32;
+
     fn generated_player_database(directory: &Path) -> std::path::PathBuf {
         use dummy_content::{esm, layout};
         let base = directory.join("Skyrim.esm");
@@ -1828,6 +1844,12 @@ mod tests {
             assert!((tuning.jump_height.creation() - 76.0 * scale).abs() < 1.0e-5);
             assert_eq!(tuning.walk_speed.to_bits(), walk.to_bits());
             assert_eq!(tuning.run_speed.to_bits(), run.to_bits());
+            // RF-MOVE-001: the wish speed is the MOVT speed times the actor scale.
+            let forward = Vec2::new(0.0, -1.0);
+            let walk_target = tuning.target_speed(forward, true, false);
+            let run_target = tuning.target_speed(forward, false, false);
+            assert!((walk_target - walk * scale).abs() < 1.0e-3, "{walk_target}");
+            assert!((run_target - run * scale).abs() < 1.0e-3, "{run_target}");
         };
 
         // Nord (1.03)
@@ -2035,6 +2057,41 @@ mod tests {
             tuning.target_speed(Vec2::new(0.0, -1.0), false, true),
             900.0
         );
+    }
+
+    /// RF-MOVE-001: a taller race moves proportionally faster on the same movement type.
+    #[test]
+    fn taller_races_move_faster_in_proportion_to_their_height() {
+        let speeds_for = |race: RaceHeights| {
+            let mut tuning = MovementTuning {
+                speed_multiplier: SpeedMultiplier::new(150),
+                ..MovementTuning::default()
+            };
+            tuning.set_player_race(race, "test race").unwrap();
+            let forward = Vec2::new(0.0, -1.0);
+            [
+                tuning.target_speed(forward, true, false),
+                tuning.target_speed(forward, false, false),
+                tuning.target_speed(forward, false, true),
+            ]
+        };
+        let altmer = speeds_for(RaceHeights {
+            male: 1.08,
+            female: 1.08,
+        });
+        let bosmer = speeds_for(RaceHeights {
+            male: 0.98,
+            female: 1.00,
+        });
+        // Stand-in walk 160, run 300, sprint 450, each times 150% and the male race height.
+        for ((tall, short), base) in altmer.into_iter().zip(bosmer).zip([160.0, 300.0, 450.0]) {
+            assert!((tall - base * 1.5 * 1.08).abs() < 1.0e-3, "{tall}");
+            assert!((short - base * 1.5 * 0.98).abs() < 1.0e-3, "{short}");
+            assert!(
+                (tall / short - 1.08 / 0.98).abs() < 1.0e-5,
+                "{tall} / {short}"
+            );
+        }
     }
 
     #[test]
@@ -2392,21 +2449,24 @@ mod tests {
         let tuning = MovementTuning::from_world_database(&path).unwrap();
         assert_eq!(tuning.walk_speed, 80.1);
         assert_eq!(tuning.run_speed, 370.0);
+        // The generated player is female: race height 1.25 * NAM6 1.2 gives actor scale 1.5,
+        // which scales every wish speed (RF-MOVE-001).
+        let scale = GENERATED_PLAYER_SCALE;
         assert_eq!(
             tuning.target_speed(Vec2::new(0.0, -1.0), false, true),
-            555.0
+            555.0 * scale
         );
         assert_eq!(
             tuning.target_speed(Vec2::new(0.0, 1.0), false, false),
-            205.25
+            205.25 * scale
         );
         assert_eq!(
             tuning.target_speed(Vec2::new(-1.0, 0.0), true, false),
-            80.09
+            80.09 * scale
         );
         assert_eq!(
             tuning.target_speed(Vec2::new(1.0, -1.0), false, false),
-            370.0
+            370.0 * scale
         );
         assert!(
             tuning
@@ -2507,10 +2567,13 @@ mod tests {
                 .contains("RNMV unset, DOBJ DMRN: NPC_Default_MT")
         );
         // Walking forward uses the walk profile, and running forward uses the run profile.
-        assert_eq!(tuning.target_speed(Vec2::new(0.0, -1.0), true, false), 50.0);
+        assert_eq!(
+            tuning.target_speed(Vec2::new(0.0, -1.0), true, false),
+            50.0 * GENERATED_PLAYER_SCALE
+        );
         assert_eq!(
             tuning.target_speed(Vec2::new(0.0, -1.0), false, false),
-            370.0
+            370.0 * GENERATED_PLAYER_SCALE
         );
     }
 

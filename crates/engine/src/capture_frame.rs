@@ -311,6 +311,7 @@ fn extract_capture_frames(
         Option<Res<crate::grass_tuning::GrassTuningState>>,
         Option<Res<crate::sun::GameClock>>,
         Query<&Transform, With<crate::sun::SunLight>>,
+        Option<Res<crate::streaming::lod_trees::LodTrees>>,
     )>,
 ) {
     let (
@@ -340,6 +341,7 @@ fn extract_capture_frames(
         grass_tuning,
         clock,
         sun,
+        tree_lod,
     ) = &*scene_inputs;
     extracted.render_frame += 1;
     extracted.captures.clear();
@@ -369,6 +371,10 @@ fn extract_capture_frames(
             config
                 .as_ref()
                 .is_some_and(|config| config.shots_no_room_culling),
+        )
+        .with_tree_lod(
+            tree_lod.as_deref(),
+            config.as_ref().is_some_and(|config| config.no_tree_lod),
         );
         work.read_grass(
             config.as_ref().is_some_and(|config| config.grass),

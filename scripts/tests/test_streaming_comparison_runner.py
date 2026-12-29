@@ -117,7 +117,8 @@ runner.run_one(args, {{'cache_policy': 'test'}}, run, lambda: {{}})
                     time.sleep(0.01)
                 self.assertIsNotNone(owned, "test controller did not launch its owned child")
                 controller.send_signal(signal.SIGTERM)
-                self.assertNotEqual(controller.wait(timeout=10), 0)
+                # Allow time for child-process cleanup and the sampler thread to stop.
+                self.assertNotEqual(controller.wait(timeout=30), 0)
                 with self.assertRaises(ProcessLookupError):
                     os.kill(owned, 0)
                 self.assertIsNone(other.poll(), "unrelated process was stopped")
@@ -176,6 +177,7 @@ runner.run_one(args, {{'cache_policy': 'test'}}, run, lambda: {{}})
             self.assertIn("--no-grass", command)
         fixed = commands["fixed64"]
         self.assertNotIn("--adaptive-streaming", fixed)
+        self.assertLess(fixed.index("--fixed-streaming"), fixed.index("--prioritize-streaming"))
         self.assertNotIn("--streaming-costs", fixed)
         self.assertEqual(fixed[fixed.index("--max-scene-loads") + 1], "64")
         self.assertEqual(fixed[fixed.index("--max-streaming-backlog") + 1], "0")

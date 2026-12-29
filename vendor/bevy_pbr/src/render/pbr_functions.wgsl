@@ -114,9 +114,11 @@ fn alpha_discard(material: pbr_types::StandardMaterial, output_color: vec4<f32>)
     let alpha_mode = material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
     if alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_OPAQUE {
 #ifndef SKYRIM_SORTED_ALPHA
-        // mudcrab: SPEC-2 §4.2 can enable blending from fractional property alpha.
+#ifndef SKYRIM_FIRST_STAGE
+        // mudcrab: SPEC-2 §4.2 and SPEC-1 §9.3 can enable blending on opaque/first-stage draws.
         // NOTE: If rendering as opaque, alpha should be ignored so set to 1.0
         color.a = 1.0;
+#endif
 #endif
     }
 
@@ -128,8 +130,10 @@ fn alpha_discard(material: pbr_types::StandardMaterial, output_color: vec4<f32>)
             alpha_mode == pbr_types::STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ALPHA_TO_COVERAGE {
         if color.a >= material.alpha_cutoff {
 #ifndef SKYRIM_SORTED_ALPHA
-            // mudcrab: Keep the Skyrim sorted blend's alpha when the sample passes the test.
+#ifndef SKYRIM_FIRST_STAGE
+            // mudcrab: Keep the Skyrim blend's alpha when the sample passes the test.
             color.a = 1.0;
+#endif
 #endif
         } else {
             // NOTE: output_color.a < in.material.alpha_cutoff should not be rendered
@@ -893,12 +897,16 @@ fn apply_pbr_lighting(
 #endif // PREPASS_FRAGMENT
 
 #ifdef DISTANCE_FOG
-fn apply_fog(
+fn apply_fog_with_receiver(
     fog_params: mesh_view_types::Fog,
     input_color: vec4<f32>,
     fragment_world_position: vec3<f32>,
     view_world_position: vec3<f32>,
     frag_coord_xy: vec2<f32>,
+    // mudcrab: whether the mesh receives shadows (its `MESH_FLAGS_SHADOW_RECEIVER_BIT`). A mesh
+    // that does not (LOD land and objects, RF-SHADER-013) must not be darkened by the sun shadow
+    // map through the in-scattering term either.
+    receives_shadow: bool,
 ) -> vec4<f32> {
     let view_to_world = fragment_world_position.xyz - view_world_position.xyz;
 
@@ -932,7 +940,8 @@ fn apply_fog(
 
             // Sample shadow map to attenuate inscattering in shadowed areas
             var shadow: f32 = 1.0;
-            if ((light.flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
+            // mudcrab: only a mesh that receives shadows samples the shadow map here.
+            if (receives_shadow && (light.flags & mesh_view_types::DIRECTIONAL_LIGHT_FLAGS_SHADOWS_ENABLED_BIT) != 0u) {
                 shadow = shadows::fetch_directional_shadow(i, fragment_world_position_vec4, view_direction_normal, view_z, frag_coord_xy);
             }
             scattering += scattering_contribution * shadow;
@@ -954,6 +963,24 @@ fn apply_fog(
     } else {
         return input_color;
     }
+}
+
+fn apply_fog(
+    fog_params: mesh_view_types::Fog,
+    input_color: vec4<f32>,
+    fragment_world_position: vec3<f32>,
+    view_world_position: vec3<f32>,
+    frag_coord_xy: vec2<f32>,
+) -> vec4<f32> {
+    // mudcrab: preserve the 5-arg apply_fog signature for external callers such as `grass.wgsl`.
+    return apply_fog_with_receiver(
+        fog_params,
+        input_color,
+        fragment_world_position,
+        view_world_position,
+        frag_coord_xy,
+        true,
+    );
 }
 #endif  // DISTANCE_FOG
 
@@ -1036,12 +1063,13 @@ fn main_pass_post_lighting_processing(
         && (pbr_input.material.flags & pbr_types::STANDARD_MATERIAL_FLAGS_RETAIL_LIGHTING_BIT) == 0u
         && !(view_bindings::fog.mode == mesh_view_types::FOG_MODE_POWER_RAMP_BLENDED
             && fogged_by_opaque_composite(pbr_input.material))) {
-        output_color = apply_fog(
+        output_color = apply_fog_with_receiver(
             view_bindings::fog,
             output_color,
             pbr_input.world_position.xyz,
             view_bindings::view.world_position.xyz,
             pbr_input.frag_coord.xy,
+            (pbr_input.flags & MESH_FLAGS_SHADOW_RECEIVER_BIT) != 0u, // mudcrab: receives_shadow
         );
     }
 #endif  // DISTANCE_FOG

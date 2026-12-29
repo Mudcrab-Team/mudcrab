@@ -665,12 +665,11 @@ fn load_references(
     grid_y: i32,
     reference: Option<u32>,
 ) -> Result<Vec<ReferenceRow>> {
-    let sql =
-        "SELECT r.id,r.cell_id,r.base_form_id,rec.record_type,s.editor_id,s.model_path,
+    let sql = "SELECT r.id,r.cell_id,r.base_form_id,rec.record_type,s.editor_id,s.model_path,
                 r.pos_x,r.pos_y,r.pos_z,r.rot_x,r.rot_y,r.rot_z,r.scale,
-                COALESCE(s.bounds_min_x,-64),COALESCE(s.bounds_min_y,-64),COALESCE(s.bounds_min_z,-64),
-                COALESCE(s.bounds_max_x,64),COALESCE(s.bounds_max_y,64),COALESCE(s.bounds_max_z,64),
-                COALESCE(s.bounds_valid,0)
+                s.bounds_min_x,s.bounds_min_y,s.bounds_min_z,
+                s.bounds_max_x,s.bounds_max_y,s.bounds_max_z,
+                s.bounds_valid
          FROM exterior_spatial x JOIN \"references\" r ON r.id=x.id
          LEFT JOIN statics s ON s.id=r.base_form_id
          LEFT JOIN records rec ON rec.form_id=r.base_form_id
@@ -703,12 +702,11 @@ fn load_references_in_cell(
     cell_id: u32,
     reference: Option<u32>,
 ) -> Result<Vec<ReferenceRow>> {
-    let sql =
-        "SELECT r.id,r.cell_id,r.base_form_id,rec.record_type,s.editor_id,s.model_path,
+    let sql = "SELECT r.id,r.cell_id,r.base_form_id,rec.record_type,s.editor_id,s.model_path,
                 r.pos_x,r.pos_y,r.pos_z,r.rot_x,r.rot_y,r.rot_z,r.scale,
-                COALESCE(s.bounds_min_x,-64),COALESCE(s.bounds_min_y,-64),COALESCE(s.bounds_min_z,-64),
-                COALESCE(s.bounds_max_x,64),COALESCE(s.bounds_max_y,64),COALESCE(s.bounds_max_z,64),
-                COALESCE(s.bounds_valid,0)
+                s.bounds_min_x,s.bounds_min_y,s.bounds_min_z,
+                s.bounds_max_x,s.bounds_max_y,s.bounds_max_z,
+                s.bounds_valid
          FROM \"references\" r
          LEFT JOIN statics s ON s.id=r.base_form_id
          LEFT JOIN records rec ON rec.form_id=r.base_form_id
@@ -722,6 +720,22 @@ fn load_references_in_cell(
 }
 
 fn reference_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReferenceRow> {
+    let valid_flag: Option<i32> = row.get(19)?;
+    let raw_bounds = (
+        row.get::<_, Option<f32>>(13)?,
+        row.get::<_, Option<f32>>(14)?,
+        row.get::<_, Option<f32>>(15)?,
+        row.get::<_, Option<f32>>(16)?,
+        row.get::<_, Option<f32>>(17)?,
+        row.get::<_, Option<f32>>(18)?,
+    );
+    let bounds = match (valid_flag == Some(1), raw_bounds) {
+        (true, (Some(min_x), Some(min_y), Some(min_z), Some(max_x), Some(max_y), Some(max_z))) => {
+            Some(([min_x, min_y, min_z], [max_x, max_y, max_z]))
+        }
+        _ => None,
+    };
+    let (bounds_min, bounds_max) = bounds.unwrap_or_default();
     Ok(ReferenceRow {
         form_id: row.get(0)?,
         cell_id: row.get(1)?,
@@ -732,9 +746,9 @@ fn reference_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReferenceRow> {
         position: [row.get(6)?, row.get(7)?, row.get(8)?],
         rotation: [row.get(9)?, row.get(10)?, row.get(11)?],
         scale: row.get(12)?,
-        bounds_min: [row.get(13)?, row.get(14)?, row.get(15)?],
-        bounds_max: [row.get(16)?, row.get(17)?, row.get(18)?],
-        bounds_valid: row.get(19)?,
+        bounds_min,
+        bounds_max,
+        bounds_valid: bounds.is_some(),
     })
 }
 

@@ -188,6 +188,7 @@ pub fn apply(assets: &Path, source: PlacementSource<'_>) -> Result<PlacementEdit
     )?;
     let mut fresh_cells = HashSet::new();
     let empty_master = HashMap::new();
+    let mut cell_omissions = crate::esm::projection_omissions::ProjectionOmissions::default();
     for creation in &import.cells {
         let record = &creation.record;
         let id = record.form_id;
@@ -201,6 +202,7 @@ pub fn apply(assets: &Path, source: PlacementSource<'_>) -> Result<PlacementEdit
             id,
             record,
             &record.subrecords,
+            &mut cell_omissions,
         )
         .wrap_err_with(|| format!("cell {id:08X}"))?;
         tx.execute(
@@ -208,6 +210,14 @@ pub fn apply(assets: &Path, source: PlacementSource<'_>) -> Result<PlacementEdit
             params![layer, id, creation.source_id],
         )?;
         fresh_cells.insert(id);
+    }
+    for (category, details) in &cell_omissions.categories {
+        for sample in &details.samples {
+            eprintln!(
+                "warning: {name}: cell {:08X}: {category}: {} ({} omissions in category)",
+                sample.form_id, sample.reason, details.count
+            );
+        }
     }
     let mut cells = fresh_cells.clone();
     let mut changed = HashSet::new();

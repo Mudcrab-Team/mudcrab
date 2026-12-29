@@ -4854,6 +4854,61 @@ mod tests {
     }
 
     #[test]
+    fn repeated_child_references_are_refused_quickly() {
+        const LEVELS: usize = 40;
+        let duplicates: Vec<_> = (0..LEVELS)
+            .map(|i| {
+                if i + 1 < LEVELS {
+                    serde_json::json!({"children": [i + 1, i + 1]})
+                } else {
+                    serde_json::json!({"mesh": 0})
+                }
+            })
+            .collect();
+        let mut diamonds: Vec<_> = (0..LEVELS)
+            .flat_map(|i| {
+                let top = 3 * i;
+                [
+                    serde_json::json!({"children": [top + 1, top + 2]}),
+                    serde_json::json!({"children": [top + 3], "translation": [1, 0, 0]}),
+                    serde_json::json!({"children": [top + 3], "translation": [-1, 0, 0]}),
+                ]
+            })
+            .collect();
+        diamonds.push(serde_json::json!({"mesh": 0}));
+
+        for nodes in [duplicates, diamonds] {
+            let mut json = serde_json::to_vec(&serde_json::json!({
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "scenes": [{"nodes": [0]}],
+                "nodes": nodes,
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                "accessors": [{"min": [-1, -1, -1], "max": [1, 1, 1]}]
+            }))
+            .unwrap();
+            while !json.len().is_multiple_of(4) {
+                json.push(b' ');
+            }
+            let mut glb = b"glTF".to_vec();
+            glb.extend_from_slice(&2u32.to_le_bytes());
+            let json_len = u32::try_from(json.len()).unwrap();
+            glb.extend_from_slice(&(20 + json_len).to_le_bytes());
+            glb.extend_from_slice(&json_len.to_le_bytes());
+            glb.extend_from_slice(b"JSON");
+            glb.extend_from_slice(&json);
+
+            let started = std::time::Instant::now();
+            let error = glb_bounds_from_bytes(&glb).unwrap_err().to_string();
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+            assert!(
+                error.contains("exceeds the node count") || error.contains("more than once"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn extracts_bounds_through_rotated_non_uniform_hierarchy() {
         let half_sqrt = std::f64::consts::FRAC_1_SQRT_2;
         let mut json = format!(

@@ -54,7 +54,7 @@ const EXTENSION_ALPHA_LINKS: [(&str, &str); 2] = [
 /// The links of the retail Lighting path (`RetailSurface`): the file and the code it must hold.
 /// Every link has to hold. A lost link draws the surface with Bevy's light model, whose picture
 /// looks plausible, so only this check fails.
-const RETAIL_SURFACE_LINKS: [(&str, &str); 34] = [
+const RETAIL_SURFACE_LINKS: [(&str, &str); 36] = [
     (
         "src/pbr_material.rs",
         "#[texture(31, dimension = \"cube\")] #[dependency] pub retail_environment_cube: Option<Handle<Image>>,",
@@ -99,6 +99,14 @@ const RETAIL_SURFACE_LINKS: [(&str, &str); 34] = [
     (
         "src/render/pbr_retail.wgsl",
         "STANDARD_MATERIAL_FLAGS_RETAIL_ALPHA_TEST_BIT) != 0u && in.material.base_color.a < in.material.alpha_cutoff { discard;",
+    ),
+    (
+        "src/render/pbr_retail.wgsl",
+        "#ifdef SKYRIM_FIRST_STAGE return 0.0;",
+    ),
+    (
+        "src/render/pbr_prepass_functions.wgsl",
+        "|| (flags & pbr_types::STANDARD_MATERIAL_FLAGS_RETAIL_ALPHA_TEST_BIT) != 0u {",
     ),
     ("src/retail_surface.rs", "pub struct RetailSurface {"),
     ("src/lib.rs", "mod retail_surface;"),
@@ -399,6 +407,7 @@ fn check_patches(pbr: &Path, render: &Path) {
             "src/render/mesh_view_types.wgsl",
             "FOG_MODE_POWER_RAMP_BLENDED",
         ),
+        ("src/render/fog.wgsl", "FOG_MODE_POWER_RAMP_BLENDED"),
         (
             "src/render/pbr_functions.wgsl",
             "fn fogged_by_opaque_composite(",
@@ -410,6 +419,14 @@ fn check_patches(pbr: &Path, render: &Path) {
             "{file} lost the blended-only power ramp fog (`{needed}` or its `{MARKER_POWER_RAMP}` marker)"
         );
     }
+    let fog_wgsl = code(&required_source(pbr, "src/render/fog.wgsl"));
+    assert!(
+        fog_wgsl.contains("const POWER_RAMP_BLENDED_OUTPUT_SCALE: f32 = 0.8333333;")
+            && fog_wgsl.contains(
+                "if (fog_params.mode == FOG_MODE_POWER_RAMP_BLENDED) { fog_rgb *= POWER_RAMP_BLENDED_OUTPUT_SCALE; }"
+            ),
+        "power_ramp_fog lost the blended output scale (0.8333333) for FOG_MODE_POWER_RAMP_BLENDED (#1091)"
+    );
     let functions = code(&required_source(pbr, "src/render/pbr_functions.wgsl"));
     assert!(
         functions.contains("view_bindings::fog.mode == mesh_view_types::FOG_MODE_POWER_RAMP_BLENDED && fogged_by_opaque_composite(pbr_input.material)"),
@@ -644,6 +661,7 @@ fn vendored_copy_with_endings(
         ("bevy_pbr", "src/render/mesh_view_types.wgsl"),
         ("bevy_pbr", "src/render/fog.wgsl"),
         ("bevy_pbr", "src/render/pbr_functions.wgsl"),
+        ("bevy_pbr", "src/render/pbr_prepass_functions.wgsl"),
         ("bevy_pbr", PBR_LIGHT),
         ("bevy_pbr", "src/render/pbr_lighting.wgsl"),
         ("bevy_pbr", "src/render/pbr_ambient.wgsl"),
@@ -689,6 +707,14 @@ fn dropping_the_power_ramp_shader_branch_fails() {
 fn changing_the_power_ramp_formula_fails() {
     check_copy(&vendored_copy("src/render/fog.wgsl", |text| {
         text.replace("exp2(log2(s) * power)", "s")
+    }));
+}
+
+#[test]
+#[should_panic(expected = "lost the blended output scale")]
+fn dropping_power_ramp_blended_output_scale_fails() {
+    check_copy(&vendored_copy("src/render/fog.wgsl", |text| {
+        text.replace("fog_rgb *= POWER_RAMP_BLENDED_OUTPUT_SCALE;", "")
     }));
 }
 

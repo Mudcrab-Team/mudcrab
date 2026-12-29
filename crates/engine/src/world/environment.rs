@@ -92,7 +92,7 @@ pub struct LightingTemplate {
 /// ([skyrim_decomp#879](https://github.com/Mudcrab-Team/skyrim_decomp/issues/879)).
 pub const WORLDSPACE_NO_GRASS: u8 = 0x80;
 
-/// A worldspace's climate, lighting template, music and flags.
+/// A worldspace's climate, water, LOD multiplier, lighting template, music and flags.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct WorldspaceEnvironment {
     pub data_flags: Option<u8>,
@@ -101,6 +101,7 @@ pub struct WorldspaceEnvironment {
     pub water: Option<u32>,
     pub lighting_template: Option<u32>,
     pub music: Option<u32>,
+    pub lod_multiplier: Option<f32>,
 }
 
 /// A weather's fog distances (`FNAM`).
@@ -409,7 +410,7 @@ impl EnvironmentCatalog {
         )
         .into_iter()
         .collect();
-        let worldspaces = read(
+        let mut worldspaces = read(
             connection,
             "SELECT worldspace_id, data_flags, parent_flags, climate_id, water_id, \
              lighting_template_id, music_id FROM worldspace_environment",
@@ -424,10 +425,28 @@ impl EnvironmentCatalog {
                         water: row.get(4)?,
                         lighting_template: row.get(5)?,
                         music: row.get(6)?,
+                        lod_multiplier: None,
                     },
                 ))
             },
         );
+        // Read optional NAMA separately so legacy databases without lod_multiplier still retain
+        // the core worldspace_environment fields.
+        for (id, multiplier) in read(
+            connection,
+            "SELECT worldspace_id, lod_multiplier FROM worldspace_environment",
+            "worldspace_environment.lod_multiplier",
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, Option<f64>>(1)?.map(|value| value as f32),
+                ))
+            },
+        ) {
+            if let Some(entry) = worldspaces.get_mut(&id) {
+                entry.lod_multiplier = multiplier;
+            }
+        }
         let templates = read(
             connection,
             &format!(
@@ -650,17 +669,35 @@ impl EnvironmentCatalog {
             .copied()
     }
 
-    /// Resolve WRLD PNAM bit 0x10 (use parent's climate). Missing parents or cycles return None.
-    /// The catalog size bounds traversal without allocating a visited set each frame.
-    pub fn worldspace_climate(&self, mut worldspace: u32) -> Option<u32> {
+    /// Follow `WRLD PNAM` inheritance for `flag` across `parent_worlds`. Missing parents or
+    /// cycles return `None`. The catalog size bounds traversal without allocating a visited set.
+    fn resolve_worldspace_id(&self, mut worldspace: u32, flag: u8) -> Option<u32> {
         for _ in 0..=self.worldspaces.len() {
             let environment = self.worldspaces.get(&worldspace)?;
-            if environment.parent_flags.unwrap_or(0) & 0x10 == 0 {
-                return environment.climate;
+            if !matches!(environment.parent_flags, Some(flags) if flags & flag != 0) {
+                return Some(worldspace);
             }
             worldspace = *self.parent_worlds.get(&worldspace)?;
         }
         None
+    }
+
+    /// Resolve WRLD PNAM bit 0x10 (use parent's climate). Missing parents or cycles return None.
+    pub fn worldspace_climate(&self, worldspace: u32) -> Option<u32> {
+        let resolved = self.resolve_worldspace_id(worldspace, 0x10)?;
+        self.worldspaces.get(&resolved)?.climate
+    }
+
+    /// Resolve WRLD PNAM bit 0x02 (`Use LOD Data`, CommonLibSSE-NG `TESWorldSpace::GetTerrainManager`)
+    /// to the worldspace whose LOD chunks and origin apply. Missing parents or cycles return None.
+    pub fn worldspace_lod(&self, worldspace: u32) -> Option<u32> {
+        self.resolve_worldspace_id(worldspace, 0x02)
+    }
+
+    /// Current worldspace `WRLD NAMA` distant LOD multiplier (`RF-LOD-005`: read on the active
+    /// worldspace directly, not inherited via PNAM bit 0x02).
+    pub fn worldspace_lod_multiplier(&self, worldspace: u32) -> Option<f32> {
+        self.worldspaces.get(&worldspace)?.lod_multiplier
     }
 
     /// Authored TNAM in ten-minute units, absent for incomplete or invalid climates.
@@ -709,6 +746,28 @@ impl EnvironmentCatalog {
                     ..Default::default()
                 },
             );
+        }
+        catalog
+    }
+
+    /// Test catalog with explicit worldspace parent links, `PNAM` flags and `NAMA` multipliers.
+    #[cfg(test)]
+    pub(crate) fn with_worldspace_lod_for_tests(
+        worlds: impl IntoIterator<Item = (u32, Option<u32>, Option<u8>, Option<f32>)>,
+    ) -> Self {
+        let mut catalog = Self::default();
+        for (worldspace, parent_world, parent_flags, lod_multiplier) in worlds {
+            catalog.worldspaces.insert(
+                worldspace,
+                WorldspaceEnvironment {
+                    parent_flags,
+                    lod_multiplier,
+                    ..Default::default()
+                },
+            );
+            if let Some(parent) = parent_world {
+                catalog.parent_worlds.insert(worldspace, parent);
+            }
         }
         catalog
     }
@@ -1093,6 +1152,45 @@ mod tests {
         assert_eq!(catalog.worldspace_climate(103), None);
         assert_eq!(catalog.worldspace_climate(104), None);
         assert_eq!(catalog.worldspace_climate(999), None);
+    }
+
+    #[test]
+    fn worldspace_pnam_resolves_lod_and_keeps_own_nama() {
+        let connection = Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO worldspaces(id,editor_id,parent_world,flags) VALUES
+                    (60,'Tamriel',NULL,0),
+                    (101,'WhiterunWorld',60,0),
+                    (102,'RiftenWorld',60,0),
+                    (103,'KarthspireRedoubtWorld',60,0),
+                    (104,'CycleWorld',104,0),
+                    (105,'MissingParentWorld',999,0);
+                 INSERT INTO worldspace_environment(
+                    worldspace_id,parent_flags,lod_multiplier
+                 ) VALUES
+                    (60, 0, 1.0),
+                    (101, 127, 0.25),
+                    (102, 119, 1.0),
+                    (103, 12, 1.0),
+                    (104, 11, 0.5),
+                    (105, 11, 0.5);",
+            )
+            .unwrap();
+        let catalog = EnvironmentCatalog::from_connection(&connection);
+        // 0x7f (127) and 0x77 (119): inherit LOD (0x2), keep own NAMA (0.25 / 1.0).
+        assert_eq!(catalog.worldspace_lod(101), Some(60));
+        assert_eq!(catalog.worldspace_lod_multiplier(101), Some(0.25));
+        assert_eq!(catalog.worldspace_lod(102), Some(60));
+        // 0x0c (12): keeps own LOD (0x2 clear).
+        assert_eq!(catalog.worldspace_lod(103), Some(103));
+        // Cycles and missing parents return None for inherited LOD, while NAMA stays direct.
+        for bad in [104, 105, 999] {
+            assert_eq!(catalog.worldspace_lod(bad), None);
+        }
+        assert_eq!(catalog.worldspace_lod_multiplier(104), Some(0.5));
+        assert_eq!(catalog.worldspace_lod_multiplier(999), None);
     }
 
     /// Synthetic optional records are read independently; malformed neighbors preserve good data.

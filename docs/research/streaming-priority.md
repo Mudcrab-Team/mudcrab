@@ -1,6 +1,6 @@
 # Streaming priority and scene admission
 
-This implements queue priority and shared scene admission from [issue #202](https://github.com/Mudcrab-Team/mudcrab/issues/202), phases 2 and 3. The optional [pipeline controls](adaptive-streaming.md) add downstream backpressure, estimated memory reservations and startup/cruise/recovery pacing. All controls are opt-in; the existing fixed path remains the default. There is no separately budgeted residency cache.
+This implements queue priority and shared scene admission from [issue #202](https://github.com/Mudcrab-Team/mudcrab/issues/202), phases 2 and 3. The [pipeline controls](adaptive-streaming.md) add downstream backpressure, estimated memory reservations and startup/cruise/recovery pacing. Adaptive pacing and spatial priority are on by default. There is no separately budgeted residency cache.
 
 ## Switches and limits
 
@@ -99,7 +99,7 @@ STREAMING_REVISION=replace-with-built-commit
   --profile-commit "$STREAMING_REVISION"
 ```
 
-The candidate cap of 32 is an example, not a selected default or a measured optimum. Add `--profile-dirty-worktree` when the binary includes uncommitted changes. The frame trace includes warmup and measured frames, so startup can be analyzed without discarding its first 600 frames. Keep the existing benchmark acceptance gates and inspect failures separately from functional completion. Remove `--prioritize-streaming` and `--adaptive-streaming`, and set scene, backlog and streaming-memory limits to zero to restore the fixed path.
+The candidate cap of 32 is an example, not a selected default or a measured optimum. Add `--profile-dirty-worktree` when the binary includes uncommitted changes. The frame trace includes warmup and measured frames, so startup can be analyzed without discarding its first 600 frames. Keep the existing benchmark acceptance gates and inspect failures separately from functional completion. Use `--fixed-streaming` and set scene, backlog and streaming-memory limits to zero to restore the fixed path.
 
 Repeat startup and movement captures, retain settled complete-load and visual checks, and report missing-building duration alongside frame pacing. Camera flight does not validate walking collision. This document describes scheduling behavior and makes no performance claim.
 

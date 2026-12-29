@@ -218,3 +218,36 @@ fn both_record_readers_publish_the_same_light_details() {
         "SNAM is remapped through the mod's master list"
     );
 }
+
+/// #807: a NaN falloff drops only its own `lights` row instead of aborting the export.
+#[test]
+fn a_non_finite_falloff_skips_only_that_light() {
+    let mut bad = data(-1);
+    bad[16..20].copy_from_slice(&f32::NAN.to_le_bytes());
+    let lights = [light(TORCH, &data(-1), &[]), light(TORCH + 1, &bad, &[])].concat();
+    let root = tempfile::tempdir().unwrap();
+    let plugin = [header(1, &[]), top(b"LIGH", &lights)].concat();
+    fs::write(root.path().join("Skyrim.esm"), plugin).unwrap();
+    fs::write(root.path().join("Other.esm"), header(1, &[])).unwrap();
+    fs::write(root.path().join("Mod.esp"), header(0, &["Skyrim.esm"])).unwrap();
+
+    let legacy = publish(RecordReader::Legacy, root.path());
+    let ids: Vec<u32> = legacy
+        .prepare("SELECT id FROM lights")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(ids, [TORCH]);
+    let omitted: (i64, u32) = legacy
+        .query_row(
+            "SELECT count, form_id FROM projection_omission_stats
+             JOIN projection_omission_samples USING (category)
+             WHERE category='light_non_finite_falloff'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(omitted, (1, TORCH + 1));
+}

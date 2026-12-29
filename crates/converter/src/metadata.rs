@@ -1348,16 +1348,6 @@ fn copy_verified_assets_with(
         expected.insert(path.clone(), (proof.output_hash.clone(), proof.output_size));
         derived.insert(path.clone());
     }
-    let runtime = "scripts/papyrus_runtime.luau";
-    if retain_scripts {
-        expected.insert(
-            runtime.into(),
-            (
-                hash_bytes(include_bytes!("../../shared/src/papyrus_runtime.luau")),
-                include_bytes!("../../shared/src/papyrus_runtime.luau").len() as u64,
-            ),
-        );
-    }
     let mut retained = BTreeMap::new();
     let mut replay = BTreeSet::new();
     for folder in ["meshes", "textures", "scripts"] {
@@ -1371,7 +1361,7 @@ fn copy_verified_assets_with(
             Ok(_) => {}
         }
         // A plugin-only pack may have no mesh/texture directory. The final expected-key
-        // check still rejects every missing recorded asset, including the runtime helper.
+        // check still rejects every missing recorded asset.
         for entry in WalkDir::new(&folder).follow_links(false) {
             let entry = entry?;
             let relative = entry
@@ -1379,6 +1369,9 @@ fn copy_verified_assets_with(
                 .strip_prefix(source)?
                 .to_string_lossy()
                 .replace('\\', "/");
+            if relative == crate::pipeline::LEGACY_PACK_RUNTIME {
+                continue;
+            }
             if entry.file_type().is_symlink()
                 && (!expected.contains_key(&relative) || derived.contains(&relative))
             {
@@ -1728,16 +1721,6 @@ async fn rebuild_scripts_from_data(
         report.skipped += 1;
     }
     convert_staged_scripts(config, staging, manifest, report, progress).await?;
-    // The helper belongs to the ABI like the scripts do, so it is the current embedded one.
-    let runtime = staging.join("scripts/papyrus_runtime.luau");
-    fs::create_dir_all(runtime.parent().unwrap())?;
-    fs::write(
-        &runtime,
-        include_bytes!("../../shared/src/papyrus_runtime.luau"),
-    )?;
-    report
-        .artifacts
-        .push(PathBuf::from("scripts/papyrus_runtime.luau"));
     manifest.asset_configuration_hashes.insert(
         Kind::Pex.key().into(),
         crate::cache::asset_configuration_hash_for_schema(
@@ -1886,11 +1869,7 @@ mod tests {
         let mut notices = Vec::new();
         let (retained, _) =
             copy_verified_assets(&source, &staging, &mut manifest, &mut notices).unwrap();
-        assert_eq!(
-            retained.len(),
-            2,
-            "only the ordinary neighbor and runtime remain"
-        );
+        assert_eq!(retained.len(), 1, "only the ordinary neighbor remains");
         assert_eq!(retained[neighbor], hash_bytes(bytes));
         assert_eq!(fs::read(staging.join(neighbor)).unwrap(), bytes);
         assert!(manifest.derived_outputs.is_empty());
@@ -2585,7 +2564,14 @@ mod metadata_schema_controls {
             &mut Vec::new(),
         )
         .unwrap();
-        assert_eq!(retained.len(), 1);
+        // The pre-#787 runtime copy is neither retained nor copied.
+        assert!(retained.is_empty());
+        assert!(
+            !temp
+                .path()
+                .join("staging/scripts/papyrus_runtime.luau")
+                .exists()
+        );
         manifest.entries.insert(
             "meshes/missing.nif".into(),
             crate::cache::CacheEntry {

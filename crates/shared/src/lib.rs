@@ -50,9 +50,9 @@ pub const WORLD_DATABASE_SCHEMA_VERSION: u32 = include!("../world-database-schem
 /// Current Papyrus script emission ABI: case-insensitive identifiers and permissive initial states.
 ///
 /// 4: the shared `papyrus_runtime.luau` gained the helper that searches active-state methods across
-/// the ancestry first (#764). Emitted scripts are unchanged; the runtime is part of the ABI because
-/// the converter copies it into each pack and hashes it. Raising the number makes `--reuse-assets`
-/// rebuild only the scripts and rewrite the runtime copy.
+/// the ancestry first (#764). Emitted scripts are unchanged. Raising the number makes
+/// `--reuse-assets` rebuild only the scripts. Since #787 packs carry no runtime copy, so this
+/// number tracks the emitted script shape and a runtime-only change needs no bump.
 ///
 /// 5: the same runtime gained inherited-native lookup, fault-and-continue, a scheduler and
 /// per-frame budgets (#703). Both changes reach packs through the same file, so ABI 4 packs made

@@ -15,13 +15,14 @@
 //!   model finished loading ([`FlyLag`]). A model that completes close to the camera arrived late.
 
 use crate::{
-    app::benchmark_jump_position,
     config::EngineConfig,
     profiling::ProfilingState,
     streaming::{ActiveSpace, RenderOrigin, StreamingMetrics, StreamingWorld, window_center},
     world::{cache::CellCache, components::CELL_SIZE, components::StreamingCamera},
 };
-use bevy::prelude::*;
+use bevy::{math::DVec3, prelude::*};
+use color_eyre::{Result, eyre::WrapErr};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use std::time::Instant;
 
@@ -534,6 +535,146 @@ pub(crate) fn track_world_ready(
     }
 }
 
+/// The terrain height at the middle of one exterior cell, or `None` when the cell has no terrain
+/// (or the cache has no height there).
+pub(crate) fn cell_centre_ground_height(
+    worldspace_id: u32,
+    grid: (i32, i32),
+    database_path: &std::path::Path,
+    cache: &CellCache,
+) -> Result<Option<f32>> {
+    let connection = Connection::open_with_flags(database_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .wrap_err_with(|| format!("failed to open {}", database_path.display()))?;
+    let cell_id = connection
+        .query_row(
+            crate::world::database::EXTERIOR_CELL_ID_SQL,
+            params![worldspace_id, grid.0, grid.1],
+            |row| row.get::<_, u32>(0),
+        )
+        .optional()?;
+    Ok(cell_id.and_then(|cell_id| cache.centre_height(cell_id)))
+}
+
+/// Where `--benchmark-jump` puts the camera: the middle of exterior cell `grid`, at that cell's
+/// ground height plus the same height offset `setup_world` gives the start position, in the
+/// coordinates of the current render `origin`.
+pub(crate) fn benchmark_jump_position(
+    config: &EngineConfig,
+    cache: &CellCache,
+    origin: IVec2,
+    grid: (i32, i32),
+) -> Vec3 {
+    let database_path = config.assets_dir.join("skyrim_world.db");
+    let ground_height =
+        match cell_centre_ground_height(config.worldspace_id, grid, &database_path, cache) {
+            Ok(Some(height)) => height,
+            // A jump target with no terrain is legitimate (a cell past the map edge the run may
+            // still want to view), but a silent 0 puts the camera at the wrong height, so say so.
+            Ok(None) => {
+                warn!(
+                    grid_x = grid.0,
+                    grid_y = grid.1,
+                    "benchmark jump: no terrain at the target cell, using ground height 0"
+                );
+                0.0
+            }
+            Err(error) => {
+                warn!(%error, "benchmark jump: ground height unavailable, using 0");
+                0.0
+            }
+        };
+    jump_camera_position(grid, origin, ground_height + config.camera_offset().y)
+}
+
+/// The middle of grid square `grid` at height `y`, in the render space around `origin`: +x is east,
+/// +grid_y runs towards -z.
+pub(crate) fn jump_camera_position(grid: (i32, i32), origin: IVec2, y: f32) -> Vec3 {
+    Vec3::new(
+        ((grid.0 - origin.x) as f32 + 0.5) * CELL_SIZE,
+        y,
+        -((grid.1 - origin.y) as f32 + 0.5) * CELL_SIZE,
+    )
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StreamingBenchmarkPhase {
+    #[default]
+    Waiting,
+    Moving,
+    Tail,
+    Finished,
+}
+
+/// An opt-in real-clock camera workload. CPU settlement plus a fixed quiet
+/// interval does not certify GPU preparation or collision safety.
+#[derive(Resource, Debug, Default)]
+pub(crate) struct StreamingBenchmarkRoute {
+    pub phase: StreamingBenchmarkPhase,
+    pub cpu_settled_real_seconds: Option<f64>,
+    pub movement_started_real_seconds: Option<f64>,
+    pub movement_finished_real_seconds: Option<f64>,
+    pub tail_finished_real_seconds: Option<f64>,
+    pub latest_real_seconds: f64,
+    pub route_distance_units: f64,
+    pub start_world_position: Option<[f64; 3]>,
+}
+
+impl StreamingBenchmarkRoute {
+    pub(crate) fn advance(&mut self, now: f64, cpu_ready: bool, config: &EngineConfig) {
+        self.latest_real_seconds = now;
+        let speed = config.streaming_benchmark_route_speed.unwrap_or(0.0);
+        if self.phase == StreamingBenchmarkPhase::Waiting {
+            if !cpu_ready {
+                self.cpu_settled_real_seconds = None;
+                return;
+            }
+            let settled = *self.cpu_settled_real_seconds.get_or_insert(now);
+            if now - settled + f64::EPSILON < config.streaming_benchmark_settle_secs {
+                return;
+            }
+            self.movement_started_real_seconds = Some(now);
+            self.phase = if speed == 0.0 {
+                self.movement_finished_real_seconds = Some(now);
+                StreamingBenchmarkPhase::Tail
+            } else {
+                StreamingBenchmarkPhase::Moving
+            };
+        }
+        let Some(started) = self.movement_started_real_seconds else {
+            return;
+        };
+        let moving_seconds = if speed == 0.0 {
+            0.0
+        } else {
+            (now - started).clamp(0.0, config.streaming_benchmark_route_secs)
+        };
+        self.route_distance_units = speed * moving_seconds;
+        if self.phase == StreamingBenchmarkPhase::Moving
+            && now - started >= config.streaming_benchmark_route_secs
+        {
+            self.movement_finished_real_seconds =
+                Some(started + config.streaming_benchmark_route_secs);
+            self.phase = StreamingBenchmarkPhase::Tail;
+        }
+        if self.phase == StreamingBenchmarkPhase::Tail
+            && let Some(finished) = self.movement_finished_real_seconds
+            && now - finished >= config.streaming_benchmark_tail_secs
+        {
+            self.tail_finished_real_seconds = Some(finished + config.streaming_benchmark_tail_secs);
+            self.phase = StreamingBenchmarkPhase::Finished;
+        }
+    }
+
+    pub(crate) fn local_position(&self, origin: IVec2) -> Option<Vec3> {
+        let mut position = DVec3::from_array(self.start_world_position?);
+        position.z -= self.route_distance_units;
+        position.x -= f64::from(origin.x) * f64::from(CELL_SIZE);
+        position.z += f64::from(origin.y) * f64::from(CELL_SIZE);
+        Some(position.as_vec3())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1006,5 +1147,97 @@ mod tests {
             horizontal_distance(Vec3::new(0.0, 0.0, 0.0), Vec3::new(3.0, 500.0, -4.0)),
             5.0
         );
+    }
+
+    #[test]
+    fn benchmark_route_requires_an_uninterrupted_cpu_settled_interval() {
+        let config = EngineConfig {
+            streaming_benchmark_route_speed: Some(370.0),
+            ..default()
+        };
+        let mut route = StreamingBenchmarkRoute::default();
+        route.advance(1.0, false, &config);
+        route.advance(2.0, true, &config);
+        route.advance(6.0, true, &config);
+        assert_eq!(route.phase, StreamingBenchmarkPhase::Waiting);
+        assert_eq!(route.cpu_settled_real_seconds, Some(2.0));
+        route.advance(6.5, false, &config);
+        assert_eq!(route.cpu_settled_real_seconds, None);
+        route.advance(8.0, true, &config);
+        route.advance(13.0, true, &config);
+        assert_eq!(route.phase, StreamingBenchmarkPhase::Moving);
+        assert_eq!(route.cpu_settled_real_seconds, Some(8.0));
+        assert_eq!(route.movement_started_real_seconds, Some(13.0));
+        // New streaming demand during the route must not restart the wait.
+        route.advance(14.0, false, &config);
+        assert_eq!(route.phase, StreamingBenchmarkPhase::Moving);
+        assert_eq!(route.route_distance_units, 370.0);
+    }
+
+    #[test]
+    fn benchmark_route_uses_absolute_real_time_across_large_deltas_and_rebases() {
+        let config = EngineConfig {
+            streaming_benchmark_route_speed: Some(3000.0),
+            streaming_benchmark_settle_secs: 0.0,
+            ..default()
+        };
+        let mut route = StreamingBenchmarkRoute {
+            start_world_position: Some([22_528.0, 5976.0, 47_104.0]),
+            ..default()
+        };
+        route.advance(10.0, true, &config);
+        let mut partitioned = StreamingBenchmarkRoute {
+            start_world_position: route.start_world_position,
+            ..default()
+        };
+        partitioned.advance(10.0, true, &config);
+        for now in [10.1, 10.4, 10.7, 11.0] {
+            partitioned.advance(now, false, &config);
+        }
+        // A one-second real interval is not reduced to virtual time's 250 ms cap.
+        route.advance(11.0, false, &config);
+        assert_eq!(route.route_distance_units, 3000.0);
+        assert_eq!(route.route_distance_units, partitioned.route_distance_units);
+        let before = route.local_position(IVec2::new(5, -12)).unwrap();
+        let after = route.local_position(IVec2::new(5, -11)).unwrap();
+        assert_eq!(before.x, after.x);
+        assert_eq!(before.y, after.y);
+        assert_eq!(after.z - before.z, CELL_SIZE);
+        let stable = |position: Vec3, origin: IVec2| {
+            f64::from(position.z) - f64::from(origin.y) * f64::from(CELL_SIZE)
+        };
+        assert_eq!(
+            stable(before, IVec2::new(5, -12)),
+            stable(after, IVec2::new(5, -11))
+        );
+        // A long stalled frame clamps at the planned endpoint and crosses both
+        // phase boundaries without extending the route or the tail.
+        route.advance(1000.0, false, &config);
+        assert_eq!(route.phase, StreamingBenchmarkPhase::Finished);
+        assert_eq!(route.route_distance_units, 135_000.0);
+        assert_eq!(route.movement_finished_real_seconds, Some(55.0));
+        assert_eq!(route.tail_finished_real_seconds, Some(65.0));
+    }
+
+    #[test]
+    fn stationary_benchmark_route_enters_tail_without_movement() {
+        let config = EngineConfig {
+            streaming_benchmark_route_speed: Some(0.0),
+            streaming_benchmark_settle_secs: 0.0,
+            streaming_benchmark_tail_secs: 3.0,
+            ..default()
+        };
+        let mut route = StreamingBenchmarkRoute::default();
+        route.advance(4.0, true, &config);
+        assert_eq!(route.phase, StreamingBenchmarkPhase::Tail);
+        assert_eq!(route.movement_started_real_seconds, Some(4.0));
+        assert_eq!(route.movement_finished_real_seconds, Some(4.0));
+        assert_eq!(route.route_distance_units, 0.0);
+        route.advance(6.0, false, &config);
+        assert_eq!(route.phase, StreamingBenchmarkPhase::Tail);
+        route.advance(7.0, false, &config);
+        assert_eq!(route.phase, StreamingBenchmarkPhase::Finished);
+        assert_eq!(route.tail_finished_real_seconds, Some(7.0));
+        assert_eq!(route.route_distance_units, 0.0);
     }
 }

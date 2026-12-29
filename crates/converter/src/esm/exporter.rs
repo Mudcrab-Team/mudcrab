@@ -181,9 +181,9 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS statics (
              id INTEGER PRIMARY KEY, editor_id TEXT, model_path TEXT, flags INTEGER NOT NULL,
              full_name TEXT,
-             bounds_min_x REAL NOT NULL DEFAULT -64, bounds_min_y REAL NOT NULL DEFAULT -64,
-             bounds_min_z REAL NOT NULL DEFAULT -64, bounds_max_x REAL NOT NULL DEFAULT 64,
-             bounds_max_y REAL NOT NULL DEFAULT 64, bounds_max_z REAL NOT NULL DEFAULT 64,
+             bounds_min_x REAL, bounds_min_y REAL,
+             bounds_min_z REAL, bounds_max_x REAL,
+             bounds_max_y REAL, bounds_max_z REAL,
              bounds_valid INTEGER NOT NULL DEFAULT 0
          );
          CREATE INDEX IF NOT EXISTS idx_statics_editor_id ON statics(editor_id);
@@ -337,6 +337,9 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
     // Optional reference link and detail tables (db-schema.md, #269 gap 3).
     conn.execute_batch(crate::esm::reference_links::REFERENCE_LINK_TABLES_SQL)?;
     super::object_materials::create_tables(conn)?;
+    // Optional perk and condition tables (db-schema.md section 22, #599).
+    conn.execute_batch(crate::esm::gameplay_common::GAMEPLAY_COMMON_TABLES_SQL)?;
+    conn.execute_batch(crate::esm::perks::PERK_TABLES_SQL)?;
     // `CREATE TABLE IF NOT EXISTS` leaves a reused older table as it was; give it the columns
     // later exports added, so a subset export can still insert into it.
     add_missing_columns(conn, "lights", LIGHT_DETAIL_COLUMNS)?;
@@ -444,6 +447,8 @@ struct ExportOptions<'a> {
     runtime_views: bool,
     /// Replace in-house script snapshots using their normalized scalar layout.
     scalar_scripts: bool,
+    /// Reader-rejected sections on winning `PERK` records so omitted conditions/subrecords record `perk_effect_undecoded`.
+    perk_rejections: Option<&'a HashMap<u32, crate::esm::perks::PerkRejectedSections>>,
     /// Malformed light fields the decoder rejected; `None` for the legacy reader.
     rejected_light_fields: Option<&'a RejectedLightFields>,
     /// Source remapping preserves authored nulls; typed canonical nulls need source verification.
@@ -470,6 +475,7 @@ pub fn export_to_db(conn: &Connection, master: &HashMap<u32, RawRecord>) -> Resu
             large_references: None,
             runtime_views: true,
             scalar_scripts: false,
+            perk_rejections: None,
             rejected_light_fields: None,
             trusted_portal_nulls: true,
             deleted_ids: None,
@@ -544,6 +550,7 @@ pub fn export_placed_subset_with_sources(
             large_references: None,
             runtime_views: true,
             scalar_scripts: false,
+            perk_rejections: None,
             rejected_light_fields: None,
             trusted_portal_nulls: false,
             deleted_ids: None,
@@ -558,6 +565,9 @@ pub fn export_placed_subset_with_sources(
 /// Plugin metadata remains caller-managed; subset exports retain unrelated rows.
 /// Record stable owning-plugin/local-ID pairs separately from the winning
 /// override priority in records.load_order.
+///
+/// Standalone callers supply raw `RawRecord`s without reader-level `PerkRejectedSections`; use
+/// `EsmParser::convert_plugins*` to retain reader-rejected `PERK` omission diagnostics.
 pub fn export_to_db_with_load_order(
     conn: &Connection,
     master: &HashMap<u32, RawRecord>,
@@ -574,6 +584,7 @@ pub fn export_to_db_with_load_order(
             large_references: None,
             runtime_views: true,
             scalar_scripts: false,
+            perk_rejections: None,
             rejected_light_fields: None,
             trusted_portal_nulls: true,
             deleted_ids: None,
@@ -605,6 +616,7 @@ pub(super) fn export_plugins_to_db(
             large_references: Some(&merged.large_references),
             runtime_views: true,
             scalar_scripts: false,
+            perk_rejections: Some(&merged.perk_rejections),
             rejected_light_fields: None,
             trusted_portal_nulls: true,
             deleted_ids: Some(&merged.deleted_ids),
@@ -615,34 +627,40 @@ pub(super) fn export_plugins_to_db(
     )
 }
 
+/// Auxiliary in-house projection tables and diagnostics passed to `export_inhouse_to_db`.
+pub(crate) struct InhouseExportContext<'a> {
+    pub(crate) unresolved_fields: &'a HashMap<u32, BTreeSet<usize>>,
+    pub(crate) terrain_offsets: &'a HashMap<u32, u64>,
+    pub(crate) perk_rejections: &'a HashMap<u32, crate::esm::perks::PerkRejectedSections>,
+    pub(crate) rejected_light_fields: Option<&'a RejectedLightFields>,
+    pub(crate) decoded: &'a ReadResult,
+}
+
 /// Export canonical decoded fields with Skyrim's texture slots and byte-wide XESP flags.
-/// `rejected_light_fields` records light fields the decoder rejected as malformed.
-#[allow(clippy::too_many_arguments)]
+/// `context.rejected_light_fields` records light fields the decoder rejected as malformed.
 pub(crate) fn export_inhouse_to_db(
     conn: &Connection,
     master: &HashMap<u32, RawRecord>,
     order: &LoadOrder,
     plugin_paths: &[PathBuf],
-    unresolved_fields: &HashMap<u32, BTreeSet<usize>>,
-    terrain_offsets: &HashMap<u32, u64>,
-    rejected_light_fields: Option<&RejectedLightFields>,
-    decoded: &ReadResult,
+    context: InhouseExportContext<'_>,
 ) -> Result<()> {
     export_records(
         conn,
         master,
         Some(order),
         Some(plugin_paths),
-        Some(unresolved_fields),
-        Some(terrain_offsets),
+        Some(context.unresolved_fields),
+        Some(context.terrain_offsets),
         ExportOptions {
-            large_references: Some(&decoded.large_references),
+            large_references: Some(&context.decoded.large_references),
             runtime_views: true,
             scalar_scripts: true,
-            rejected_light_fields,
+            perk_rejections: Some(context.perk_rejections),
+            rejected_light_fields: context.rejected_light_fields,
             trusted_portal_nulls: false,
-            deleted_ids: Some(&decoded.deleted_ids),
-            room_link_sources: Some(RoomLinkSources::Typed(decoded)),
+            deleted_ids: Some(&context.decoded.deleted_ids),
+            room_link_sources: Some(RoomLinkSources::Typed(context.decoded)),
             subset_sources: None,
             damaged_placement_cells: None,
         },
@@ -669,6 +687,7 @@ pub(crate) fn export_inhouse_record_archive_to_db(
             large_references: None,
             runtime_views: false,
             scalar_scripts: true,
+            perk_rejections: None,
             rejected_light_fields: None,
             trusted_portal_nulls: false,
             deleted_ids: Some(deleted_ids),
@@ -730,6 +749,9 @@ fn replace_complete_snapshot(tx: &Transaction<'_>) -> Result<()> {
         DROP TABLE IF EXISTS lod_object_atlases;
         DROP TABLE IF EXISTS lod_object_chunks_spatial;
         DROP TABLE IF EXISTS lod_object_chunks;
+        DROP TABLE IF EXISTS lod_tree_atlases;
+        DROP TABLE IF EXISTS lod_tree_chunks_spatial;
+        DROP TABLE IF EXISTS lod_tree_chunks;
         DROP TABLE IF EXISTS subset_placement_deletions;
         DROP TABLE IF EXISTS reference_link_subset_sources;
         DROP TABLE IF EXISTS reference_authored_targets;
@@ -742,6 +764,8 @@ fn replace_complete_snapshot(tx: &Transaction<'_>) -> Result<()> {
     for table in crate::esm::environment::ENVIRONMENT_TABLES
         .iter()
         .chain(crate::esm::reference_links::REFERENCE_LINK_TABLES.iter())
+        .chain(crate::esm::gameplay_common::GAMEPLAY_COMMON_TABLES.iter())
+        .chain(crate::esm::perks::PERK_TABLES.iter())
         .chain(std::iter::once(&super::object_materials::TABLE))
     {
         tx.execute_batch(&format!("DROP TABLE IF EXISTS {table};"))?;
@@ -825,6 +849,7 @@ fn export_records(
         large_references,
         runtime_views,
         scalar_scripts,
+        perk_rejections,
         rejected_light_fields,
         trusted_portal_nulls,
         deleted_ids,
@@ -833,6 +858,9 @@ fn export_records(
         damaged_placement_cells,
     } = options;
     conn.set_prepared_statement_cache_capacity(64);
+    if conn.is_autocommit() {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+    }
     let tx = conn.unchecked_transaction()?;
     // Only a full load-order export writes these; a subset export keeps the stored ones.
     let mut omissions = ProjectionOmissions::default();
@@ -870,6 +898,23 @@ fn export_records(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='script_properties')",
         [], |row| row.get::<_, bool>(0),
     )?;
+    let has_perk_tables = if order.is_some() {
+        true
+    } else {
+        crate::esm::perks::PERK_TABLES
+            .iter()
+            .chain(crate::esm::gameplay_common::GAMEPLAY_COMMON_TABLES.iter())
+            .try_fold(true, |all_present, name| -> Result<bool> {
+                if !all_present {
+                    return Ok(false);
+                }
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [name],
+                    |row| row.get::<_, bool>(0),
+                )
+            })?
+    };
     if runtime_views && (order.is_some() || subset_sources.is_none()) {
         tx.prepare_cached("DELETE FROM movement_types")?
             .execute([])?;
@@ -902,6 +947,7 @@ fn export_records(
                 form_id,
                 record,
                 &projected.subrecords,
+                &mut omissions,
             )?;
             cells.insert(form_id, metadata);
         }
@@ -1105,6 +1151,17 @@ fn export_records(
         }
 
         match type_str {
+            "PERK" if has_perk_tables => {
+                crate::esm::perks::insert_record(
+                    &tx,
+                    &crate::esm::gameplay_common::Links { master },
+                    record,
+                    canonical_record,
+                    perk_rejections.and_then(|map| map.get(&form_id)),
+                    order.is_none(),
+                    &mut omissions,
+                )?;
+            }
             "LGTM" | "WTHR" | "CLMT" | "REGN" | "IMGS" => {
                 crate::esm::environment::insert_record(
                     &tx,
@@ -1477,6 +1534,9 @@ fn export_records(
         // legacy and in-house readers share one projection.
         super::doors::project_door_links(&tx)?;
     } else {
+        if !omissions.is_empty() {
+            omissions.print_summary();
+        }
         super::doors::refresh_placement_links(&tx, &edited_references)?;
     }
     tx.commit()
@@ -1925,6 +1985,16 @@ fn insert_light(
     let radius = u32::from_le_bytes(data[4..8].try_into().expect("four-byte light radius")) as f32;
     let flags = u32::from_le_bytes(data[12..16].try_into().expect("four-byte light flags"));
     let falloff = f32::from_le_bytes(data[16..20].try_into().expect("four-byte light falloff"));
+    // SQLite binds NaN as NULL, which `falloff NOT NULL` rejects and aborts the whole export.
+    if !falloff.is_finite() {
+        tx.execute("DELETE FROM lights WHERE id = ?1", [form_id])?;
+        omissions.record(
+            OmissionCategory::LightNonFiniteFalloff,
+            form_id,
+            format!("LIGH DATA falloff is {falloff}; no lights row"),
+        );
+        return Ok(());
+    }
     // Both readers share one rule for a repeated subrecord: the first FNAM decides. The in-house
     // decoder keeps the first occurrence (a malformed one is rejected and flagged) and drops a
     // later one as out of order, so `find` returns the same subrecord in the legacy reader.
@@ -2234,16 +2304,119 @@ pub(super) fn project_cell(
     form_id: u32,
     record: &RawRecord,
     projected_subrecords: &[(Vec<u8>, Vec<u8>)],
+    omissions: &mut ProjectionOmissions,
 ) -> Result<CellMetadata> {
     let (grid_x, grid_y, interior_name) = extract_cell_info(projected_subrecords);
     let view = SubrecordView::new(projected_subrecords);
     let full_name = view.get_string(b"FULL");
-    crate::esm::environment::insert_cell(tx, links, form_id, &view)?;
+    crate::esm::environment::insert_cell(tx, links, form_id, &view, omissions)?;
     tx.prepare_cached(
         "INSERT OR REPLACE INTO cells(id, worldspace_id, grid_x, grid_y, interior_name, flags, data, full_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?.execute(
         params![form_id, record.worldspace_form_id, grid_x, grid_y, interior_name, record.flags, serialize_subrecords(&record.subrecords), full_name],
     )?;
     Ok((grid_x, grid_y, record.worldspace_form_id))
+}
+
+/// Magnitude ceiling for `REAL` columns across non-virtual base tables (guards against float sentinels).
+const REAL_MAGNITUDE_LIMIT: f64 = 1.0e9;
+
+/// Named `(table, column)` exceptions exempt from `REAL_MAGNITUDE_LIMIT` (checked only for finiteness).
+const REAL_MAGNITUDE_EXCEPTIONS: &[(&str, &str)] = &[];
+
+fn quote_sqlite_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// Checks every non-virtual base table's `REAL` columns for finite values and sentinel markers.
+pub fn validate_real_column_ranges(conn: &Connection) -> Result<()> {
+    let mut table_stmt = conn.prepare(
+        "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND sql IS NOT NULL ORDER BY name",
+    )?;
+    let tables: Vec<String> = table_stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .filter_map(|row| match row {
+            Ok((name, sql))
+                if !sql
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("CREATE VIRTUAL TABLE") =>
+            {
+                Some(Ok(name))
+            }
+            Ok(_) => None,
+            Err(err) => Some(Err(err)),
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    for table in tables {
+        let quoted_table = quote_sqlite_identifier(&table);
+        let pragma_sql = format!("PRAGMA table_info({quoted_table})");
+        let mut col_stmt = conn.prepare(&pragma_sql)?;
+        let real_columns: Vec<String> = col_stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            })?
+            .filter_map(|row| match row {
+                Ok((col_name, col_type)) if col_type.to_ascii_uppercase().contains("REAL") => {
+                    Some(Ok(col_name))
+                }
+                Ok(_) => None,
+                Err(err) => Some(Err(err)),
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        for col in real_columns {
+            let quoted_col = quote_sqlite_identifier(&col);
+            let is_exception = REAL_MAGNITUDE_EXCEPTIONS
+                .iter()
+                .any(|&(ex_table, ex_col)| ex_table == table && ex_col == col);
+            let (bad, detail) = if is_exception {
+                let check_sql = format!(
+                    "SELECT EXISTS(SELECT 1 FROM {quoted_table} WHERE {quoted_col} IS NOT NULL AND (typeof({quoted_col}) NOT IN ('real', 'integer') OR ({quoted_col} - {quoted_col}) <> 0))"
+                );
+                let flagged: bool = conn.query_row(&check_sql, [], |row| row.get(0))?;
+                (flagged, "non-finite REAL value".to_owned())
+            } else if table == "cell_environment" && col == "water_height" {
+                // `normalize_water_height` clamps XCLW values <= -2^31 to -2^31 and rejects >= +2^31 (#1197).
+                let bound = f64::from(super::cell_cache::WATER_HEIGHT_SENTINEL_BOUND);
+                let check_sql = format!(
+                    "SELECT EXISTS(SELECT 1 FROM {quoted_table} WHERE {quoted_col} IS NOT NULL AND (typeof({quoted_col}) NOT IN ('real', 'integer') OR {quoted_col} < ?1 OR {quoted_col} >= ?2))"
+                );
+                let flagged: bool =
+                    conn.query_row(&check_sql, [-bound, bound], |row| row.get(0))?;
+                (
+                    flagged,
+                    format!(
+                        "out-of-range water_height (expected [{}, {}))",
+                        -bound, bound
+                    ),
+                )
+            } else {
+                let check_sql = format!(
+                    "SELECT EXISTS(SELECT 1 FROM {quoted_table} WHERE {quoted_col} IS NOT NULL AND (typeof({quoted_col}) NOT IN ('real', 'integer') OR abs({quoted_col}) >= ?1))"
+                );
+                let flagged: bool =
+                    conn.query_row(&check_sql, [REAL_MAGNITUDE_LIMIT], |row| row.get(0))?;
+                (
+                    flagged,
+                    format!("out-of-range REAL value (>= {REAL_MAGNITUDE_LIMIT})"),
+                )
+            };
+            if bad {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Real,
+                    Box::new(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{table}.{col} contains {detail}"),
+                    )),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_database(conn: &Connection) -> Result<()> {
@@ -2257,6 +2430,7 @@ pub fn validate_database(conn: &Connection) -> Result<()> {
     if version != shared::WORLD_DATABASE_SCHEMA_VERSION {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    validate_real_column_ranges(conn)?;
     Ok(())
 }
 
@@ -2317,6 +2491,10 @@ mod tests {
             "INSERT INTO cell_environment(cell_id) VALUES (1);
             INSERT INTO reference_details(reference_id) VALUES (2);
             INSERT INTO door_links(ref_id,destination_ref_id,pos_x,pos_y,pos_z,rot_x,rot_y,rot_z,destination_cell_id) VALUES (2,3,1,2,3,0,0,0,4);
+            INSERT INTO perks(id, conditions_complete) VALUES (5, 1);
+            INSERT INTO perk_effects(perk_id,effect_index,effect_type,rank,priority) VALUES (5,0,2,0,0);
+            INSERT INTO perk_entry_points(perk_id,effect_index,entry_point,function,condition_tab_count) VALUES (5,0,0,3,0);
+            INSERT INTO record_conditions(owner_id,owner_kind,parent_index,position,operator,flags,function_index,param1_raw,param2_raw,run_on,param3) VALUES (5,'PERK',0,0,0,0,0,0,0,0,0);
             CREATE TABLE caller_owned(value INTEGER);
             INSERT INTO caller_owned VALUES (3);",
         )
@@ -2326,6 +2504,8 @@ mod tests {
         for table in crate::esm::environment::ENVIRONMENT_TABLES
             .iter()
             .chain(crate::esm::reference_links::REFERENCE_LINK_TABLES.iter())
+            .chain(crate::esm::gameplay_common::GAMEPLAY_COMMON_TABLES.iter())
+            .chain(crate::esm::perks::PERK_TABLES.iter())
             .chain(["door_links"].iter())
         {
             let count: i64 = tx
@@ -2338,6 +2518,10 @@ mod tests {
             "cell_environment",
             "reference_details",
             "door_links",
+            "perks",
+            "perk_effects",
+            "perk_entry_points",
+            "record_conditions",
             "caller_owned",
         ] {
             let count: i64 = conn
@@ -3357,6 +3541,7 @@ mod tests {
                 large_references: None,
                 runtime_views: true,
                 scalar_scripts: false,
+                perk_rejections: None,
                 rejected_light_fields: Some(&rejected),
                 trusted_portal_nulls: true,
                 deleted_ids: None,
@@ -4400,10 +4585,13 @@ mod tests {
             &master,
             &order,
             &paths,
-            &HashMap::new(),
-            &HashMap::new(),
-            None,
-            &ReadResult::default(),
+            InhouseExportContext {
+                unresolved_fields: &HashMap::new(),
+                terrain_offsets: &HashMap::new(),
+                perk_rejections: &HashMap::new(),
+                rejected_light_fields: None,
+                decoded: &ReadResult::default(),
+            },
         )
         .unwrap();
         let expected = rooms::RoomGraphReport::read(&conn).unwrap();
@@ -4490,10 +4678,13 @@ mod tests {
             &master,
             &order,
             &paths,
-            &HashMap::new(),
-            &HashMap::new(),
-            None,
-            &ReadResult::default(),
+            InhouseExportContext {
+                unresolved_fields: &HashMap::new(),
+                terrain_offsets: &HashMap::new(),
+                perk_rejections: &HashMap::new(),
+                rejected_light_fields: None,
+                decoded: &ReadResult::default(),
+            },
         )
         .unwrap();
         assert_eq!(rooms::RoomGraphReport::read(&conn).unwrap(), expected);
@@ -5526,10 +5717,13 @@ mod tests {
                 &master,
                 &order,
                 &paths,
-                &HashMap::new(),
-                &HashMap::new(),
-                None,
-                &ReadResult::default(),
+                InhouseExportContext {
+                    unresolved_fields: &HashMap::new(),
+                    terrain_offsets: &HashMap::new(),
+                    perk_rejections: &HashMap::new(),
+                    rejected_light_fields: None,
+                    decoded: &ReadResult::default(),
+                },
             )
             .unwrap()
         };
@@ -6759,5 +6953,79 @@ mod tests {
         assert_eq!(rooms_of(&conn, 0x2003), vec![]);
         assert_eq!(rooms_of(&conn, 0x2004), vec![]);
         assert_eq!(rooms_of(&conn, 0x2005), vec![]);
+    }
+
+    #[test]
+    fn validate_real_column_ranges_rejects_sentinel_magnitude() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO cells(id, worldspace_id, grid_x, grid_y, flags, data) VALUES (10, NULL, NULL, NULL, 0, X'')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cell_environment(cell_id, water_height) VALUES (10, 12.5)",
+            [],
+        )
+        .unwrap();
+        validate_real_column_ranges(&conn).unwrap();
+
+        conn.execute(
+            "UPDATE cell_environment SET water_height = ?1 WHERE cell_id = 10",
+            [f64::from(f32::MAX)],
+        )
+        .unwrap();
+        let err = validate_real_column_ranges(&conn).unwrap_err();
+        assert!(err.to_string().contains("cell_environment.water_height"));
+
+        conn.execute(
+            "UPDATE cell_environment SET water_height = NULL WHERE cell_id = 10",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO lights(id, radius, color_r, color_g, color_b, flags, falloff) VALUES (20, 2000000000.0, 255, 255, 255, 0, 1.0)",
+            [],
+        )
+        .unwrap();
+        let err = validate_real_column_ranges(&conn).unwrap_err();
+        assert!(err.to_string().contains("lights.radius"));
+    }
+
+    #[test]
+    fn validate_real_column_ranges_allows_clamped_water_height_within_int32_bound() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        let clamped = crate::esm::cell_cache::normalize_water_height(-1.0e12).unwrap();
+        assert_eq!(
+            clamped.to_bits(),
+            (-crate::esm::cell_cache::WATER_HEIGHT_SENTINEL_BOUND).to_bits()
+        );
+        conn.execute(
+            "INSERT INTO cells(id, worldspace_id, grid_x, grid_y, flags, data) VALUES (10, NULL, NULL, NULL, 0, X'')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cell_environment(cell_id, water_height) VALUES (10, ?1)",
+            [f64::from(clamped)],
+        )
+        .unwrap();
+        validate_real_column_ranges(&conn).unwrap();
+
+        let bound = f64::from(crate::esm::cell_cache::WATER_HEIGHT_SENTINEL_BOUND);
+        for bad in [bound, -bound - 1024.0, f64::from(f32::MAX)] {
+            conn.execute(
+                "UPDATE cell_environment SET water_height = ?1 WHERE cell_id = 10",
+                [bad],
+            )
+            .unwrap();
+            let err = validate_real_column_ranges(&conn).unwrap_err();
+            assert!(
+                err.to_string().contains("cell_environment.water_height"),
+                "expected cell_environment.water_height error for {bad}, got: {err}"
+            );
+        }
     }
 }

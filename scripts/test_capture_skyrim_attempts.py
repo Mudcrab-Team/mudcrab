@@ -70,7 +70,7 @@ class CaptureAttemptTests(unittest.TestCase):
         for module in (v3, v4):
             for role in ('game', 'display', 'prefix'):
                 with self.subTest(module=module.__name__, role=role), tempfile.TemporaryDirectory() as directory:
-                    root = Path(directory)
+                    root = Path(directory).resolve()
                     argv, _ = campaign(module, root)
                     session = root / 'session'
                     corpus = root / 'corpus'
@@ -215,7 +215,7 @@ class CaptureAttemptTests(unittest.TestCase):
 
     def test_failure_waits_for_independent_native_writer_and_retries_unknown_state(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             (root / 'traces').mkdir()
             output = root / 'private'
             output.mkdir()
@@ -407,7 +407,7 @@ with (root / 'session/.recording.lock').open('a') as session:
 
     def test_failed_classification_preserves_the_last_pending_checkpoint(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             (root / 'traces').mkdir()
             output = root / 'capture'
             output.mkdir()
@@ -494,7 +494,7 @@ with (root / 'session/.recording.lock').open('a') as session:
 
     def test_failed_retention_remains_pending_and_recovers_after_storage_returns(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             (root / 'traces').mkdir()
             output = root / 'capture'
             output.mkdir()
@@ -744,6 +744,23 @@ with (root / 'session/.recording.lock').open('a') as session:
                 (corpus / 'manifest.json').write_text(json.dumps(manifest))
                 with self.assertRaisesRegex(ValueError, 'proof|fixture|source'):
                     verify(corpus, plan)
+
+    def test_stopped_capture_services_deduplicates_symlinked_session_locks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            real_session = root / 'real-session'
+            real_session.mkdir()
+            (real_session / '.recording.lock').touch()
+            symlink_session = root / 'link-session'
+            symlink_session.symlink_to(real_session)
+            output = root / 'output'
+            output.mkdir()
+            _, _, game = recorder.session_units(symlink_session)
+            save_manifest(output / 'trace-writer.json', dict(session=str(symlink_session), game_unit=game))
+            attempt = dict(private_session=str(real_session))
+            with patch.object(recorder, 'unit_stopped', return_value=True):
+                with recorder.stopped_capture_services(output, attempt):
+                    pass
 
 
 if __name__ == '__main__':

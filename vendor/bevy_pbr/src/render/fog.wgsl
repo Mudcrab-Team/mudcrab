@@ -2,7 +2,7 @@
 
 #import bevy_pbr::{
     mesh_view_bindings::fog,
-    mesh_view_types::Fog,
+    mesh_view_types::{Fog, FOG_MODE_POWER_RAMP_BLENDED},
 }
 
 // Fog formulas adapted from:
@@ -62,9 +62,14 @@ fn exponential_squared_fog(
     return vec4<f32>(mix(input_color.rgb, fog_color.rgb, fog_color.a), input_color.a);
 }
 
+// mudcrab: `1 / FramebufferRange` output scale for blended draws under the `skyrim` profile (RF-SHADER-001, #1091).
+const POWER_RAMP_BLENDED_OUTPUT_SCALE: f32 = 0.8333333;
+
 // mudcrab: the weather's exterior fog (#891). Ramp: s = saturate((distance - start) / (end - start)),
 // intensity F = min(s^power, max), with max in the fog colour's alpha. The fog colour runs from the
 // near colour (`bi`) to the far colour (`base_color`) by F, and the lit colour runs to it by F.
+// Under `FOG_MODE_POWER_RAMP_BLENDED`, scale `fog_rgb` by `k = 0.8333333` (`1 / FramebufferRange`) so
+// blended draws approach the same horizon colour as the opaque composite and sky (RF-SHADER-001, #1091).
 fn power_ramp_fog(
     fog_params: Fog,
     input_color: vec4<f32>,
@@ -78,7 +83,10 @@ fn power_ramp_fog(
     let s = clamp((distance - start) / (end - start), 0.0, 1.0);
     // exp2(log2(s) * power) is s^power. At s = 0 the log is -inf and exp2 gives 0 for a positive power.
     let intensity = min(exp2(log2(s) * power), far_color.a);
-    let fog_rgb = fog_params.bi + intensity * (far_color.rgb - fog_params.bi);
+    var fog_rgb = fog_params.bi + intensity * (far_color.rgb - fog_params.bi);
+    if (fog_params.mode == FOG_MODE_POWER_RAMP_BLENDED) {
+        fog_rgb *= POWER_RAMP_BLENDED_OUTPUT_SCALE;
+    }
     return vec4<f32>(mix(input_color.rgb, fog_rgb, intensity), input_color.a);
 }
 

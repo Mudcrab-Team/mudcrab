@@ -660,6 +660,7 @@ pub(crate) fn sanitize_noisy_terrain_lod_material(
         "terrain_lod.land_noise",
         TextureSlotExpectation::FLAT_2D_LINEAR,
     ) {
+        material.extension.settings.flags.x = 0.0;
         cleared += 1;
     }
     cleared

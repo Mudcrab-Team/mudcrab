@@ -5,6 +5,8 @@ mod bsa_name;
 mod source;
 mod staging;
 
+#[cfg(test)]
+pub(crate) use batched::tests::legacy_recipe_pack;
 pub(crate) use batched::{prune_stale_reader_packs, sync_directory, sync_pack_file};
 
 use crate::{
@@ -488,7 +490,7 @@ impl IngestionSelection {
     }
 
     /// Accept coverage from current filtered recipes or an all-files inventory.
-    fn accepts_recipe(self, recipe: &str) -> bool {
+    pub(super) fn accepts_recipe(self, recipe: &str) -> bool {
         let proven = match recipe {
             "" | "all-v1" | "all-v2" => Self::All,
             "converter-inputs-v4" => Self::ConverterInputsV1,
@@ -496,6 +498,13 @@ impl IngestionSelection {
             _ => return false,
         };
         proven.can_satisfy(self)
+    }
+
+    /// Whether any active selection variant still accepts packs written under `recipe`.
+    pub(super) fn any_accepts_recipe(recipe: &str) -> bool {
+        [Self::All, Self::ConverterInputsV1, Self::RuntimeEnglishV1]
+            .into_iter()
+            .any(|selection| selection.accepts_recipe(recipe))
     }
 }
 
@@ -2519,6 +2528,14 @@ mod tests {
             assert!(selection.includes(Path::new("meshes/actors/cow/animations/walkforward.hkx")));
             assert!(selection.includes(Path::new("meshes/actors/cow/behaviors/noncombatidle.hkx")));
         }
+        assert!(ArchiveSelection::any_accepts_recipe("all-v1"));
+        assert!(ArchiveSelection::any_accepts_recipe("all-v2"));
+        assert!(ArchiveSelection::any_accepts_recipe("converter-inputs-v4"));
+        assert!(ArchiveSelection::any_accepts_recipe("runtime-english-v4"));
+        assert!(!ArchiveSelection::any_accepts_recipe("converter-inputs-v2"));
+        assert!(!ArchiveSelection::any_accepts_recipe("converter-inputs-v3"));
+        assert!(!ArchiveSelection::any_accepts_recipe("runtime-english-v2"));
+        assert!(!ArchiveSelection::any_accepts_recipe("runtime-english-v3"));
     }
 
     #[test]

@@ -82,7 +82,7 @@ class CampaignEvidenceTests(unittest.TestCase):
 
     def test_plan_hash_and_dispatch_use_the_preflight_snapshots(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             argv, _ = campaign(capture, root)
             plan = root / 'plan.json'
             plan.write_bytes(Path(argv[argv.index('--plan') + 1]).read_bytes())
@@ -118,7 +118,7 @@ class CampaignEvidenceTests(unittest.TestCase):
 
     def test_failed_jump_and_changed_session_are_retryable_and_resume_checks_retained_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             argv, session = campaign(capture, root)
             plan = json.loads(Path(argv[argv.index('--plan') + 1]).read_bytes())
             plan['repeats'] = 1
