@@ -950,7 +950,7 @@ jobs:
     needs: [orchestrate]
     if: needs.orchestrate.outputs.check_rust == 'true'
     runs-on: ubuntu-latest
-    # Includes a cold optimized engine build in addition to fixture generation.
+    # Cold release builds can take ~34 minutes; kache + mold reuse compiled crates on warm runs.
     timeout-minutes: 60
     steps:
       - name: Checkout repository
@@ -967,6 +967,15 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.98.1"
+
+      - name: Set up mold linker
+        uses: rui314/setup-mold@v1
+
+      - name: Setup kache compiler cache
+        uses: kunobi-ninja/kache-action@v1
+        with:
+          # Release performance tests compile a different profile than clippy or test_build.
+          cache-key-prefix: kache-release-perf
 
       - name: Run release performance budgets
         run: cargo test --locked --release -p dummy-content --test performance -- --ignored --nocapture --test-threads=1
