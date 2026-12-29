@@ -41,7 +41,8 @@ when a stage runs its functions ([quests](quests.md)). `SLICE_SCRIPTS` does not 
 can have several scripts. Other scripts get the quest as an object without a script of its own, and a
 cast gives the script of the wanted type (Quest Stage Fragments, 25742, uses such a cast for
 `kmyQuest`). A call or a property that the object does not have goes to the one script of the quest
-that has it. When two have it, the engine logs an error and does not pick. A cast to a type that no
+that has it. When two have it, the engine logs an error and does not pick. The script name in a line
+or stage is matched without regard to upper and lower case. A cast to a type that no
 script of the quest has gives the object back; Papyrus would give `None`.
 
 **Quest aliases.** An object value with an alias id other than `0xFFFF` names a quest alias (#1051).
@@ -130,6 +131,7 @@ entry into script code is a coroutine, so a wait suspends one script and nothing
 | Quest | `SetObjectiveDisplayed`, `SetObjectiveCompleted`, `SetObjectiveFailed`, the questions for them, `CompleteAllObjectives` | the state of each objective, and a notice on the screen ([quests](quests.md)) |
 | Form, Alias, ActiveMagicEffect | `RegisterForUpdate`, `RegisterForSingleUpdate`, `UnregisterForUpdate` | the scheduler |
 | Utility | `Wait`, `WaitMenuMode` | suspend the calling script |
+| Utility | `WaitGameTime` | suspends the calling script for hours of the game. While the time of the game is unknown it logs a fault and does not wait |
 | Form, Alias, ActiveMagicEffect | `RegisterForUpdateGameTime`, `RegisterForSingleUpdateGameTime`, `UnregisterForUpdateGameTime` | timers in hours of the game. After a long time comes one update. A quest that stops ends its timers and those of its aliases |
 | Utility | `RandomInt`, `RandomFloat`, `GetCurrentGameTime` | random numbers, and the days since the start of the game |
 | Debug | `Trace`, `Notification`, `OpenUserLog`, `TraceUser`, `CloseUserLog` | log lines. A user log has no file of its own |
