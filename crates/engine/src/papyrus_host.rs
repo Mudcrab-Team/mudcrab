@@ -5641,20 +5641,26 @@ return Script
 
     #[test]
     fn a_stopped_quest_keeps_no_timer() {
-        for (restarts, timers) in [(false, 0), (true, 1)] {
+        for (restarts, timers) in [(false, 0), (true, 2)] {
             let dir = fixture_dir();
             let restart = match restarts {
                 true => "self.__runtime:native(self, \"Start\", {})",
                 false => "",
             };
-            // Both the first event and the last stage set the timer.
-            let set = "self.__runtime:register_update(self, 5, false)";
+            // Both the first event and the last stage set timers of the quest and of an alias, in real
+            // time and in game time.
+            let set = "local rt = self.__runtime \
+                       rt.held = rt.held or { __form_id = self.__form_id, __alias_id = 3 } \
+                       for _, target in ipairs({ self, rt.held }) do \
+                       rt:register_update(target, 5, false) \
+                       rt:register_update(target, 5, false, true) end";
             let more = format!(
                 "Script[\"OnInit\"] = function(self) {set} end\n\
                  Script[\"End\"] = function(self) {restart} {set} end\n"
             );
             let forms = staged_quest(dir.path(), &[(200, "End", 9)], &more);
             let host = host_with(dir.path(), forms, true);
+            host.set_game_time(1.0, 8.0);
             host.world().quests.insert(
                 CONTROL_QUEST,
                 QuestState {
@@ -5663,8 +5669,10 @@ return Script
                 },
             );
             call(&host, CONTROL_QUEST, "Quest", "Stop", &[]);
-            let updates: Table = host.runtime().get("updates").unwrap();
-            assert_eq!(updates.pairs::<Value, Value>().count(), timers);
+            for kind in ["updates", "game_updates"] {
+                let updates: Table = host.runtime().get(kind).unwrap();
+                assert_eq!(updates.pairs::<Value, Value>().count(), timers, "{kind}");
+            }
             assert_eq!(errors(&host), Vec::<String>::new());
         }
     }
