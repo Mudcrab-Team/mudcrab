@@ -363,8 +363,18 @@ struct Details {
 #[derive(Default)]
 struct Relationships {
     pairs: HashMap<(u32, u32), Relationship>,
+    /// Pairs with several records. Which one of them counts is not known.
+    repeated: HashSet<(u32, u32)>,
     /// A record could not be read, so a pair that is absent here can still have one.
     incomplete: bool,
+}
+
+impl Relationships {
+    /// Whether an actor record can have relationships that are not known.
+    fn is_open_for(&self, actor: u32) -> bool {
+        let mut repeated = self.repeated.iter();
+        self.incomplete || repeated.any(|pair| counterpart(*pair, actor).is_some())
+    }
 }
 
 fn counterpart((one, two): (u32, u32), actor: u32) -> Option<u32> {
@@ -1020,8 +1030,8 @@ impl<'a> EngineFacts<'a> {
     }
 
     /// The relationship between the actor records of two references. The outer `None` when one of
-    /// them is no actor or when not every record could be read. Actors get no relationships from a
-    /// template.
+    /// them is no actor, when the pair has several records, or when it has none and not every record
+    /// could be read. Actors get no relationships from a template.
     fn relationship(&self, reference: FormId, other: FormId) -> Option<Option<Relationship>> {
         let actor = |reference| {
             let base = self.authored_base(reference)?;
@@ -1030,7 +1040,11 @@ impl<'a> EngineFacts<'a> {
         let (one, two) = (actor(reference)?, actor(other)?);
         let mut known = self.cache.relationships.borrow_mut();
         let known = known.get_or_insert_with(|| self.read_relationships());
-        let pair = known.pairs.get(&(one.min(two), one.max(two))).copied();
+        let pair = (one.min(two), one.max(two));
+        if known.repeated.contains(&pair) {
+            return None;
+        }
+        let pair = known.pairs.get(&pair).copied();
         // A pair that was read counts. A missing one can be in a record that was not.
         (pair.is_some() || !known.incomplete).then_some(pair)
     }
@@ -1129,13 +1143,9 @@ impl<'a> EngineFacts<'a> {
                 rank: *rank,
                 association: u32::from_le_bytes(*association),
             };
-            // Which one of two records for a pair counts is not known.
-            if relationships
-                .pairs
-                .insert((one.min(two), one.max(two)), relationship)
-                .is_some()
-            {
-                relationships.incomplete = true;
+            let pair = (one.min(two), one.max(two));
+            if relationships.pairs.insert(pair, relationship).is_some() {
+                relationships.repeated.insert(pair);
             }
         }
         relationships
@@ -3333,7 +3343,7 @@ impl GameState for EngineFacts<'_> {
         }
         let mut cache = self.cache.relationships.borrow_mut();
         let records = cache.get_or_insert_with(|| self.read_relationships());
-        if records.incomplete {
+        if records.is_open_for(actor) {
             return None;
         }
         let mut answer = Some(false);
@@ -3371,7 +3381,7 @@ impl GameState for EngineFacts<'_> {
         }
         let mut cache = self.cache.relationships.borrow_mut();
         let records = cache.get_or_insert_with(|| self.read_relationships());
-        if records.incomplete {
+        if records.is_open_for(actor) {
             return None;
         }
         let mut ranks = HashMap::new();
@@ -4615,7 +4625,7 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_or_repeated_relationship_leaves_every_pair_open() {
+    fn a_relationship_is_known_unless_it_has_two_records() {
         let pair = |one: u32, two: u32| {
             let mut data = [link(one), link(two)].concat();
             data.extend([1, 0, 0, 0, 0, 0, 0, 0]);
@@ -4624,11 +4634,12 @@ mod tests {
         let (woman, copy) = (FormId(OUTSIDE), FormId(INSIDE));
         for (second, rank) in [
             (None, Some(3)),
-            (Some(vec![(*b"DATA", vec![0; 3])]), None),
+            (Some(vec![(*b"DATA", vec![0; 3])]), Some(3)),
             (Some(pair(COPY, WOMAN)), None),
         ] {
             let connection = pack();
             insert(&connection, 0x7000, "RELA", pair(WOMAN, COPY));
+            let second_is_absent = second.is_none();
             if let Some(fields) = second {
                 insert(&connection, 0x7001, "RELA", fields);
             }
@@ -4638,6 +4649,9 @@ mod tests {
                 facts.has_association(woman, copy, None),
                 rank.map(|_| false)
             );
+            // The broken record can be about one of them and somebody else.
+            let all = second_is_absent.then_some(false);
+            assert_eq!(facts.has_any_association(woman, None), all);
         }
     }
 
