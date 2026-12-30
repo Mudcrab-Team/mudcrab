@@ -2566,6 +2566,10 @@ each condition link that is `NULL` because the target is not there, so that the 
 the target. `info_topics_withdrawn` has the columns of `info_topics` and keeps the rows whose line or
 topic is deleted or has another type. They return to `info_topics` when both exist again.
 
+Two kinds of condition links stay `NULL` until their owner is exported again: links that a complete
+export left without a target, because only an export of selected records saves targets, and links in
+the conditions of a `PERK`.
+
 Top-level `PERK` `CTDA` conditions (even on perks with zero effects) and effects (`PRKE`..`PRKF`)
 whose `PRKE`, effect `DATA`, `EPFT`, `EPF2`, `EPF3`, `EPFD`, `PRKF`, or `CTDA` payload cannot be
 decoded (including missing or non-empty `PRKF`, or missing/rejected required numeric/link/text
