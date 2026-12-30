@@ -59,7 +59,7 @@ pub struct DeriveTerrainLodOptions {
     pub force: bool,
     /// Git head of the converter build, recorded in the receipt. The caller supplies it;
     /// when absent, the receipt records the head of the checkout that compiled the
-    /// running converter (#974). The receipt also records `converter_program_sha256`,
+    /// running converter. The receipt also records `converter_program_sha256`,
     /// the running binary's digest; both are additive optional fields, so the receipt
     /// format is unchanged and readers keep ignoring unknown keys.
     pub converter_head: Option<String>,
@@ -651,7 +651,7 @@ mod tests {
         let receipt: serde_json::Value =
             serde_json::from_slice(&fs::read(report.receipt).unwrap()).unwrap();
         // The identity fields are additive and optional, so the receipt format stays /1:
-        // readers ignore unknown keys (#974 review). The program digest, when the running
+        // readers ignore unknown keys. The program digest, when the running
         // binary can be read, is a sha-256 hex string; the head, when not supplied, is the
         // probed head of the checkout that compiled the binary.
         match receipt["converter_program_sha256"].as_str() {

@@ -381,19 +381,19 @@ fn failure(
 
 pub struct AssetPipeline;
 
-/// Provenance and registered-pack protection for one conversion run (#973, #974).
+/// Provenance and registered-pack protection for one conversion run.
 ///
 /// [`ConversionProvenance::default`] is the explicit empty scope — no identity, no registry —
 /// for callers that deliberately opt out, such as hermetic tests. The ordinary entry points
 /// [`AssetPipeline::run_async`] and [`AssetPipeline::run_async_with_cancel`] resolve the
 /// shared-storage registry so registered-pack protection applies to every conversion, while
 /// the manifest identity stays empty unless the caller supplies it: the command-line front
-/// end stamps it, and library callers opt in through this struct (#974).
+/// end stamps it, and library callers opt in through this struct.
 #[derive(Debug, Clone, Default)]
 pub struct ConversionProvenance {
-    /// Identity of the running converter, recorded in the published manifest (#974).
+    /// Identity of the running converter, recorded in the published manifest.
     pub identity: crate::cache::ConverterIdentity,
-    /// Registered-pack guard for the output directory (#973).
+    /// Registered-pack guard for the output directory.
     pub registry: crate::repair::PackRegistry,
 }
 
@@ -416,9 +416,9 @@ impl AssetPipeline {
     ///
     /// The registered-pack guard resolves the shared-storage registry, so every conversion
     /// refuses a registered output unless the caller uses
-    /// [`AssetPipeline::run_async_with_cancel_and_provenance`] with an explicit scope (#973).
+    /// [`AssetPipeline::run_async_with_cancel_and_provenance`] with an explicit scope.
     /// The manifest identity stays empty here: stamping it is the command-line front end's
-    /// choice, so library callers keep byte-compatible manifests unless they opt in (#974).
+    /// choice, so library callers keep byte-compatible manifests unless they opt in.
     pub async fn run_async_with_cancel(
         config: PipelineConfig,
         progress_tx: Sender<ProgressEvent>,
@@ -437,8 +437,8 @@ impl AssetPipeline {
     }
 
     /// Run a conversion with explicit provenance: the converter identity recorded in the
-    /// published manifest (#974), and the registered-pack guard enforced before any lock is
-    /// taken for writing and again under the publication lock (#973).
+    /// published manifest, and the registered-pack guard enforced before any lock is
+    /// taken for writing and again under the publication lock.
     pub async fn run_async_with_cancel_and_provenance(
         mut config: PipelineConfig,
         progress_tx: Sender<ProgressEvent>,
@@ -455,7 +455,7 @@ impl AssetPipeline {
         config.output_dir =
             resolve_asset_path(&config.output_dir).wrap_err("failed to resolve asset output")?;
         // Refuse a registered output before any lock or directory is created, so a refusal
-        // leaves no side effect (#973); the publication step checks again under the lock.
+        // leaves no side effect; the publication step checks again under the lock.
         provenance.registry.check_output(&config.output_dir)?;
         fs::create_dir_all(
             config
@@ -483,7 +483,7 @@ impl AssetPipeline {
         // Hold the runtime lock before repair-journal recovery can write the pack,
         // and the distinct repair lock before directory recovery or publication.
         // Both guards remain alive through cache cleanup; publication reuses output_lock.
-        // The guard runs again under the locks, before either recovery writes the pack (#973).
+        // The guard runs again under the locks, before either recovery writes the pack.
         let ownership = Arc::new(crate::repair::OutputOwnership::acquire_guarded(
             &config.output_dir,
             &provenance.registry,
@@ -746,12 +746,12 @@ impl AssetPipeline {
             record_data_complete: Some(true),
             intended_omissions: Vec::new(),
             configuration_hash: expected_configuration.clone(),
-            // Reviewer provenance (#974): recorded by the command-line front end, never part
+            // Reviewer provenance: recorded by the command-line front end, never part
             // of a content or configuration hash. Library callers default to no identity.
             converter_revision: identity.revision.clone(),
             converter_program_sha256: identity.program_sha256.clone(),
             // A fresh conversion derives from no source pack manifest, so there is no
-            // derived-from producer to preserve (#974 review).
+            // derived-from producer to preserve.
             source_converter_revision: None,
             source_converter_program_sha256: None,
             schema_addons: config.schemas()?.identities().to_vec(),
@@ -6283,7 +6283,7 @@ pub(crate) fn publish_new_directory(
 ) -> Result<()> {
     // A metadata rebuild publishes into a new, disjoint directory that must not exist; the
     // caller's guard is enforced here at publication under the lock, so a rebuild refuses an
-    // output that is, lies inside, or contains a registered pack (#973 review). The caller
+    // output that is, lies inside, or contains a registered pack. The caller
     // resolves and reports the guard on its own path, so the warning stays visible even
     // though the converter CLI installs no log logger.
     publish_directory_locked(staging, output, false, lock, registry)
@@ -6365,7 +6365,7 @@ fn publish_directory_locked_with_timings(
     timings.measure("destination_policy_validation", || {
         crate::config::check_output_dir(output)?;
         // The run checked the registry before taking any lock; check again here so a pack
-        // registered while the run worked is still protected (#973).
+        // registered while the run worked is still protected.
         registry.check_output(output)?;
         ensure!(
             replace
@@ -8203,7 +8203,7 @@ mod tests {
         .unwrap();
     }
 
-    /// A registry file naming `pack` as a registered pack, and the guard reading it (#973).
+    /// A registry file naming `pack` as a registered pack, and the guard reading it.
     fn registry_naming(pack: &Path, root: &Path) -> crate::repair::PackRegistry {
         let registry_path = root.join("packs.json");
         fs::write(
@@ -12783,7 +12783,7 @@ mod tests {
         let data = temp.path().join("Data");
         let output = temp.path().join("modern");
         write_one_script_data(&data);
-        // The output already holds a pack, and the registry names it (#973).
+        // The output already holds a pack, and the registry names it.
         write_test_runtime_pack(&output, "previous");
         let provenance = ConversionProvenance {
             identity: crate::cache::ConverterIdentity::default(),
@@ -12823,7 +12823,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let data = temp.path().join("Data");
         write_one_script_data(&data);
-        // A run with an explicit identity records it in the published manifest (#974).
+        // A run with an explicit identity records it in the published manifest.
         let output = temp.path().join("modern");
         let provenance = ConversionProvenance {
             identity: crate::cache::ConverterIdentity {
@@ -12894,7 +12894,7 @@ mod tests {
             "refusal must name the override: {message}"
         );
         // The refusal precedes every creation: no directory and no lock appeared inside the
-        // pack, and nothing appeared beside it either (#973 review).
+        // pack, and nothing appeared beside it either.
         let mut names: Vec<_> = fs::read_dir(&pack)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -12921,7 +12921,7 @@ mod tests {
             configuration_hash: configuration_hash(&config).unwrap(),
             ..Default::default()
         };
-        // Two manifests that differ only in the provenance identity fields (#974): the
+        // Two manifests that differ only in the provenance identity fields: the
         // recorded bytes differ, but every reuse decision must come out identical, so
         // provenance can never change cache behavior.
         let mut identified = base.clone();
@@ -15996,7 +15996,7 @@ mod tests {
     }
 
     /// The metadata rebuild route enforces the guard it is passed, before any lock or
-    /// staging write, and the explicit override gets past it (#973 review).
+    /// staging write, and the explicit override gets past it.
     #[tokio::test]
     async fn metadata_rebuild_enforces_the_passed_registry_before_any_lock() {
         let directory = tempfile::tempdir().unwrap();
@@ -16056,7 +16056,7 @@ mod tests {
     }
 
     /// Publication of a new rebuild directory enforces the caller's guard under the lock,
-    /// and the explicit override publishes (#973 review).
+    /// and the explicit override publishes.
     #[test]
     fn new_directory_publication_enforces_the_callers_registry() {
         let directory = tempfile::tempdir().unwrap();

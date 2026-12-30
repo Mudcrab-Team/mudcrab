@@ -50,7 +50,7 @@ pub struct DeriveOutfitsOptions {
     pub replace: bool,
     /// Git head of the converter build, recorded in the receipt. The caller supplies it;
     /// when absent, the receipt records the head of the checkout that compiled the
-    /// running converter (#974). The receipt also records `converter_program_sha256`,
+    /// running converter. The receipt also records `converter_program_sha256`,
     /// the running binary's digest; both are additive optional fields, so the receipt
     /// format is unchanged and readers keep ignoring unknown keys.
     pub converter_head: Option<String>,

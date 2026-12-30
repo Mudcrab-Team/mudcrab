@@ -1056,7 +1056,7 @@ class Workspace:
             hashes[filename] = digest(manifest)
             documents[filename] = document
         entry = {"path": str(path), "manifests": hashes}
-        # Converter provenance (#974): copy the identity the manifest records, when it records
+        # Converter provenance: copy the identity the manifest records, when it records
         # one. Manifests written before those fields existed register exactly as before. The
         # source fields preserve the producer a repair or metadata rebuild derived from, so a
         # re-saved manifest never registers a stale producer as current.

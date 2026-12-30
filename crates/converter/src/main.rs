@@ -55,10 +55,10 @@ struct Cli {
     verbose: bool,
     /// Overrides the default string-table language.
     language: Option<String>,
-    /// Explicit pack registry (`packs.json`) for the registered-pack guard (#973). When
+    /// Explicit pack registry (`packs.json`) for the registered-pack guard. When
     /// absent, the shared-storage rule of `scripts/workspace.py` resolves it.
     registry: Option<PathBuf>,
-    /// Explicit override permitting conversion or repair into a registered pack (#973).
+    /// Explicit override permitting conversion or repair into a registered pack.
     allow_registered_output: bool,
 }
 
@@ -284,7 +284,7 @@ async fn main() -> Result<()> {
             let config = cli.pipeline_config();
             let registry = cli_pack_registry(&cli);
             // The command line stamps its producer identity into the re-saved manifest and
-            // preserves the source producer in the source fields (#974 review).
+            // preserves the source producer in the source fields.
             let report = converter::repair::repair_failed_with_provenance(
                 &config,
                 apply,
@@ -390,7 +390,7 @@ async fn main() -> Result<()> {
             "Reusing manifest-verified package assets from {}. Retained models, textures and scripts are not refreshed from Data; use normal conversion after source asset changes.",
             source.display()
         );
-        // Provenance for the rebuild route too (#973, #974 review): the guard is resolved
+        // Provenance for the rebuild route too: the guard is resolved
         // and reported here so its warning is visible on the CLI, and the same guard and
         // the producer identity are passed through to the rebuild and its publication.
         let registry = cli_pack_registry(&cli);
@@ -404,7 +404,7 @@ async fn main() -> Result<()> {
         .await
         .map_err(converter::PipelineFailure::from)
     } else {
-        // Provenance for this run (#973, #974): the converter identity recorded in the
+        // Provenance for this run: the converter identity recorded in the
         // published manifest, and the registered-pack guard resolved by the shared-storage
         // rule unless --registry named one explicitly.
         let provenance = converter::pipeline::ConversionProvenance {
@@ -707,7 +707,7 @@ fn resume_command(program: &str, cli: &Cli, staging: &Path) -> String {
     if let Some(language) = &cli.language {
         command.push_str(&format!(" --language {language}"));
     }
-    // A resumed run keeps the registered-pack guard it started with (#973).
+    // A resumed run keeps the registered-pack guard it started with.
     if let Some(registry) = &cli.registry {
         command.push_str(&format!(" --registry \"{}\"", registry.display()));
     }
@@ -918,7 +918,7 @@ fn apply_room_placements(args: &[OsString]) -> Result<()> {
         Some("--native") => PlacementSource::NativeJson(input),
         _ => bail!("select --plugin or --native"),
     };
-    // The command edits the asset directory in place, so a registered pack is refused (#973).
+    // The command edits the asset directory in place, so a registered pack is refused.
     let (guard, warning) = cli_guard(registry.as_deref(), allow_registered_output);
     if let Some(warning) = warning {
         eprintln!("{warning}");
@@ -998,7 +998,7 @@ fn parse_command(args: Vec<OsString>) -> Result<Command> {
 
 /// The registered-pack guard for a command line: the resolved registry, with a visible
 /// warning when no shared storage could be determined, so protection is never silently
-/// inactive (#973 review).
+/// inactive.
 fn cli_pack_registry(cli: &Cli) -> converter::repair::PackRegistry {
     let (registry, warning) = cli_guard(cli.registry.as_deref(), cli.allow_registered_output);
     if let Some(warning) = warning {
@@ -1008,7 +1008,7 @@ fn cli_pack_registry(cli: &Cli) -> converter::repair::PackRegistry {
 }
 
 /// Resolve the command-line guard and the warning to print when protection cannot be
-/// resolved (#973 review). Factored so the warning mapping and the explicit-registry
+/// resolved. Factored so the warning mapping and the explicit-registry
 /// behavior are testable without capturing stderr.
 fn cli_guard(
     explicit: Option<&Path>,
@@ -1022,7 +1022,7 @@ fn cli_guard(
     )
 }
 
-/// The visible warning for a resolution that leaves protection inactive (#973 review).
+/// The visible warning for a resolution that leaves protection inactive.
 /// `Empty` means the storage root was found and holds no registry, so nothing is registered
 /// and no warning is due; only `Unresolvable` warns.
 fn guard_warning(resolution: &converter::repair::RegistryResolution) -> Option<&'static str> {
@@ -2211,7 +2211,7 @@ mod tests {
             parse_command(args(&["repair-failed", "Data", "out", "--apply"])).unwrap(),
             Command::Repair(_, true)
         ));
-        // The registered-pack guard options are accepted for repair too (#973).
+        // The registered-pack guard options are accepted for repair too.
         let Command::Repair(cli, _) = parse_command(args(&[
             "repair-failed",
             "Data",
@@ -2239,7 +2239,7 @@ mod tests {
         .unwrap();
         assert_eq!(cli.registry, Some(PathBuf::from("some packs.json")));
         assert!(cli.allow_registered_output);
-        // A resumed run keeps the guard it started with (#973).
+        // A resumed run keeps the guard it started with.
         let resume = resume_command("converter", &cli, Path::new("staging"));
         assert!(
             resume.contains("--registry \"some packs.json\""),
@@ -2253,7 +2253,7 @@ mod tests {
         assert!(parse_cli(args(&["Data", "--registry"])).is_err());
         // The registry options apply to the metadata-rebuild branch too: the resolved guard
         // and the producer identity are passed through to publication instead of being
-        // rejected or silently ignored (#973 review).
+        // rejected or silently ignored.
         for flag in ["--registry", "--allow-registered-output"] {
             let mut arguments = vec!["Data", "out", "--reuse-assets", "old", flag];
             if flag == "--registry" {
@@ -2277,7 +2277,7 @@ mod tests {
     #[test]
     fn cli_guard_warns_visibly_only_when_protection_cannot_be_resolved() {
         use converter::repair::RegistryResolution;
-        // Unresolvable maps to a visible warning naming the enforcement option (#973 review).
+        // Unresolvable maps to a visible warning naming the enforcement option.
         let warning = guard_warning(&RegistryResolution::Unresolvable).expect("warning due");
         assert!(warning.contains("--registry"), "{warning}");
         assert!(warning.contains("protection is inactive"), "{warning}");
@@ -2288,7 +2288,7 @@ mod tests {
             None
         );
         // An explicit registry is enforced as given, with the override preserved, so the
-        // CLI has an enforcement option even outside a checkout (#973 review).
+        // CLI has an enforcement option even outside a checkout.
         let explicit = PathBuf::from("some packs.json");
         let (registry, warning) = cli_guard(Some(&explicit), true);
         assert_eq!(registry.path, Some(explicit));

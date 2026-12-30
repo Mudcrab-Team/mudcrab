@@ -120,8 +120,8 @@ impl AssetPipeline {
     ///
     /// Library default, kept deliberately: the shared-storage guard resolved when the call
     /// starts and no producer identity, so the rebuilt manifest clears stale current
-    /// identity fields and preserves the source producer in the source fields (#973, #974
-    /// review). The command line uses [`Self::rebuild_metadata_async_with_provenance`] to
+    /// identity fields and preserves the source producer in the source fields. The command line
+    /// uses [`Self::rebuild_metadata_async_with_provenance`] to
     /// pass its resolved guard and identity through to publication.
     pub async fn rebuild_metadata_async(
         config: PipelineConfig,
@@ -139,8 +139,8 @@ impl AssetPipeline {
         .await
     }
 
-    /// Metadata rebuild with an explicit registered-pack guard and producer identity (#973,
-    /// #974 review). The same guard is checked on the derived output before any lock or
+    /// Metadata rebuild with an explicit registered-pack guard and producer identity. The same
+    /// guard is checked on the derived output before any lock or
     /// staging write and again at publication under the lock; the rebuilt manifest stamps
     /// `identity` as the current producer when the route has one and clears the current
     /// fields otherwise, preserving the source producer in the source fields either way.
@@ -179,7 +179,7 @@ impl AssetPipeline {
         config.data_dir = fs::canonicalize(&config.data_dir)?;
         config.output_dir = new_output_path(&config.output_dir, &source, &config.data_dir)?;
         // Refuse a registered output before any lock or staging write; publication checks
-        // the same guard again under the lock (#973 review).
+        // the same guard again under the lock.
         registry.check_output(&config.output_dir)?;
         // Both leases stay with the rebuild until publication; the terrain worker holds clones.
         let source_lock = Arc::new(AssetLock::acquire_shared(&source)?);
@@ -188,7 +188,7 @@ impl AssetPipeline {
         // incompatible assets during migration, which this explicit route verifies instead.
         // The rebuild re-saves a manifest it did not produce, so producer identity is
         // re-recorded at load: the current fields are stamped or cleared and the source
-        // producer is preserved in the source fields (#974 review).
+        // producer is preserved in the source fields.
         let (source_manifest, mut manifest) = load_source_manifest_for_resave(&source, identity)?;
         let source_reader = source_reader_identity(&source)?;
         let retained_reader = retained_reader_identity(&source, &source_reader)?;
@@ -514,8 +514,8 @@ fn settings_for_source_reader_in_lineage(
     Ok(settings)
 }
 
-/// Load the source pack's manifest for the rebuild re-save and re-record producer identity
-/// (#974 review). The rebuilt manifest stamps the rebuilding binary as the current producer
+/// Load the source pack's manifest for the rebuild re-save and re-record producer identity. The
+/// rebuilt manifest stamps the rebuilding binary as the current producer
 /// when the route has an identity and clears the current fields otherwise, preserving the
 /// source producer in the source fields; the source bytes are returned unchanged for the
 /// provenance record (`metadata-source-conversion-manifest.json`) and the tamper check.
@@ -1872,7 +1872,7 @@ mod tests {
 
     /// The rebuild re-save never presents the source producer as current: an explicit
     /// identity is stamped, a library route clears the current fields, and the source
-    /// producer is preserved across repeated rebuilds (#974 review).
+    /// producer is preserved across repeated rebuilds.
     #[test]
     fn rebuild_resave_never_presents_the_source_producer_as_current() {
         let directory = tempfile::tempdir().unwrap();

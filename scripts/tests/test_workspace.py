@@ -441,7 +441,7 @@ with module.lease(pathlib.Path(sys.argv[2])):
         # Re-registering the same pack is idempotent, identity included.
         self.ws.register_pack("identified", pack)
         # A re-saved manifest whose current identity was cleared registers no current
-        # producer, while the preserved source producer still registers (#974).
+        # producer, while the preserved source producer still registers.
         cleared = self.base / "cleared pack"
         cleared.mkdir()
         workspace.write_json(cleared / "conversion-manifest.json", {
@@ -456,7 +456,7 @@ with module.lease(pathlib.Path(sys.argv[2])):
         self.assertNotIn("converter_program_sha256", entry)
         self.assertEqual(entry["source_converter_revision"], "source123")
         self.assertEqual(entry["source_converter_program_sha256"], "sourceef")
-        # A manifest without the identity fields registers exactly as before (#974).
+        # A manifest without the identity fields registers exactly as before.
         legacy = self.base / "legacy pack"
         legacy.mkdir()
         workspace.write_json(legacy / "conversion-manifest.json", {"complete": True})

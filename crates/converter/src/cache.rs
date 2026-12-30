@@ -441,7 +441,7 @@ pub struct ConversionManifest {
     /// The head is read from that checkout's git files when the run starts, so a checkout
     /// that advanced after compilation records its current head rather than the producing
     /// commit; `converter_program_sha256` below is the exact producing identity. Reviewer
-    /// provenance only (#974): this never joins `configuration_hash`, the per-kind asset
+    /// provenance only: this never joins `configuration_hash`, the per-kind asset
     /// settings proofs or any content hash, so recording it cannot change reuse decisions.
     /// Absent in manifests written before this field existed and when the build checkout
     /// could not be determined (a packaged binary whose checkout is gone).
@@ -449,7 +449,7 @@ pub struct ConversionManifest {
     pub converter_revision: Option<String>,
     /// SHA-256 of the converter binary that produced this pack, when it could be read.
     ///
-    /// Reviewer provenance only (#974), produced by the same digest code the database cache
+    /// Reviewer provenance only, produced by the same digest code the database cache
     /// identity uses ([`crate::pipeline::database_cache::program_digest`]). Never part of a
     /// content or configuration hash. Absent in older manifests and when the running executable
     /// could not be read.
@@ -457,7 +457,7 @@ pub struct ConversionManifest {
     pub converter_program_sha256: Option<String>,
     /// Producer identity this manifest derived from, preserved when a route re-saves a
     /// source pack's manifest (repair, metadata rebuild) so the source producer is never
-    /// presented as the current one (#974 review).
+    /// presented as the current one.
     ///
     /// Reviewer provenance only: like the current fields above, these never join
     /// `configuration_hash`, the per-kind asset settings proofs or any content hash. The two
@@ -468,7 +468,7 @@ pub struct ConversionManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_converter_revision: Option<String>,
     /// SHA-256 of the converter binary that produced the source pack this manifest derives
-    /// from, preserved alongside [`Self::source_converter_revision`] (#974 review).
+    /// from, preserved alongside [`Self::source_converter_revision`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_converter_program_sha256: Option<String>,
     /// Ordered identities of the runtime schema add-ons used by this pack.
@@ -646,8 +646,8 @@ impl ConversionManifest {
         Ok(manifest)
     }
 
-    /// Re-record producer identity when a route re-saves a manifest it did not produce
-    /// (#974 review). Repair and metadata rebuild load a source pack's manifest and save it
+    /// Re-record producer identity when a route re-saves a manifest it did not produce. Repair and
+    /// metadata rebuild load a source pack's manifest and save it
     /// again, so the source producer's identity must never stay presented as the current
     /// one: the current fields are stamped with `identity` when the route has one (the
     /// command line does) and cleared otherwise, and the previous current identity moves
@@ -690,7 +690,7 @@ impl ConversionManifest {
 }
 
 /// Provenance identity of the running converter, recorded in pack manifests and derive
-/// receipts (#974). Both halves are best-effort: an unreadable executable or an
+/// receipts. Both halves are best-effort: an unreadable executable or an
 /// undeterminable git head records `None` rather than failing the run, and neither value ever
 /// joins a content or configuration hash.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -706,8 +706,8 @@ pub struct ConverterIdentity {
 /// The revision is the git head of the checkout that compiled this binary, anchored at the
 /// compile-time `CARGO_MANIFEST_DIR` and read directly from that checkout's git files: a
 /// binary launched from a different checkout never records that checkout's head as its own
-/// provenance, and no git subprocess is spawned, so no PATH lookup can forge a result
-/// (#974 review). The head is read when the run starts, so a checkout that advanced since the
+/// provenance, and no git subprocess is spawned, so no PATH lookup can forge a result. The head is
+/// read when the run starts, so a checkout that advanced since the
 /// build records its current head, not the producing commit — the program digest below is
 /// the exact producing identity, and embedding the head at build time (a build.rs change)
 /// remains the follow-up for exact revision attribution. A binary whose build checkout no
@@ -718,14 +718,14 @@ pub fn converter_identity() -> &'static ConverterIdentity {
     static IDENTITY: std::sync::OnceLock<ConverterIdentity> = std::sync::OnceLock::new();
     IDENTITY.get_or_init(|| ConverterIdentity {
         revision: probe_git_head(),
-        // silent-ok: an unreadable executable records no digest rather than failing the run; the absent field is the visible limitation (#974).
+        // silent-ok: an unreadable executable records no digest rather than failing the run; the absent field is the visible limitation.
         program_sha256: crate::pipeline::database_cache::program_digest().ok(),
     })
 }
 
 /// Best-effort git head of the checkout that compiled this binary; `None` when that checkout
 /// no longer exists or its head cannot be read. Read directly from the git files — no git
-/// subprocess, so no PATH lookup can forge a result or execute anything (#974 review).
+/// subprocess, so no PATH lookup can forge a result or execute anything.
 fn probe_git_head() -> Option<String> {
     probe_git_head_from(Path::new(env!("CARGO_MANIFEST_DIR")))
 }
@@ -751,7 +751,7 @@ pub(crate) fn build_checkout(start: &Path) -> Option<PathBuf> {
 /// linked worktree) names the git dir on its first `gitdir:` line, relative paths resolving
 /// against the directory holding the `.git` file.
 pub(crate) fn git_dir_of(dotgit: &Path) -> Option<PathBuf> {
-    // silent-ok: an absent .git entry means no checkout anchor, so no head is attributed rather than guessed; the absent field reports it (#974).
+    // silent-ok: an absent .git entry means no checkout anchor, so no head is attributed rather than guessed; the absent field reports it.
     let metadata = fs::symlink_metadata(dotgit).ok()?;
     if metadata.is_dir() {
         return Some(dotgit.to_path_buf());
@@ -759,7 +759,7 @@ pub(crate) fn git_dir_of(dotgit: &Path) -> Option<PathBuf> {
     if !metadata.is_file() {
         return None;
     }
-    // silent-ok: an unreadable .git file means no worktree git dir, so no head is attributed; the absent field reports it (#974).
+    // silent-ok: an unreadable .git file means no worktree git dir, so no head is attributed; the absent field reports it.
     let text = fs::read_to_string(dotgit).ok()?;
     let path = text.lines().next()?.strip_prefix("gitdir:")?.trim();
     if path.is_empty() {
@@ -781,7 +781,7 @@ pub(crate) fn common_git_dir(gitdir: &Path) -> Option<PathBuf> {
     if !commondir.is_file() {
         return Some(gitdir.to_path_buf());
     }
-    // silent-ok: an unreadable commondir file means no common dir is derived; callers record None and report it (#974).
+    // silent-ok: an unreadable commondir file means no common dir is derived; callers record None and report it.
     let path = fs::read_to_string(&commondir).ok()?;
     let path = path.trim();
     if path.is_empty() {
@@ -828,7 +828,7 @@ pub(crate) fn shared_storage_root(start: &Path) -> Option<PathBuf> {
 pub(crate) fn head_sha_of(checkout: &Path) -> Option<String> {
     let gitdir = git_dir_of(&checkout.join(".git"))?;
     let common = common_git_dir(&gitdir)?;
-    // silent-ok: an unreadable HEAD means no head is attributed; the absent revision field is the visible limitation (#974).
+    // silent-ok: an unreadable HEAD means no head is attributed; the absent revision field is the visible limitation.
     let head = fs::read_to_string(gitdir.join("HEAD")).ok()?;
     let head = head.trim();
     match head.strip_prefix("ref:") {
@@ -850,7 +850,7 @@ fn resolve_ref(common: &Path, refname: &str) -> Option<String> {
             return Some(sha.to_owned());
         }
     }
-    // silent-ok: repos without packed-refs keep refs loose, so absence is normal; the ref simply does not resolve (#974).
+    // silent-ok: repos without packed-refs keep refs loose, so absence is normal; the ref simply does not resolve.
     let packed = fs::read_to_string(common.join("packed-refs")).ok()?;
     for line in packed.lines() {
         if line.starts_with('#') || line.starts_with('^') {
@@ -3398,7 +3398,7 @@ mod tests {
         .unwrap();
         assert_eq!(head_sha_of(&packed).as_deref(), Some(SHA));
         // No checkout anywhere above: no anchor, so no attribution — and a missing anchor
-        // never reads the directory the command happens to run from (#974 review).
+        // never reads the directory the command happens to run from.
         let plain = root.path().join("plain/crates/converter");
         fs::create_dir_all(&plain).unwrap();
         assert_eq!(build_checkout(&plain), None);
@@ -3435,7 +3435,7 @@ mod tests {
         assert_eq!(manifest.converter_revision, None);
         assert_eq!(manifest.converter_program_sha256, None);
 
-        // The identity round-trips through save and load when present (#974).
+        // The identity round-trips through save and load when present.
         let mut manifest = manifest;
         manifest.converter_revision = Some("abc123".to_owned());
         manifest.converter_program_sha256 = Some("deadbeef".to_owned());
@@ -3510,7 +3510,7 @@ mod tests {
         );
         // A partial original identity is preserved as a pair: a source that recorded only
         // a revision (no program hash) must never gain a later producer's program hash, and
-        // the inverse must never gain a later producer's revision (#974 review).
+        // the inverse must never gain a later producer's revision.
         for (original_revision, original_program) in
             [(Some("source-rev"), None), (None, Some("source-sha"))]
         {
@@ -3546,7 +3546,7 @@ mod tests {
             );
         }
         // A manifest that never recorded an identity stays identity-free, and the source
-        // fields round-trip through save and load like the current ones (#974).
+        // fields round-trip through save and load like the current ones.
         let mut manifest = ConversionManifest::default();
         manifest.restamp_producer_identity(None);
         assert_eq!(manifest.source_converter_revision, None);

@@ -96,7 +96,7 @@ impl OutputOwnership {
     /// Acquires exclusive ownership and recovers any interrupted repair before
     /// callers inspect the previous manifest. Also supports first-time outputs.
     /// Callers that must run guard checks between locking and any recovery mutation use
-    /// [`Self::acquire_locked`] and [`Self::recover`] instead (#973 review).
+    /// [`Self::acquire_locked`] and [`Self::recover`] instead.
     pub fn acquire(output: &Path) -> Result<Self> {
         let ownership = Self::acquire_locked(output)?;
         ownership.recover()?;
@@ -105,7 +105,7 @@ impl OutputOwnership {
 
     /// [`Self::acquire`] with the registered-pack guard between locking and recovery, so a
     /// pack registered after the caller's first check is refused before recovery copies or
-    /// removes any published file (#973).
+    /// removes any published file.
     pub fn acquire_guarded(output: &Path, registry: &PackRegistry) -> Result<Self> {
         let ownership = Self::acquire_locked(output)?;
         registry.check_output(output)?;
@@ -118,7 +118,7 @@ impl OutputOwnership {
     /// creates the parent directories and the sibling lock file, takes the lock and
     /// rejects symlink outputs. Recovery is a separate step ([`Self::recover`]) so a
     /// caller can check its guards after every lock is held and before recovery copies
-    /// or removes any published file (#973 review).
+    /// or removes any published file.
     pub fn acquire_locked(output: &Path) -> Result<Self> {
         let name = output
             .file_name()
@@ -152,8 +152,7 @@ impl OutputOwnership {
     }
 
     /// Recovers any interrupted publication under the held lock. Split from
-    /// [`Self::acquire_locked`] so guard checks can run between locking and recovery
-    /// (#973 review).
+    /// [`Self::acquire_locked`] so guard checks can run between locking and recovery.
     pub fn recover(&self) -> Result<()> {
         recover_publication(&self.output)
     }
@@ -171,10 +170,10 @@ struct RegisteredPackEntry {
     path: PathBuf,
 }
 
-/// The override flag every registered-pack refusal names (#973).
+/// The override flag every registered-pack refusal names.
 pub const ALLOW_REGISTERED_OUTPUT_FLAG: &str = "--allow-registered-output";
 
-/// Registered-pack protection shared by conversion publish and repair (#973).
+/// Registered-pack protection shared by conversion publish and repair.
 ///
 /// `packs.json` of the shared storage names packs that must stay immutable: the storage guide
 /// forbids converting, repairing or writing runtime outputs into a registered pack, and only
@@ -184,7 +183,7 @@ pub const ALLOW_REGISTERED_OUTPUT_FLAG: &str = "--allow-registered-output";
 pub struct PackRegistry {
     /// The resolved `packs.json` path. `None` means the guard is vacuous: either no registry
     /// file exists (nothing is registered) or no storage root could be determined — the
-    /// latter is reported at resolution time, never silently assumed (#973 review).
+    /// latter is reported at resolution time, never silently assumed.
     pub path: Option<PathBuf>,
     /// The explicit [`ALLOW_REGISTERED_OUTPUT_FLAG`] override: permit writing into a
     /// registered pack anyway.
@@ -197,7 +196,7 @@ impl PackRegistry {
     /// so every conversion and repair is protected by default; a caller that explicitly wants
     /// no guard passes [`PackRegistry::default`] to the `*_with_registry` entry points.
     /// When no storage root can be determined, protection is inactive and a warning is logged
-    /// rather than silently assumed (#973 review).
+    /// rather than silently assumed.
     pub fn shared_storage(explicit: Option<&Path>, allow_registered_output: bool) -> Self {
         let resolution = resolve_pack_registry(explicit);
         if matches!(resolution, RegistryResolution::Unresolvable) {
@@ -232,12 +231,13 @@ impl PackRegistry {
     /// to be on disk. The explicit override, or removing the stale entry, is the remedy.
     pub fn check_output(&self, output: &Path) -> Result<()> {
         // Windows and macOS filesystems usually alias paths that differ only in case, so the
-        // guard folds case there, also on a case-sensitive volume (the override remains); everywhere else the comparison stays exact and case-sensitive (#973 review).
+        // guard folds case there, also on a case-sensitive volume (the override remains);
+        // everywhere else the comparison stays exact and case-sensitive.
         self.check_output_folded(output, cfg!(any(windows, target_os = "macos")))
     }
 
     /// The guard with an explicit case-folding choice, so the Windows alias behavior is
-    /// testable on any host (#973 review). `fold_case` false keeps the native, case-sensitive
+    /// testable on any host. `fold_case` false keeps the native, case-sensitive
     /// `Path` comparison untouched.
     fn check_output_folded(&self, output: &Path, fold_case: bool) -> Result<()> {
         let Some(registry_path) = &self.path else {
@@ -283,7 +283,7 @@ impl PackRegistry {
     }
 
     /// Test-only: add an entry to the registry file, simulating a pack registered while a
-    /// repair holds its locks (#973 review).
+    /// repair holds its locks.
     #[cfg(test)]
     fn register_for_test(&self, name: &str, path: &Path) -> Result<()> {
         let Some(registry_path) = &self.path else {
@@ -302,7 +302,7 @@ impl PackRegistry {
     }
 }
 
-/// Case-folded components for guard comparison (#973 review). On a case-insensitive
+/// Case-folded components for guard comparison. On a case-insensitive
 /// filesystem two paths that differ only in case name the same directory, so equality and
 /// containment must fold case there. Missing final components keep the case they were
 /// given, which is exactly where an alias would otherwise slip through; folding the
@@ -322,8 +322,7 @@ fn guard_components(path: &Path, fold_case: bool) -> Vec<String> {
 }
 
 /// Path equality for the guard: folded per component when `fold_case`, and the native,
-/// case-sensitive `Path` equality otherwise, so other hosts are not weakened
-/// (#973 review).
+/// case-sensitive `Path` equality otherwise, so other hosts are not weakened.
 fn guard_eq(a: &Path, b: &Path, fold_case: bool) -> bool {
     if fold_case {
         guard_components(a, true) == guard_components(b, true)
@@ -333,7 +332,7 @@ fn guard_eq(a: &Path, b: &Path, fold_case: bool) -> bool {
 }
 
 /// Component-wise containment for the guard: folded when `fold_case`, and the native
-/// `Path::starts_with` otherwise (#973 review).
+/// `Path::starts_with` otherwise.
 fn guard_starts_with(path: &Path, base: &Path, fold_case: bool) -> bool {
     if fold_case {
         let path = guard_components(path, true);
@@ -346,14 +345,14 @@ fn guard_starts_with(path: &Path, base: &Path, fold_case: bool) -> bool {
 
 /// The storage root for the process run directory; `None` when no checkout can be found.
 fn run_directory_storage_root() -> Option<PathBuf> {
-    // silent-ok: an unreadable cwd means no storage root, reported as Unresolvable so the CLI warns protection is inactive (#973).
+    // silent-ok: an unreadable cwd means no storage root, reported as Unresolvable so the CLI warns protection is inactive.
     let dir = std::env::current_dir().ok()?;
     crate::cache::shared_storage_root(&dir)
 }
 
 /// How shared-storage registry resolution ended. Protection is never silently inactive:
 /// [`RegistryResolution::Unresolvable`] is reported by the caller (the command line prints a
-/// warning, library entry points log one) instead of returning a quiet ok (#973 review).
+/// warning, library entry points log one) instead of returning a quiet ok.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegistryResolution {
     /// A registry file exists at this path; the guard enforces it.
@@ -366,8 +365,8 @@ pub enum RegistryResolution {
     Unresolvable,
 }
 
-/// Resolve the pack registry by the same shared-storage rule as `scripts/workspace.py`
-/// (#973): an explicit `--registry` path wins; otherwise `MUDCRAB_WORKSPACE_ROOT`, then the
+/// Resolve the pack registry by the same shared-storage rule as `scripts/workspace.py`: an explicit
+/// `--registry` path wins; otherwise `MUDCRAB_WORKSPACE_ROOT`, then the
 /// `.mudcrab-local` directory beside the common git directory of the checkout the process
 /// runs in. The git files are read directly — no git subprocess, so no PATH lookup can forge
 /// a result or execute anything. An explicit path is always [`RegistryResolution::Enforced`]
@@ -391,7 +390,7 @@ pub fn resolve_pack_registry(explicit: Option<&Path>) -> RegistryResolution {
     }
 }
 
-/// Load the published manifest for a re-save and re-record producer identity (#974 review).
+/// Load the published manifest for a re-save and re-record producer identity.
 /// A repair re-saves a manifest it did not produce, so the source producer's identity must
 /// never stay presented as the current one: the current fields are stamped with `identity`
 /// when the route has one and cleared otherwise, and the source producer moves into the
@@ -409,17 +408,17 @@ fn load_manifest_for_resave(
 
 /// Without `apply`, only a repair directory inside the output is written. Keep it for inspection.
 /// The guard resolves the shared-storage registry, so a repair refuses a registered output
-/// unless the caller uses [`repair_failed_with_registry`] with an explicit scope (#973).
+/// unless the caller uses [`repair_failed_with_registry`] with an explicit scope.
 pub fn repair_failed(config: &PipelineConfig, apply: bool) -> Result<RepairReport> {
     repair_failed_with_registry(config, apply, &PackRegistry::shared_storage(None, false))
 }
 
-/// Repair with the registered-pack guard (#973): refuses an output registered in `packs.json`
+/// Repair with the registered-pack guard: refuses an output registered in `packs.json`
 /// before any lock is taken for writing, checks again under the output locks before any repair
 /// write, and once more at publication, unless the explicit override was supplied.
 /// A library route has no producer identity, so the re-saved manifest clears the current
 /// identity fields and preserves the source producer in the source fields rather than
-/// presenting a stale producer as current (#974 review).
+/// presenting a stale producer as current.
 pub fn repair_failed_with_registry(
     config: &PipelineConfig,
     apply: bool,
@@ -428,15 +427,15 @@ pub fn repair_failed_with_registry(
     repair_failed_with_provenance(config, apply, registry, None)
 }
 
-/// Repair with the registered-pack guard and the producer identity (#973, #974 review).
+/// Repair with the registered-pack guard and the producer identity.
 ///
 /// The guard is checked before any lock is taken, again after each lock is acquired, and
 /// once more at publication. Lock acquisition is split from publication recovery, so no
 /// recovery mutation can run before the guard has checked the output under every lock,
-/// on the requested path and on the resolved alternate path (#973 review). The re-saved
+/// on the requested path and on the resolved alternate path. The re-saved
 /// manifest stamps `identity` as the current producer when the route has one and clears
 /// the current fields otherwise, preserving the source producer in the source fields
-/// either way (#974 review).
+/// either way.
 pub fn repair_failed_with_provenance(
     config: &PipelineConfig,
     apply: bool,
@@ -448,12 +447,12 @@ pub fn repair_failed_with_provenance(
         config.resume_staging.is_none() && !config.invalidate_cache,
         "repair cannot resume staging or invalidate the pack"
     );
-    // Refuse a registered output before any lock or directory is created (#973 review).
+    // Refuse a registered output before any lock or directory is created.
     registry.check_output(&config.output_dir)?;
     let _asset_lock = shared::asset_lock::AssetLock::acquire_exclusive(&config.output_dir)
         .wrap_err("cannot repair an asset directory in use")?;
     // The registry can change while the first lock is taken; check again before the
-    // ownership lock creates its parent directories and lock file (#973 review).
+    // ownership lock creates its parent directories and lock file.
     registry.check_output(&config.output_dir)?;
     let ownership = OutputOwnership::acquire_locked(&config.output_dir)?;
     let output = ownership.output().to_path_buf();
@@ -462,7 +461,7 @@ pub fn repair_failed_with_provenance(
         registry.register_for_test("mid-repair registration", &output)?;
     }
     // Check again under the ownership lock, on the requested path and on the resolved
-    // alternate path, before recovery copies or removes any published file (#973 review).
+    // alternate path, before recovery copies or removes any published file.
     registry.check_output(&config.output_dir)?;
     registry.check_output(&output)?;
     ownership.recover()?;
@@ -1788,14 +1787,14 @@ thread_local! {
     static FAIL_PUBLICATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Test hook: when set, the next repair registers its output in the guard's registry
     /// after the output locks are held and before recovery, simulating a registration that
-    /// lands mid-repair (#973 review).
+    /// lands mid-repair.
     static REGISTER_BEFORE_RECOVERY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Write and sync all backups and rollback intents before changing any published path.
 /// The caller holds the output lock; an interrupted transaction is recovered on next repair.
 /// The registry is checked once more here, under the lock and before any published path
-/// changes, so a pack registered while the repair ran is still protected (#973).
+/// changes, so a pack registered while the repair ran is still protected.
 fn publish(
     output: &Path,
     staged: &Path,
@@ -1941,7 +1940,7 @@ mod tests {
         );
         // A registered pack missing on disk still protects its path: recreating content under
         // a registered name can satisfy pack-path's manifest hashes while the assets differ,
-        // so the write guard fails closed on the registry entry itself (#973).
+        // so the write guard fails closed on the registry entry itself.
         let registry_path = root.path().join("packs.json");
         fs::write(
             &registry_path,
@@ -2040,7 +2039,7 @@ mod tests {
         fs::write(staged.join("conversion-manifest.json"), "repaired manifest").unwrap();
         let changed = BTreeSet::from(["a.luau".into(), "conversion-manifest.json".into()]);
         // The pack was registered after the repair's earlier checks; publication re-checks
-        // under the lock and refuses before any published path changes (#973).
+        // under the lock and refuses before any published path changes.
         let registry = registry_naming(&output, root.path());
         let error = publish(
             &output,
@@ -2116,7 +2115,7 @@ mod tests {
         names.sort();
         assert_eq!(names, ["Data", "pack", "packs.json"]);
         // Missing intermediate parents inside the pack are refused before any creation too:
-        // no directory and no lock may appear inside the pack (#973 review).
+        // no directory and no lock may appear inside the pack.
         let nested = pack.join("a/b/out");
         let nested_config = PipelineConfig::new(&data, &nested);
         let error = repair_failed_with_registry(&nested_config, true, &registry).unwrap_err();
@@ -2174,7 +2173,7 @@ mod tests {
         fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
         // The registry does not name the pack yet; the test hook registers it after the
         // output locks are held and before recovery, simulating a registration that lands
-        // mid-repair (#973 review).
+        // mid-repair.
         let registry_path = root.path().join("packs.json");
         fs::write(
             &registry_path,
@@ -2197,7 +2196,7 @@ mod tests {
         );
         assert!(message.contains("registered pack"), "{message}");
         // No recovery mutation followed the registration: the journal, the backup and the
-        // published bytes are exactly as they were (#973 review).
+        // published bytes are exactly as they were.
         assert!(journal_path.exists(), "journal must survive the refusal");
         assert_eq!(fs::read_to_string(backup.join("a")).unwrap(), "original");
         assert_eq!(fs::read_to_string(pack.join("a")).unwrap(), "repaired");
@@ -2252,7 +2251,7 @@ mod tests {
     fn guard_folds_case_only_where_the_filesystem_aliases_it() {
         let root = tempfile::tempdir().unwrap();
         // A registered pack missing on disk keeps the case it was named with; an output
-        // that differs only in case aliases it on a case-insensitive filesystem (#973 review).
+        // that differs only in case aliases it on a case-insensitive filesystem.
         let registered = root.path().join("Packs").join("Foo");
         let registry_path = root.path().join("packs.json");
         fs::write(
@@ -2278,7 +2277,7 @@ mod tests {
             );
         }
         // Case-sensitive comparison keeps the historical behavior on hosts whose filesystem
-        // does not alias case: distinct spellings compare unrelated (#973 review).
+        // does not alias case: distinct spellings compare unrelated.
         for output in [&aliased_same, &aliased_child, &aliased_container] {
             assert!(
                 registry.check_output_folded(output, false).is_ok(),
@@ -2303,7 +2302,7 @@ mod tests {
             );
         }
         // The public entry point applies the host rule: case-sensitive here, folded on
-        // Windows and macOS (#973 review).
+        // Windows and macOS.
         assert_eq!(
             registry.check_output(&aliased_child).is_err(),
             cfg!(any(windows, target_os = "macos"))
@@ -2336,7 +2335,7 @@ mod tests {
             program_sha256: Some("current-sha".to_owned()),
         };
         // A route with its own identity stamps it as current and preserves the source
-        // producer in the source fields (#974 review).
+        // producer in the source fields.
         let (original_bytes, manifest) = load_manifest_for_resave(&pack, Some(&identity)).unwrap();
         assert_eq!(manifest.converter_revision.as_deref(), Some("current-rev"));
         assert_eq!(
