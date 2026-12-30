@@ -423,6 +423,18 @@ with module.lease(pathlib.Path(sys.argv[2])):
                 self.ws.register_pack("written", pack)
         self.ws.register_pack("written", pack)
 
+    def test_a_reader_and_a_read_only_lock_do_not_block_registration(self):
+        pack = self.base / "read-pack"
+        pack.mkdir()
+        (pack / "conversion-manifest.json").write_text('{"complete": true}')
+        (pack / "integration-report.json").write_text('{"passed": true}')
+        lock = pack.with_name("read-pack.lock")
+        lock.touch()
+        lock.chmod(0o444)
+        self.addCleanup(lock.chmod, 0o644)
+        with workspace.lease(lock, shared=True):
+            self.ws.register_pack("read", pack)
+
     def test_incomplete_packs_are_not_registered(self):
         pack = self.base / "incomplete"
         pack.mkdir()

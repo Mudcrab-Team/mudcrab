@@ -754,7 +754,14 @@ pub(crate) fn git_dir_of(dotgit: &Path) -> Option<PathBuf> {
     // silent-ok: an absent .git entry means no checkout anchor, so no head is attributed rather than guessed; the absent field reports it.
     let metadata = fs::metadata(dotgit).ok()?;
     if metadata.is_dir() {
-        return Some(dotgit.to_path_buf());
+        // A linked `.git` keeps its storage beside the real directory, as
+        // `scripts/workspace.py` resolves it.
+        let linked = fs::symlink_metadata(dotgit).is_ok_and(|link| link.is_symlink());
+        let real = linked.then(|| fs::canonicalize(dotgit));
+        return Some(match real {
+            Some(Ok(real)) => real,
+            _ => dotgit.to_path_buf(),
+        });
     }
     if !metadata.is_file() {
         return None;
@@ -1920,12 +1927,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_symlinked_git_directory_is_followed() {
+    fn a_symlinked_git_directory_uses_storage_beside_its_target() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join("real")).unwrap();
-        let dotgit = root.path().join(".git");
-        std::os::unix::fs::symlink(root.path().join("real"), &dotgit).unwrap();
-        assert_eq!(git_dir_of(&dotgit), Some(dotgit.clone()));
+        let real = root.path().join("elsewhere/repo.git");
+        std::fs::create_dir_all(&real).unwrap();
+        let checkout = root.path().join("checkout");
+        std::fs::create_dir(&checkout).unwrap();
+        std::os::unix::fs::symlink(&real, checkout.join(".git")).unwrap();
+        let expected = std::fs::canonicalize(root.path().join("elsewhere")).unwrap();
+        assert_eq!(
+            shared_storage_root(&checkout),
+            Some(expected.join(".mudcrab-local"))
+        );
     }
 
     #[test]

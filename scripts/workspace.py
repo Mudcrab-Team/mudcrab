@@ -2,6 +2,7 @@
 """Repository-scoped build storage and asset references (Python 3.9+, no dependencies)."""
 from __future__ import annotations
 
+import errno
 import argparse
 from contextlib import contextmanager
 import hashlib
@@ -128,11 +129,22 @@ def lease(path: Path, wait: float = 0.0, shared: bool = False):
 
     It does not block unless `wait` seconds are given: then it retries until the time is up."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as stream:
+    try:
+        # A shared lease only reads the lock file, so a read-only one still serves.
+        stream = path.open("rb" if shared and path.exists() else "a+b")
+    except OSError as error:
+        if not (shared and error.errno == errno.EROFS):
+            raise
+        # No writer can create its lock on a read-only volume either.
+        yield
+        return
+    with stream:
         deadline = time.monotonic() + wait
         while True:
             try:
-                if os.name == "nt":
+                if os.name == "nt" and shared:
+                    windows_shared_lock(stream, True)
+                elif os.name == "nt":
                     import msvcrt
                     stream.seek(0, 2)
                     if stream.tell() == 0:
@@ -152,11 +164,43 @@ def lease(path: Path, wait: float = 0.0, shared: bool = False):
         try:
             yield
         finally:
-            if os.name == "nt":
+            if os.name == "nt" and shared:
+                windows_shared_lock(stream, False)
+            elif os.name == "nt":
                 stream.seek(0)
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def windows_shared_lock(stream, take: bool) -> None:
+    """Take or release a shared whole-file lock. `msvcrt` offers only exclusive locks."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+                    ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                    ("hEvent", wintypes.HANDLE)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+    overlapped = Overlapped()
+    whole = (0xFFFFFFFF, 0xFFFFFFFF, ctypes.byref(overlapped))
+    if take:
+        call = kernel32.LockFileEx
+        call.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                         wintypes.DWORD, ctypes.POINTER(Overlapped)]
+        fail_immediately = 1
+        done = call(handle, fail_immediately, 0, *whole)
+    else:
+        call = kernel32.UnlockFileEx
+        call.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                         ctypes.POINTER(Overlapped)]
+        done = call(handle, 0, *whole)
+    if not done:
+        raise ctypes.WinError(ctypes.get_last_error())
 
 
 @contextmanager

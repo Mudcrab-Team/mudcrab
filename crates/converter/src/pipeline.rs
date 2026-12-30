@@ -481,6 +481,20 @@ impl AssetPipeline {
                 color_eyre::Report::from(error).wrap_err(message)
             },
         )?);
+        // A resumed staging folder is written until the run has cleaned it up. `register-pack`
+        // takes this lock, so the folder cannot be registered in the meantime.
+        let _staging_lock = match &config.resume_staging {
+            Some(staging) => {
+                if let Some(parent) = staging.parent() {
+                    fs::create_dir_all(parent).wrap_err("failed to create staging parent")?;
+                }
+                let lock = AssetLock::acquire_exclusive(staging)
+                    .wrap_err_with(|| format!("staging {} is in use", staging.display()))?;
+                provenance.registry.check_output(staging)?;
+                Some(StagingLock(lock))
+            }
+            None => None,
+        };
         // Hold the runtime lock before repair-journal recovery can write the pack,
         // and the distinct repair lock before directory recovery or publication.
         // Both guards remain alive through cache cleanup; publication reuses output_lock.
@@ -6702,6 +6716,18 @@ fn write_publication_record_with_timings(
 }
 
 /// The caller holds the destination's exclusive lock. Unowned backups are never adopted.
+/// The lock on a resumed staging folder. Its file goes with the folder.
+struct StagingLock(AssetLock);
+
+impl Drop for StagingLock {
+    fn drop(&mut self) {
+        if !self.0.asset_dir().exists() {
+            // silent-ok: a leftover lock file is harmless, and the run has already finished.
+            let _ = fs::remove_file(self.0.lock_path());
+        }
+    }
+}
+
 /// Refuse a resume-staging or cache folder that a run would write inside a registered pack.
 pub(crate) fn check_work_folders(
     config: &PipelineConfig,
@@ -6712,8 +6738,21 @@ pub(crate) fn check_work_folders(
     }
     // The folders written to, not their base: a base that only holds packs is harmless.
     let cache = config.ingestion_cache_dir();
-    registry.check_output(&cache.join(".ingestion-cache"))?;
-    registry.check_output(&cache.join(".database-cache"))
+    for folder in [".ingestion-cache", ".database-cache"] {
+        let folder = cache.join(folder);
+        registry.check_output(&folder)?;
+        if registry.path.is_none() || !folder.is_dir() {
+            continue;
+        }
+        // Writes and pruning follow directory links below the cache folder.
+        for entry in WalkDir::new(&folder).follow_links(false) {
+            let entry = entry.wrap_err("failed to inspect the cache folder")?;
+            if entry.path_is_symlink() && entry.path().is_dir() {
+                registry.check_output(entry.path())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -8262,6 +8301,22 @@ mod tests {
         config.cache_dir = Some(root.path().to_path_buf());
         check_work_folders(&config, &registry).unwrap();
         config.resume_staging = Some(pack.join("staging"));
+        assert!(check_work_folders(&config, &registry).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_link_into_a_registered_pack_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        fs::create_dir(&pack).unwrap();
+        let registry = registry_naming(&pack, root.path());
+        let mut config = PipelineConfig::new(root.path().join("Data"), root.path().join("output"));
+        config.cache_dir = Some(root.path().join("cache"));
+        let ingestion = root.path().join("cache/.ingestion-cache");
+        fs::create_dir_all(&ingestion).unwrap();
+        check_work_folders(&config, &registry).unwrap();
+        std::os::unix::fs::symlink(&pack, ingestion.join("sha256")).unwrap();
         assert!(check_work_folders(&config, &registry).is_err());
     }
 

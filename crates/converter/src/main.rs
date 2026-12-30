@@ -621,6 +621,16 @@ fn program_name() -> String {
 }
 
 /// The exact command that resumes a run from a kept staging folder, started as `program`.
+/// A path as one literal shell argument. Windows paths cannot contain `"`.
+fn shell_quoted(path: &Path) -> String {
+    let text = path.display().to_string();
+    if cfg!(windows) {
+        format!("\"{text}\"")
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
 fn resume_command(program: &str, cli: &Cli, staging: &Path) -> String {
     let program = if program.contains(char::is_whitespace) {
         format!("\"{program}\"")
@@ -723,7 +733,7 @@ fn resume_command(program: &str, cli: &Cli, staging: &Path) -> String {
     }
     // A resumed run keeps the registered-pack guard it started with.
     if let Some(registry) = &cli.registry {
-        command.push_str(&format!(" --registry \"{}\"", registry.display()));
+        command.push_str(&format!(" --registry {}", shell_quoted(registry)));
     }
     if cli.allow_registered_output {
         command.push_str(" --allow-registered-output");
@@ -2255,7 +2265,10 @@ mod tests {
         // A resumed run keeps the guard it started with.
         let resume = resume_command("converter", &cli, Path::new("staging"));
         assert!(
-            resume.contains("--registry \"some packs.json\""),
+            resume.contains(&format!(
+                "--registry {}",
+                shell_quoted(Path::new("some packs.json"))
+            )),
             "{resume}"
         );
         assert!(resume.contains("--allow-registered-output"), "{resume}");
@@ -2500,6 +2513,15 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn shell_quoting_keeps_expansions_and_quotes_literal() {
+        assert_eq!(
+            shell_quoted(Path::new("a$USER/it's \"here\"")),
+            r#"'a$USER/it'\''s "here"'"#
+        );
     }
 
     #[test]
