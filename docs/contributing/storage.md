@@ -126,7 +126,10 @@ packs remain immutable by workflow policy; the tool does not chmod a user's exis
 The converter enforces that policy itself: conversion, `repair-failed` and
 `apply-room-placements` refuse an output
 that is, lies inside, or contains a registered pack — before any lock or directory is created,
-again after each lock is acquired, and once more at publication. Repair splits lock
+again after each lock is acquired, and once more at publication. The same guard covers the
+resume-staging and cache folders and the `--report-json` path, and recovery keeps a previous
+pack that is registered. `register-pack` takes the pack's own lock, so it cannot run while the
+converter is writing that pack. Repair splits lock
 acquisition from publication recovery, so no recovery copy or removal can run before the
 guard has checked the output under every lock, on the requested path and on the resolved
 alternate path. A registered path still protects

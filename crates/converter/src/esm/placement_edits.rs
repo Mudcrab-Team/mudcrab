@@ -22,6 +22,7 @@ use super::{
     },
     types::ArchivedRecordData,
 };
+use crate::repair::PackRegistry;
 use crate::{
     cache::hash_bytes,
     records::{DiscardedFrameScope, source_identity},
@@ -78,7 +79,18 @@ pub struct PlacementEditReport {
 /// Apply one source under the pack lock. Runtime placements, room projections and the retained
 /// edit source commit together. Reapplying an already imported source is a no-op.
 pub fn apply(assets: &Path, source: PlacementSource<'_>) -> Result<PlacementEditReport> {
+    apply_guarded(assets, source, &PackRegistry::shared_storage(None, false))
+}
+
+/// [`apply`] with an explicit registered-pack guard, checked before and after locking.
+pub fn apply_guarded(
+    assets: &Path,
+    source: PlacementSource<'_>,
+    registry: &PackRegistry,
+) -> Result<PlacementEditReport> {
+    registry.check_output(assets)?;
     let lock = AssetLock::acquire_exclusive(assets)?;
+    registry.check_output(lock.asset_dir())?;
     let mut conn = crate::integration::open_private_world_database(lock.asset_dir())?;
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let current_schema: bool = tx.query_row(

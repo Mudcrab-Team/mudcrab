@@ -364,6 +364,12 @@ async fn main() -> Result<()> {
     // the process where it stands.
     let cancellation = Cancellation::new();
     let interrupt = cancellation.clone();
+    // Resolved once, so the run, its report and any warning agree. A report inside a
+    // registered pack is refused before any work starts.
+    let registry = cli_pack_registry(&cli);
+    if let Some(path) = &cli.report_json {
+        registry.check_output(path)?;
+    }
     let metadata_rebuild = cli.reuse_assets.is_some();
     tokio::spawn(async move {
         let mut received = 0;
@@ -390,10 +396,8 @@ async fn main() -> Result<()> {
             "Reusing manifest-verified package assets from {}. Retained models, textures and scripts are not refreshed from Data; use normal conversion after source asset changes.",
             source.display()
         );
-        // Provenance for the rebuild route too: the guard is resolved
-        // and reported here so its warning is visible on the CLI, and the same guard and
-        // the producer identity are passed through to the rebuild and its publication.
-        let registry = cli_pack_registry(&cli);
+        // The same guard and the producer identity are passed through to the rebuild and
+        // its publication.
         AssetPipeline::rebuild_metadata_async_with_provenance(
             config,
             source,
@@ -405,11 +409,10 @@ async fn main() -> Result<()> {
         .map_err(converter::PipelineFailure::from)
     } else {
         // Provenance for this run: the converter identity recorded in the
-        // published manifest, and the registered-pack guard resolved by the shared-storage
-        // rule unless --registry named one explicitly.
+        // published manifest, and the registered-pack guard.
         let provenance = converter::pipeline::ConversionProvenance {
             identity: converter::cache::converter_identity().clone(),
-            registry: cli_pack_registry(&cli),
+            registry: registry.clone(),
         };
         AssetPipeline::run_async_with_cancel_and_provenance(
             config,
@@ -424,7 +427,17 @@ async fn main() -> Result<()> {
         Ok(report) => report,
         Err(failure) => {
             if let Some(path) = &cli.report_json {
-                write_failure_report(path, &failure, &last_progress, &watch, started.elapsed())?;
+                // A refusal here must not hide the failure being reported.
+                match registry.check_output(path) {
+                    Ok(()) => write_failure_report(
+                        path,
+                        &failure,
+                        &last_progress,
+                        &watch,
+                        started.elapsed(),
+                    )?,
+                    Err(error) => eprintln!("warning: report not written: {error:#}"),
+                }
             }
             print_failure(&cli, &failure, &watch, started.elapsed());
             std::process::exit(if failure.cancelled { 130 } else { 1 });
@@ -435,6 +448,7 @@ async fn main() -> Result<()> {
             report: &report,
             stages: watch.clock.stages.clone(),
         };
+        registry.check_output(path)?;
         write_json_atomic(path, &run)?;
     }
     print_summary(&cli, &report, &watch.clock);
@@ -901,7 +915,7 @@ fn split_guard_options(args: &[OsString]) -> Result<(Vec<OsString>, Option<PathB
 }
 
 fn apply_room_placements(args: &[OsString]) -> Result<()> {
-    use converter::esm::placement_edits::{PlacementSource, apply};
+    use converter::esm::placement_edits::{PlacementSource, apply_guarded};
 
     const USAGE: &str = "usage: converter apply-room-placements <asset directory> (--plugin FILE | --native FILE) [--registry FILE] [--allow-registered-output]";
     if matches!(args, [arg] if arg == "-h" || arg == "--help") {
@@ -923,8 +937,7 @@ fn apply_room_placements(args: &[OsString]) -> Result<()> {
     if let Some(warning) = warning {
         eprintln!("{warning}");
     }
-    guard.check_output(Path::new(pack))?;
-    let report = apply(Path::new(pack), source)?;
+    let report = apply_guarded(Path::new(pack), source, &guard)?;
     let creations = if report.created_cells.is_empty() {
         String::new()
     } else {
@@ -2282,7 +2295,7 @@ mod tests {
         assert!(warning.contains("--registry"), "{warning}");
         assert!(warning.contains("protection is inactive"), "{warning}");
         // A found storage root without a registry, and an enforced registry, warn nothing.
-        assert_eq!(guard_warning(&RegistryResolution::Empty), None);
+        assert_eq!(guard_warning(&RegistryResolution::Empty("p".into())), None);
         assert_eq!(
             guard_warning(&RegistryResolution::Enforced(PathBuf::from("packs.json"))),
             None

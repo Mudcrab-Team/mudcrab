@@ -123,7 +123,7 @@ def inventory(root: Path, seen: set | None = None, device: int | None = None) ->
 
 
 @contextmanager
-def lease(path: Path, wait: float = 0.0):
+def lease(path: Path, wait: float = 0.0, shared: bool = False):
     """Process lease; locks live outside the directories we may retire.
 
     It does not block unless `wait` seconds are given: then it retries until the time is up."""
@@ -142,7 +142,8 @@ def lease(path: Path, wait: float = 0.0):
                     msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
-                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+                    fcntl.flock(stream, mode | fcntl.LOCK_NB)
                 break
             except OSError:
                 if time.monotonic() >= deadline:
@@ -1046,37 +1047,40 @@ class Workspace:
     def register_pack(self, name: str, path: Path) -> None:
         valid_name(name)
         path = path.resolve(strict=True)
-        hashes = {}
-        documents = {}
-        for filename, gate in (("conversion-manifest.json", "complete"), ("integration-report.json", "passed")):
-            manifest = path / filename
-            document = read_json(manifest)
-            if document.get(gate) is not True:
-                raise ValueError(f"Pack has not passed its {gate} gate: {manifest}")
-            hashes[filename] = digest(manifest)
-            documents[filename] = document
-        entry = {"path": str(path), "manifests": hashes}
-        # Converter provenance: copy the identity the manifest records, when it records
-        # one. Manifests written before those fields existed register exactly as before. The
-        # source fields preserve the producer a repair or metadata rebuild derived from, so a
-        # re-saved manifest never registers a stale producer as current.
-        conversion = documents["conversion-manifest.json"]
-        for key in (
-            "converter_revision",
-            "converter_program_sha256",
-            "source_converter_revision",
-            "source_converter_program_sha256",
-        ):
-            value = conversion.get(key)
-            if isinstance(value, str) and value:
-                entry[key] = value
-        with lease(self.root / "locks" / "registry.lock", wait=10.0):
-            registry_path = self.root / "packs.json"
-            registry = read_json(registry_path) if registry_path.exists() else {}
-            if name in registry and registry[name] != entry:
-                raise ValueError("Pack names are immutable; register changed inputs/settings under a new name")
-            registry[name] = entry
-            write_json(registry_path, registry)
+        # The converter holds this lock while it writes a pack, so a pack cannot be hashed or
+        # registered halfway through a write. Engines reading the pack share it.
+        with lease(path.with_name(f"{path.name}.lock"), shared=True):
+            hashes = {}
+            documents = {}
+            for filename, gate in (("conversion-manifest.json", "complete"), ("integration-report.json", "passed")):
+                manifest = path / filename
+                document = read_json(manifest)
+                if document.get(gate) is not True:
+                    raise ValueError(f"Pack has not passed its {gate} gate: {manifest}")
+                hashes[filename] = digest(manifest)
+                documents[filename] = document
+            entry = {"path": str(path), "manifests": hashes}
+            # Converter provenance: copy the identity the manifest records, when it records
+            # one. Manifests written before those fields existed register exactly as before. The
+            # source fields preserve the producer a repair or metadata rebuild derived from, so a
+            # re-saved manifest never registers a stale producer as current.
+            conversion = documents["conversion-manifest.json"]
+            for key in (
+                "converter_revision",
+                "converter_program_sha256",
+                "source_converter_revision",
+                "source_converter_program_sha256",
+            ):
+                value = conversion.get(key)
+                if isinstance(value, str) and value:
+                    entry[key] = value
+            with lease(self.root / "locks" / "registry.lock", wait=10.0):
+                registry_path = self.root / "packs.json"
+                registry = read_json(registry_path) if registry_path.exists() else {}
+                if name in registry and registry[name] != entry:
+                    raise ValueError("Pack names are immutable; register changed inputs/settings under a new name")
+                registry[name] = entry
+                write_json(registry_path, registry)
 
     def pack_path(self, name: str) -> Path:
         entry = read_json(self.root / "packs.json")[valid_name(name)]

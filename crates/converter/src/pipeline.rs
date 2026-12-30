@@ -457,6 +457,7 @@ impl AssetPipeline {
         // Refuse a registered output before any lock or directory is created, so a refusal
         // leaves no side effect; the publication step checks again under the lock.
         provenance.registry.check_output(&config.output_dir)?;
+        check_work_folders(&config, &provenance.registry)?;
         fs::create_dir_all(
             config
                 .output_dir
@@ -489,7 +490,7 @@ impl AssetPipeline {
             &provenance.registry,
         )?);
         config.output_dir = ownership.output().to_path_buf();
-        recover_interrupted_publication(&config.output_dir)?;
+        recover_interrupted_publication_guarded(&config.output_dir, &provenance.registry)?;
         let started = Instant::now();
         send(
             &progress_tx,
@@ -6383,7 +6384,7 @@ fn publish_directory_locked_with_timings(
         });
     }
     timings.measure("ownership_recovery", || {
-        recover_interrupted_publication(output)
+        recover_interrupted_publication_guarded(output, registry)
     })?;
     let preserve_previous = unusable_publication_manifest(output)?;
     let (backup, _backup_lock, record_path) = timings.measure("backup_setup", || {
@@ -6701,7 +6702,30 @@ fn write_publication_record_with_timings(
 }
 
 /// The caller holds the destination's exclusive lock. Unowned backups are never adopted.
+/// Refuse a resume-staging or cache folder that a run would write inside a registered pack.
+pub(crate) fn check_work_folders(
+    config: &PipelineConfig,
+    registry: &crate::repair::PackRegistry,
+) -> Result<()> {
+    if let Some(staging) = &config.resume_staging {
+        registry.check_output(staging)?;
+    }
+    // The folders written to, not their base: a base that only holds packs is harmless.
+    let cache = config.ingestion_cache_dir();
+    registry.check_output(&cache.join(".ingestion-cache"))?;
+    registry.check_output(&cache.join(".database-cache"))
+}
+
+#[cfg(test)]
 fn recover_interrupted_publication(output: &Path) -> Result<()> {
+    recover_interrupted_publication_guarded(output, &crate::repair::PackRegistry::default())
+}
+
+/// Recovery that never deletes or moves a backup which is itself a registered pack.
+fn recover_interrupted_publication_guarded(
+    output: &Path,
+    registry: &crate::repair::PackRegistry,
+) -> Result<()> {
     let parent = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -6718,7 +6742,7 @@ fn recover_interrupted_publication(output: &Path) -> Result<()> {
             serde_json::from_slice::<PublicationRecord>(&fs::read(&record_path)?)?
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let leftovers = retry_publication_leftovers(output, parent)?;
+            let leftovers = retry_publication_leftovers(output, parent, registry)?;
             if !output.exists() {
                 let prefix = publication_backup_prefix(output)?;
                 for entry in fs::read_dir(parent)? {
@@ -6766,7 +6790,7 @@ fn recover_interrupted_publication(output: &Path) -> Result<()> {
                     verify_publication_seal(&backup, &record)?;
                     crate::config::check_output_dir(&backup)?;
                 }
-            } else if !remove_publication_backup(&backup) {
+            } else if !remove_publication_backup(&backup, registry) {
                 // The record's job is done: the output is the new pack. The backup moves to
                 // the leftover list, which every run retries, so the next publication can
                 // write its own record.
@@ -6785,19 +6809,24 @@ fn recover_interrupted_publication(output: &Path) -> Result<()> {
         } else {
             validate_publication_package(&backup)?;
         }
+        registry.check_output(&backup)?;
         fs::rename(&backup, output).wrap_err("failed to restore owned last-good assets")?;
     }
     fs::remove_file(record_path)?;
     // A listed backup may be the record's own, so its lock is released before the retry.
     drop(backup_lock);
-    retry_publication_leftovers(output, parent)?;
+    retry_publication_leftovers(output, parent, registry)?;
     Ok(())
 }
 
 /// Deletes a backup left by an interrupted cleanup and returns whether it is gone. The output is
 /// already the sealed new pack, so nothing in the backup is worth keeping: a delete that still
 /// fails names the leftover and never fails a run that has a good pack.
-fn remove_publication_backup(backup: &Path) -> bool {
+fn remove_publication_backup(backup: &Path, registry: &crate::repair::PackRegistry) -> bool {
+    if let Err(error) = registry.check_output(backup) {
+        warn!("keeping the previous pack {}: {error:#}", backup.display());
+        return false;
+    }
     #[cfg(test)]
     let removed = if FAIL_PREVIOUS_PACK_CLEANUP.with(std::cell::Cell::get) {
         Err(std::io::Error::other(
@@ -6965,7 +6994,11 @@ fn add_publication_leftover(output: &Path, name: &str) -> Result<()> {
 
 /// Retries deleting every leftover backup and returns the ones still present. The caller holds
 /// the destination's exclusive lock.
-fn retry_publication_leftovers(output: &Path, parent: &Path) -> Result<Vec<String>> {
+fn retry_publication_leftovers(
+    output: &Path,
+    parent: &Path,
+    registry: &crate::repair::PackRegistry,
+) -> Result<Vec<String>> {
     let names = read_publication_leftovers(output)?;
     if names.is_empty() {
         return Ok(names);
@@ -6986,7 +7019,7 @@ fn retry_publication_leftovers(output: &Path, parent: &Path) -> Result<Vec<Strin
             }
             Err(error) => return Err(error.into()),
         };
-        if !remove_publication_backup(&backup) {
+        if !remove_publication_backup(&backup, registry) {
             remaining.push(name);
         }
     }
@@ -8203,6 +8236,35 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn a_registered_backup_is_not_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join("assets.backup-1");
+        fs::create_dir(&backup).unwrap();
+        let registry = registry_naming(&backup, root.path());
+        assert!(!remove_publication_backup(&backup, &registry));
+        assert!(backup.exists());
+        assert!(remove_publication_backup(&backup, &Default::default()));
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn staging_and_cache_folders_inside_a_registered_pack_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        fs::create_dir(&pack).unwrap();
+        let registry = registry_naming(&pack, root.path());
+        let mut config = PipelineConfig::new(root.path().join("Data"), root.path().join("output"));
+        check_work_folders(&config, &registry).unwrap();
+        config.cache_dir = Some(pack.clone());
+        assert!(check_work_folders(&config, &registry).is_err());
+        // A cache base that only holds packs writes into none of them.
+        config.cache_dir = Some(root.path().to_path_buf());
+        check_work_folders(&config, &registry).unwrap();
+        config.resume_staging = Some(pack.join("staging"));
+        assert!(check_work_folders(&config, &registry).is_err());
+    }
+
     /// A registry file naming `pack` as a registered pack, and the guard reading it.
     fn registry_naming(pack: &Path, root: &Path) -> crate::repair::PackRegistry {
         let registry_path = root.join("packs.json");
@@ -8217,6 +8279,7 @@ mod tests {
         crate::repair::PackRegistry {
             path: Some(registry_path),
             allow_registered_output: false,
+            ..Default::default()
         }
     }
 

@@ -413,6 +413,16 @@ with module.lease(pathlib.Path(sys.argv[2])):
         with self.assertRaises(ValueError):
             self.ws.register_pack("baseline", pack)
 
+    def test_a_pack_being_written_cannot_be_registered(self):
+        pack = self.base / "written-pack"
+        pack.mkdir()
+        (pack / "conversion-manifest.json").write_text('{"complete": true}')
+        (pack / "integration-report.json").write_text('{"passed": true}')
+        with workspace.lease(pack.with_name("written-pack.lock")):
+            with self.assertRaises(OSError):
+                self.ws.register_pack("written", pack)
+        self.ws.register_pack("written", pack)
+
     def test_incomplete_packs_are_not_registered(self):
         pack = self.base / "incomplete"
         pack.mkdir()

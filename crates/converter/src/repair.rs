@@ -37,6 +37,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+use unicode_normalization::UnicodeNormalization;
 use walkdir::WalkDir;
 
 #[derive(Debug, Serialize)]
@@ -181,10 +182,12 @@ pub const ALLOW_REGISTERED_OUTPUT_FLAG: &str = "--allow-registered-output";
 /// Every refusal names the explicit override, [`ALLOW_REGISTERED_OUTPUT_FLAG`].
 #[derive(Debug, Clone, Default)]
 pub struct PackRegistry {
-    /// The resolved `packs.json` path. `None` means the guard is vacuous: either no registry
-    /// file exists (nothing is registered) or no storage root could be determined — the
-    /// latter is reported at resolution time, never silently assumed.
+    /// The resolved `packs.json` path. `None` means the guard is vacuous: no storage root could
+    /// be determined, which is reported at resolution time, never silently assumed.
     pub path: Option<PathBuf>,
+    /// Whether a missing registry file means nothing is registered yet, as for the default
+    /// shared-storage path. A missing explicit `--registry` file stays an error.
+    pub absent_is_empty: bool,
     /// The explicit [`ALLOW_REGISTERED_OUTPUT_FLAG`] override: permit writing into a
     /// registered pack anyway.
     pub allow_registered_output: bool,
@@ -208,15 +211,17 @@ impl PackRegistry {
     }
 
     /// The guard for an already-resolved registry outcome. [`RegistryResolution::Empty`] and
-    /// [`RegistryResolution::Unresolvable`] both yield no registry path; only the former means
-    /// nothing is registered, and callers are expected to have reported the latter.
+    /// [`RegistryResolution::Unresolvable`] differ: only the former keeps a path to read later,
+    /// and callers are expected to have reported the latter.
     pub fn from_resolution(resolution: RegistryResolution, allow_registered_output: bool) -> Self {
-        let path = match resolution {
-            RegistryResolution::Enforced(path) => Some(path),
-            RegistryResolution::Empty | RegistryResolution::Unresolvable => None,
+        let (path, absent_is_empty) = match resolution {
+            RegistryResolution::Enforced(path) => (Some(path), false),
+            RegistryResolution::Empty(path) => (Some(path), true),
+            RegistryResolution::Unresolvable => (None, false),
         };
         Self {
             path,
+            absent_is_empty,
             allow_registered_output,
         }
     }
@@ -243,8 +248,14 @@ impl PackRegistry {
         let Some(registry_path) = &self.path else {
             return Ok(());
         };
-        let registry_bytes = fs::read(registry_path)
-            .wrap_err_with(|| format!("cannot read pack registry {}", registry_path.display()))?;
+        let registry_bytes = match fs::read(registry_path) {
+            Err(error) if self.absent_is_empty && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            read => read.wrap_err_with(|| {
+                format!("cannot read pack registry {}", registry_path.display())
+            })?,
+        };
         let registry: BTreeMap<String, RegisteredPackEntry> =
             serde_json::from_slice(&registry_bytes).wrap_err_with(|| {
                 format!("pack registry {} is not valid", registry_path.display())
@@ -313,7 +324,8 @@ fn guard_components(path: &Path, fold_case: bool) -> Vec<String> {
         .map(|component| {
             let text = component.as_os_str().to_string_lossy();
             if fold_case {
-                text.to_lowercase()
+                // macOS also treats composed and decomposed spellings as one name.
+                text.nfd().collect::<String>().to_lowercase()
             } else {
                 text.into_owned()
             }
@@ -357,9 +369,9 @@ fn run_directory_storage_root() -> Option<PathBuf> {
 pub enum RegistryResolution {
     /// A registry file exists at this path; the guard enforces it.
     Enforced(PathBuf),
-    /// The storage root was determined but holds no `packs.json`: no pack is registered, so
-    /// there is nothing to protect.
-    Empty,
+    /// The storage root holds no `packs.json` yet. The guard keeps the path, so a first
+    /// registration made during a run is still honored.
+    Empty(PathBuf),
     /// No storage root could be determined (outside any checkout, no `MUDCRAB_WORKSPACE_ROOT`,
     /// unreadable git files): protection is inactive and must be reported, not assumed.
     Unresolvable,
@@ -386,7 +398,7 @@ pub fn resolve_pack_registry(explicit: Option<&Path>) -> RegistryResolution {
     if registry.is_file() {
         RegistryResolution::Enforced(registry)
     } else {
-        RegistryResolution::Empty
+        RegistryResolution::Empty(registry)
     }
 }
 
@@ -449,6 +461,7 @@ pub fn repair_failed_with_provenance(
     );
     // Refuse a registered output before any lock or directory is created.
     registry.check_output(&config.output_dir)?;
+    crate::pipeline::check_work_folders(config, registry)?;
     let _asset_lock = shared::asset_lock::AssetLock::acquire_exclusive(&config.output_dir)
         .wrap_err("cannot repair an asset directory in use")?;
     // The registry can change while the first lock is taken; check again before the
@@ -1885,6 +1898,7 @@ mod tests {
         PackRegistry {
             path: Some(registry_path),
             allow_registered_output: false,
+            ..Default::default()
         }
     }
 
@@ -1953,6 +1967,7 @@ mod tests {
         let registry = PackRegistry {
             path: Some(registry_path),
             allow_registered_output: false,
+            ..Default::default()
         };
         for output in [
             root.path().join("missing"),
@@ -2068,6 +2083,7 @@ mod tests {
         let missing = PackRegistry {
             path: Some(root.path().join("absent.json")),
             allow_registered_output: false,
+            ..Default::default()
         };
         let error = missing.check_output(&output).unwrap_err();
         assert!(
@@ -2079,6 +2095,7 @@ mod tests {
         let invalid = PackRegistry {
             path: Some(registry_path),
             allow_registered_output: false,
+            ..Default::default()
         };
         let error = invalid.check_output(&output).unwrap_err();
         assert!(format!("{error:#}").contains("is not valid"), "{error:#}");
@@ -2183,6 +2200,7 @@ mod tests {
         let registry = PackRegistry {
             path: Some(registry_path),
             allow_registered_output: false,
+            ..Default::default()
         };
         let data = root.path().join("Data");
         fs::create_dir(&data).unwrap();
@@ -2211,6 +2229,30 @@ mod tests {
         assert_eq!(fs::read_to_string(pack.join("a")).unwrap(), "original");
         assert!(!pack.join("new").exists());
         assert!(!journal_path.exists());
+    }
+
+    #[test]
+    fn a_registry_created_after_the_guard_is_honored() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        let path = root.path().join("packs.json");
+        let guard = PackRegistry::from_resolution(RegistryResolution::Empty(path.clone()), false);
+        guard.check_output(&pack).unwrap();
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({ "first": { "path": pack } })).unwrap(),
+        )
+        .unwrap();
+        assert!(guard.check_output(&pack).is_err());
+    }
+
+    #[test]
+    fn decomposed_spellings_match_when_paths_are_folded() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = registry_naming(&root.path().join("Caf\u{e9}"), root.path());
+        let alias = root.path().join("cafe\u{301}");
+        assert!(registry.check_output_folded(&alias, true).is_err());
+        assert!(registry.check_output_folded(&alias, false).is_ok());
     }
 
     #[test]
@@ -2262,6 +2304,7 @@ mod tests {
         let registry = PackRegistry {
             path: Some(registry_path),
             allow_registered_output: false,
+            ..Default::default()
         };
         let aliased_same = root.path().join("packs").join("FOO");
         let aliased_child = root.path().join("packs").join("foo").join("bar");

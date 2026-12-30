@@ -752,7 +752,7 @@ pub(crate) fn build_checkout(start: &Path) -> Option<PathBuf> {
 /// against the directory holding the `.git` file.
 pub(crate) fn git_dir_of(dotgit: &Path) -> Option<PathBuf> {
     // silent-ok: an absent .git entry means no checkout anchor, so no head is attributed rather than guessed; the absent field reports it.
-    let metadata = fs::symlink_metadata(dotgit).ok()?;
+    let metadata = fs::metadata(dotgit).ok()?;
     if metadata.is_dir() {
         return Some(dotgit.to_path_buf());
     }
@@ -799,8 +799,15 @@ pub(crate) fn common_git_dir(gitdir: &Path) -> Option<PathBuf> {
 /// The shared storage root for a run directory, read directly from the git files the way
 /// `scripts/workspace.py` derives it from `git rev-parse --git-common-dir`: the parent of the
 /// common git directory, where `.mudcrab-local` lives. `GIT_DIR` is honored like git honors
-/// it; relative values resolve against `start`. `None` when no checkout can be found.
+/// it, and so is `GIT_COMMON_DIR`; relative values resolve against `start`. `None` when no
+/// checkout can be found.
 pub(crate) fn shared_storage_root(start: &Path) -> Option<PathBuf> {
+    if let Some(value) = std::env::var_os("GIT_COMMON_DIR").filter(|value| !value.is_empty()) {
+        // `join` keeps an absolute value as it is.
+        let common = start.join(value);
+        let common = fs::canonicalize(&common).unwrap_or(common);
+        return common.parent().map(|parent| parent.join(".mudcrab-local"));
+    }
     let gitdir = match std::env::var_os("GIT_DIR") {
         Some(value) if !value.is_empty() => {
             let path = PathBuf::from(value);
@@ -1910,6 +1917,16 @@ pub(crate) fn record_grass_artifact(manifest: &mut ConversionManifest, root: &Pa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_git_directory_is_followed() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("real")).unwrap();
+        let dotgit = root.path().join(".git");
+        std::os::unix::fs::symlink(root.path().join("real"), &dotgit).unwrap();
+        assert_eq!(git_dir_of(&dotgit), Some(dotgit.clone()));
+    }
 
     #[test]
     fn hard_link_warning_only_when_linking_fails() {
