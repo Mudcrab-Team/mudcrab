@@ -308,7 +308,8 @@ def store_paths(here):
     directory = here / STORE_DIR
     if not directory.is_dir():
         raise ValueError(f"missing {STORE_DIR}/ directory; each external store needs its own JSON file")
-    paths = sorted(directory.glob("*.json"))
+    # On Windows `glob` also finds `*.JSON`.
+    paths = sorted(path for path in directory.glob("*.json") if path.suffix == ".json")
     loaded = set(paths)
     for path in sorted(directory.iterdir()):
         if path.is_file() and path not in loaded:
@@ -360,7 +361,8 @@ def table_paths(here):
     directory = here / TABLE_DIR
     if not directory.is_dir():
         raise ValueError(f"missing {TABLE_DIR}/ directory; each table needs its own JSON file")
-    paths = sorted(directory.glob("*.json"))
+    # On Windows `glob` also finds `*.JSON`.
+    paths = sorted(path for path in directory.glob("*.json") if path.suffix == ".json")
     loaded = set(paths)
     for path in sorted(directory.iterdir()):
         if path.is_file() and path not in loaded:

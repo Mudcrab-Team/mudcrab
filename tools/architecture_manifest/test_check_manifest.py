@@ -385,7 +385,7 @@ class LocalDirectory(unittest.TestCase):
             (directory / "papyrus_natives.csv").write_text("class,parent,function\nMade,,F\n")
             (directory / "event_sources.csv").write_text("source,vm_sink\n")
             overlay = '[[native_class]]\nclass = "Made"\nowner = "sky"\n[event_families]\nai = ["A"]\n'
-            (directory / "ownership.toml").write_text(overlay)
+            (directory / "ownership.toml").write_bytes(overlay.encode())
             manifest, inventory = checker.load(HERE / "architecture.toml", directory)
         self.assertEqual(manifest["native_class"][0]["owner"], "sky")
         self.assertEqual(entry(manifest, "event", "id", "ai")["families"], ["A"])

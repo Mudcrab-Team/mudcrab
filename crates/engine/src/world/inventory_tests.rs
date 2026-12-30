@@ -75,12 +75,29 @@ fn variant(changes: Vec<String>, id: String) -> Value {
     json!({"id": id, "schema": "create_tables", "changes": changes, "result": query_result(&connection)})
 }
 
+/// The Python to run: `PYTHON`, or the first name that starts a Python 3. Windows installs `python`
+/// and `py`, its `python3` can be a placeholder that only fails, and `python` can be a Python 2.
+fn python() -> std::ffi::OsString {
+    std::env::var_os("PYTHON").unwrap_or_else(|| {
+        ["python3", "python", "py"]
+            .into_iter()
+            .find(|name| {
+                Command::new(name)
+                    .args(["-c", "import sys; sys.exit(sys.version_info[0] != 3)"])
+                    .output()
+                    .is_ok_and(|output| output.status.success())
+            })
+            .expect("Python 3 is not installed; set PYTHON to its path")
+            .into()
+    })
+}
+
 /// The only filesystem writes are disposable synthetic inputs and an optional requested report.
 #[test]
 fn world_data_inventory_extraction() {
     let temporary = tempfile::tempdir().unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let python = std::env::var_os("PYTHON").unwrap_or_else(|| "python3".into());
+    let python = python();
     let fingerprint = Command::new(&python)
         .arg(root.join("tools/world_data_inventory/inventory.py"))
         .arg("--source-identity")

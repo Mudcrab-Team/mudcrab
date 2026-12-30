@@ -1,6 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
-import fcntl
 from functools import partial
 import gzip
 import hashlib
@@ -18,6 +17,11 @@ from threading import Barrier
 import unittest
 from unittest.mock import patch
 import zipfile
+
+try:
+    import fcntl
+except ImportError:
+    raise unittest.SkipTest('the Skyrim recorder needs fcntl, which only Unix has') from None
 
 import capture_skyrim_jump as v3
 import capture_skyrim_jump_inputs as v4
