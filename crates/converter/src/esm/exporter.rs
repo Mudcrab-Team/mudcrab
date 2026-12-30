@@ -941,7 +941,8 @@ fn export_records(
             crate::esm::info_topics::ensure_withdrawn(&tx)?;
         }
     }
-    // Records that a subset export adds, deletes, restores or gives another type.
+    // Records that a subset export adds, deletes, restores or gives another type, and placements
+    // that get or lose a usable place.
     let mut changed_targets: Vec<u32> = Vec::new();
     if runtime_views && (order.is_some() || subset_sources.is_none()) {
         tx.prepare_cached("DELETE FROM movement_types")?
@@ -1112,9 +1113,18 @@ fn export_records(
                     .prepare_cached(
                         "SELECT EXISTS(SELECT 1 FROM records WHERE form_id=?1 AND record_type=?2)
                             AND NOT EXISTS(
-                                SELECT 1 FROM subset_nonplacement_deletions WHERE form_id=?1)",
+                                SELECT 1 FROM subset_nonplacement_deletions WHERE form_id=?1)
+                            AND (NOT ?3 OR EXISTS(SELECT 1 FROM [references] WHERE id=?1))",
                     )?
-                    .query_row(params![form_id, type_str], |row| row.get::<_, bool>(0))?)
+                    .query_row(
+                        params![
+                            form_id,
+                            type_str,
+                            super::is_placed_record_type(&record.record_type)
+                        ],
+                        |row| row.get::<_, bool>(0),
+                    )?
+                || !is_available(record))
         {
             changed_targets.push(form_id);
         }
@@ -2262,10 +2272,38 @@ fn clear_reference_placement(tx: &Transaction<'_>, form_id: u32) -> Result<()> {
     Ok(())
 }
 
+/// The transform, base record, scale and cell of a placement, or what it lacks: a 24-byte `DATA`, a
+/// four-byte `NAME`, a well-formed `XSCL` when one is present, or a parent cell.
+fn placement_fields<'a>(
+    view: &SubrecordView<'a>,
+    cell_id: Option<u32>,
+) -> std::result::Result<(&'a [u8; 24], u32, f32, u32), ReferenceOmission> {
+    let transform = view.find(b"DATA").and_then(|data| data.first_chunk::<24>());
+    let transform = transform.ok_or(ReferenceOmission::Data)?;
+    let base = view.get_form_id(b"NAME");
+    let base = base.ok_or(ReferenceOmission::MissingBase)?;
+    // An absent XSCL is authored scale 1.0 (the engine's rule). A present but short one is
+    // unreadable, and no scale is invented for it.
+    let scale = match view.find(b"XSCL") {
+        None => 1.0,
+        Some(data) => data
+            .first_chunk::<4>()
+            .map(|bytes| f32::from_le_bytes(*bytes))
+            .ok_or(ReferenceOmission::ShortScale)?,
+    };
+    let cell = cell_id.ok_or(ReferenceOmission::MissingCell)?;
+    Ok((transform, base, scale, cell))
+}
+
+/// Whether an edited record can be the target of a link: a placement needs a usable place.
+pub(super) fn is_available(record: &RawRecord) -> bool {
+    !super::is_placed_record_type(&record.record_type)
+        || placement_fields(&SubrecordView::new(&record.subrecords), record.cell_form_id).is_ok()
+}
+
 /// Extract runtime columns from projected fields and preserve the canonical data mirror.
-/// Returns the omission after removing a placement that lacks a required field: a 24-byte `DATA`,
-/// a four-byte `NAME`, a well-formed `XSCL` when one is present, or a parent cell. Returns `None`
-/// when the placement row was written.
+/// Returns the omission after removing a placement that lacks a required field, and `None` when the
+/// placement row was written.
 /// xEdit xedit-4.1.5f Core/wbDefinitionsTES5.pas:5320-5323 uses wbDATAPosRot for 3D data.
 #[allow(clippy::too_many_arguments)]
 fn insert_reference_with_canonical_data(
@@ -2279,30 +2317,14 @@ fn insert_reference_with_canonical_data(
     xrds_rejected: bool,
 ) -> Result<Option<ReferenceOmission>> {
     let view = SubrecordView::new(projected_subrecords);
-    let transform = view.find(b"DATA").and_then(|data| data.first_chunk::<24>());
-    let base_form_id = view.get_form_id(b"NAME");
-    // An absent XSCL is authored scale 1.0 (the engine's rule). A present but short one is
-    // unreadable, and no scale is invented for it.
-    let scale = match view.find(b"XSCL") {
-        None => Some(1.0),
-        Some(data) => data
-            .first_chunk::<4>()
-            .map(|bytes| f32::from_le_bytes(*bytes)),
-    };
-    let omission = match (transform, base_form_id, scale, cell_id) {
-        (None, ..) => Some(ReferenceOmission::Data),
-        (_, None, ..) => Some(ReferenceOmission::MissingBase),
-        (_, _, None, _) => Some(ReferenceOmission::ShortScale),
-        (_, _, _, None) => Some(ReferenceOmission::MissingCell),
-        _ => None,
-    };
-    let (Some(transform), Some(base_form_id), Some(scale), Some(cell_id)) =
-        (transform, base_form_id, scale, cell_id)
-    else {
-        // A subset update must also clear a formerly usable placement. The complete export
-        // already replaced its snapshot; either route keeps records.data for inspection.
-        clear_reference_placement(tx, form_id)?;
-        return Ok(omission);
+    let (transform, base_form_id, scale, cell_id) = match placement_fields(&view, cell_id) {
+        Ok(fields) => fields,
+        Err(omission) => {
+            // A subset update must also clear a formerly usable placement. The complete export
+            // already replaced its snapshot; either route keeps records.data for inspection.
+            clear_reference_placement(tx, form_id)?;
+            return Ok(Some(omission));
+        }
     };
     let component = |offset| {
         f32::from_le_bytes([
@@ -5297,6 +5319,36 @@ mod tests {
             })
             .unwrap();
         assert_eq!(kept, 0);
+    }
+
+    #[test]
+    fn a_condition_follows_whether_a_placement_has_a_usable_place() {
+        let target = reference(0x2_0001, 0x100, 0x500, [0.0; 3], [0.0; 3]);
+        let mut broken = target.clone();
+        broken.subrecords.retain(|(tag, _)| tag != b"DATA");
+        let quest = quest_with_condition(258, [0, target.form_id, 0, 0]);
+        let both = |target: &RawRecord| vec![target.clone(), quest.clone()];
+        let apart = |target: &RawRecord| vec![quest.clone(), target.clone()];
+        let linked = Some(target.form_id);
+        // The two records come in one export or one after the other.
+        for (first, later) in [
+            (both(&broken), None),
+            (vec![broken.clone()], Some(vec![quest.clone()])),
+            (apart(&target), Some(vec![broken.clone()])),
+        ] {
+            let db = Connection::open_in_memory().unwrap();
+            create_tables(&db).unwrap();
+            let export = |records: Vec<RawRecord>| {
+                let records = records.into_iter().map(|record| (record.form_id, record));
+                export_to_db(&db, &records.collect()).unwrap();
+            };
+            export(first);
+            later.into_iter().for_each(export);
+            assert_eq!(condition_links(&db)[1], None);
+            // The link comes back with the place, although the record was there all the time.
+            export(vec![target.clone()]);
+            assert_eq!(condition_links(&db)[1], linked);
+        }
     }
 
     #[test]
