@@ -139,3 +139,82 @@ fn uastc_single_channel_bc4_checks_16_byte_source_blocks_and_outputs_8_byte_targ
     assert_eq!(image.texture_descriptor.format, TextureFormat::Bc4RUnorm);
     assert_eq!(image.data.as_ref().map(Vec::len), Some(32));
 }
+
+/// A linear RGB8 KTX2 with one mip level, described by its data format descriptor.
+fn rgb8_ktx2(width: u32, height: u32, depth: u32, level: &[u8]) -> Vec<u8> {
+    let mut dfd_words: Vec<u32> = vec![
+        4 + 72,                   // dfdTotalSize
+        0,                        // vendorId 0 | descriptorType 0
+        2 | (72 << 16),           // versionNumber 2 | blockSize
+        1 | (1 << 8) | (1 << 16), // RGBSDA | BT709 | linear
+        0,                        // 1x1 texel block
+        3,                        // bytesPlane0
+        0,                        // bytesPlane4..7
+    ];
+    for channel in 0..3u32 {
+        dfd_words.extend([(channel * 8) | (7 << 16) | (channel << 24), 0, 0, 255]);
+    }
+    let dfd: Vec<u8> = dfd_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let header_len = 80usize;
+    let dfd_offset = header_len + 24;
+    let data_offset = (dfd_offset + dfd.len() + 15) & !15;
+    let mut out = vec![0u8; data_offset];
+    out[..12].copy_from_slice(b"\xABKTX 20\xBB\r\n\x1A\n");
+    for (offset, value) in [
+        (16, 1), // typeSize
+        (20, width),
+        (24, height),
+        (28, depth),
+        (36, 1), // faceCount
+        (40, 1), // levelCount
+        (48, dfd_offset as u32),
+        (52, dfd.len() as u32),
+    ] {
+        out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    out[header_len..header_len + 8].copy_from_slice(&(data_offset as u64).to_le_bytes());
+    for offset in [header_len + 8, header_len + 16] {
+        out[offset..offset + 8].copy_from_slice(&(level.len() as u64).to_le_bytes());
+    }
+    out[dfd_offset..dfd_offset + dfd.len()].copy_from_slice(&dfd);
+    out.extend_from_slice(level);
+    out
+}
+
+fn load_rgb8(ktx: &[u8]) -> Result<Image, bevy::image::TextureError> {
+    bevy::image::ktx2_buffer_to_image(ktx, CompressedImageFormats::NONE, false)
+}
+
+#[test]
+fn rgb8_expands_to_opaque_rgba8() {
+    let image = load_rgb8(&rgb8_ktx2(2, 1, 0, &[1, 2, 3, 4, 5, 6])).unwrap();
+    assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba8Unorm);
+    assert_eq!(image.data, Some(vec![1, 2, 3, 255, 4, 5, 6, 255]));
+}
+
+#[test]
+fn rgb8_volume_expands_every_depth_slice() {
+    let image = load_rgb8(&rgb8_ktx2(1, 1, 2, &[1, 2, 3, 4, 5, 6])).unwrap();
+    assert_eq!(image.texture_descriptor.size.depth_or_array_layers, 2);
+    assert_eq!(image.data, Some(vec![1, 2, 3, 255, 4, 5, 6, 255]));
+}
+
+#[test]
+fn rgb8_truncated_level_returns_error_instead_of_panicking() {
+    let result = load_rgb8(&rgb8_ktx2(4, 4, 0, &[0; 47]));
+    assert!(matches!(
+        result,
+        Err(bevy::image::TextureError::InvalidData(_))
+    ));
+}
+
+#[test]
+fn rgb8_oversized_header_returns_error_without_allocating_for_it() {
+    for size in [1 << 20, u32::MAX] {
+        let result = load_rgb8(&rgb8_ktx2(size, size, size, &[0; 3]));
+        assert!(matches!(
+            result,
+            Err(bevy::image::TextureError::InvalidData(_))
+        ));
+    }
+}

@@ -23,6 +23,7 @@ crate and the `zstd` change in one commit: compare it with the published crate t
 | bevy#26588, GPU clustering staging-buffer leak | `bevy_pbr` | #802 | `d0d908d3` |
 | `zstd` requirement widened to `0.14.3` (Mudcrab-only) | `bevy_image` | #433 | `67e75c65` |
 | bevy#26295 / bevy#26777, return load error on UASTC without compressed formats or short slices | `bevy_image` | #1198 (this PR) | not on `main` yet |
+| Bounds-checked RGB8 expansion (Mudcrab-only) | `bevy_image` | this PR | not on `main` yet |
 | Retail point-light falloff (Mudcrab-only, #955) | `bevy_pbr` | #955 (this change) | not on `main` yet |
 | Original dirty-tree marking fix (superseded by bevy#25419) | `bevy_transform` | #1111 | `d7bd5b041` |
 | bevy#25419, send orphaned entity IDs only to the dirty-bit consumer | `bevy_transform` | this PR | not on `main` yet |
@@ -48,6 +49,7 @@ Upstream states below are as of the date in the table.
 | `bevy_transform` | Send orphaned entity IDs only to the dirty-bit consumer. Stale IDs in the ancestor traversal could hide a new subtree that reused an entity index. | [bevy#25419](https://github.com/bevyengine/bevy/pull/25419), fixes [bevy#25416](https://github.com/bevyengine/bevy/issues/25416) | Merged 2026-10-18, milestone 0.20.1 | Backport of `c38fa547bf`, including `did_propagate_after_entity_index_reuse` | `src/systems.rs` | `mudcrab:` marker comments | Drop when Mudcrab uses Bevy >= 0.20.1. See [`bevy_transform/README.mudcrab.md`](bevy_transform/README.mudcrab.md). |
 | `bevy_image` | Widen the `zstd` requirement to `0.14.3` for four RustSec advisories | none (Mudcrab-only manifest change) | n/a | see [`bevy_image/README.mudcrab.md`](bevy_image/README.mudcrab.md) | `Cargo.toml` | the whole change | Drop it when the Bevy image release Mudcrab uses accepts the fixed Zstd dependencies. |
 | `bevy_image` | Return a load error instead of panicking when loading UASTC KTX2 with `CompressedImageFormats::NONE`, size source slices in 4×4 (16-byte) UASTC blocks, and bounds-check level slices before transcoding | [bevy#26295](https://github.com/bevyengine/bevy/issues/26295), [bevy#26777](https://github.com/bevyengine/bevy/issues/26777) | **Open** upstream issues, 2026-12-12 | Mudcrab's own patch in `vendor/bevy_image/src/ktx2.rs` | `src/ktx2.rs` | `mudcrab:` marker comments; `crates/engine/tests/native_ktx2_loads_in_bevy.rs` tests UASTC loading with `CompressedImageFormats::NONE` and short slices | Drop the patch when an upstream Bevy release fixes UASTC loading with `CompressedImageFormats::NONE` and short-slice bounds checking. |
+| `bevy_image` | Check each RGB8 level holds the pixels its header declares before expanding it to RGBA8, and include the depth of 3D textures | none reported | n/a | Mudcrab's own patch, written for 0.19.0 | `src/ktx2.rs` | `mudcrab:` marker comment; `crates/engine/tests/native_ktx2_loads_in_bevy.rs` tests RGB8 expansion, truncated levels and oversized headers | Drop it when an upstream Bevy release bounds the RGB8 expansion. |
 
 ## Checking a carried change
 

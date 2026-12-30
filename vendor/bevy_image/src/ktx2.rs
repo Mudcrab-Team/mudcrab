@@ -144,22 +144,33 @@ pub fn ktx2_buffer_to_image(
                     TextureFormat::Rg8Unorm
                 }
                 TranscodeFormat::Rgb8 => {
-                    let mut rgba = vec![255u8; width as usize * height as usize * 4];
+                    // mudcrab: the header's dimensions are file data. Check that each level
+                    // holds the pixels they declare before expanding it, so the output is
+                    // bounded by the bytes actually present.
                     for (level, level_data) in levels.iter().enumerate() {
-                        let n_pixels = (width as usize >> level).max(1) * (height as usize >> level).max(1);
-
-                        let mut offset = 0;
-                        for _layer in 0..layer_count {
-                            for _face in 0..face_count {
-                                for i in 0..n_pixels {
-                                    rgba[i * 4] = level_data[offset];
-                                    rgba[i * 4 + 1] = level_data[offset + 1];
-                                    rgba[i * 4 + 2] = level_data[offset + 2];
-                                    offset += 3;
-                                }
-                                transcoded[level].extend_from_slice(&rgba[0..n_pixels * 4]);
-                            }
-                        }
+                        let extent = |size: u32| {
+                            size.checked_shr(level as u32).unwrap_or(0).max(1) as usize
+                        };
+                        let rgb_len = [
+                            extent(width),
+                            extent(height),
+                            extent(depth),
+                            layer_count as usize,
+                            face_count as usize,
+                            3,
+                        ]
+                        .into_iter()
+                        .try_fold(1usize, usize::checked_mul);
+                        let Some(rgb) = rgb_len.and_then(|len| level_data.get(..len)) else {
+                            return Err(TextureError::InvalidData(format!(
+                                "RGB8 mip level {level} has {} bytes, fewer than its dimensions need",
+                                level_data.len(),
+                            )));
+                        };
+                        transcoded[level] = rgb
+                            .chunks_exact(3)
+                            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], u8::MAX])
+                            .collect();
                     }
 
                     if is_srgb {
