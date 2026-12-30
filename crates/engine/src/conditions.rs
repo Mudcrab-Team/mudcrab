@@ -26,6 +26,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use bevy::prelude::*;
 use condition_rules::{
@@ -37,6 +38,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use shared::coordinates::runtime_to_creation_vector;
 use shared::initial_enable::{EnableDecisionInput, EnableStateResolver, InitialEnableInputs};
 
+use crate::color_pipeline::SceneGradeSource;
 use crate::config::EngineConfig;
 use crate::console::{AppConsoleExt, ConsoleCommand};
 use crate::dialogue_memory::DialogueMemory;
@@ -430,6 +432,16 @@ pub struct PlayerPlace {
     pub position: [f32; 3],
 }
 
+/// What the running game knows apart from the scripts, for the conditions that a script asks about.
+#[derive(Clone, Debug, Default)]
+pub struct LiveFacts {
+    pub player: Option<PlayerPlace>,
+    pub weather: Option<u32>,
+    /// The actor in a conversation with the player.
+    pub speaker: Option<u32>,
+    pub memory: Arc<DialogueMemory>,
+}
+
 /// An input of a package.
 struct PackageInput {
     /// `Bool`, `Int`, `Float`, `SingleRef` and others.
@@ -561,6 +573,13 @@ impl<'a> EngineFacts<'a> {
     pub fn with_weather(mut self, weather: Option<u32>) -> Self {
         self.weather = weather;
         self
+    }
+
+    /// Answer questions about what scripts do not change themselves. What the actors said is left to
+    /// the caller, because it can be long.
+    pub fn with_live(mut self, live: &LiveFacts) -> Self {
+        self.speaker = live.speaker.map(FormId);
+        self.with_player(live.player).with_weather(live.weather)
     }
 
     /// Answer questions for a random number. The same seed gives the same numbers.
@@ -1205,7 +1224,8 @@ impl<'a> EngineFacts<'a> {
             if !seen.insert(record) {
                 continue;
             }
-            if self.record_type(record).as_deref() != Some("LVLI") {
+            // Without its record nobody knows whether the entry is a list.
+            if self.record_type(record)? != "LVLI" {
                 items.insert(record);
                 continue;
             }
@@ -1537,16 +1557,25 @@ impl<'a> EngineFacts<'a> {
         Some(effects.into_iter().filter_map(named).collect())
     }
 
-    /// Whether an ability with an effect of this kind works on an actor. `None` when a quest or a
-    /// leveled list may have given it one, and when only an effect with conditions matches.
-    fn has_effect(&self, reference: FormId, wanted: impl Fn(u32) -> Option<bool>) -> Option<bool> {
+    /// Whether an ability with an effect of this kind is on an actor. `None` when a quest or a
+    /// leveled list may have given it one. An effect with conditions is there also while they fail,
+    /// so `conditional` tells what a match with one means: `None` when the question is whether it
+    /// works.
+    fn has_effect(
+        &self,
+        reference: FormId,
+        conditional: Option<bool>,
+        wanted: impl Fn(u32) -> Option<bool>,
+    ) -> Option<bool> {
         let mut known = self.known_spells(reference)?;
         known.extend(self.perk_abilities(reference)?);
         let gives = |spell: u32| {
             let mut open = false;
-            for (effect, conditional) in self.ability_effects(spell)? {
+            for (effect, has_conditions) in self.ability_effects(spell)? {
                 match wanted(effect) {
-                    Some(true) if !conditional => return Some(true),
+                    Some(true) if !has_conditions || conditional == Some(true) => {
+                        return Some(true);
+                    }
                     Some(false) => {}
                     Some(true) | None => open = true,
                 }
@@ -2372,7 +2401,8 @@ impl GameState for EngineFacts<'_> {
         if !self.is_actor(reference)? {
             return None;
         }
-        self.has_effect(reference, |effect| {
+        // Creation Kit wiki, HasMagicEffectKeyword: an effect counts also while its conditions fail.
+        self.has_effect(reference, Some(true), |effect| {
             let keywords = self.fields(effect, "MGEF")?.links(b"KWDA");
             Some(keywords.contains(&keyword.0))
         })
@@ -2848,7 +2878,8 @@ impl GameState for EngineFacts<'_> {
             return value.is_finite().then_some(value);
         }
         let base = self.base_actor_value(reference, value)?;
-        let changed = self.has_effect(reference, |effect| self.changes_value(effect, value))?;
+        let changed =
+            self.has_effect(reference, None, |effect| self.changes_value(effect, value))?;
         let added = self
             .scripts
             .map_or(0.0, |scripts| scripts.actor_modifier(reference.0, value));
@@ -2880,7 +2911,7 @@ impl GameState for EngineFacts<'_> {
         if !self.is_actor(reference)? {
             return None;
         }
-        self.has_effect(reference, |other| Some(other == effect.0))
+        self.has_effect(reference, None, |other| Some(other == effect.0))
     }
 
     // The engine runs no packages yet.
@@ -3450,9 +3481,8 @@ impl Moment {
     pub fn now(world: &mut World) -> Self {
         let clock = world.get_resource::<GameClock>().copied();
         let weather = world
-            .get_resource::<crate::color_pipeline::SceneGradeSource>()
-            .and_then(|source| source.weather.as_ref())
-            .map(|weather| weather.form_id);
+            .get_resource::<SceneGradeSource>()
+            .and_then(weather_now);
         let since_start = std::time::UNIX_EPOCH.elapsed();
         Self {
             providers: RuntimeConditions::capture(world, clock.map(|clock| clock.days())),
@@ -3572,7 +3602,7 @@ fn describe(
 }
 
 /// Where the player stands. `None` while the camera flies, because the player is nowhere then.
-fn player_place(world: &mut World) -> Option<PlayerPlace> {
+pub fn player_place(world: &mut World) -> Option<PlayerPlace> {
     if *world.get_resource::<MoveMode>()? != MoveMode::Walk {
         return None;
     }
@@ -3593,6 +3623,11 @@ fn player_place(world: &mut World) -> Option<PlayerPlace> {
         worldspace: space.exterior_worldspace(configured),
         position: runtime_to_creation_vector(absolute.to_array()),
     })
+}
+
+/// The weather that the scene shows.
+pub fn weather_now(source: &SceneGradeSource) -> Option<u32> {
+    source.weather.as_ref().map(|weather| weather.form_id)
 }
 
 fn open_database(pack: &Path) -> Result<Connection, String> {
@@ -4367,6 +4402,38 @@ mod tests {
                 "{reference:X} {effect:X}"
             );
         }
+        // The keyword of an effect counts also while the conditions of the effect fail.
+        insert(&connection, ALWAYS, "MGEF", vec![(*b"KWDA", link(VOICE))]);
+        insert(&connection, SOMETIMES, "MGEF", vec![(*b"KWDA", link(NORD))]);
+        let facts = EngineFacts::new(&connection, None, None);
+        for (reference, keyword, answer) in [
+            (INSIDE, NORD, Some(true)),
+            (INSIDE, WOMAN, Some(false)),
+            (OUTSIDE, VOICE, Some(true)),
+            (OUTSIDE, NORD, Some(false)),
+        ] {
+            assert_eq!(
+                facts.has_magic_effect_keyword(FormId(reference), FormId(keyword)),
+                answer,
+                "{reference:X} {keyword:X}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inventory_with_an_entry_without_a_record_stays_unknown() {
+        let connection = pack_with_items();
+        let entry = |id: u32| [link(id), link(1)].concat();
+        let chest = vec![(*b"CNTO", entry(KEY)), (*b"CNTO", entry(0x7777))];
+        connection
+            .execute("DELETE FROM records WHERE form_id = ?1", [CHEST])
+            .unwrap();
+        insert(&connection, CHEST, "CONT", chest);
+        let facts = EngineFacts::new(&connection, None, None);
+        // The missing record can be a list that holds any of them.
+        for item in [KEY, GEM] {
+            assert_eq!(facts.start_items(FormId(IN_CHEST), FormId(item)), None);
+        }
     }
 
     #[test]
@@ -5026,6 +5093,13 @@ mod tests {
         );
         assert_eq!(
             facts.has_keyword(FormId(INSIDE), FormId(RACE_KEYWORD)),
+            Some(true)
+        );
+        // The player has no record of a reference.
+        let fields = vec![(*b"ACBS", acbs(false, 0)), (*b"KWDA", link(KEYWORD))];
+        insert(&connection, PLAYER_BASE, "NPC_", fields);
+        assert_eq!(
+            facts.form_has_keyword(PLAYER_REFERENCE, KEYWORD),
             Some(true)
         );
         assert_eq!(facts.take_faults(), Vec::<String>::new());

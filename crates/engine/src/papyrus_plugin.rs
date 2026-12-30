@@ -17,6 +17,10 @@
 
 use crate::sun::GameClock;
 use crate::{
+    color_pipeline::SceneGradeSource,
+    conditions::weather_now,
+    conversation::{Conversation, ConversationReplySet, ConversationStartSet},
+    dialogue_memory::DialogueMemory,
     door_crossing::{
         DOOR_BLOCKER_SLACK, DOOR_REACH, DoorCrossing, no_door_crossing, ray_hits_door,
     },
@@ -32,6 +36,7 @@ use bevy::prelude::*;
 use bevy_rapier3d::prelude::{Collider, ColliderDisabled, QueryFilter, ReadRapierContext};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Marks a spawned reference that has at least one script attached.
 #[derive(Component, Debug)]
@@ -111,15 +116,11 @@ pub fn install(app: &mut App, host: PapyrusHost) {
         .init_resource::<ReferenceEntities>()
         .add_message::<LineSaid>()
         .add_message::<ObjectiveNotice>()
-        .add_systems(
-            Update,
-            run_line_scripts
-                .after(crate::conversation::ConversationReplySet)
-                .after(begin_script_frame),
-        )
+        .add_systems(Update, run_line_scripts.after(begin_script_frame))
         .add_systems(
             Update,
             (
+                note_player,
                 begin_script_frame,
                 attach_scripts,
                 activate_scripted_reference,
@@ -128,14 +129,38 @@ pub fn install(app: &mut App, host: PapyrusHost) {
                 keep_disabled_references_off,
             )
                 .chain()
-                // One press of E does one thing.
-                .after(crate::conversation::ConversationStartSet),
+                // One press of E does one thing, and what was said counts at once.
+                .after(ConversationStartSet)
+                .after(ConversationReplySet),
         );
 }
 
-/// The per-frame script budget starts whole at the top of each frame's script systems.
-fn begin_script_frame(host: NonSend<PapyrusHostResource>, clock: Option<Res<GameClock>>) {
+/// Tell the scripts where the player is. That needs the whole world.
+fn note_player(world: &mut World) {
+    let player = crate::conditions::player_place(world);
+    if let Some(host) = world.get_non_send::<PapyrusHostResource>() {
+        host.0.world().live.player = player;
+    }
+}
+
+/// The per-frame script budget starts whole at the top of each frame's script systems, and the
+/// conditions of the scripts see the game as it is now.
+fn begin_script_frame(
+    host: NonSend<PapyrusHostResource>,
+    clock: Option<Res<GameClock>>,
+    scene: Option<Res<SceneGradeSource>>,
+    conversation: Option<Res<Conversation>>,
+    memory: Option<Res<DialogueMemory>>,
+) {
     host.0.begin_frame();
+    {
+        let live = &mut host.0.world().live;
+        live.weather = scene.as_deref().and_then(weather_now);
+        live.speaker = conversation.and_then(|conversation| conversation.speaker());
+        if let Some(memory) = memory.filter(|memory| memory.is_changed()) {
+            live.memory = Arc::new(memory.clone());
+        }
+    }
     if let Some(clock) = clock {
         host.0.set_game_time(clock.days(), clock.hour());
     }
@@ -632,6 +657,20 @@ mod tests {
         press_e(&mut app);
         app.update();
         assert!(app.world().get::<ScriptDisabled>(reference).is_some());
+    }
+
+    #[test]
+    fn the_scripts_know_what_was_said() {
+        let dir = scripts();
+        let (mut app, _, _) = live_app(&dir);
+        let mut memory = DialogueMemory::default();
+        memory.remember(0x500, 0x302, None);
+        memory.end_conversation(0x500);
+        app.insert_resource(memory);
+        app.update();
+        let state = script_state(app.world()).unwrap();
+        assert!(state.live.memory.has_talked(0x500));
+        assert_eq!((state.live.player, state.live.speaker), (None, None));
     }
 
     #[test]
