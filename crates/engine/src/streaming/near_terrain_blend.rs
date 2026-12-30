@@ -302,6 +302,7 @@ mod tests {
         let mut state = GridCentre::default();
         let mut clock = GameClock {
             hour: 0.0,
+            days: 0.0,
             timescale: 1.0,
         };
         assert_eq!(state.update(0, IVec2::ZERO, Some(&clock)), Vec2::splat(0.5));
@@ -317,6 +318,7 @@ mod tests {
         let mut state = GridCentre::default();
         let mut clock = GameClock {
             hour: 24.0 - 1.0 / 3600.0,
+            days: 0.0,
             timescale: 1.0,
         };
         state.update(0, IVec2::ZERO, Some(&clock));

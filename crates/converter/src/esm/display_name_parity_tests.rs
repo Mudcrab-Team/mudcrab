@@ -12,6 +12,7 @@ const CHEST: u32 = 0x0803;
 const PERSON: u32 = 0x0804;
 const UNNAMED: u32 = 0x0805;
 const DELETED: u32 = 0x0806;
+const QUEST: u32 = 0x0807;
 const LOCALIZED: u32 = 0x80;
 
 fn sub(tag: &[u8; 4], bytes: &[u8]) -> Vec<u8> {
@@ -120,8 +121,25 @@ fn master_plugin() -> Vec<u8> {
         0,
         &[sub(b"EDID", b"Sven\0"), sub(b"FULL", &id(5))].concat(),
     );
+    let quest = record(
+        b"QUST",
+        QUEST,
+        0,
+        &[
+            sub(b"EDID", b"BreadQuest\0"),
+            sub(b"FULL", &id(7)),
+            sub(b"DNAM", &[0; 12]),
+            sub(b"QOBJ", &[10, 0]),
+            sub(b"FNAM", &[0; 4]),
+            sub(b"NNAM", &id(8)),
+            sub(b"ANAM", &[0; 4]),
+            sub(b"NNAM", b"About bread\0"),
+        ]
+        .concat(),
+    );
     [
         header(1 | LOCALIZED, &[]),
+        top(b"QUST", &quest),
         top(b"DOOR", &base(b"DOOR", DOOR, "HouseDoor", &id(3))),
         top(b"CONT", &base(b"CONT", CHEST, "BreadChest", &id(4))),
         top(b"MISC", &base(b"MISC", UNNAMED, "Unnamed", &id(99))),
@@ -184,6 +202,21 @@ fn publish(reader: RecordReader, data: &Path, root: &Path) -> (Names, Vec<(u32, 
     (names, fulls)
 }
 
+/// The `NNAM` texts of the quest: its objective, then its description.
+fn quest_texts(reader: RecordReader, root: &Path) -> Vec<String> {
+    let conn = Connection::open(root.join(format!("{reader:?}.db"))).unwrap();
+    let sql = "SELECT data FROM records WHERE form_id = ?1";
+    let data: Vec<u8> = conn.query_row(sql, [QUEST], |row| row.get(0)).unwrap();
+    let record = rkyv::from_bytes::<ArchivedRecordData, rkyv::rancor::Error>(&data).unwrap();
+    let texts = record
+        .subrecords
+        .into_iter()
+        .filter(|sub| &sub.tag == b"NNAM");
+    texts
+        .map(|sub| String::from_utf8(sub.data).unwrap())
+        .collect()
+}
+
 /// Localized names resolve through the plugin's string table and plain names decode from
 /// Windows-1252, the same way for both frontends, in the projections and in `records.data`. A
 /// name without a string stays NULL in both.
@@ -203,6 +236,8 @@ fn both_record_readers_publish_the_same_display_names() {
             (4, b"Brotkiste f\xFCr K\xE4se"),
             (5, b"Sven"),
             (6, b"Deleted record name"),
+            (7, b"Bread"),
+            (8, b"Find the K\xE4se"),
         ]),
     )
     .unwrap();
@@ -211,6 +246,15 @@ fn both_record_readers_publish_the_same_display_names() {
     let inhouse = publish(RecordReader::Inhouse, &data, root.path());
     assert_eq!(legacy.0, inhouse.0, "display-name columns");
     assert_eq!(legacy.1, inhouse.1, "FULL bytes in records.data");
+
+    for reader in [RecordReader::Legacy, RecordReader::Inhouse] {
+        let texts = quest_texts(reader, root.path());
+        let texts: Vec<_> = texts
+            .iter()
+            .map(|text| text.trim_end_matches('\0'))
+            .collect();
+        assert_eq!(texts, ["Find the Käse", "About bread"]);
+    }
 
     let name = |table: &str, id: u32| {
         inhouse

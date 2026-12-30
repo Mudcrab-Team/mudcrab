@@ -36,10 +36,19 @@ A `scripts` row that cannot be read is logged too. A stored 0, empty string or f
 `crates/engine/tests/sqlite_null_guard.rs` rejects a new NULL-to-literal coercion in the engine's
 SQLite readers.
 
+**Quest scripts.** The scripts of a quest are attached when another script first needs one of them, or
+when a stage runs its functions ([quests](quests.md)). `SLICE_SCRIPTS` does not limit that. A quest
+can have several scripts. Other scripts get the quest as an object without a script of its own, and a
+cast gives the script of the wanted type (Quest Stage Fragments, 25742, uses such a cast for
+`kmyQuest`). A call or a property that the object does not have goes to the one script of the quest
+that has it. When two have it, the engine logs an error and does not pick. The script name in a line
+or stage is matched without regard to upper and lower case. A cast to a type that no
+script of the quest has gives the object back; Papyrus would give `None`.
+
 **Quest aliases.** An object value with an alias id other than `0xFFFF` names a quest alias (#1051).
 A property typed `ReferenceAlias`, `LocationAlias` or `Alias` holds that alias. Properties with
 compatible types share one object: the same type, or `Alias` with one of its subtypes. The object
-then has the subtype's class. `GetReference` reads the current fill. Nothing fills aliases yet.
+then has the subtype's class. `GetReference` reads the current fill ([quests](quests.md)).
 
 These alias bindings give `None` and a `warn` line:
 
@@ -53,6 +62,10 @@ These alias bindings give `None` and a `warn` line:
 The class change from `Alias` to a subtype assumes that no alias class sets instance fields. A
 converted alias class that sets one gives `None` and an `error` line. A script that freezes a shared
 alias object (`table.freeze`) blocks the change in the same way.
+
+A new script object holds the variables of its class and of all parent classes. One without an initial
+value starts at 0, false or an empty text by its type, and any other type at `None` (Default Value
+Reference, 9273).
 
 **Arrays.** Each Papyrus array is a Luau table with a fixed length in `__papyrus_length`.
 Numeric keys hold elements at the Papyrus index plus one. A `None` element leaves a nil slot.
@@ -80,6 +93,11 @@ until its natives exist.
 the player presses E on it. A missing handler is skipped. A reference that spawns again after its
 cell reloaded gets `OnCellAttach` and `OnLoad` again and keeps its state.
 
+**Dialogue lines.** When an actor says a line in a [conversation](dialogue.md), the functions of its
+script run with the speaker as their argument, whatever the allowlist says. The script object exists
+only for that. A command that no native answers logs and gives `None`, and the rest of the function
+goes on.
+
 **Time.** `Utility.Wait` and `RegisterForUpdate` run on a scheduler driven by the frame clock. Each
 entry into script code is a coroutine, so a wait suspends one script and nothing else.
 
@@ -88,18 +106,35 @@ entry into script code is a coroutine, so a wait suspends one script and nothing
 | Class | Function | Behaviour |
 | :--- | :--- | :--- |
 | Game | `GetPlayer` | the player reference (`0x14`) as an `Actor` |
+| Game | `GetForm` | the form with this id in the pack, or `None` |
+| Form | `HasKeyword` | the keywords of the record, for a reference also what [conditions](conditions.md) know. An unknown answer is false and is logged once |
+| ObjectReference | `GetBaseObject` | the base record of a placed reference |
 | ObjectReference | `Disable`, `Enable`, `IsDisabled` | script state, plus an effect the plugin applies |
 | ObjectReference | `Lock` | records the lock state; no lock system yet |
 | ObjectReference | `GetLinkedRef` | reads `reference_linked_refs` |
-| ObjectReference | `AddItem`, `GetItemCount` | per-container counts in memory |
+| ObjectReference | `AddItem`, `RemoveItem`, `GetItemCount` | what the reference has in a new game ([conditions](conditions.md)), plus what scripts added and removed. An unknown start counts as 0 and is logged once. Form lists are not taken apart |
 | ObjectReference | `PlayAnimation` | returns false and logs once: no animation graph yet |
 | ObjectReference | `AddToMap` | records the marker; no map yet |
-| Actor | `IsInFaction`, `SetFactionRank` | ranks scripts set; base-record factions are not read |
-| ReferenceAlias | `GetReference` | the current alias fill, or `None`; nothing in the engine fills aliases yet |
-| Quest | `Start`, `IsRunning`, `IsStageDone`, `GetCurrentStageID`, `SetCurrentStageID` | in-memory quest state |
+| Actor | `IsInFaction`, `SetFactionRank`, `RemoveFromFaction` | ranks scripts set, then the factions of the actor record. An unknown membership is false. `RemoveFromFaction` does not clear a crime faction |
+| Actor | `SetRelationshipRank`, `GetRelationshipRank` | the rank that scripts set for the two references, then the one of their actor records |
+| Actor | `GetActorValue`, `GetBaseActorValue`, `SetActorValue`, `ModActorValue`, `ForceActorValue` | what scripts did, on top of the record ([conditions](conditions.md)). `SetActorValue` sets the base, the other two change the permanent modifier. An unknown value stops the calling function. The names are the ones of the AI data, the skills, health, magicka, stamina, `Variable01` to `Variable10` and `WaitingForPlayer`; a change of another one is logged once |
+| Actor, ActorBase | `GetLevel`, `IsDead`, `IsUnique` | the records. Nothing kills an actor yet |
+| Faction | `SetAlly`, `SetEnemy`, `GetReaction` | what scripts set, then the record. Nobody fights because of it |
+| GlobalVariable | `GetValue`, `SetValue` | what scripts set, then the record. The clock gives the time of the game and cannot be set, and a constant global is not refused |
+| ReferenceAlias | `ForceRefTo` | the reference fills the alias. Nobody evaluates packages |
+| Location | `SetKeywordData`, `GetKeywordData` | the number that a script stored on a keyword, or 0. [Conditions](conditions.md) use it too |
+| LocationAlias | `GetLocation`, `ForceLocationTo` | the location in the alias, or `None`, also when the fill is unknown |
+| ReferenceAlias, LocationAlias | `Clear` | empties an optional alias. For another one it stops the calling function |
+| ReferenceAlias | `GetReference` | the current alias fill, or `None`, also when the fill is unknown. A placed actor is an `Actor` |
+| TopicInfo | `GetOwningQuest` | the quest of the topic that the line belongs to |
+| Quest | `Start`, `Stop`, `IsRunning`, `IsStageDone`, `GetCurrentStageID`, `SetCurrentStageID`, `CompleteQuest` | in-memory quest state on top of the start of a new game ([quests](quests.md)). `GetCurrentStageID` gives the highest stage that is done. A quest whose start is unknown counts as not running |
+| Quest | `SetObjectiveDisplayed`, `SetObjectiveCompleted`, `SetObjectiveFailed`, the questions for them, `CompleteAllObjectives` | the state of each objective, and a notice on the screen ([quests](quests.md)) |
 | Form, Alias, ActiveMagicEffect | `RegisterForUpdate`, `RegisterForSingleUpdate`, `UnregisterForUpdate` | the scheduler |
 | Utility | `Wait`, `WaitMenuMode` | suspend the calling script |
-| Debug | `Trace`, `Notification` | log lines |
+| Utility | `WaitGameTime` | suspends the calling script for hours of the game. While the time of the game is unknown it logs a fault and does not wait |
+| Form, Alias, ActiveMagicEffect | `RegisterForUpdateGameTime`, `RegisterForSingleUpdateGameTime`, `UnregisterForUpdateGameTime` | timers in hours of the game. After a long time comes one update. A quest that stops ends its timers and those of its aliases |
+| Utility | `RandomInt`, `RandomFloat`, `GetCurrentGameTime` | random numbers, and the days since the start of the game |
+| Debug | `Trace`, `Notification`, `OpenUserLog`, `TraceUser`, `CloseUserLog` | log lines. A user log has no file of its own |
 
 A native nobody bound logs `Class::Function` once, is counted, and returns `None`
 (`PapyrusHost::unbound_natives` ranks them). `Disable` hides the reference and turns its colliders
@@ -129,12 +164,13 @@ These points are unverified: the repository holds no captured source that record
 - Retail logs a script error and drops the stack. Mudcrab logs and continues with `None` for the
   faults in section 3.
 - Not in the slice: trigger volumes, death and combat events, an animation graph, a lock system, a
-  map, quest alias filling, and quest alias scripts.
+  map, quest aliases with match conditions or other complex fills, and quest alias scripts.
 - When a reference removes a property that its base record sets, Mudcrab keeps the base value. In
   the vanilla pack, 13 of the 18 Removed rows have a base value for the same property.
 - The database has no VMAD script status, so a removed script still attaches (#1050).
 - Several scripts on one form all attach and run their own events, but a native or another script
-  that looks the form up gets only the first script object.
+  that looks the form up gets only the first script object. Quests are the exception (section 1,
+  "Quest scripts").
 - One E press goes to the nearest scripted reference the ray hits, and a load door or a carryable
   object can react to the same press. A scripted reference with no model bounds cannot be hit by
   the ray (the door path uses a fallback box; this path fails closed).

@@ -108,6 +108,9 @@ type PerkSections<'a> = (&'a [Subrecord], Vec<&'a [Subrecord]>);
 pub(crate) struct PerkRejectedSections {
     /// True if top-level condition fields before the first `PRKE` were rejected.
     pub(crate) top_level: bool,
+    /// Tags of lost `QUST` fields that say how the quest starts, or which stage, objective or alias
+    /// a field belongs to. Empty text stands for a payload that was cut inside a tag.
+    pub(crate) quest_fields: BTreeSet<String>,
     /// Source `effect_index` values whose effect subrecords had a reader-level rejection.
     pub(crate) effect_indices: BTreeSet<usize>,
     /// Source `effect_index` for each surviving canonical `PRKE` block when an earlier invalid
@@ -125,6 +128,7 @@ pub(crate) struct PerkRejectedSections {
 impl PerkRejectedSections {
     pub(crate) fn is_empty(&self) -> bool {
         !self.top_level
+            && self.quest_fields.is_empty()
             && self.effect_indices.is_empty()
             && self.canonical_effect_indices.is_empty()
             && !self.cleared_next_perk
@@ -181,7 +185,9 @@ type RawSubrecord<'a> = ([u8; 4], &'a [u8]);
 
 /// Frame uncompressed `raw_payload` subrecord `(tag, bytes)` slices (`XXXX`-aware) plus any
 /// truncated trailing tag whose declared payload ran past `payload.len()`.
-fn extract_raw_subrecords(payload: &[u8]) -> (Vec<RawSubrecord<'_>>, Option<[u8; 4]>, bool) {
+pub(crate) fn extract_raw_subrecords(
+    payload: &[u8],
+) -> (Vec<RawSubrecord<'_>>, Option<[u8; 4]>, bool) {
     let mut pos = 0;
     let mut subrecords = Vec::new();
     let mut extended: Option<usize> = None;
@@ -189,6 +195,14 @@ fn extract_raw_subrecords(payload: &[u8]) -> (Vec<RawSubrecord<'_>>, Option<[u8;
     let mut complete = true;
     while pos < payload.len() {
         if payload.len() - pos < 6 {
+            if payload.len() - pos >= 4 {
+                truncated_tag = Some([
+                    payload[pos],
+                    payload[pos + 1],
+                    payload[pos + 2],
+                    payload[pos + 3],
+                ]);
+            }
             complete = false;
             break;
         }
@@ -327,6 +341,109 @@ fn collect_cleared_ctda_links(
             cleared.insert((section, ctda_index), slots);
         }
     }
+}
+
+/// The `QUST` fields that say how a quest starts, or that later fields are counted from. Without one
+/// of them the rest of the record tells something that the author did not write.
+const QUEST_FIELDS: [&[u8; 4]; 28] = [
+    b"DNAM", b"ENAM", b"INDX", b"QSDT", b"QOBJ", b"ALST", b"ALLS", b"ALED", b"FNAM", b"ALFI",
+    b"ALFL", b"ALFR", b"ALUA", b"ALFA", b"KNAM", b"ALRT", b"ALEQ", b"ALEA", b"ALCO", b"ALCA",
+    b"ALNA", b"ALNT", b"ALFE", b"ALFD", b"ALSP", b"ALFC", b"KWDA", b"CNTO",
+];
+
+/// The tags of the [`QUEST_FIELDS`] that a quest lost. A cut payload can have lost any field after
+/// the cut, so its last tag always counts.
+fn lost_quest_fields(
+    raw_payload: &[u8],
+    canonical: &RawRecord,
+    rejected_fields: &[[u8; 4]],
+    payload_complete: bool,
+    omitted: Option<&BTreeSet<usize>>,
+) -> BTreeSet<String> {
+    let opaque = omitted
+        .into_iter()
+        .flatten()
+        .filter_map(|&index| canonical.subrecords.get(index))
+        .map(|(tag, _)| tag.as_slice());
+    let mut lost: BTreeSet<String> = rejected_fields
+        .iter()
+        .map(<[u8; 4]>::as_slice)
+        .chain(opaque)
+        .filter(|tag| QUEST_FIELDS.iter().any(|field| field.as_slice() == *tag))
+        .map(|tag| String::from_utf8_lossy(tag).into_owned())
+        .collect();
+    if !payload_complete {
+        let (_, truncated_tag, _) = extract_raw_subrecords(raw_payload);
+        lost.insert(match truncated_tag {
+            Some(tag) => String::from_utf8_lossy(&tag).into_owned(),
+            None => String::new(),
+        });
+    }
+    lost
+}
+
+/// What the in-house reader dropped or cleared in the conditions of a record that is not a
+/// `PERK`. All conditions of the record count as one section, `None`, with `top_level` set when one
+/// was dropped, when another dropped field held the lists apart or told their places, or when a
+/// damaged end is too short to tell which field it was.
+pub(crate) fn inhouse_rejected_conditions(
+    raw_payload: &[u8],
+    canonical: &RawRecord,
+    rejected_fields: &[[u8; 4]],
+    payload_complete: bool,
+    omitted: Option<&BTreeSet<usize>>,
+) -> PerkRejectedSections {
+    let is_condition = |tag: &[u8]| matches!(tag, b"CTDA" | b"CIS1" | b"CIS2");
+    let mut sections = PerkRejectedSections::default();
+    if canonical.record_type == *b"QUST" {
+        sections.quest_fields = lost_quest_fields(
+            raw_payload,
+            canonical,
+            rejected_fields,
+            payload_complete,
+            omitted,
+        );
+    }
+    let has_zero_link = canonical
+        .subrecords
+        .iter()
+        .any(|(tag, data)| tag.as_slice() == b"CTDA" && has_zero_ctda_link(data));
+    let has_rejected_condition = rejected_fields.iter().any(|tag| is_condition(tag));
+    // Opaque fields stay out of the runtime projection, so one between two lists would join them, and
+    // one in front of a list would leave the list with another place.
+    if omitted.is_some_and(|omitted| {
+        super::condition_lists::removal_moves_lists(&canonical.subrecords, |index| {
+            omitted.contains(&index)
+        })
+    }) {
+        sections.top_level = true;
+        return sections;
+    }
+    if rejected_fields.is_empty() && payload_complete && !has_zero_link {
+        return sections;
+    }
+    let (raw, truncated_tag, _) = extract_raw_subrecords(raw_payload);
+    // Only the tags of the dropped fields are known, so all fields with such a tag count.
+    let authored: Vec<Subrecord> = raw
+        .iter()
+        .map(|(tag, data)| (tag.to_vec(), data.to_vec()))
+        .collect();
+    sections.top_level = has_rejected_condition
+        || super::condition_lists::removal_moves_lists(&authored, |index| {
+            rejected_fields.iter().any(|tag| *tag == *authored[index].0)
+        })
+        || (!payload_complete
+            && (raw.iter().any(|(tag, _)| tag == b"CTDA")
+                || truncated_tag.is_none_or(|tag| is_condition(&tag))));
+    if has_zero_link && !sections.top_level {
+        collect_cleared_ctda_links(
+            &raw,
+            &canonical.subrecords,
+            None,
+            &mut sections.cleared_condition_links,
+        );
+    }
+    sections
 }
 
 /// Map in-house `rejected_fields` (already stripped from `DecodedRecord::fields`), truncated
@@ -525,7 +642,7 @@ fn function_allows_parameter_type(function: u8, parameter_type: Option<u8>) -> b
 
 /// Collect `CTDA` (+ `CIS1`/`CIS2`, and optional `PRKC` tab) entries from a subrecord slice.
 /// Returns `Err(reason)` if any `CTDA` is not 32 bytes.
-fn collect_conditions<'a>(
+pub(crate) fn collect_conditions<'a>(
     subs: &'a [(Vec<u8>, Vec<u8>)],
     section: Option<usize>,
     rejected: Option<&PerkRejectedSections>,
@@ -595,6 +712,27 @@ fn first_block_subrecord<'a>(block: &'a [Subrecord], tag: &[u8; 4]) -> Option<&'
         .map(|(_, payload)| payload.as_slice())
 }
 
+/// Remove the rows of a record that is no longer a `PERK`.
+pub(crate) fn delete_record(tx: &Transaction<'_>, perk_id: u32) -> Result<()> {
+    delete_parts(tx, perk_id)?;
+    tx.prepare_cached("DELETE FROM perks WHERE id=?1")?
+        .execute([perk_id])?;
+    Ok(())
+}
+
+/// Remove the effects and conditions of a perk.
+fn delete_parts(tx: &Transaction<'_>, perk_id: u32) -> Result<()> {
+    tx.prepare_cached("DELETE FROM perk_effects WHERE perk_id=?1")?
+        .execute([perk_id])?;
+    tx.prepare_cached("DELETE FROM perk_entry_points WHERE perk_id=?1")?
+        .execute([perk_id])?;
+    tx.prepare_cached(
+        "DELETE FROM record_conditions WHERE owner_id=?1 AND owner_kind IN ('PERK', 'PERK_EFFECT')",
+    )?
+    .execute([perk_id])?;
+    Ok(())
+}
+
 /// Writes the `perks`, `perk_effects`, `perk_entry_points`, and `record_conditions` rows for
 /// one winning `PERK` record (projected with unresolved localized text cleared, alongside its
 /// `canonical` winning record), recording undecodable effects in `omissions`.
@@ -608,18 +746,9 @@ pub(crate) fn insert_record(
     omissions: &mut ProjectionOmissions,
 ) -> Result<()> {
     let perk_id = record.form_id;
-    tx.prepare_cached("DELETE FROM perk_effects WHERE perk_id=?1")?
-        .execute([perk_id])?;
-    tx.prepare_cached("DELETE FROM perk_entry_points WHERE perk_id=?1")?
-        .execute([perk_id])?;
-    tx.prepare_cached(
-        "DELETE FROM record_conditions WHERE owner_id=?1 AND owner_kind IN ('PERK', 'PERK_EFFECT')",
-    )?
-    .execute([perk_id])?;
+    delete_parts(tx, perk_id)?;
     if record.is_deleted() {
-        tx.prepare_cached("DELETE FROM perks WHERE id=?1")?
-            .execute([perk_id])?;
-        return Ok(());
+        return delete_record(tx, perk_id);
     }
 
     let (top_subs, effect_blocks) = split_perk_sections(&record.subrecords);

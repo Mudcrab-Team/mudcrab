@@ -10,6 +10,9 @@ from unittest.mock import MagicMock, patch
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+if not hasattr(signal, 'SIGHUP'):
+    raise unittest.SkipTest('the model inspector needs SIGHUP, which only Unix has')
+
 from model_inspector import forwarding, host, processes, runtime
 
 

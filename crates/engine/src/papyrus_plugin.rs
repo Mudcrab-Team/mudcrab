@@ -15,11 +15,19 @@
 //! scripted reference whose model the ray hits (retail shows an activation prompt only for
 //! activatable references). `docs/specs/engine/papyrus-host.md` lists the rest.
 
+use crate::sun::GameClock;
 use crate::{
+    color_pipeline::SceneGradeSource,
+    conversation::{Conversation, ConversationReplySet, ConversationStartSet},
+    dialogue_memory::DialogueMemory,
     door_crossing::{
         DOOR_BLOCKER_SLACK, DOOR_REACH, DoorCrossing, no_door_crossing, ray_hits_door,
     },
-    papyrus_host::{Effect, HostConfig, PLAYER_REFERENCE, PapyrusHost, SLICE_SCRIPTS, SqliteForms},
+    line_scripts::LineSaid,
+    objectives::ObjectiveNotice,
+    papyrus_host::{
+        Effect, HostConfig, PLAYER_REFERENCE, PapyrusHost, SLICE_SCRIPTS, SqliteForms, WorldState,
+    },
     physics::{CursorCapture, PlayerBody},
     world::components::{ExpectedModelBounds, FormId, StreamingCamera},
 };
@@ -27,6 +35,7 @@ use bevy::prelude::*;
 use bevy_rapier3d::prelude::{Collider, ColliderDisabled, QueryFilter, ReadRapierContext};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// Marks a spawned reference that has at least one script attached.
 #[derive(Component, Debug)]
@@ -38,6 +47,13 @@ pub struct ScriptDisabled;
 
 /// The host lives on the main thread only: a Luau VM is not `Send`.
 struct PapyrusHostResource(PapyrusHost);
+
+/// What scripts changed so far. `None` when scripts are off.
+pub fn script_state(world: &World) -> Option<std::cell::RefMut<'_, WorldState>> {
+    let host = &world.get_non_send::<PapyrusHostResource>()?.0;
+    host.note_variables();
+    Some(host.world())
+}
 
 /// Spawned reference entities by form id, for applying effects. It holds every spawned
 /// reference, not only scripted ones, because a script may disable one that has no script.
@@ -94,12 +110,16 @@ impl Plugin for PapyrusScriptsPlugin {
 
 /// Add the host and its systems to `app`. Split from [`PapyrusScriptsPlugin::build`] so tests
 /// install exactly the systems the plugin installs.
-pub(crate) fn install(app: &mut App, host: PapyrusHost) {
+pub fn install(app: &mut App, host: PapyrusHost) {
     app.insert_non_send(PapyrusHostResource(host))
         .init_resource::<ReferenceEntities>()
+        .add_message::<LineSaid>()
+        .add_message::<ObjectiveNotice>()
+        .add_systems(Update, run_line_scripts.after(begin_script_frame))
         .add_systems(
             Update,
             (
+                note_player,
                 begin_script_frame,
                 attach_scripts,
                 activate_scripted_reference,
@@ -107,13 +127,42 @@ pub(crate) fn install(app: &mut App, host: PapyrusHost) {
                 apply_effects,
                 keep_disabled_references_off,
             )
-                .chain(),
+                .chain()
+                // One press of E does one thing, and what was said counts at once.
+                .after(ConversationStartSet)
+                .after(ConversationReplySet),
         );
 }
 
-/// The per-frame script budget starts whole at the top of each frame's script systems.
-fn begin_script_frame(host: NonSend<PapyrusHostResource>) {
+/// Tell the scripts where the player is. That needs the whole world.
+fn note_player(world: &mut World) {
+    let player = crate::conditions::player_place(world);
+    if let Some(host) = world.get_non_send::<PapyrusHostResource>() {
+        host.0.world().live.player = player;
+    }
+}
+
+/// The per-frame script budget starts whole at the top of each frame's script systems, and the
+/// conditions of the scripts see the game as it is now.
+fn begin_script_frame(
+    host: NonSend<PapyrusHostResource>,
+    clock: Option<Res<GameClock>>,
+    scene: Option<Res<SceneGradeSource>>,
+    conversation: Option<Res<Conversation>>,
+    memory: Option<Res<DialogueMemory>>,
+) {
     host.0.begin_frame();
+    {
+        let live = &mut host.0.world().live;
+        live.weather = scene.and_then(|scene| scene.weather_form());
+        live.speaker = conversation.and_then(|conversation| conversation.speaker());
+        if let Some(memory) = memory.filter(|memory| memory.is_changed()) {
+            live.memory = Arc::new(memory.clone());
+        }
+    }
+    if let Some(clock) = clock {
+        host.0.set_game_time(clock.days(), clock.hour());
+    }
 }
 
 /// Attach scripts to every reference the streamer just spawned.
@@ -230,6 +279,19 @@ fn activate_scripted_reference(
     );
 }
 
+/// Run the scripts of the lines that an actor said. The answers after them wait for that.
+fn run_line_scripts(host: NonSend<PapyrusHostResource>, mut lines: MessageReader<LineSaid>) {
+    for LineSaid { speaker, script } in lines.read() {
+        match host.0.run_line(*speaker, script) {
+            Ok(count) => debug!(
+                target: "papyrus",
+                "line {:08X}: {count} of {} functions ran", script.line, script.functions.len()
+            ),
+            Err(error) => warn!(target: "papyrus", "{error}"),
+        }
+    }
+}
+
 /// Advance script time by the frame time.
 fn tick_scripts(host: NonSend<PapyrusHostResource>, time: Res<Time>) {
     host.0.advance(time.delta_secs());
@@ -306,6 +368,19 @@ fn apply_effects(
                 target: "papyrus",
                 "animation {event} on {reference:08X} not played: no animation graph yet"
             ),
+            Effect::Objective {
+                quest,
+                number,
+                change,
+            } => match host.0.objective_text(quest, number) {
+                Some(text) => {
+                    commands.write_message(ObjectiveNotice::new(change, text));
+                }
+                None => debug!(
+                    target: "papyrus",
+                    "objective {number} of {quest:08X} is {change:?}, but it has no text"
+                ),
+            },
             Effect::AddToMap { reference } => debug!(
                 target: "papyrus",
                 "map marker {reference:08X} discovered; there is no map to show it on yet"
@@ -581,6 +656,20 @@ mod tests {
         press_e(&mut app);
         app.update();
         assert!(app.world().get::<ScriptDisabled>(reference).is_some());
+    }
+
+    #[test]
+    fn the_scripts_know_what_was_said() {
+        let dir = scripts();
+        let (mut app, _, _) = live_app(&dir);
+        let mut memory = DialogueMemory::default();
+        memory.remember(0x500, 0x302, None);
+        memory.end_conversation(0x500);
+        app.insert_resource(memory);
+        app.update();
+        let state = script_state(app.world()).unwrap();
+        assert!(state.live.memory.has_talked(0x500));
+        assert_eq!((state.live.player, state.live.speaker), (None, None));
     }
 
     #[test]

@@ -7,6 +7,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+try:
+    import fcntl  # noqa: F401
+except ImportError:
+    raise unittest.SkipTest('the Skyrim recorder needs fcntl, which only Unix has') from None
+
 import capture_skyrim_jump as capture
 from test_capture_skyrim_attempts import campaign
 from test_evaluate_skyrim_jump import synthetic

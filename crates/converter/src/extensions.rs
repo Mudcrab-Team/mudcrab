@@ -48,6 +48,8 @@ const MAIN_CORE_TABLES: &[&str] = &[
     "cells",
     "climate_weathers",
     "climates",
+    "condition_lists",
+    "condition_subset_links",
     "conversion_cache",
     "default_objects",
     "door_links",
@@ -59,6 +61,8 @@ const MAIN_CORE_TABLES: &[&str] = &[
     "formid_map",
     "grass_types",
     "image_spaces",
+    "info_topics",
+    "info_topics_withdrawn",
     "inhouse_localized_fields",
     "inhouse_plugin_masters",
     "inhouse_schema_addons",
@@ -137,6 +141,7 @@ const MAIN_CORE_TABLES: &[&str] = &[
 /// Persistent indexes owned by the core exporter and in-house provenance writers.
 const MAIN_CORE_INDEXES: &[&str] = &[
     "idx_cells_grid",
+    "idx_info_topics_topic",
     "idx_npcs_editor_id",
     "idx_perk_entry_points_entry_point",
     "idx_perks_editor_id",
@@ -797,6 +802,8 @@ mod tests {
     fn every_converter_table_is_core_or_owned() {
         let connection = Connection::open_in_memory().unwrap();
         crate::esm::exporter::create_tables(&connection).unwrap();
+        // An export of some records adds the tables that only it needs.
+        crate::esm::exporter::export_to_db(&connection, &std::collections::HashMap::new()).unwrap();
         let owned: BTreeSet<String> = specs()
             .into_iter()
             .flat_map(|spec| spec.owns.tables)

@@ -10,6 +10,11 @@ from unittest.mock import patch
 import unittest
 import zipfile
 
+try:
+    import fcntl  # noqa: F401
+except ImportError:
+    raise unittest.SkipTest('the Skyrim recorder needs fcntl, which only Unix has') from None
+
 from analyze_skyrim_jump_inputs import (HEADER, LAUNCH_REQUIRED, SETTER_REQUIRED,
                                         analyze_rows, decode, f32)
 import capture_skyrim_jump_inputs as capture
