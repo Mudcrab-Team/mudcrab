@@ -1333,7 +1333,7 @@ impl EngineConfig {
         }
     }
 
-    pub(crate) fn assets_dir(&self) -> &std::path::Path {
+    pub fn assets_dir(&self) -> &std::path::Path {
         &self.assets_dir
     }
 

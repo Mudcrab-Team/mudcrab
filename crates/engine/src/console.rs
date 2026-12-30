@@ -40,6 +40,24 @@ pub struct ConsoleCommand {
     pub handler: CommandHandler,
 }
 
+impl ConsoleCommand {
+    /// A command without a short form.
+    pub fn new(
+        name: &'static str,
+        usage: &'static str,
+        help: &'static str,
+        handler: impl Fn(&mut World, &[&str]) -> Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            name,
+            short: None,
+            usage,
+            help,
+            handler: Box::new(handler),
+        }
+    }
+}
+
 /// A registered command. The handler is shared so a command can run with `&mut World`.
 pub struct RegisteredCommand {
     pub name: &'static str,
@@ -142,15 +160,25 @@ pub struct ConsoleState {
     pub closing: bool,
 }
 
-/// Run condition: true while the console is closed, and when there is no console at all.
+impl ConsoleState {
+    /// Whether the console has the keys, also on the frame it closes.
+    pub fn has_keys(&self) -> bool {
+        self.open || self.closing
+    }
+}
+
+/// Run condition: true while the console, the settings menu and a conversation leave the input to the
+/// game, and when there is no console at all.
 /// It stays false on the frame the console closes, so the keys that closing frame carried
 /// (typed into the console) do not reach the game.
 pub fn console_closed(
     state: Option<Res<ConsoleState>>,
     menu: Option<Res<crate::settings_ui::SettingsMenuState>>,
+    conversation: Option<Res<crate::conversation::Conversation>>,
 ) -> bool {
     state.is_none_or(|state| !state.open && !state.closing && !state.capture_suppressed)
         && menu.is_none_or(|menu| !menu.blocks_gameplay())
+        && conversation.is_none_or(|conversation| !conversation.blocks_gameplay())
 }
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]

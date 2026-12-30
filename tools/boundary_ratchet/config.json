@@ -3,15 +3,18 @@
   "crates": {
     "engine": "crates/engine",
     "shared": "crates/shared",
-    "retail-rules": "crates/retail-rules"
+    "retail-rules": "crates/retail-rules",
+    "condition-rules": "crates/condition-rules"
   },
   "l0_crates": [
     "shared",
-    "retail-rules"
+    "retail-rules",
+    "condition-rules"
   ],
   "crate_layers": {
     "shared": 0,
     "retail-rules": 0,
+    "condition-rules": 0,
     "engine": 4
   },
   "exempt_write_systems": [
@@ -36,6 +39,17 @@
       "modules": [],
       "paths": [
         "crates/retail-rules/src"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": []
+    },
+    "condition_rules": {
+      "layer": 0,
+      "owner": "condition-rules",
+      "modules": [],
+      "paths": [
+        "crates/condition-rules/src"
       ],
       "api": [],
       "enforce_api": false,
@@ -238,6 +252,37 @@
         "crates/engine/src/doors.rs",
         "crates/engine/src/door_crossing.rs"
       ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "conditions": {
+      "layer": 2,
+      "owner": "conditions",
+      "modules": ["conditions"],
+      "paths": ["crates/engine/src/conditions.rs"],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "dialogue": {
+      "layer": 2,
+      "owner": "dialogue",
+      "modules": ["conversation", "dialogue", "dialogue_memory"],
+      "paths": [
+        "crates/engine/src/conversation.rs",
+        "crates/engine/src/dialogue.rs",
+        "crates/engine/src/dialogue_memory.rs"
+      ],
+      "api": [],
+      "enforce_api": false,
+      "allowed_deps": ["*"]
+    },
+    "quests": {
+      "layer": 2,
+      "owner": "quests",
+      "modules": ["quests"],
+      "paths": ["crates/engine/src/quests.rs"],
       "api": [],
       "enforce_api": false,
       "allowed_deps": ["*"]

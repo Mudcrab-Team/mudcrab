@@ -19,6 +19,36 @@ pub fn cpu_lod_config(
     config
 }
 
+/// The projection repeats a loss of the reader when it hits a condition: a dropped field withholds
+/// the whole list, and a cleared link leaves one condition without an answer. The line names only
+/// the first example, so every stored one is read from the database. A category with more records
+/// than examples is not accepted, because the others are not known.
+fn is_condition_reader_loss(warning: &str, output: &Path) -> bool {
+    let Some(omissions) = warning.strip_prefix("world database projection left rows out: ") else {
+        return false;
+    };
+    let (category, reason) = if omissions.starts_with("condition_list_undecoded: ") {
+        (
+            "condition_list_undecoded",
+            "the reader dropped a condition field",
+        )
+    } else if omissions.starts_with("condition_cleared_link: ") {
+        ("condition_cleared_link", "target cleared by reader")
+    } else {
+        return false;
+    };
+    let database = rusqlite::Connection::open(output.join("skyrim_world.db")).unwrap();
+    let stored =
+        converter::esm::projection_omissions::ProjectionOmissions::read(&database).unwrap();
+    let found = &stored.categories[category];
+    !omissions.contains("; ")
+        && found.count == found.samples.len() as u64
+        && found
+            .samples
+            .iter()
+            .all(|sample| sample.reason.ends_with(reason))
+}
+
 /// Reader recovery publishes usable assets without certifying complete record data.
 #[allow(dead_code)]
 pub fn assert_reader_warning_publication(report: &PipelineReport, output: &Path) {
@@ -40,6 +70,7 @@ pub fn assert_reader_warning_publication(report: &PipelineReport, output: &Path)
             .iter()
             .all(|warning| warning.contains("in-house reader")
                 || warning.contains("inhouse adapter")
+                || is_condition_reader_loss(warning, output)
                 || (warning.starts_with("grass cache omitted ")
                     && warning.contains(" malformed LAND selection items; first cell "))),
         "unexpected non-reader failure: {report:?}"

@@ -192,10 +192,12 @@ pub fn sun_alpha(hour: f64, timing: SunTiming, settings: SunSettings) -> Option<
     Some(alpha.clamp(0.0, 1.0) as f32)
 }
 
-/// Game hour and game seconds per real second. Capture/benchmark runs freeze this at launch.
+/// Game hour, days and game seconds per real second. Capture/benchmark runs freeze this at launch.
 #[derive(Resource, Debug, Clone, Copy)]
 pub struct GameClock {
     pub hour: f64,
+    /// Midnights since the start.
+    pub days: f64,
     pub timescale: f64,
 }
 
@@ -209,17 +211,25 @@ impl GameClock {
             || config.matched_route.is_some();
         Self {
             hour: config.game_hour,
+            days: 0.0,
             timescale: if frozen { 0.0 } else { config.timescale },
         }
     }
 
     /// Advance smoothly using double precision, including a clean midnight wrap.
     pub fn advance(&mut self, seconds: f64) {
-        self.hour = (self.hour + seconds * self.timescale / 3600.0).rem_euclid(24.0);
+        let hour = self.hour + seconds * self.timescale / 3600.0;
+        self.days += (hour / 24.0).floor();
+        self.hour = hour.rem_euclid(24.0);
     }
 
-    pub(crate) fn hour(&self) -> f64 {
+    pub fn hour(&self) -> f64 {
         self.hour
+    }
+
+    /// Midnights since the start.
+    pub fn days(&self) -> f64 {
+        self.days
     }
 }
 
@@ -564,6 +574,7 @@ mod tests {
             .insert_resource(catalog(ESM_VALUES))
             .insert_resource(GameClock {
                 hour: 23.99,
+                days: 0.0,
                 timescale: 20.0,
             })
             .add_systems(Update, update_sun);
@@ -583,6 +594,7 @@ mod tests {
             .insert_resource(catalog(ESM_VALUES))
             .insert_resource(GameClock {
                 hour: 9.0,
+                days: 0.0,
                 timescale: 0.0,
             })
             .add_systems(Update, update_sun);
@@ -624,6 +636,7 @@ mod tests {
             .insert_resource(catalog([None; 5]))
             .insert_resource(GameClock {
                 hour: 6.75,
+                days: 0.0,
                 timescale: 0.0,
             })
             .add_systems(Update, update_sun);
@@ -643,6 +656,7 @@ mod tests {
                 .insert_resource(EngineConfig::default())
                 .insert_resource(GameClock {
                     hour: 9.0,
+                    days: 0.0,
                     timescale: 0.0,
                 })
                 .add_systems(Update, update_sun);
@@ -673,6 +687,7 @@ mod tests {
             .insert_resource(catalog(ESM_VALUES))
             .insert_resource(GameClock {
                 hour: 9.0,
+                days: 0.0,
                 timescale: 0.0,
             })
             .add_systems(Update, update_sun);
@@ -875,10 +890,14 @@ mod tests {
     fn clock_advances_and_capture_runs_freeze() {
         let mut clock = GameClock {
             hour: 23.99,
+            days: 0.0,
             timescale: 20.0,
         };
         clock.advance(3.6);
         assert!((clock.hour - 0.01).abs() < 1e-10);
+        assert_eq!(clock.days, 1.0);
+        clock.advance(2.0 * 24.0 * 180.0);
+        assert_eq!(clock.days, 3.0);
         let config = EngineConfig {
             shots: Some("synthetic.json".into()),
             game_hour: 9.25,

@@ -1,7 +1,6 @@
 import unittest
 import json
 import hashlib
-import fcntl
 import multiprocessing
 import signal
 import os
@@ -11,6 +10,11 @@ import sys
 from pathlib import Path
 import tempfile
 from unittest.mock import patch
+
+try:
+    import fcntl
+except ImportError:
+    raise unittest.SkipTest('the Skyrim recorder needs fcntl, which only Unix has') from None
 
 import record_skyrim_motion as recorder
 
