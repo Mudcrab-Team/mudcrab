@@ -76,6 +76,33 @@ pub const GROUP_PLAYER: Group = Group::GROUP_2;
 pub const GROUP_TANKARD: Group = Group::GROUP_3;
 /// Collision groups: placed dynamic clutter from authored physics data (#104 phase a).
 pub const GROUP_CLUTTER: Group = Group::GROUP_4;
+/// A collider that lines of sight pass through, while bodies still collide with it.
+///
+/// Its collision groups stay those of the world, so only queries that skip it see a difference.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct SeeThrough;
+
+/// Lets lines of sight pass through the collider on `entity`.
+pub fn mark_see_through(entity: &mut EntityCommands) {
+    entity.insert(SeeThrough);
+}
+
+/// The nearest collider on a line of sight that is not [`SeeThrough`], with its distance.
+pub fn cast_sight_ray(
+    context: &RapierContext,
+    origin: Vec3,
+    direction: Vec3,
+    reach: f32,
+    exclude_body: Option<Entity>,
+    see_through: &Query<(), With<SeeThrough>>,
+) -> Option<(Entity, f32)> {
+    let blocks = |collider| !see_through.contains(collider);
+    let mut filter = QueryFilter::default().predicate(&blocks);
+    if let Some(body) = exclude_body {
+        filter = filter.exclude_rigid_body(body);
+    }
+    context.cast_ray(origin, direction, reach, true, filter)
+}
 /// Rapier's default linear speed cap is 400 units/s, which clips free fall under 900 units/s^2
 /// gravity after 0.44 s. Authored clutter limits (about 7000 units/s) are enforced per body by
 /// [`clamp_dynamic_clutter_velocities`], so the global cap only has to stay out of the way. The cap

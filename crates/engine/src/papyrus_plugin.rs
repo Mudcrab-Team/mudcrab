@@ -24,7 +24,7 @@ use crate::{
     world::components::{ExpectedModelBounds, FormId, StreamingCamera},
 };
 use bevy::prelude::*;
-use bevy_rapier3d::prelude::{Collider, ColliderDisabled, QueryFilter, ReadRapierContext};
+use bevy_rapier3d::prelude::{Collider, ColliderDisabled, ReadRapierContext};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -174,6 +174,13 @@ fn entity_and_descendants<'a>(
     std::iter::once(entity).chain(children.iter_descendants(entity))
 }
 
+/// What the line-of-sight test of an activation reads.
+type SightRay<'w, 's> = (
+    ReadRapierContext<'w, 's>,
+    Query<'w, 's, Entity, With<PlayerBody>>,
+    Query<'w, 's, (), With<crate::physics::SeeThrough>>,
+);
+
 /// E at a scripted reference: the same camera ray the load doors use, and the same
 /// refusal when something solid is in the way.
 fn activate_scripted_reference(
@@ -185,7 +192,7 @@ fn activate_scripted_reference(
     crossing: Option<Res<DoorCrossing>>,
     camera: Query<&Transform, With<StreamingCamera>>,
     scripted: Query<ActivatableFields, ActivatableFilter>,
-    (physics, player): (ReadRapierContext, Query<Entity, With<PlayerBody>>),
+    (physics, player, see_through): SightRay,
     host: NonSend<PapyrusHostResource>,
 ) {
     // The same guards as the door path: a press while the game is paused, or during a door
@@ -212,13 +219,17 @@ fn activate_scripted_reference(
         return;
     };
     if let Ok(physics) = physics.single() {
-        let filter = match player.single() {
-            Ok(player) => QueryFilter::default().exclude_rigid_body(player),
-            Err(_) => QueryFilter::default(),
-        };
-        let nearest = physics
-            .cast_ray(view.translation, direction, DOOR_REACH, true, filter)
-            .map(|(_, hit)| hit);
+        // silent-ok: without a player body (free camera) the ray has nothing to exclude
+        let body = player.single().ok();
+        let nearest = crate::physics::cast_sight_ray(
+            &physics,
+            view.translation,
+            direction,
+            DOOR_REACH,
+            body,
+            &see_through,
+        )
+        .map(|(_, hit)| hit);
         if nearest.is_some_and(|hit| hit < distance - DOOR_BLOCKER_SLACK) {
             return;
         }

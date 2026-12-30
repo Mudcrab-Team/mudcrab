@@ -248,6 +248,11 @@ const SETTINGS_STATUS_HINT: &str =
     "Changes apply now except startup settings. Choose Save to keep them across runs.";
 
 impl RenderingSettings {
+    /// Whether the "Status HUD" setting is on.
+    pub fn hud_enabled(&self) -> bool {
+        self.hud
+    }
+
     /// What Reset restores for this session. The grade and the visual profile row follow the
     /// running profile, so Reset then Save under `skyrim` does not switch the next start to
     /// `mudcrab`.

@@ -1000,6 +1000,29 @@ struct ClutterSpec {
 struct AuthoredColliderPart {
     translation: Vec3,
     collider: Collider,
+    /// Lines of sight pass through this part ([`crate::physics::SeeThrough`]).
+    see_through: bool,
+}
+
+/// `SkyrimLayer` values that do not block activation or line of sight: `SKYL_TRANSPARENT`,
+/// `SKYL_TRANSPARENT_SMALL` and `SKYL_TRANSPARENT_SMALL_ANIM`
+/// (<https://github.com/Mudcrab-Team/mudcrab/issues/1056>).
+const SEE_THROUGH_LAYERS: [u8; 3] = [3, 26, 28];
+
+/// Which of the asset's shapes are see-through: those with an owning body, all of whose owners are
+/// on a see-through layer. A shape without an owner (every shape of a version 1 asset) blocks.
+fn see_through_shapes(asset: &CollisionAsset) -> Vec<bool> {
+    (0..asset.shapes.len())
+        .map(|index| {
+            let mut owners = asset
+                .bodies
+                .iter()
+                .filter(|body| body.shapes.iter().any(|shape| *shape as usize == index))
+                .peekable();
+            owners.peek().is_some()
+                && owners.all(|body| SEE_THROUGH_LAYERS.contains(&body.havok.collision_layer))
+        })
+        .collect()
 }
 
 #[derive(Resource, Default)]
@@ -2914,7 +2937,17 @@ fn authored_collision_from_hierarchy(
 fn collider_parts_from_authored(
     asset: &CollisionAsset,
 ) -> Result<Vec<AuthoredColliderPart>, String> {
-    asset.shapes.iter().map(collider_part_from_shape).collect()
+    asset
+        .shapes
+        .iter()
+        .zip(see_through_shapes(asset))
+        .map(|(shape, see_through)| {
+            collider_part_from_shape(shape).map(|part| AuthoredColliderPart {
+                see_through,
+                ..part
+            })
+        })
+        .collect()
 }
 
 /// Decide a fixed record's static collision from its asset alone.
@@ -2961,6 +2994,7 @@ fn static_decision_from_asset(
             }
             let mut parts = Vec::new();
             let mut kept = vec![false; asset.shapes.len()];
+            let see_through = see_through_shapes(asset);
             for (index, shape) in asset.shapes.iter().enumerate() {
                 if owned_by_dynamic[index] && !owned_by_fixed[index] {
                     continue;
@@ -2968,7 +3002,10 @@ fn static_decision_from_asset(
                 match collider_part_from_shape(shape) {
                     Ok(part) => {
                         kept[index] = true;
-                        parts.push(part);
+                        parts.push(AuthoredColliderPart {
+                            see_through: see_through[index],
+                            ..part
+                        });
                     }
                     Err(reason) => return StaticCollisionDecision::Skipped(reason),
                 }
@@ -3131,6 +3168,7 @@ fn collider_part_from_shape(shape: &CollisionShape) -> Result<AuthoredColliderPa
     Ok(AuthoredColliderPart {
         translation,
         collider,
+        see_through: false,
     })
 }
 
@@ -3143,6 +3181,7 @@ fn attach_authored_collision(
         AuthoredColliderPart {
             translation,
             collider,
+            see_through,
         },
     ] = parts
         && *translation == Vec3::ZERO
@@ -3153,18 +3192,24 @@ fn attach_authored_collision(
             collider.clone(),
             crate::physics::world_collision_groups(),
         ));
+        if *see_through {
+            crate::physics::mark_see_through(&mut commands.entity(entity));
+        }
         return;
     }
     commands
         .entity(entity)
         .insert((StaticColliderSource::NifAuthored, RigidBody::Fixed));
     for part in parts {
-        commands.spawn((
+        let mut child = commands.spawn((
             part.collider.clone(),
             Transform::from_translation(part.translation),
             crate::physics::world_collision_groups(),
             ChildOf(entity),
         ));
+        if part.see_through {
+            crate::physics::mark_see_through(&mut child);
+        }
     }
 }
 
@@ -3332,6 +3377,7 @@ fn clutter_decision_from_asset_within(
             Some(collider) => vec![AuthoredColliderPart {
                 translation: Vec3::ZERO,
                 collider,
+                see_through: false,
             }],
             None => {
                 return StaticCollisionDecision::ClutterSkipped(
@@ -6881,6 +6927,53 @@ mod tests {
         }
         assert_eq!(fixed_collision_tier(None, ""), None);
         assert!(fixed_collision_record_eligible(Some("ACTI"), ""));
+    }
+
+    #[test]
+    fn only_shapes_owned_by_see_through_layers_are_marked() {
+        let body = |layer, shapes| {
+            let mut body = clutter_body(BodyKind::Fixed, shapes, true);
+            body.havok.collision_layer = layer;
+            body
+        };
+        // One shape per see-through layer, one static, one shared with a static body and one
+        // without an owner.
+        let asset = authored_asset(
+            vec![authored_box_shape(); 6],
+            vec![
+                body(3, vec![0, 4]),
+                body(26, vec![1]),
+                body(28, vec![2]),
+                body(1, vec![3, 4]),
+            ],
+        );
+        for tier in [FixedCollisionTier::Full, FixedCollisionTier::AuthoredOnly] {
+            let StaticCollisionDecision::Authored(parts, _) =
+                static_decision_from_asset(tier, &asset)
+            else {
+                panic!("the fixture has authored collision");
+            };
+            assert_eq!(
+                parts
+                    .iter()
+                    .map(|part| part.see_through)
+                    .collect::<Vec<_>>(),
+                [true, true, true, false, false, false]
+            );
+
+            let mut world = World::new();
+            let root = world.spawn_empty().id();
+            world
+                .run_system_once(move |mut commands: Commands| {
+                    attach_authored_collision(&mut commands, root, &parts);
+                })
+                .unwrap();
+            let marked = world
+                .query_filtered::<(), With<crate::physics::SeeThrough>>()
+                .iter(&world)
+                .count();
+            assert_eq!(marked, 3);
+        }
     }
 
     fn verified_container_asset() -> CollisionAsset {
@@ -13067,6 +13160,7 @@ mod tests {
             arrival_rotation: [0.0, 0.0, 1.0],
             reference_flags: Some(0),
             base_flags: Some(0),
+            destination_name: None,
         };
         let mut door = lit_reference(0x110, None, None);
         door.door = Some(link(Some(500)));
@@ -13109,6 +13203,7 @@ mod tests {
             arrival_rotation: [0.0, 0.0, 1.0],
             reference_flags,
             base_flags,
+            destination_name: None,
         };
         let mut inaccessible = lit_reference(0x130, None, None);
         inaccessible.model_path = Some("Architecture/Riften/RiftenDoor01.nif".to_owned());
@@ -13338,6 +13433,7 @@ mod tests {
                     &mut commands,
                     actor_entity,
                     &[AuthoredColliderPart {
+                        see_through: false,
                         translation: Vec3::ZERO,
                         collider: Collider::cuboid(10.0, 10.0, 10.0),
                     }],

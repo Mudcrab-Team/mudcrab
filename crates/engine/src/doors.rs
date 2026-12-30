@@ -65,9 +65,18 @@ pub struct LoadDoor {
     /// (an old database, or an unreadable record): the door then behaves as a plain prompt door and
     /// nothing is assumed about its flags.
     pub flags: Option<DoorFlags>,
+    /// The destination's name, as the door prompt shows it. `None` when the database has none.
+    pub destination_name: Option<String>,
 }
 
 impl LoadDoor {
+    /// The destination's name, when there is one to show.
+    pub(crate) fn destination_name(&self) -> Option<&str> {
+        self.destination_name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+    }
+
     /// Whether the door transitions when the player touches it, with no activation key.
     pub fn is_automatic(&self) -> bool {
         self.flags.is_some_and(DoorFlags::automatic)
@@ -141,6 +150,7 @@ pub(crate) fn load_door(ref_id: u32, link: Option<&DoorLinkRow>) -> Option<LoadD
             arrival_rotation: link.arrival_rotation,
         },
         flags: link.base_flags.map(DoorFlags),
+        destination_name: link.destination_name(),
     })
 }
 
@@ -157,6 +167,7 @@ mod tests {
             arrival_rotation: [0.0, 0.0, 0.5],
             reference_flags: Some(0),
             base_flags: Some(0),
+            destination_name: None,
         }
     }
 
