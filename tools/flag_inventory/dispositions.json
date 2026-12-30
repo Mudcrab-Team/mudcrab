@@ -22330,7 +22330,7 @@
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "Converter keeps collision_layer and activation, load door and carry rays skip colliders on this layer, while bodies still collide with them."
+      "reason": "Converter keeps collision_layer and activation, load door and carry rays skip static shapes whose owning bodies are all on a transparent layer, while bodies still collide with them; placed dynamic clutter is never skipped."
     },
     "NIF.SkyrimLayer.skyl_transparent_small": {
       "disposition": "respected",
@@ -22349,7 +22349,7 @@
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "Converter keeps collision_layer and activation, load door and carry rays skip colliders on this layer, while bodies still collide with them."
+      "reason": "Converter keeps collision_layer and activation, load door and carry rays skip static shapes whose owning bodies are all on a transparent layer, while bodies still collide with them; placed dynamic clutter is never skipped."
     },
     "NIF.SkyrimLayer.skyl_transparent_small_anim": {
       "disposition": "respected",
@@ -22368,7 +22368,7 @@
         }
       ],
       "owner": "Mudcrab maintainers",
-      "reason": "Converter keeps collision_layer and activation, load door and carry rays skip colliders on this layer, while bodies still collide with them."
+      "reason": "Converter keeps collision_layer and activation, load door and carry rays skip static shapes whose owning bodies are all on a transparent layer, while bodies still collide with them; placed dynamic clutter is never skipped."
     },
     "NIF.SkyrimLayer.skyl_trap": {
       "disposition": "system-not-implemented",

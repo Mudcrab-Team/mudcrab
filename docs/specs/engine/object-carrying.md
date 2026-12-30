@@ -25,9 +25,11 @@ drops it. Retail Skyrim SE is the source for every rule and constant.
 
 The player grabs the first thing on the line of sight, up to `fActivatePickLength` (180 units). A
 wall, a fixed object or an object heavier than `fGrabMaxWeightWalking` (100 kg, inclusive;
-`RF-CARRY-002`) is refused, and a wall in front hides an object behind it. A collider on a
-transparent layer (3, 26 or 28) is skipped, because the line of sight passes through it
-([#1056](https://github.com/Mudcrab-Team/mudcrab/issues/1056)). The object stays at the distance where it
+`RF-CARRY-002`) is refused, and a wall in front hides an object behind it. A static shape
+is skipped when it has at least one owning body and every owner is on a transparent layer (3, 26
+or 28), because the line of sight passes through it
+([#1056](https://github.com/Mudcrab-Team/mudcrab/issues/1056)). Any other shape blocks the ray,
+and placed dynamic clutter is never skipped, whatever its layer. The object stays at the distance where it
 was taken, never closer than the player's capsule radius times 69.99125 plus 5 units. Retail's hold
 distance is the eye-to-hit distance, shortened by any obstacle on the way, and at least that
 minimum (`RF-CARRY-008`, medium-high; the 5.0 is at `0x141b5be6c`). The minimum uses Mudcrab's own capsule radius, which is provisional and not traced to retail, so it is only as retail as that radius. Mudcrab's
