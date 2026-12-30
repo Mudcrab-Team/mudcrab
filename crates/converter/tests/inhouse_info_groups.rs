@@ -353,6 +353,16 @@ fn damaged_plugins(generated: &[u8]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         ],
     );
     payload.extend(group(7, 0x4500, &neighbor));
+    // The line that it follows is gone, which does not make it the first one.
+    let follower = native::named(
+        b"INFO",
+        0x0100_4607,
+        &[
+            native::subrecord(b"PNAM", &0x0100_4777u32.to_le_bytes()),
+            native::subrecord(b"NAM1", &native::text("After a line that is gone")),
+        ],
+    );
+    payload.extend(group(7, 0x4500, &follower));
     let patch = native::plugin(generated, &["Topics.esm"], 0, &payload);
     let deletion = native::plugin(
         generated,
@@ -396,7 +406,7 @@ fn invalid_topic_owners_are_bounded_and_keep_override_source_provenance() {
         assert!(record["source_topic_form_id"].is_number());
         assert!(record["topic_group_offset"].is_number());
     }
-    for id in [0x0200_4605, 0x0200_4606] {
+    for id in [0x0200_4605, 0x0200_4606, 0x0200_4607] {
         assert_eq!(
             metadata(&result.records[&id])["topic_form_id"],
             json!(0x0100_4500u32)
@@ -413,7 +423,7 @@ fn invalid_topic_owners_are_bounded_and_keep_override_source_provenance() {
     let diagnostics = &result.diagnostics["patch.esp"];
     assert_eq!(diagnostics.skipped_records, 0);
     assert_eq!(diagnostics.skipped_fields, 2);
-    assert_eq!(diagnostics.invalid_links, 5);
+    assert_eq!(diagnostics.invalid_links, 6);
     assert_eq!(diagnostics.first_by_category.len(), 2);
 }
 
@@ -471,7 +481,7 @@ async fn grouped_info_metadata_exports_and_broken_owners_still_publish_neighbors
             assert_eq!(row.get(key), native.get(key), "{id:08X} {key}");
         }
     }
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), 8);
     let output = temp.path().join("pack");
     let mut config = PipelineConfig::new(&data, &output);
     config.plugins_file = Some(plugins);
@@ -524,7 +534,11 @@ async fn grouped_info_metadata_exports_and_broken_owners_still_publish_neighbors
         .unwrap();
     assert_eq!(
         topics,
-        [(0x0200_4605, 0x0100_4500, 1), (0x0200_4606, 0x0100_4500, 0)]
+        [
+            (0x0200_4605, 0x0100_4500, 1),
+            (0x0200_4606, 0x0100_4500, 0),
+            (0x0200_4607, 0x0100_4500, 2)
+        ]
     );
     let source: (u32, Vec<u8>) = database
         .query_row(
@@ -541,5 +555,5 @@ async fn grouped_info_metadata_exports_and_broken_owners_still_publish_neighbors
     let patch = &diagnostics["decoder"]["patch.esp"];
     assert_eq!(patch["skipped_records"], 0);
     assert_eq!(patch["skipped_fields"], 2);
-    assert_eq!(patch["invalid_links"], 5);
+    assert_eq!(patch["invalid_links"], 6);
 }

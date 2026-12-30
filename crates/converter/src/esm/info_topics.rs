@@ -53,7 +53,9 @@ pub(crate) fn places(
             .and_then(|record| record.subrecords.iter().find(|(tag, _)| tag == b"PNAM"))
             // silent-ok: a link of another size names no line.
             .and_then(|(_, data)| data.as_slice().try_into().ok())
-            .map(u32::from_le_bytes);
+            .map(u32::from_le_bytes)
+            // A link to a line that is gone reads as 0 too, but it does not mean the first place.
+            .filter(|previous| *previous != 0 || !names_a_line(&record.raw_payload));
         topics
             .entry(topic)
             .or_default()
@@ -69,6 +71,14 @@ pub(crate) fn places(
         places.extend(ordered.map(|(position, line)| (line, (topic, position))));
     }
     places
+}
+
+/// Whether the plugin itself stored a line in the `PNAM` of this one.
+fn names_a_line(payload: &[u8]) -> bool {
+    // silent-ok: a payload that cannot be read tells nothing, so the decoded link counts.
+    let fields = super::extractors::extract_subrecords(payload).unwrap_or_default();
+    let previous = fields.iter().find(|(tag, _)| tag == b"PNAM");
+    previous.is_some_and(|(_, data)| data.len() == 4 && data.iter().any(|byte| *byte != 0))
 }
 
 /// Order the lines of a topic in linear time. They come in the order of the plugins with the line
