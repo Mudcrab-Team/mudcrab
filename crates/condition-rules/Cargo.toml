@@ -1,0 +1,13 @@
+[package]
+name = "condition-rules"
+description = "Pure evaluation of Skyrim condition lists over a source of game facts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Keep this crate free of Bevy, so that tests and tools can evaluate conditions without the engine.
+[dependencies]
+
+[lints]
+workspace = true

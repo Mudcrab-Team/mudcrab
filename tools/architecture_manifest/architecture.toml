@@ -91,7 +91,7 @@ note = "Pure-Rust Papyrus VM, its scheduler and its saved record types."
 [[crate]]
 name = "condition-rules"
 layer = 0
-status = "new"
+status = "existing"
 bevy_free = true
 deps = ["shared"]
 note = "Pure condition evaluation over a fact port."

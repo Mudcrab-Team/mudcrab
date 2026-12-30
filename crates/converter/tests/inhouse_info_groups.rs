@@ -505,6 +505,18 @@ async fn grouped_info_metadata_exports_and_broken_owners_still_publish_neighbors
             assert!(record.subrecords.iter().any(|field| field.tag == *b"NAM1"));
         }
     }
+    // Lines whose topic is deleted, missing or of another type have no row.
+    let topics: Vec<(u32, u32)> = database
+        .prepare("SELECT info_id, topic_id FROM info_topics ORDER BY info_id")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(
+        topics,
+        [(0x0200_4605, 0x0100_4500), (0x0200_4606, 0x0100_4500)]
+    );
     let source: (u32, Vec<u8>) = database
         .query_row(
             "SELECT load_order,payload FROM inhouse_source_records WHERE form_id=0x01004600",

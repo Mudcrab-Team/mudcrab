@@ -7,7 +7,7 @@ use crate::{
 };
 use dummy_content::{esm, inhouse_conditions as cond, inhouse_perks as perks, layout};
 use rusqlite::{Connection, types::Value};
-use std::{fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path};
 
 fn sub(tag: &[u8; 4], bytes: &[u8]) -> Vec<u8> {
     perks::subrecord(tag, bytes)
@@ -975,6 +975,101 @@ fn truncated_top_level_ctda_marks_top_level_rejected() {
     assert!(sections.effect_indices.is_empty());
 }
 
+/// A record whose payload was cut has no known conditions, also when the rest is too short for a tag.
+#[test]
+fn a_cut_payload_leaves_the_conditions_unknown_unless_another_field_was_cut() {
+    let canonical = super::records::RawRecord {
+        record_type: *b"SCEN",
+        flags: 0,
+        form_id: 0x800,
+        subrecords: Vec::new(),
+        cell_form_id: None,
+        worldspace_form_id: None,
+        load_order: 0,
+    };
+    let top_level = |payload: &[u8], complete| {
+        super::perks::inhouse_rejected_conditions(payload, &canonical, &[], complete, None)
+            .top_level
+    };
+    assert!(top_level(b"CTD", false));
+    assert!(top_level(b"CTDA\x20", false));
+    assert!(!top_level(b"FULL\x20", false));
+    assert!(!top_level(b"", true));
+}
+
+/// A dropped field that is not a condition matters only when it stood in front of a condition list.
+#[test]
+fn a_dropped_field_leaves_the_conditions_known_unless_it_was_next_to_them() {
+    let canonical = super::records::RawRecord {
+        record_type: *b"QUST",
+        flags: 0,
+        form_id: 0x800,
+        subrecords: Vec::new(),
+        cell_form_id: None,
+        worldspace_form_id: None,
+        load_order: 0,
+    };
+    let condition = sub(b"CTDA", &[1; 32]);
+    let top_level = |payload: &[Vec<u8>], rejected: &[u8; 4]| {
+        let payload = payload.concat();
+        super::perks::inhouse_rejected_conditions(&payload, &canonical, &[*rejected], true, None)
+            .top_level
+    };
+    let quest = [
+        sub(b"QSDT", &[0]),
+        condition.clone(),
+        sub(b"CNAM", b"a\0"),
+        sub(b"NAM0", &[0; 3]),
+        sub(b"QSDT", &[0]),
+        condition,
+    ];
+    assert!(!top_level(&quest, b"NAM0"));
+    assert!(top_level(&quest, b"QSDT"));
+    assert!(top_level(&quest, b"CTDA"));
+}
+
+/// Later fields of a quest are counted from its stages and aliases, and its event says how it starts.
+#[test]
+fn a_quest_without_a_field_that_others_depend_on_is_marked() {
+    let quest = |subrecords| super::records::RawRecord {
+        record_type: *b"QUST",
+        flags: 0,
+        form_id: 0x800,
+        subrecords,
+        cell_form_id: None,
+        worldspace_form_id: None,
+        load_order: 0,
+    };
+    // No condition stands next to any of these fields.
+    let payload = [
+        sub(b"ENAM", b"SCP"),
+        sub(b"FLTR", b"\0"),
+        sub(b"INDX", &[0]),
+        sub(b"QSDT", &[]),
+        sub(b"CNAM", b"a\0"),
+    ]
+    .concat();
+    let lost = |rejected: &[[u8; 4]], complete, omitted: Option<&BTreeSet<usize>>| {
+        let canonical = quest(vec![(b"ALFR".to_vec(), vec![1])]);
+        let sections = super::perks::inhouse_rejected_conditions(
+            &payload, &canonical, rejected, complete, omitted,
+        );
+        // The conditions do not depend on these fields, but the cut can have taken some of them.
+        assert_eq!(sections.top_level, !complete);
+        sections.quest_fields.into_iter().collect::<Vec<_>>()
+    };
+    assert_eq!(lost(&[*b"ENAM"], true, None), ["ENAM"]);
+    assert_eq!(lost(&[*b"QSDT", *b"INDX"], true, None), ["INDX", "QSDT"]);
+    assert_eq!(
+        lost(&[*b"CNAM", *b"FLTR"], true, None),
+        Vec::<String>::new()
+    );
+    // An opaque field stays out of what the engine reads.
+    assert_eq!(lost(&[], true, Some(&BTreeSet::from([0]))), ["ALFR"]);
+    // The cut can have taken any field with it.
+    assert_eq!(lost(&[], false, None), [""]);
+}
+
 #[test]
 fn truncated_trailing_prke_records_omission_without_surviving_effect_block() {
     let mut raw_payload = perks::prefix(5);
@@ -1022,7 +1117,7 @@ fn truncated_trailing_prke_records_omission_without_surviving_effect_block() {
     let mut omissions = ProjectionOmissions::default();
     super::perks::insert_record(
         &tx,
-        &super::gameplay_common::Links { master: &master },
+        &super::gameplay_common::Links::new(&master),
         &canonical,
         &canonical,
         Some(&sections),

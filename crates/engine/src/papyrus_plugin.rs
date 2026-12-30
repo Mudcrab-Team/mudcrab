@@ -19,7 +19,9 @@ use crate::{
     door_crossing::{
         DOOR_BLOCKER_SLACK, DOOR_REACH, DoorCrossing, no_door_crossing, ray_hits_door,
     },
-    papyrus_host::{Effect, HostConfig, PLAYER_REFERENCE, PapyrusHost, SLICE_SCRIPTS, SqliteForms},
+    papyrus_host::{
+        Effect, HostConfig, PLAYER_REFERENCE, PapyrusHost, SLICE_SCRIPTS, SqliteForms, WorldState,
+    },
     physics::{CursorCapture, PlayerBody},
     world::components::{ExpectedModelBounds, FormId, StreamingCamera},
 };
@@ -38,6 +40,11 @@ pub struct ScriptDisabled;
 
 /// The host lives on the main thread only: a Luau VM is not `Send`.
 struct PapyrusHostResource(PapyrusHost);
+
+/// What scripts changed so far. `None` when scripts are off.
+pub fn script_state(world: &World) -> Option<std::cell::RefMut<'_, WorldState>> {
+    Some(world.get_non_send::<PapyrusHostResource>()?.0.world())
+}
 
 /// Spawned reference entities by form id, for applying effects. It holds every spawned
 /// reference, not only scripted ones, because a script may disable one that has no script.

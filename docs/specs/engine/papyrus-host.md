@@ -39,7 +39,7 @@ SQLite readers.
 **Quest aliases.** An object value with an alias id other than `0xFFFF` names a quest alias (#1051).
 A property typed `ReferenceAlias`, `LocationAlias` or `Alias` holds that alias. Properties with
 compatible types share one object: the same type, or `Alias` with one of its subtypes. The object
-then has the subtype's class. `GetReference` reads the current fill. Nothing fills aliases yet.
+then has the subtype's class. `GetReference` reads the current fill ([quests](quests.md)).
 
 These alias bindings give `None` and a `warn` line:
 
@@ -91,12 +91,12 @@ entry into script code is a coroutine, so a wait suspends one script and nothing
 | ObjectReference | `Disable`, `Enable`, `IsDisabled` | script state, plus an effect the plugin applies |
 | ObjectReference | `Lock` | records the lock state; no lock system yet |
 | ObjectReference | `GetLinkedRef` | reads `reference_linked_refs` |
-| ObjectReference | `AddItem`, `GetItemCount` | per-container counts in memory |
+| ObjectReference | `AddItem`, `GetItemCount` | what the reference has in a new game ([conditions](conditions.md)), plus what scripts added. An unknown start counts as 0 and is logged once |
 | ObjectReference | `PlayAnimation` | returns false and logs once: no animation graph yet |
 | ObjectReference | `AddToMap` | records the marker; no map yet |
-| Actor | `IsInFaction`, `SetFactionRank` | ranks scripts set; base-record factions are not read |
-| ReferenceAlias | `GetReference` | the current alias fill, or `None`; nothing in the engine fills aliases yet |
-| Quest | `Start`, `IsRunning`, `IsStageDone`, `GetCurrentStageID`, `SetCurrentStageID` | in-memory quest state |
+| Actor | `IsInFaction`, `SetFactionRank`, `RemoveFromFaction` | ranks scripts set, then the factions of the actor record. An unknown membership is false. `RemoveFromFaction` does not clear a crime faction |
+| ReferenceAlias | `GetReference` | the current alias fill, or `None`, also when the fill is unknown |
+| Quest | `Start`, `IsRunning`, `IsStageDone`, `GetCurrentStageID`, `SetCurrentStageID`, `CompleteQuest` | in-memory quest state on top of the start of a new game ([quests](quests.md)). `GetCurrentStageID` gives the highest stage that is done. A quest whose start is unknown counts as not running |
 | Form, Alias, ActiveMagicEffect | `RegisterForUpdate`, `RegisterForSingleUpdate`, `UnregisterForUpdate` | the scheduler |
 | Utility | `Wait`, `WaitMenuMode` | suspend the calling script |
 | Debug | `Trace`, `Notification` | log lines |
@@ -129,7 +129,7 @@ These points are unverified: the repository holds no captured source that record
 - Retail logs a script error and drops the stack. Mudcrab logs and continues with `None` for the
   faults in section 3.
 - Not in the slice: trigger volumes, death and combat events, an animation graph, a lock system, a
-  map, quest alias filling, and quest alias scripts.
+  map, quest aliases with match conditions or other complex fills, and quest alias scripts.
 - When a reference removes a property that its base record sets, Mudcrab keeps the base value. In
   the vanilla pack, 13 of the 18 Removed rows have a base value for the same property.
 - The database has no VMAD script status, so a removed script still attaches (#1050).

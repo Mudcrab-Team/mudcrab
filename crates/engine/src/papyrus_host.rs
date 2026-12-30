@@ -12,11 +12,14 @@
 //!   gives `None`. [`PapyrusHost::unbound_natives`] ranks them by call count.
 //! - Every entry into script code gets a fresh instruction budget.
 
+use crate::conditions::{EngineFacts, RecordCache};
 use crate::papyrus_runtime::{
     self as runtime, DEFAULT_CALL_BUDGET, DEFAULT_FRAME_BUDGET, DEFAULT_MEMORY_LIMIT,
     ExecutionBudget,
 };
+use crate::quests::{Fill, QuestStart};
 use crate::world::enable_state::INITIALLY_DISABLED;
+use condition_rules::{FormId, GameState};
 use mlua::{Function, IntoLua, Lua, MultiValue, Table, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -76,8 +79,26 @@ pub enum Effect {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct QuestState {
     pub running: bool,
+    /// The stage that was set last.
     pub stage: i64,
     pub stages_done: BTreeSet<i64>,
+    /// Whether a script completed the quest. A stage can complete it as well; see
+    /// [`QuestStart::completed_by`].
+    pub completed: bool,
+}
+
+impl QuestState {
+    /// The highest stage that was set. A quest without one stands at 0.
+    pub fn highest_stage(&self) -> i64 {
+        self.stages_done.last().copied().unwrap_or(self.stage)
+    }
+
+    /// The quest runs from now on, and its start-up stages are done.
+    pub fn start(&mut self, start_up_stages: &BTreeSet<i64>) {
+        self.running = true;
+        self.stages_done.extend(start_up_stages);
+        self.stage = self.highest_stage();
+    }
 }
 
 /// Everything the natives read and write. Public so tests can seed and inspect it.
@@ -87,15 +108,32 @@ pub struct WorldState {
     pub disabled: HashSet<u32>,
     pub enabled: HashSet<u32>,
     pub locked: HashMap<u32, bool>,
-    /// Item count per (container reference, item form).
+    /// Items that scripts added, per (container reference, item form). They come on top of what the
+    /// reference has in a new game.
     pub items: HashMap<(u32, u32), i64>,
-    /// Faction rank per (actor reference, faction form).
-    pub factions: HashMap<(u32, u32), i64>,
+    /// Faction rank per (actor reference, faction form). `None` when a script removed the actor.
+    /// An absent entry leaves the membership of the actor record in force.
+    pub factions: HashMap<(u32, u32), Option<i64>>,
+    /// The quests that scripts changed. The others are as a new game starts them.
     pub quests: HashMap<u32, QuestState>,
     pub map_markers: BTreeSet<u32>,
+    /// References and quests whose scripts were attached. Their variables can have changed.
+    attached: HashSet<u32>,
     /// Reference bound to each (quest, alias id).
     pub aliases: HashMap<(u32, u16), u32>,
     pub effects: Vec<Effect>,
+}
+
+impl WorldState {
+    /// Whether the scripts of a reference or a quest were attached.
+    pub fn has_attached(&self, form: u32) -> bool {
+        self.attached.contains(&form)
+    }
+
+    /// Note that the scripts of these forms were attached.
+    pub(crate) fn attach(&mut self, forms: impl IntoIterator<Item = u32>) {
+        self.attached.extend(forms);
+    }
 }
 
 /// A log line from the VM or the host.
@@ -190,6 +228,19 @@ pub trait FormSource {
     fn linked_ref(&self, reference: u32, keyword: Option<u32>) -> Option<u32>;
     /// Whether the reference starts enabled. Enable-parent chains are not followed here.
     fn initially_enabled(&self, reference: u32) -> bool;
+    /// How a quest starts. `None` when the form is no quest or the source has no records.
+    fn quest_start(&self, _quest: u32) -> Option<Rc<QuestStart>> {
+        None
+    }
+    /// How many items of a kind a reference has in a new game. `None` when the source cannot tell.
+    fn start_items(&self, _reference: u32, _item: u32) -> Option<u32> {
+        None
+    }
+    /// The rank that the actor record gives a reference in a faction. `Some(None)` when the faction
+    /// is not in its list, and `None` when the source cannot tell.
+    fn faction_rank(&self, _reference: u32, _faction: u32) -> Option<Option<i8>> {
+        None
+    }
     /// Rows this source could not read since the last call. The host logs each one.
     fn take_faults(&self) -> Vec<String> {
         Vec::new()
@@ -247,7 +298,6 @@ pub struct PapyrusHost {
     forms: Rc<dyn FormSource>,
     log: Rc<RefCell<Vec<LogLine>>>,
     allowed: Option<HashSet<String>>,
-    attached: HashSet<u32>,
 }
 
 impl PapyrusHost {
@@ -332,7 +382,6 @@ impl PapyrusHost {
             forms,
             log,
             allowed: config.allowed,
-            attached: HashSet::new(),
         })
     }
 
@@ -417,7 +466,7 @@ impl PapyrusHost {
     ) -> AttachReport {
         self.budget.reset();
         let mut report = AttachReport::default();
-        if self.attached.contains(&form_id) {
+        if self.is_attached(form_id) {
             for event in events.iter().filter(|event| **event != "OnInit") {
                 self.send_to_form(form_id, event, &[]);
             }
@@ -446,7 +495,7 @@ impl PapyrusHost {
             return report;
         }
         report.first_attach = true;
-        self.attached.insert(form_id);
+        self.world().attach([form_id]);
         let instantiate: Function = match self.runtime.get("instantiate") {
             Ok(function) => function,
             Err(_) => return report,
@@ -968,7 +1017,7 @@ impl PapyrusHost {
     }
 
     pub fn is_attached(&self, reference: u32) -> bool {
-        self.attached.contains(&reference)
+        self.world().has_attached(reference)
     }
 }
 
@@ -1231,6 +1280,7 @@ fn bind_natives(
         },
     )?;
     let state = world.clone();
+    let source = forms.clone();
     native(
         lua,
         runtime,
@@ -1241,12 +1291,17 @@ fn bind_natives(
             let Some(item) = form_arg(args.first()) else {
                 return Err(mlua::Error::runtime("GetItemCount needs an item form"));
             };
-            let count = state
-                .borrow()
-                .items
-                .get(&(container, item))
-                .copied()
-                .unwrap_or(0);
+            let added = state.borrow().items.get(&(container, item)).copied();
+            let start = source.start_items(container, item);
+            if start.is_none() {
+                log_once(
+                    &runtime_of(target)?,
+                    "host::GetItemCount",
+                    "ObjectReference.GetItemCount cannot tell what a reference started with; it counts only what scripts added",
+                );
+            }
+            let known = [start.map(i64::from), added];
+            let count: i64 = known.into_iter().flatten().sum();
             Ok(Value::Number(count as f64))
         },
     )?;
@@ -1274,7 +1329,7 @@ fn bind_natives(
 
     // Actor
     let state = world.clone();
-    let runtime_for_log = runtime.clone();
+    let source = forms.clone();
     native(
         lua,
         runtime,
@@ -1285,12 +1340,11 @@ fn bind_natives(
             let Some(faction) = form_arg(args.first()) else {
                 return Ok(Value::Boolean(false));
             };
-            log_once(
-                &runtime_for_log,
-                "host::IsInFaction",
-                "Actor.IsInFaction sees only ranks scripts set; base-record faction membership is not read yet",
-            );
-            let rank = state.borrow().factions.get(&(actor, faction)).copied();
+            let set = state.borrow().factions.get(&(actor, faction)).copied();
+            let rank = match set {
+                Some(rank) => rank,
+                None => source.faction_rank(actor, faction).flatten().map(i64::from),
+            };
             Ok(Value::Boolean(rank.is_some_and(|rank| rank >= 0)))
         },
     )?;
@@ -1306,13 +1360,32 @@ fn bind_natives(
                 return Err(mlua::Error::runtime("SetFactionRank needs a faction form"));
             };
             let rank = int_arg(args.get(1)).unwrap_or(0);
-            state.borrow_mut().factions.insert((actor, faction), rank);
+            let mut world = state.borrow_mut();
+            world.factions.insert((actor, faction), Some(rank));
+            Ok(Value::Nil)
+        },
+    )?;
+    let state = world.clone();
+    native(
+        lua,
+        runtime,
+        "Actor",
+        "RemoveFromFaction",
+        move |_, target, args| {
+            let actor = form_of(target)?;
+            let Some(faction) = form_arg(args.first()) else {
+                return Err(mlua::Error::runtime(
+                    "RemoveFromFaction needs a faction form",
+                ));
+            };
+            state.borrow_mut().factions.insert((actor, faction), None);
             Ok(Value::Nil)
         },
     )?;
 
     // ReferenceAlias
     let state = world.clone();
+    let source = forms.clone();
     native(
         lua,
         runtime,
@@ -1323,7 +1396,7 @@ fn bind_natives(
             let alias = target.get::<Option<i64>>("__alias_id")?.unwrap_or(-1);
             let bound = u16::try_from(alias) // silent-ok: the -1 default and out-of-range ids match no alias.
                 .ok()
-                .and_then(|alias| state.borrow().aliases.get(&(quest, alias)).copied());
+                .and_then(|alias| alias_reference(&state.borrow(), &*source, quest, alias));
             match bound {
                 Some(reference) => proxy(lua, &runtime_of(target)?, reference, "ObjectReference"),
                 None => Ok(Value::Nil),
@@ -1333,6 +1406,7 @@ fn bind_natives(
 
     // Quest
     let state = world.clone();
+    let source = forms.clone();
     native(
         lua,
         runtime,
@@ -1341,15 +1415,14 @@ fn bind_natives(
         move |_, target, args| {
             let quest = form_of(target)?;
             let stage = int_arg(args.first()).unwrap_or(0);
-            let done = state
-                .borrow()
-                .quests
-                .get(&quest)
-                .is_some_and(|quest| quest.stages_done.contains(&stage));
+            let done = quest_now(&state.borrow(), &*source, quest)
+                .stages_done
+                .contains(&stage);
             Ok(Value::Boolean(done))
         },
     )?;
     let state = world.clone();
+    let source = forms.clone();
     native(
         lua,
         runtime,
@@ -1357,15 +1430,12 @@ fn bind_natives(
         "GetCurrentStageID",
         move |_, target, _| {
             let quest = form_of(target)?;
-            let stage = state
-                .borrow()
-                .quests
-                .get(&quest)
-                .map_or(0, |quest| quest.stage);
+            let stage = quest_now(&state.borrow(), &*source, quest).highest_stage();
             Ok(Value::Number(stage as f64))
         },
     )?;
     let state = world.clone();
+    let source = forms.clone();
     native(
         lua,
         runtime,
@@ -1375,29 +1445,91 @@ fn bind_natives(
             let quest = form_of(target)?;
             let stage = int_arg(args.first()).unwrap_or(0);
             let mut world = state.borrow_mut();
-            let entry = world.quests.entry(quest).or_default();
-            entry.stage = stage;
-            entry.stages_done.insert(stage);
+            // Creation Kit wiki, Quest Stages Tab (revision 14654): setting a stage starts a quest
+            // that is not running, and its start-up stage runs too.
+            let state = start_quest(&mut world, &*source, quest);
+            state.stage = stage;
+            state.stages_done.insert(stage);
             Ok(Value::Nil)
         },
     )?;
     let state = world.clone();
+    let source = forms.clone();
+    native(
+        lua,
+        runtime,
+        "Quest",
+        "CompleteQuest",
+        move |_, target, _| {
+            let quest = form_of(target)?;
+            let mut state = state.borrow_mut();
+            let now = quest_now(&state, &*source, quest);
+            state.quests.entry(quest).or_insert(now).completed = true;
+            Ok(Value::Nil)
+        },
+    )?;
+    let state = world.clone();
+    let source = forms.clone();
     native(lua, runtime, "Quest", "Start", move |_, target, _| {
         let quest = form_of(target)?;
-        state.borrow_mut().quests.entry(quest).or_default().running = true;
+        start_quest(&mut state.borrow_mut(), &*source, quest);
         Ok(Value::Boolean(true))
     })?;
-    let state = world;
     native(lua, runtime, "Quest", "IsRunning", move |_, target, _| {
         let quest = form_of(target)?;
-        let running = state
-            .borrow()
-            .quests
-            .get(&quest)
-            .is_some_and(|quest| quest.running);
+        let running = quest_now(&world.borrow(), &*forms, quest).running;
         Ok(Value::Boolean(running))
     })?;
     Ok(())
+}
+
+/// The state of a quest for a script. A quest that no script changed is as a new game starts it. One
+/// whose start the engine cannot tell counts as not running, because a script needs an answer.
+fn quest_now(world: &WorldState, forms: &dyn FormSource, quest: u32) -> QuestState {
+    let changed = world.quests.get(&quest).cloned();
+    changed
+        .or_else(|| forms.quest_start(quest)?.new_game())
+        .unwrap_or_default() // silent-ok: see above; `EngineFacts` keeps the difference.
+}
+
+/// Start a quest that is not running, and give the state that scripts change from now on.
+fn start_quest<'a>(
+    world: &'a mut WorldState,
+    forms: &dyn FormSource,
+    quest: u32,
+) -> &'a mut QuestState {
+    let mut state = quest_now(world, forms, quest);
+    if !state.running {
+        state.running = true;
+        if let Some(start) = forms.quest_start(quest) {
+            start.begin(&mut state);
+            for (alias, reference, allows_disabled) in start.filled_references() {
+                if allows_disabled || !world.disabled.contains(&reference) {
+                    world.aliases.entry((quest, alias)).or_insert(reference);
+                }
+            }
+        }
+    }
+    let entry = world.quests.entry(quest).or_default();
+    *entry = state;
+    entry
+}
+
+/// The reference in an alias: what a script put there, or what the start of a new game did.
+fn alias_reference(
+    world: &WorldState,
+    forms: &dyn FormSource,
+    quest: u32,
+    alias: u16,
+) -> Option<u32> {
+    if let Some(reference) = world.aliases.get(&(quest, alias)) {
+        return Some(*reference);
+    }
+    let start = forms.quest_start(quest)?;
+    match start.new_game()?.running.then(|| start.alias(alias))?? {
+        Fill::Reference(reference) => Some(reference),
+        _ => None,
+    }
 }
 
 // ---- Property row decoding -----------------------------------------------------------
@@ -1564,11 +1696,20 @@ fn decode_value(
 pub struct SqliteForms {
     connection: rusqlite::Connection,
     scripted: HashSet<u32>,
+    cache: Rc<RecordCache>,
     /// Rows that could not be read, kept until the host takes them to log.
     faults: std::cell::RefCell<Vec<String>>,
 }
 
 impl SqliteForms {
+    /// Ask about the start of a new game, and keep the faults for the host's log.
+    fn ask<T>(&self, question: impl FnOnce(&EngineFacts<'_>) -> T) -> T {
+        let facts = EngineFacts::new(&self.connection, None, None).with_cache(self.cache.clone());
+        let answer = question(&facts);
+        self.faults.borrow_mut().extend(facts.take_faults());
+        answer
+    }
+
     pub fn open(path: &Path) -> Result<Self, String> {
         let connection = rusqlite::Connection::open_with_flags(
             path,
@@ -1619,6 +1760,7 @@ impl SqliteForms {
         Ok(Self {
             connection,
             scripted,
+            cache: Rc::default(),
             faults: std::cell::RefCell::new(faults),
         })
     }
@@ -1631,6 +1773,91 @@ impl SqliteForms {
             .ok()
             .flatten()
     }
+}
+
+/// The properties that a record gives one of its scripts.
+pub fn authored_properties(
+    connection: &rusqlite::Connection,
+    form_id: u32,
+    script_name: &str,
+) -> Vec<ScriptProperty> {
+    // A statement or row that cannot be read becomes an unreadable property, which the
+    // host logs. It is never dropped, and its columns are never replaced by zero values.
+    let mut properties = match connection.prepare_cached(
+        "SELECT property_index, name, property_type, status, value_count \
+         FROM script_properties \
+         WHERE form_id = ?1 AND script_name = ?2 ORDER BY property_index",
+    ) {
+        Ok(statement) => statement,
+        Err(error) => {
+            return vec![ScriptProperty::unreadable(
+                "<script_properties>",
+                format!("cannot read script_properties: {error}"),
+            )];
+        }
+    };
+    let mut values = match connection.prepare_cached(
+        "SELECT object_form_id, alias_id, string_value, integer_value, float_bits, boolean_value, \
+         value_index FROM script_property_values \
+         WHERE form_id = ?1 AND script_name = ?2 AND property_index = ?3 ORDER BY value_index",
+    ) {
+        Ok(statement) => statement,
+        Err(error) => {
+            return vec![ScriptProperty::unreadable(
+                "<script_property_values>",
+                format!("cannot read script_property_values: {error}"),
+            )];
+        }
+    };
+    let headers = match properties.query_map(rusqlite::params![form_id, script_name], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+            row.get::<_, i64>(4)?,
+        ))
+    }) {
+        Ok(headers) => headers,
+        Err(error) => {
+            return vec![ScriptProperty::unreadable(
+                "<script_properties>",
+                error.to_string(),
+            )];
+        }
+    };
+    headers
+        .map(|header| {
+            let (index, name, kind, status, count) = match header {
+                Ok(header) => header,
+                Err(error) => {
+                    return ScriptProperty::unreadable(
+                        "<unreadable property row>",
+                        error.to_string(),
+                    );
+                }
+            };
+            // A Removed property's rows are read too, so damage in them is reported.
+            let rows: Vec<Result<ValueRow, String>> =
+                match values.query_map(rusqlite::params![form_id, script_name, index], |row| {
+                    Ok(ValueRow {
+                        object: row.get(0)?,
+                        alias: row.get(1)?,
+                        string: row.get(2)?,
+                        integer: row.get(3)?,
+                        float_bits: row.get(4)?,
+                        boolean: row.get(5)?,
+                        index: row.get(6)?,
+                    })
+                }) {
+                    Ok(rows) => rows
+                        .map(|row| row.map_err(|error| error.to_string()))
+                        .collect(),
+                    Err(error) => vec![Err(error.to_string())],
+                };
+            decode_property(name, kind, status, count, rows)
+        })
+        .collect()
 }
 
 impl FormSource for SqliteForms {
@@ -1670,83 +1897,19 @@ impl FormSource for SqliteForms {
     }
 
     fn script_properties(&self, form_id: u32, script_name: &str) -> Vec<ScriptProperty> {
-        // A statement or row that cannot be read becomes an unreadable property, which the
-        // host logs. It is never dropped, and its columns are never replaced by zero values.
-        let mut properties = match self.connection.prepare_cached(
-            "SELECT property_index, name, property_type, status, value_count \
-             FROM script_properties \
-             WHERE form_id = ?1 AND script_name = ?2 ORDER BY property_index",
-        ) {
-            Ok(statement) => statement,
-            Err(error) => {
-                return vec![ScriptProperty::unreadable(
-                    "<script_properties>",
-                    format!("cannot read script_properties: {error}"),
-                )];
-            }
-        };
-        let mut values = match self.connection.prepare_cached(
-            "SELECT object_form_id, alias_id, string_value, integer_value, float_bits, boolean_value, \
-             value_index FROM script_property_values \
-             WHERE form_id = ?1 AND script_name = ?2 AND property_index = ?3 ORDER BY value_index",
-        ) {
-            Ok(statement) => statement,
-            Err(error) => {
-                return vec![ScriptProperty::unreadable(
-                    "<script_property_values>",
-                    format!("cannot read script_property_values: {error}"),
-                )];
-            }
-        };
-        let headers = match properties.query_map(rusqlite::params![form_id, script_name], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        }) {
-            Ok(headers) => headers,
-            Err(error) => {
-                return vec![ScriptProperty::unreadable(
-                    "<script_properties>",
-                    error.to_string(),
-                )];
-            }
-        };
-        headers
-            .map(|header| {
-                let (index, name, kind, status, count) = match header {
-                    Ok(header) => header,
-                    Err(error) => {
-                        return ScriptProperty::unreadable(
-                            "<unreadable property row>",
-                            error.to_string(),
-                        );
-                    }
-                };
-                // A Removed property's rows are read too, so damage in them is reported.
-                let rows: Vec<Result<ValueRow, String>> =
-                    match values.query_map(rusqlite::params![form_id, script_name, index], |row| {
-                        Ok(ValueRow {
-                            object: row.get(0)?,
-                            alias: row.get(1)?,
-                            string: row.get(2)?,
-                            integer: row.get(3)?,
-                            float_bits: row.get(4)?,
-                            boolean: row.get(5)?,
-                            index: row.get(6)?,
-                        })
-                    }) {
-                        Ok(rows) => rows
-                            .map(|row| row.map_err(|error| error.to_string()))
-                            .collect(),
-                        Err(error) => vec![Err(error.to_string())],
-                    };
-                decode_property(name, kind, status, count, rows)
-            })
-            .collect()
+        authored_properties(&self.connection, form_id, script_name)
+    }
+
+    fn quest_start(&self, quest: u32) -> Option<Rc<QuestStart>> {
+        self.ask(|facts| facts.quest_start(quest))
+    }
+
+    fn start_items(&self, reference: u32, item: u32) -> Option<u32> {
+        self.ask(|facts| facts.start_items(FormId(reference), FormId(item)))
+    }
+
+    fn faction_rank(&self, reference: u32, faction: u32) -> Option<Option<i8>> {
+        self.ask(|facts| GameState::faction_rank(facts, FormId(reference), FormId(faction)))
     }
 
     fn base_form(&self, reference: u32) -> Option<u32> {
@@ -1793,6 +1956,68 @@ impl FormSource for SqliteForms {
     }
 }
 
+/// The values that converted scripts give their variables before anything sets them.
+pub struct ScriptDefaults(PapyrusHost);
+
+/// What a script says about a variable.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScriptVariable {
+    /// There is no converted script with this name.
+    NoScript,
+    /// Neither the script nor a parent has a number or a yes-or-no value with this name.
+    Undeclared,
+    /// The value, with 1 for true and 0 for false.
+    Value(f32),
+}
+
+impl ScriptDefaults {
+    /// Read scripts from a folder of converted scripts.
+    pub fn new(scripts_dir: impl Into<PathBuf>) -> mlua::Result<Self> {
+        let forms = Rc::new(MemoryForms::default());
+        PapyrusHost::new(HostConfig::new(scripts_dir), forms).map(Self)
+    }
+
+    /// The value that a new object of the script holds in a variable. No event or function of the
+    /// script runs.
+    pub fn variable(&self, script: &str, name: &str) -> mlua::Result<ScriptVariable> {
+        self.0.budget.begin_frame();
+        self.0.budget.reset();
+        let runtime = &self.0.runtime;
+        let class_named: Function = runtime.get("class_named")?;
+        let identifier_key: Function = runtime.get("identifier_key")?;
+        let mut answer = ScriptVariable::NoScript;
+        let mut next = Some(script.to_string());
+        for _ in 0..64 {
+            let Some(script) = next.take() else { break };
+            let Some(class) = class_named.call::<Option<Table>>((runtime.clone(), script))? else {
+                break;
+            };
+            answer = ScriptVariable::Undeclared;
+            if let Some(types) = class.get::<Option<Table>>("__types")?
+                && let Some(key) =
+                    identifier_key.call::<Option<String>>((runtime.clone(), types.clone(), name))?
+            {
+                let declared: String = types.get(key.as_str())?;
+                if !["int", "float", "bool"].contains(&declared.to_ascii_lowercase().as_str()) {
+                    return Ok(ScriptVariable::Undeclared);
+                }
+                let object: Table = class.get::<Function>("new")?.call(runtime.clone())?;
+                return Ok(match object.raw_get::<Value>(key)? {
+                    Value::Boolean(value) => ScriptVariable::Value(f32::from(u8::from(value))),
+                    Value::Integer(value) => ScriptVariable::Value(value as f32),
+                    Value::Number(value) => ScriptVariable::Value(value as f32),
+                    // Creation Kit wiki, Default Value Reference (revision 9273): a variable
+                    // without an initial value starts at 0 or false.
+                    Value::Nil => ScriptVariable::Value(0.0),
+                    _ => ScriptVariable::Undeclared,
+                });
+            }
+            next = class.get("__parent")?;
+        }
+        Ok(answer)
+    }
+}
+
 /// A map of in-memory forms for tests and tools.
 #[derive(Default)]
 pub struct MemoryForms {
@@ -1801,9 +2026,24 @@ pub struct MemoryForms {
     pub records: HashMap<u32, String>,
     pub links: HashMap<(u32, Option<u32>), u32>,
     pub initially_disabled: HashSet<u32>,
+    pub quest_starts: HashMap<u32, Rc<QuestStart>>,
+    pub factions: HashMap<(u32, u32), i8>,
+    pub items: HashMap<(u32, u32), u32>,
 }
 
 impl FormSource for MemoryForms {
+    fn quest_start(&self, quest: u32) -> Option<Rc<QuestStart>> {
+        self.quest_starts.get(&quest).cloned()
+    }
+
+    fn start_items(&self, reference: u32, item: u32) -> Option<u32> {
+        self.items.get(&(reference, item)).copied()
+    }
+
+    fn faction_rank(&self, reference: u32, faction: u32) -> Option<Option<i8>> {
+        Some(self.factions.get(&(reference, faction)).copied())
+    }
+
     fn script_names(&self, form_id: u32) -> Vec<String> {
         self.scripts
             .get(&form_id)
@@ -1919,7 +2159,11 @@ return Script
             natives(
                 "Actor",
                 "ObjectReference",
-                &[("IsInFaction", 1), ("SetFactionRank", 2)],
+                &[
+                    ("IsInFaction", 1),
+                    ("SetFactionRank", 2),
+                    ("RemoveFromFaction", 1),
+                ],
             ),
         );
         write(
@@ -1930,6 +2174,7 @@ return Script
                 "",
                 &(natives_body(&[
                     ("Start", 0),
+                    ("CompleteQuest", 0),
                     ("IsRunning", 0),
                     ("IsStageDone", 1),
                     ("GetCurrentStageID", 0),
@@ -3589,6 +3834,120 @@ return Script
             "alias 0 is still empty"
         );
         assert_eq!(warnings(&host), Vec::<String>::new());
+        assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    fn call(host: &PapyrusHost, form: u32, class: &str, name: &str, args: &[Value]) -> Value {
+        let runtime = host.runtime();
+        let object = proxy(host.lua(), runtime, form, class).unwrap();
+        let call: Function = runtime.get("call_method").unwrap();
+        let args = host.lua().create_sequence_from(args.to_vec()).unwrap();
+        call.call((runtime.clone(), object, name, args)).unwrap()
+    }
+
+    /// The start of a quest with a start-up stage 5 and [`MARKER`] in alias 3.
+    fn quest_start(flags: u8) -> Rc<QuestStart> {
+        let fields = [
+            (*b"DNAM", vec![flags; 12]),
+            (*b"INDX", vec![5, 0, 2, 0]),
+            (*b"ALST", vec![3, 0, 0, 0]),
+            (*b"FNAM", vec![0, 2, 0, 0]),
+            (*b"ALFR", MARKER.to_le_bytes().to_vec()),
+            (*b"ALED", vec![]),
+        ]
+        .map(|(tag, data)| shared::records::ArchivedSubRecord { tag, data });
+        Rc::new(QuestStart::read(&fields, |_, _| Some(MARKER)).unwrap())
+    }
+
+    #[test]
+    fn a_script_removes_an_actor_from_a_faction() {
+        const FACTION: u32 = 0x5000;
+        let dir = fixture_dir();
+        let mut forms = base_forms();
+        forms.records.insert(FACTION, "FACT".into());
+        forms.factions.insert((PLAYER_REFERENCE, FACTION), 0);
+        let host = host_with(dir.path(), forms, true);
+        let faction = proxy(host.lua(), host.runtime(), FACTION, "Form").unwrap();
+        let on_player = |name: &str, more: &[Value]| {
+            let args = [std::slice::from_ref(&faction), more].concat();
+            call(&host, PLAYER_REFERENCE, "Actor", name, &args)
+        };
+        // The actor record names the faction.
+        assert_eq!(on_player("IsInFaction", &[]), Value::Boolean(true));
+        on_player("RemoveFromFaction", &[]);
+        assert_eq!(on_player("IsInFaction", &[]), Value::Boolean(false));
+        on_player("SetFactionRank", &[Value::Number(2.0)]);
+        assert_eq!(on_player("IsInFaction", &[]), Value::Boolean(true));
+        assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn added_items_come_on_top_of_the_ones_from_the_record() {
+        const ITEM: u32 = 0x5001;
+        let dir = fixture_dir();
+        let mut forms = base_forms();
+        forms.records.insert(ITEM, "MISC".into());
+        forms.items.insert((PLAYER_REFERENCE, ITEM), 10);
+        let host = host_with(dir.path(), forms, true);
+        let item = proxy(host.lua(), host.runtime(), ITEM, "Form").unwrap();
+        let count = |reference| {
+            let args = std::slice::from_ref(&item);
+            call(&host, reference, "ObjectReference", "GetItemCount", args)
+        };
+        assert_eq!(count(PLAYER_REFERENCE), Value::Number(10.0));
+        for reference in [PLAYER_REFERENCE, REFERENCE] {
+            let args = [item.clone(), Value::Number(2.0), Value::Boolean(true)];
+            call(&host, reference, "ObjectReference", "AddItem", &args);
+        }
+        assert_eq!(count(PLAYER_REFERENCE), Value::Number(12.0));
+        assert_eq!(count(REFERENCE), Value::Number(2.0));
+        assert!(
+            host.log_lines()
+                .iter()
+                .any(|line| line.message.contains("counts only what scripts added"))
+        );
+        assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn scripts_see_the_quests_of_a_new_game() {
+        let dir = fixture_dir();
+        let mut forms = base_forms();
+        forms.quest_starts.insert(QUEST, quest_start(1));
+        forms.quest_starts.insert(CONTROL_QUEST, quest_start(0));
+        let forms: Rc<dyn FormSource> = Rc::new(forms);
+        let host = PapyrusHost::new(
+            HostConfig {
+                strict_natives: true,
+                ..HostConfig::new(dir.path())
+            },
+            forms.clone(),
+        )
+        .unwrap();
+        let ask = |quest, name: &str, args: &[Value]| call(&host, quest, "Quest", name, args);
+        let filled = |quest| alias_reference(&host.world(), &*forms, quest, 3);
+        assert_eq!(ask(QUEST, "IsRunning", &[]), Value::Boolean(true));
+        assert_eq!(ask(QUEST, "GetCurrentStageID", &[]), Value::Number(5.0));
+        assert_eq!(filled(QUEST), Some(MARKER));
+        assert_eq!(ask(CONTROL_QUEST, "IsRunning", &[]), Value::Boolean(false));
+        assert_eq!(filled(CONTROL_QUEST), None);
+        assert!(host.world().quests.is_empty(), "a question changes nothing");
+
+        // Setting a stage starts the quest: the start-up stage runs and the alias is filled.
+        ask(CONTROL_QUEST, "SetCurrentStageID", &[Value::Number(2.0)]);
+        assert_eq!(ask(CONTROL_QUEST, "IsRunning", &[]), Value::Boolean(true));
+        for (stage, done) in [(2.0, true), (5.0, true), (7.0, false)] {
+            let answer = ask(CONTROL_QUEST, "IsStageDone", &[Value::Number(stage)]);
+            assert_eq!(answer, Value::Boolean(done), "{stage}");
+        }
+        assert_eq!(filled(CONTROL_QUEST), Some(MARKER));
+
+        // The first change keeps what the new game did.
+        ask(QUEST, "SetCurrentStageID", &[Value::Number(10.0)]);
+        ask(QUEST, "CompleteQuest", &[]);
+        let state = host.world().quests[&QUEST].clone();
+        assert_eq!(state.stages_done, BTreeSet::from([5, 10]));
+        assert!(state.running && state.completed);
         assert_eq!(errors(&host), Vec::<String>::new());
     }
 
