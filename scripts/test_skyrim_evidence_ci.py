@@ -1,9 +1,13 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
+
+sys.path.append(str(Path(__file__).resolve().parent / 'tests'))
+from host_support import bash
 
 
 class EvidenceJobSelectionTests(unittest.TestCase):
@@ -20,7 +24,9 @@ class EvidenceJobSelectionTests(unittest.TestCase):
             'tools/skyrim-recorder/probe.cpp',
             'docs/research/evidence/skyrim-physics-221/captured-source.zip',
             'scripts/check_skyrim_jump_runtime.py',
-            'tools/skyrim-recorder/reference/café\twith\nnewline.zip',
+            # Windows allows no tab or line break in a file name.
+            'tools/skyrim-recorder/reference/café with space.zip' if os.name == 'nt'
+            else 'tools/skyrim-recorder/reference/café\twith\nnewline.zip',
         ]
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory) / 'repo'
@@ -47,7 +53,7 @@ class EvidenceJobSelectionTests(unittest.TestCase):
                         git('add', changed)
                     git('commit', '-qm', 'change tracked path')
                     output.write_text('')
-                    subprocess.run(['bash', '-c', script], cwd=repo, check=True,
+                    subprocess.run([bash(), '-c', script], cwd=repo, check=True,
                                    env=dict(os.environ, GITHUB_BASE_REF='', PUSH_BEFORE=before,
                                             GITHUB_SHA=git('rev-parse', 'HEAD'), RUNNER_TEMP=directory,
                                             GITHUB_OUTPUT=str(output)))
@@ -65,7 +71,7 @@ class EvidenceJobSelectionTests(unittest.TestCase):
             for branch, expected in [('available-base', 'false'), ('missing-base', 'true')]:
                 with self.subTest(base=branch):
                     output.write_text('')
-                    subprocess.run(['bash', '-c', script], cwd=repo, check=True, capture_output=True,
+                    subprocess.run([bash(), '-c', script], cwd=repo, check=True, capture_output=True,
                                    env=dict(os.environ, GITHUB_BASE_REF=branch, GITHUB_SHA=git('rev-parse', 'HEAD'),
                                             RUNNER_TEMP=directory, GITHUB_OUTPUT=str(output)))
                     flags = dict(line.split('=', 1) for line in output.read_text().splitlines())

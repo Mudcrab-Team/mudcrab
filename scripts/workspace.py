@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import json
 import math
@@ -760,10 +760,13 @@ class Workspace:
                         self.safe_receipt(path, reason, "removal incomplete", size, checks)
                         print(f"workspace: removal incomplete, will retry later: {path}: {exc}", file=sys.stderr)
                         return False
-                (self.root / "locks" / f"{path.name}.lock").unlink(missing_ok=True)
         except OSError as exc:
             row["status"] = f"held: removal failed: {exc}"
             return False
+        # Windows cannot delete the lock file while the lease has it open. No later build uses this
+        # name, so a file that another process still holds is only left behind.
+        with suppress(OSError):
+            (self.root / "locks" / f"{path.name}.lock").unlink()
         return True
 
     def safe_receipt(self, *args) -> None:
@@ -1105,9 +1108,23 @@ class Workspace:
         if hook.is_symlink() or (hook.exists() and marker not in hook.read_text(encoding="utf-8").splitlines()):
             raise ValueError(f"Existing checkout hook preserved; chain shared setup manually: {hook}")
         hook.parent.mkdir(exist_ok=True)
-        command = shlex.join(["python3", str(self.root / "bin/workspace.py"), "--root", str(self.root), "setup"])
+        arguments = shlex.join([str(self.root / "bin/workspace.py"), "--root", str(self.root), "setup"])
+        if os.name == "nt":
+            # `python3` is often a placeholder that only opens the Microsoft Store, and the
+            # interpreter of this run can be a virtual environment that is removed later. So the
+            # hook looks for a working Python 3 each time.
+            names = shlex.join([Path(sys.executable).as_posix(), "python3", "python", "py"])
+            command = (f"for python in {names}; do\n"
+                       "  if \"$python\" -c 'import sys; sys.exit(sys.version_info[0] != 3)' >/dev/null 2>&1; then\n"
+                       f"    exec \"$python\" {arguments}\n"
+                       "  fi\n"
+                       "done\n"
+                       "echo 'workspace: no Python 3 found; shared setup skipped' >&2\n"
+                       "exit 1")
+        else:
+            command = f"exec python3 {arguments}"
         temporary = hook.with_suffix(".tmp")
-        temporary.write_text(f"#!/bin/sh\n{marker}\nexec {command}\n", encoding="utf-8")
+        temporary.write_bytes(f"#!/bin/sh\n{marker}\n{command}\n".encode("utf-8"))
         temporary.chmod(0o755)
         temporary.replace(hook)
 

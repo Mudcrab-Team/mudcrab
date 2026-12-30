@@ -163,6 +163,7 @@ understand directly. The workspace is split into these crates:
 | [`converter`](crates/converter) | Offline asset pipeline: `.esm` to SQLite, `.nif` to glTF 2.0, `.dds` to KTX2, `.pex` to Luau. |
 | [`engine`](crates/engine) | Bevy game binary: streaming, rendering, physics. |
 | [`shared`](crates/shared) | Versioned data contracts shared by the converter and the engine. |
+| [`condition-rules`](crates/condition-rules) | Evaluates Skyrim condition lists; reports what it cannot answer. |
 | [`mo2`](crates/mo2) | Read-only Mod Organizer 2 instance and profile resolution. |
 | [`dummy-content`](crates/dummy-content) | Deterministic synthetic game data for tests and CI. |
 

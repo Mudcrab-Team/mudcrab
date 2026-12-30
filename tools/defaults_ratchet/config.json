@@ -1,6 +1,7 @@
 {
   "format_version": 1,
   "crates": {
+    "condition-rules": "crates/condition-rules",
     "converter": "crates/converter",
     "engine": "crates/engine",
     "retail-rules": "crates/retail-rules",
@@ -48,6 +49,7 @@
     "crates/shared/src/terrain_mesh.rs",
     "crates/shared/src/world_assets.rs",
     "crates/retail-rules/src",
+    "crates/condition-rules/src",
     "crates/engine/src/actor_animation.rs",
     "crates/engine/src/actor_body_weight.rs",
     "crates/engine/src/actor_drive.rs",

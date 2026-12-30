@@ -297,6 +297,11 @@ pub struct ResolvedSceneGrade {
 }
 
 impl SceneGradeSource {
+    /// The record of the weather that the scene shows.
+    pub fn weather_form(&self) -> Option<u32> {
+        self.weather.as_ref().map(|weather| weather.form_id)
+    }
+
     pub fn load(
         config: &crate::config::EngineConfig,
         retail_world: bool,

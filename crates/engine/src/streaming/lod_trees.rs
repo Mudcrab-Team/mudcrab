@@ -61,6 +61,15 @@ pub(crate) struct DisabledCellRefs(pub(crate) Vec<u32>);
 #[derive(Component, Debug, Clone, Copy, Default)]
 pub(crate) struct DrawableReplacementReady;
 
+/// Snapshot the validated models of streamed references, even when temporarily hidden.
+/// A world without streaming cannot answer this question.
+pub fn loaded_reference_ids(world: &mut World) -> Option<HashSet<u32>> {
+    world.contains_resource::<super::StreamingWorld>().then(|| {
+        let mut ready = world.query_filtered::<&FormId, With<DrawableReplacementReady>>();
+        ready.iter(world).map(|id| id.0).collect()
+    })
+}
+
 #[derive(Default)]
 struct PendingTreeChecks {
     queue: VecDeque<LodChunkMetadata>,
@@ -1071,6 +1080,21 @@ mod tests {
     use bevy::time::TimeUpdateStrategy;
     use shared::lod::{ChunkAnchor, LodOrigin};
     use std::time::Duration;
+
+    #[test]
+    fn loaded_reference_ids_follow_model_lifetime_and_ignore_visibility() {
+        let mut world = World::new();
+        assert_eq!(loaded_reference_ids(&mut world), None);
+        world.init_resource::<crate::streaming::StreamingWorld>();
+        world.spawn(FormId(11));
+        let model = world
+            .spawn((FormId(22), DrawableReplacementReady, Visibility::Hidden))
+            .id();
+        let captured = loaded_reference_ids(&mut world);
+        world.despawn(model);
+        assert_eq!(captured, Some(HashSet::from([22])));
+        assert_eq!(loaded_reference_ids(&mut world), Some(HashSet::new()));
+    }
 
     fn tree_chunk_meta(anchor_x: i32, anchor_y: i32) -> LodChunkMetadata {
         let key = ChunkKey::new(60, LodTier::Tier4, ChunkAnchor::new(anchor_x, anchor_y));
