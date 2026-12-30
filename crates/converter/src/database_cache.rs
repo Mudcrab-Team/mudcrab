@@ -169,7 +169,10 @@ pub(super) fn identity(
 
 /// The running converter's own bytes. An unreadable or replaced executable is an optional proof
 /// failure, not a conversion failure: see [`identity_with_program`].
-fn program_digest() -> Result<String> {
+///
+/// Shared with the pack provenance identity ([`crate::cache::converter_identity`]) so the
+/// manifest and the database cache record the same digest of the same binary.
+pub(crate) fn program_digest() -> Result<String> {
     hash_file(&std::env::current_exe()?)
 }
 

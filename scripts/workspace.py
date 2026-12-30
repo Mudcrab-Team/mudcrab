@@ -2,6 +2,7 @@
 """Repository-scoped build storage and asset references (Python 3.9+, no dependencies)."""
 from __future__ import annotations
 
+import errno
 import argparse
 from contextlib import contextmanager
 import hashlib
@@ -123,16 +124,27 @@ def inventory(root: Path, seen: set | None = None, device: int | None = None) ->
 
 
 @contextmanager
-def lease(path: Path, wait: float = 0.0):
+def lease(path: Path, wait: float = 0.0, shared: bool = False):
     """Process lease; locks live outside the directories we may retire.
 
     It does not block unless `wait` seconds are given: then it retries until the time is up."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as stream:
+    try:
+        # A shared lease only reads the lock file, so a read-only one still serves.
+        stream = path.open("rb" if shared and path.exists() else "a+b")
+    except OSError as error:
+        if not (shared and error.errno == errno.EROFS):
+            raise
+        # No writer can create its lock on a read-only volume either.
+        yield
+        return
+    with stream:
         deadline = time.monotonic() + wait
         while True:
             try:
-                if os.name == "nt":
+                if os.name == "nt" and shared:
+                    windows_shared_lock(stream, True)
+                elif os.name == "nt":
                     import msvcrt
                     stream.seek(0, 2)
                     if stream.tell() == 0:
@@ -142,7 +154,8 @@ def lease(path: Path, wait: float = 0.0):
                     msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
                 else:
                     import fcntl
-                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+                    fcntl.flock(stream, mode | fcntl.LOCK_NB)
                 break
             except OSError:
                 if time.monotonic() >= deadline:
@@ -151,11 +164,43 @@ def lease(path: Path, wait: float = 0.0):
         try:
             yield
         finally:
-            if os.name == "nt":
+            if os.name == "nt" and shared:
+                windows_shared_lock(stream, False)
+            elif os.name == "nt":
                 stream.seek(0)
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def windows_shared_lock(stream, take: bool) -> None:
+    """Take or release a shared whole-file lock. `msvcrt` offers only exclusive locks."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+                    ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                    ("hEvent", wintypes.HANDLE)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+    overlapped = Overlapped()
+    whole = (0xFFFFFFFF, 0xFFFFFFFF, ctypes.byref(overlapped))
+    if take:
+        call = kernel32.LockFileEx
+        call.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                         wintypes.DWORD, ctypes.POINTER(Overlapped)]
+        fail_immediately = 1
+        done = call(handle, fail_immediately, 0, *whole)
+    else:
+        call = kernel32.UnlockFileEx
+        call.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD,
+                         ctypes.POINTER(Overlapped)]
+        done = call(handle, 0, *whole)
+    if not done:
+        raise ctypes.WinError(ctypes.get_last_error())
 
 
 @contextmanager
@@ -1046,20 +1091,40 @@ class Workspace:
     def register_pack(self, name: str, path: Path) -> None:
         valid_name(name)
         path = path.resolve(strict=True)
-        hashes = {}
-        for filename, gate in (("conversion-manifest.json", "complete"), ("integration-report.json", "passed")):
-            manifest = path / filename
-            if read_json(manifest).get(gate) is not True:
-                raise ValueError(f"Pack has not passed its {gate} gate: {manifest}")
-            hashes[filename] = digest(manifest)
-        with lease(self.root / "locks" / "registry.lock", wait=10.0):
-            registry_path = self.root / "packs.json"
-            registry = read_json(registry_path) if registry_path.exists() else {}
+        # The converter holds this lock while it writes a pack, so a pack cannot be hashed or
+        # registered halfway through a write. Engines reading the pack share it.
+        with lease(path.with_name(f"{path.name}.lock"), shared=True):
+            hashes = {}
+            documents = {}
+            for filename, gate in (("conversion-manifest.json", "complete"), ("integration-report.json", "passed")):
+                manifest = path / filename
+                document = read_json(manifest)
+                if document.get(gate) is not True:
+                    raise ValueError(f"Pack has not passed its {gate} gate: {manifest}")
+                hashes[filename] = digest(manifest)
+                documents[filename] = document
             entry = {"path": str(path), "manifests": hashes}
-            if name in registry and registry[name] != entry:
-                raise ValueError("Pack names are immutable; register changed inputs/settings under a new name")
-            registry[name] = entry
-            write_json(registry_path, registry)
+            # Converter provenance: copy the identity the manifest records, when it records
+            # one. Manifests written before those fields existed register exactly as before. The
+            # source fields preserve the producer a repair or metadata rebuild derived from, so a
+            # re-saved manifest never registers a stale producer as current.
+            conversion = documents["conversion-manifest.json"]
+            for key in (
+                "converter_revision",
+                "converter_program_sha256",
+                "source_converter_revision",
+                "source_converter_program_sha256",
+            ):
+                value = conversion.get(key)
+                if isinstance(value, str) and value:
+                    entry[key] = value
+            with lease(self.root / "locks" / "registry.lock", wait=10.0):
+                registry_path = self.root / "packs.json"
+                registry = read_json(registry_path) if registry_path.exists() else {}
+                if name in registry and registry[name] != entry:
+                    raise ValueError("Pack names are immutable; register changed inputs/settings under a new name")
+                registry[name] = entry
+                write_json(registry_path, registry)
 
     def pack_path(self, name: str) -> Path:
         entry = read_json(self.root / "packs.json")[valid_name(name)]

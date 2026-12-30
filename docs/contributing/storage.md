@@ -123,6 +123,47 @@ reference registry, not a content-addressed asset store or a full artifact check
 Use the converter's full package validation when file integrity needs proving. Published
 packs remain immutable by workflow policy; the tool does not chmod a user's existing pack.
 
+The converter enforces that policy itself: conversion, `repair-failed` and
+`apply-room-placements` refuse an output
+that is, lies inside, or contains a registered pack — before any lock or directory is created,
+again after each lock is acquired, and once more at publication. The same guard covers the
+resume-staging and cache folders and the `--report-json` path, and recovery keeps a previous
+pack that is registered. `register-pack` takes the pack's own lock, so it cannot run while the
+converter is writing that pack. Repair splits lock
+acquisition from publication recovery, so no recovery copy or removal can run before the
+guard has checked the output under every lock, on the requested path and on the resolved
+alternate path. A registered path still protects
+its name even when the pack directory is missing, because recreated content can satisfy
+`pack-path`'s manifest hashes while the assets differ. On Windows and macOS, where the filesystem
+usually aliases paths that differ only in case, the guard compares case-insensitively so a missing
+registered `Packs\Foo` still protects `packs\foo\bar`; everywhere else the comparison stays
+exact and case-sensitive. The registry is `--registry
+<packs.json>`, else `$MUDCRAB_WORKSPACE_ROOT/packs.json`, else `.mudcrab-local/packs.json`
+beside the common git directory of the checkout the command runs from — the same
+shared-storage rule as above, read directly from the git files rather than by spawning git.
+When no registry file exists, no pack is registered; when no storage root can be determined,
+the command says so on stderr and protection is inactive — pass `--registry` to enforce it.
+`--allow-registered-output` is the explicit override every refusal names; both options also
+apply to `--reuse-assets`, whose metadata rebuild resolves and reports the guard on the
+command line and passes the same guard through to publication, checking the derived output
+before any lock or staging write and again under the publication lock. Registration also
+copies the manifest's
+converter provenance when the manifest records it: `converter_revision` (the git head of the
+checkout that compiled the binary, read from its git files when the run starts — never the
+directory the command runs from; if that checkout advanced after compilation the recorded
+head is newer than the producing commit) and `converter_program_sha256` (the SHA-256 of the
+converter binary, the same digest the database cache identity uses and the exact producing
+identity). Repair and metadata rebuild re-save a manifest they did not produce, so they
+re-record identity rather than leaving the source producer presented as current: the current
+fields are stamped with the running binary's identity on the command line or cleared on
+library routes, and the source producer is preserved in `source_converter_revision` and
+`source_converter_program_sha256` (the earliest derived-from producer across repeated
+re-saves); registration copies all four fields. All of them are reviewer provenance only —
+they never join content or configuration
+hashes — and manifests written before those fields existed register exactly as before. The
+command-line front end stamps the identity into manifests it publishes; library callers opt
+in through `ConversionProvenance`, and derive receipts record the same identity additively.
+
 Before reuse, compare the source inventory, plugin order, MO2 selection, converter revision,
 schema, and encoding settings with the intended run. Retain those details and the conversion
 command beside each new pack. Branch names alone do not establish compatibility.

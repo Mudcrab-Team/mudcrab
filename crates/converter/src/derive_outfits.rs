@@ -48,7 +48,11 @@ pub struct DeriveOutfitsOptions {
     pub clone_of: String,
     /// Replace an existing catalog and receipt in the target.
     pub replace: bool,
-    /// Git head of the converter build, recorded in the receipt. The caller supplies it.
+    /// Git head of the converter build, recorded in the receipt. The caller supplies it;
+    /// when absent, the receipt records the head of the checkout that compiled the
+    /// running converter. The receipt also records `converter_program_sha256`,
+    /// the running binary's digest; both are additive optional fields, so the receipt
+    /// format is unchanged and readers keep ignoring unknown keys.
     pub converter_head: Option<String>,
     /// The command line as the caller ran it, recorded in the receipt.
     pub command: Vec<String>,
@@ -120,7 +124,11 @@ pub fn run(options: &DeriveOutfitsOptions) -> Result<DeriveOutfitsReport> {
     let receipt = serde_json::json!({
         "format": RECEIPT_FORMAT,
         "command": options.command,
-        "converter_head": options.converter_head,
+        "converter_head": options
+            .converter_head
+            .clone()
+            .or_else(|| crate::cache::converter_identity().revision.clone()),
+        "converter_program_sha256": crate::cache::converter_identity().program_sha256.clone(),
         "game_data_read": false,
         "clone_of": {
             "name": pack.name,

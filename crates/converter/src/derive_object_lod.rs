@@ -64,7 +64,11 @@ pub struct DeriveObjectLodOptions {
     pub worldspace: String,
     /// Replace object chunks that the target already has for this worldspace.
     pub force: bool,
-    /// Git head of the converter build, recorded in the receipt. The caller supplies it.
+    /// Git head of the converter build, recorded in the receipt. The caller supplies it;
+    /// when absent, the receipt records the head of the checkout that compiled the
+    /// running converter. The receipt also records `converter_program_sha256`,
+    /// the running binary's digest; both are additive optional fields, so the receipt
+    /// format is unchanged and readers keep ignoring unknown keys.
     pub converter_head: Option<String>,
     /// The command line as the caller ran it, recorded in the receipt.
     pub command: Vec<String>,
@@ -223,7 +227,11 @@ pub fn run(options: &DeriveObjectLodOptions) -> Result<DeriveObjectLodReport> {
     let receipt = serde_json::json!({
         "format": RECEIPT_FORMAT,
         "command": options.command,
-        "converter_head": options.converter_head,
+        "converter_head": options
+            .converter_head
+            .clone()
+            .or_else(|| crate::cache::converter_identity().revision.clone()),
+        "converter_program_sha256": crate::cache::converter_identity().program_sha256.clone(),
         "object_compiler_version": OBJECT_COMPILER_VERSION,
         "clone_of": {
             "name": clone.name,

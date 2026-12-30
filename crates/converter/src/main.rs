@@ -55,6 +55,11 @@ struct Cli {
     verbose: bool,
     /// Overrides the default string-table language.
     language: Option<String>,
+    /// Explicit pack registry (`packs.json`) for the registered-pack guard. When
+    /// absent, the shared-storage rule of `scripts/workspace.py` resolves it.
+    registry: Option<PathBuf>,
+    /// Explicit override permitting conversion or repair into a registered pack.
+    allow_registered_output: bool,
 }
 
 impl Cli {
@@ -277,7 +282,15 @@ async fn main() -> Result<()> {
         Command::Check(check) => std::process::exit(run_check(&check)),
         Command::Repair(cli, apply) => {
             let config = cli.pipeline_config();
-            let report = converter::repair::repair_failed(&config, apply)?;
+            let registry = cli_pack_registry(&cli);
+            // The command line stamps its producer identity into the re-saved manifest and
+            // preserves the source producer in the source fields.
+            let report = converter::repair::repair_failed_with_provenance(
+                &config,
+                apply,
+                &registry,
+                Some(converter::cache::converter_identity()),
+            )?;
             println!(
                 "Repair {}: {} converted, {} classified/excluded, {} failures. Files/report: {}",
                 if report.published {
@@ -351,6 +364,12 @@ async fn main() -> Result<()> {
     // the process where it stands.
     let cancellation = Cancellation::new();
     let interrupt = cancellation.clone();
+    // Resolved once, so the run, its report and any warning agree. A report inside a
+    // registered pack is refused before any work starts.
+    let registry = cli_pack_registry(&cli);
+    if let Some(path) = &cli.report_json {
+        registry.check_output(path)?;
+    }
     let metadata_rebuild = cli.reuse_assets.is_some();
     tokio::spawn(async move {
         let mut received = 0;
@@ -377,18 +396,48 @@ async fn main() -> Result<()> {
             "Reusing manifest-verified package assets from {}. Retained models, textures and scripts are not refreshed from Data; use normal conversion after source asset changes.",
             source.display()
         );
-        AssetPipeline::rebuild_metadata_async(config, source, tx)
-            .await
-            .map_err(converter::PipelineFailure::from)
+        // The same guard and the producer identity are passed through to the rebuild and
+        // its publication.
+        AssetPipeline::rebuild_metadata_async_with_provenance(
+            config,
+            source,
+            tx,
+            &registry,
+            Some(converter::cache::converter_identity()),
+        )
+        .await
+        .map_err(converter::PipelineFailure::from)
     } else {
-        AssetPipeline::run_async_with_cancel(config, tx, cancellation.clone()).await
+        // Provenance for this run: the converter identity recorded in the
+        // published manifest, and the registered-pack guard.
+        let provenance = converter::pipeline::ConversionProvenance {
+            identity: converter::cache::converter_identity().clone(),
+            registry: registry.clone(),
+        };
+        AssetPipeline::run_async_with_cancel_and_provenance(
+            config,
+            tx,
+            cancellation.clone(),
+            &provenance,
+        )
+        .await
     };
     let watch = printer.await?;
     let report = match pipeline_result {
         Ok(report) => report,
         Err(failure) => {
             if let Some(path) = &cli.report_json {
-                write_failure_report(path, &failure, &last_progress, &watch, started.elapsed())?;
+                // A refusal here must not hide the failure being reported.
+                match registry.check_output(path) {
+                    Ok(()) => write_failure_report(
+                        path,
+                        &failure,
+                        &last_progress,
+                        &watch,
+                        started.elapsed(),
+                    )?,
+                    Err(error) => eprintln!("warning: report not written: {error:#}"),
+                }
             }
             print_failure(&cli, &failure, &watch, started.elapsed());
             std::process::exit(if failure.cancelled { 130 } else { 1 });
@@ -399,6 +448,7 @@ async fn main() -> Result<()> {
             report: &report,
             stages: watch.clock.stages.clone(),
         };
+        registry.check_output(path)?;
         write_json_atomic(path, &run)?;
     }
     print_summary(&cli, &report, &watch.clock);
@@ -571,6 +621,16 @@ fn program_name() -> String {
 }
 
 /// The exact command that resumes a run from a kept staging folder, started as `program`.
+/// A path as one literal shell argument. Windows paths cannot contain `"`.
+fn shell_quoted(path: &Path) -> String {
+    let text = path.display().to_string();
+    if cfg!(windows) {
+        format!("\"{text}\"")
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
 fn resume_command(program: &str, cli: &Cli, staging: &Path) -> String {
     let program = if program.contains(char::is_whitespace) {
         format!("\"{program}\"")
@@ -670,6 +730,13 @@ fn resume_command(program: &str, cli: &Cli, staging: &Path) -> String {
     // The database is rebuilt on resume; it must read the same string tables.
     if let Some(language) = &cli.language {
         command.push_str(&format!(" --language {language}"));
+    }
+    // A resumed run keeps the registered-pack guard it started with.
+    if let Some(registry) = &cli.registry {
+        command.push_str(&format!(" --registry {}", shell_quoted(registry)));
+    }
+    if cli.allow_registered_output {
+        command.push_str(" --allow-registered-output");
     }
     command
 }
@@ -843,16 +910,30 @@ fn format_check_report(report: &converter::CheckReport) -> String {
 }
 
 /// Parse conversion, check, or repair arguments with boxed pipeline commands.
-fn apply_room_placements(args: &[OsString]) -> Result<()> {
-    use converter::esm::placement_edits::{PlacementSource, apply};
+/// Split the registered-pack guard options from a command's other arguments.
+fn split_guard_options(args: &[OsString]) -> Result<(Vec<OsString>, Option<PathBuf>, bool)> {
+    let (mut rest, mut registry, mut allow) = (Vec::new(), None, false);
+    let mut args = args.iter().cloned();
+    while let Some(argument) = args.next() {
+        match argument.to_str() {
+            Some("--registry") => registry = Some(next_path_value(&mut args, "--registry")?),
+            Some("--allow-registered-output") => allow = true,
+            _ => rest.push(argument),
+        }
+    }
+    Ok((rest, registry, allow))
+}
 
-    const USAGE: &str =
-        "usage: converter apply-room-placements <asset directory> (--plugin FILE | --native FILE)";
+fn apply_room_placements(args: &[OsString]) -> Result<()> {
+    use converter::esm::placement_edits::{PlacementSource, apply_guarded};
+
+    const USAGE: &str = "usage: converter apply-room-placements <asset directory> (--plugin FILE | --native FILE) [--registry FILE] [--allow-registered-output]";
     if matches!(args, [arg] if arg == "-h" || arg == "--help") {
         println!("{USAGE}");
         return Ok(());
     }
-    let [pack, format, input] = args else {
+    let (args, registry, allow_registered_output) = split_guard_options(args)?;
+    let [pack, format, input] = args.as_slice() else {
         bail!("{USAGE}");
     };
     let input = Path::new(input);
@@ -861,7 +942,12 @@ fn apply_room_placements(args: &[OsString]) -> Result<()> {
         Some("--native") => PlacementSource::NativeJson(input),
         _ => bail!("select --plugin or --native"),
     };
-    let report = apply(Path::new(pack), source)?;
+    // The command edits the asset directory in place, so a registered pack is refused.
+    let (guard, warning) = cli_guard(registry.as_deref(), allow_registered_output);
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    let report = apply_guarded(Path::new(pack), source, &guard)?;
     let creations = if report.created_cells.is_empty() {
         String::new()
     } else {
@@ -925,12 +1011,51 @@ fn parse_command(args: Vec<OsString>) -> Result<Command> {
             || cli.verbose
         {
             bail!(
-                "repair-failed accepts Data/output, MO2 selection, reader/schema identity, encoding options, --no-lod and --apply only"
+                "repair-failed accepts Data/output, MO2 selection, reader/schema identity, encoding options, --no-lod, --registry, --allow-registered-output and --apply only"
             );
         }
         return Ok(Command::Repair(Box::new(cli), apply));
     }
     parse_cli(args).map(|cli| Command::Convert(Box::new(cli)))
+}
+
+/// The registered-pack guard for a command line: the resolved registry, with a visible
+/// warning when no shared storage could be determined, so protection is never silently
+/// inactive.
+fn cli_pack_registry(cli: &Cli) -> converter::repair::PackRegistry {
+    let (registry, warning) = cli_guard(cli.registry.as_deref(), cli.allow_registered_output);
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    registry
+}
+
+/// Resolve the command-line guard and the warning to print when protection cannot be
+/// resolved. Factored so the warning mapping and the explicit-registry
+/// behavior are testable without capturing stderr.
+fn cli_guard(
+    explicit: Option<&Path>,
+    allow_registered_output: bool,
+) -> (converter::repair::PackRegistry, Option<&'static str>) {
+    let resolution = converter::repair::resolve_pack_registry(explicit);
+    let warning = guard_warning(&resolution);
+    (
+        converter::repair::PackRegistry::from_resolution(resolution, allow_registered_output),
+        warning,
+    )
+}
+
+/// The visible warning for a resolution that leaves protection inactive.
+/// `Empty` means the storage root was found and holds no registry, so nothing is registered
+/// and no warning is due; only `Unresolvable` warns.
+fn guard_warning(resolution: &converter::repair::RegistryResolution) -> Option<&'static str> {
+    matches!(
+        resolution,
+        converter::repair::RegistryResolution::Unresolvable
+    )
+    .then_some(
+        "warning: registered-pack protection is inactive: no shared storage could be resolved from the current directory; pass --registry <packs.json> to enforce it",
+    )
 }
 
 fn parse_check(args: impl Iterator<Item = OsString>) -> Result<CheckCli> {
@@ -1442,6 +1567,8 @@ fn parse_cli(args: Vec<OsString>) -> Result<Cli> {
     let mut terrain_option: Option<&'static str> = None;
     let mut verbose = false;
     let mut language = None;
+    let mut registry = None;
+    let mut allow_registered_output = false;
     let mut args = args.into_iter();
     while let Some(argument) = args.next() {
         match argument.to_str() {
@@ -1583,6 +1710,8 @@ fn parse_cli(args: Vec<OsString>) -> Result<Cli> {
                     })?);
             }
             Some("--verbose") => verbose = true,
+            Some("--registry") => registry = Some(next_path_value(&mut args, "--registry")?),
+            Some("--allow-registered-output") => allow_registered_output = true,
             Some("--help" | "-h") => bail!(usage()),
             Some(flag) if flag.starts_with('-') => bail!("unknown option {flag}\n{}", usage()),
             _ => positional.push(PathBuf::from(argument)),
@@ -1691,6 +1820,8 @@ fn parse_cli(args: Vec<OsString>) -> Result<Cli> {
         terrain_allow_downscale,
         verbose,
         language,
+        registry,
+        allow_registered_output,
     })
 }
 
@@ -1759,9 +1890,11 @@ fn usage() -> &'static str {
                  [--terrain-lod retail|self-built]
                  [--terrain-ini FILE] [--terrain-allow-downscale]
                  [--plugins-file FILE] [--skyrim-ccc-file FILE] [--skyrim-ini-file FILE]
+                 [--registry FILE] [--allow-registered-output]
        converter -V | --version
        converter check <output directory> [--full]
        converter apply-room-placements <asset directory> (--plugin FILE | --native FILE)
+                 [--registry FILE] [--allow-registered-output]
        converter derive-outfits <target> --registry <packs.json> --clone-of <pack> [--replace] [--converter-head <sha>]
        converter derive-terrain-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data> [--force] [--converter-head <sha>]
        converter derive-object-lod <target> --registry <packs.json> --clone-of <pack> --data <Skyrim Data>
@@ -1772,6 +1905,7 @@ fn usage() -> &'static str {
        converter reconcile <Skyrim Data> <pack> [--json <path>]
        converter repair-failed <Skyrim Data> <output directory> [--mo2-instance DIR]
                  [--mo2-profile NAME] [--no-lod] [--apply]
+                 [--registry FILE] [--allow-registered-output]
                  [--texture-encoder cpu|gpu] [--gpu-quality N] [--gpu-batch-mb N]
                  [--texture-fallback-quality 1..255] [--texture-uastc-level 0..4]
                  [--texture-zstd-level 0..22]
@@ -1846,6 +1980,29 @@ into it instead of stopping the merged-terrain build; the report lists every one
 --language selects the string tables that localized plugins' names are read from,
 Strings/<plugin>_<language>.STRINGS, as Skyrim's sLanguage does. Default: english.
 
+Registered-pack protection: conversion, repair-failed and apply-room-placements refuse an output that is, lies inside,
+or contains a pack registered in packs.json, because registered packs are immutable; a
+registered path still protects its name even when the pack directory is missing. The registry
+is --registry FILE, else $MUDCRAB_WORKSPACE_ROOT/packs.json, else .mudcrab-local/packs.json
+beside the common git directory of the checkout the command runs from, the same shared-storage
+rule scripts/workspace.py uses, read directly from the git files. When no registry file exists
+no pack is registered; when no storage root can be determined the command says so on stderr
+and protection is inactive — pass --registry to enforce it. --allow-registered-output is the
+explicit override every refusal names; both options also apply to --reuse-assets, whose
+rebuild publishes to a new disjoint directory checked before any lock and again at
+publication under the same guard. The published manifest records the converter's provenance
+when it can be determined: converter_revision (the git head of the checkout that compiled
+the binary, read from its git files when the run starts — never the directory the command
+runs from; a checkout that advanced after compilation records its current head, so
+converter_program_sha256, the SHA-256 of the running binary, is the exact producing
+identity). Repair and metadata rebuild re-save a manifest they did not produce, so they
+re-record identity instead of leaving the source producer presented as current: the current
+fields are stamped with the running binary's identity on the command line or cleared on
+library routes, and the source producer is preserved in source_converter_revision and
+source_converter_program_sha256. Neither the current nor the source fields join any content
+or configuration hash, and workspace.py register-pack copies all four into the packs.json
+entry.
+
 While it runs, one status line is redrawn on the terminal, four times a second at most:
 
   Textures     61%  [overall  72%]  412 items/s  61.2 MB/s  00:12:31 elapsed  ~00:04:50 left
@@ -1864,7 +2021,8 @@ the existence and size of every file, and with --full their hashes too. Exit cod
 package. Data supplies matching plugins, LOD settings and terrain diffuse inputs; retained
 models, textures and scripts are not refreshed from Data. Use normal conversion after
 changing those source assets. This route does not support MO2 selection; use a normal
-conversion with --mo2-instance. It cannot resume or cooperatively cancel.
+conversion with --mo2-instance. It cannot resume or cooperatively cancel. The
+registered-pack guard and the producer identity described above apply to this route too.
 
 derive-outfits writes only actor-outfits.json and a receipt into an APFS clone of a registered pack,
 from the records the pack already holds. It reads no game data and never writes into a registered pack.
@@ -2070,12 +2228,100 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("repair-failed accepts Data/output, MO2 selection, reader/schema identity, encoding options, --no-lod and --apply only")
+                .contains("repair-failed accepts Data/output, MO2 selection, reader/schema identity, encoding options, --no-lod, --registry, --allow-registered-output and --apply only")
         );
         assert!(matches!(
             parse_command(args(&["repair-failed", "Data", "out", "--apply"])).unwrap(),
             Command::Repair(_, true)
         ));
+        // The registered-pack guard options are accepted for repair too.
+        let Command::Repair(cli, _) = parse_command(args(&[
+            "repair-failed",
+            "Data",
+            "out",
+            "--registry",
+            "packs.json",
+            "--allow-registered-output",
+        ]))
+        .unwrap() else {
+            panic!("expected a repair command");
+        };
+        assert_eq!(cli.registry, Some(PathBuf::from("packs.json")));
+        assert!(cli.allow_registered_output);
+    }
+
+    #[test]
+    fn conversion_parses_the_registered_pack_guard_options() {
+        let cli = parse_cli(args(&[
+            "Data",
+            "out",
+            "--registry",
+            "some packs.json",
+            "--allow-registered-output",
+        ]))
+        .unwrap();
+        assert_eq!(cli.registry, Some(PathBuf::from("some packs.json")));
+        assert!(cli.allow_registered_output);
+        // A resumed run keeps the guard it started with.
+        let resume = resume_command("converter", &cli, Path::new("staging"));
+        assert!(
+            resume.contains(&format!(
+                "--registry {}",
+                shell_quoted(Path::new("some packs.json"))
+            )),
+            "{resume}"
+        );
+        assert!(resume.contains("--allow-registered-output"), "{resume}");
+        // Defaults record no registry and no override.
+        let cli = parse_cli(args(&["Data", "out"])).unwrap();
+        assert_eq!(cli.registry, None);
+        assert!(!cli.allow_registered_output);
+        assert!(parse_cli(args(&["Data", "--registry"])).is_err());
+        // The registry options apply to the metadata-rebuild branch too: the resolved guard
+        // and the producer identity are passed through to publication instead of being
+        // rejected or silently ignored.
+        for flag in ["--registry", "--allow-registered-output"] {
+            let mut arguments = vec!["Data", "out", "--reuse-assets", "old", flag];
+            if flag == "--registry" {
+                arguments.push("packs.json");
+            }
+            let command = parse_command(args(&arguments)).unwrap_or_else(|error| {
+                panic!("{flag} must be accepted on metadata rebuild: {error}")
+            });
+            let Command::Convert(cli) = command else {
+                panic!("{flag}: expected a convert command");
+            };
+            assert!(cli.reuse_assets.is_some(), "{flag}");
+            if flag == "--registry" {
+                assert_eq!(cli.registry, Some(PathBuf::from("packs.json")));
+            } else {
+                assert!(cli.allow_registered_output, "{flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn cli_guard_warns_visibly_only_when_protection_cannot_be_resolved() {
+        use converter::repair::RegistryResolution;
+        // Unresolvable maps to a visible warning naming the enforcement option.
+        let warning = guard_warning(&RegistryResolution::Unresolvable).expect("warning due");
+        assert!(warning.contains("--registry"), "{warning}");
+        assert!(warning.contains("protection is inactive"), "{warning}");
+        // A found storage root without a registry, and an enforced registry, warn nothing.
+        assert_eq!(guard_warning(&RegistryResolution::Empty("p".into())), None);
+        assert_eq!(
+            guard_warning(&RegistryResolution::Enforced(PathBuf::from("packs.json"))),
+            None
+        );
+        // An explicit registry is enforced as given, with the override preserved, so the
+        // CLI has an enforcement option even outside a checkout.
+        let explicit = PathBuf::from("some packs.json");
+        let (registry, warning) = cli_guard(Some(&explicit), true);
+        assert_eq!(registry.path, Some(explicit));
+        assert!(registry.allow_registered_output);
+        assert_eq!(warning, None);
+        let (registry, _) = cli_guard(Some(Path::new("packs.json")), false);
+        assert!(!registry.allow_registered_output);
     }
 
     #[test]
@@ -2267,6 +2513,54 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn shell_quoting_keeps_expansions_and_quotes_literal() {
+        assert_eq!(
+            shell_quoted(Path::new("a$USER/it's \"here\"")),
+            r#"'a$USER/it'\''s "here"'"#
+        );
+    }
+
+    #[test]
+    fn room_placement_guard_options_are_split_from_the_positional_arguments() {
+        let (rest, registry, allow) = split_guard_options(&args(&[
+            "pack",
+            "--registry",
+            "packs.json",
+            "--plugin",
+            "a.esp",
+            "--allow-registered-output",
+        ]))
+        .unwrap();
+        assert_eq!(rest, args(&["pack", "--plugin", "a.esp"]));
+        assert_eq!(registry, Some(PathBuf::from("packs.json")));
+        assert!(allow);
+        assert!(split_guard_options(&args(&["pack", "--registry"])).is_err());
+    }
+
+    #[test]
+    fn room_placements_refuse_a_registered_pack() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        std::fs::create_dir(&pack).unwrap();
+        let registry = root.path().join("packs.json");
+        std::fs::write(
+            &registry,
+            serde_json::to_vec(&serde_json::json!({ "base": { "path": pack } })).unwrap(),
+        )
+        .unwrap();
+        let mut command = vec![pack.clone().into_os_string()];
+        command.extend(args(&["--plugin", "a.esp", "--registry"]));
+        command.push(registry.into_os_string());
+        let error = apply_room_placements(&command).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("registered pack"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_dir(&pack).unwrap().count(), 0);
     }
 
     #[test]
@@ -2665,6 +2959,8 @@ mod tests {
             terrain_allow_downscale: false,
             verbose: false,
             language: None,
+            registry: None,
+            allow_registered_output: false,
         };
         let staging = Path::new("C:/Modding/SkyrimConverted.staging-1-2");
         assert_eq!(

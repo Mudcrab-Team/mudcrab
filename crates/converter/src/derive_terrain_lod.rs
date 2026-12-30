@@ -57,7 +57,11 @@ pub struct DeriveTerrainLodOptions {
     pub data: PathBuf,
     /// Import again over a target that already has retail terrain LOD.
     pub force: bool,
-    /// Git head of the converter build, recorded in the receipt. The caller supplies it.
+    /// Git head of the converter build, recorded in the receipt. The caller supplies it;
+    /// when absent, the receipt records the head of the checkout that compiled the
+    /// running converter. The receipt also records `converter_program_sha256`,
+    /// the running binary's digest; both are additive optional fields, so the receipt
+    /// format is unchanged and readers keep ignoring unknown keys.
     pub converter_head: Option<String>,
     /// The command line as the caller ran it, recorded in the receipt.
     pub command: Vec<String>,
@@ -265,7 +269,11 @@ pub fn run(options: &DeriveTerrainLodOptions) -> Result<DeriveTerrainLodReport> 
     let receipt = serde_json::json!({
         "format": RECEIPT_FORMAT,
         "command": options.command,
-        "converter_head": options.converter_head,
+        "converter_head": options
+            .converter_head
+            .clone()
+            .or_else(|| crate::cache::converter_identity().revision.clone()),
+        "converter_program_sha256": crate::cache::converter_identity().program_sha256.clone(),
         "import_version": IMPORT_VERSION,
         "normal_map_axes": {
             "east": { "channel": RETAIL_NORMAL_AXES.east.0, "sign": RETAIL_NORMAL_AXES.east.1 },
@@ -633,6 +641,41 @@ mod tests {
         assert_eq!(receipt["worlds"][0]["kept_from_previous_generation"], 1);
         shared::world_assets::validate_lod_build_contract(target, CONVERTER_SCHEMA_VERSION)
             .unwrap();
+    }
+
+    #[test]
+    fn receipt_records_the_converter_identity_when_it_can_be_determined() {
+        let directory = tempfile::tempdir().unwrap();
+        let options = derive_fixture(directory.path());
+        let report = run(&options).unwrap();
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(report.receipt).unwrap()).unwrap();
+        // The identity fields are additive and optional, so the receipt format stays /1:
+        // readers ignore unknown keys. The program digest, when the running
+        // binary can be read, is a sha-256 hex string; the head, when not supplied, is the
+        // probed head of the checkout that compiled the binary.
+        match receipt["converter_program_sha256"].as_str() {
+            Some(sha) => assert!(
+                sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "program digest must be a sha-256 hex string: {sha}"
+            ),
+            None => assert!(receipt["converter_program_sha256"].is_null()),
+        }
+        match receipt["converter_head"].as_str() {
+            Some(head) => assert!(
+                matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "probed head must be a git object name: {head}"
+            ),
+            None => assert!(receipt["converter_head"].is_null()),
+        }
+        // An explicit head is recorded verbatim, winning over the probe.
+        let other = tempfile::tempdir().unwrap();
+        let mut options = derive_fixture(other.path());
+        options.converter_head = Some("abc123".to_owned());
+        let report = run(&options).unwrap();
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(report.receipt).unwrap()).unwrap();
+        assert_eq!(receipt["converter_head"], "abc123");
     }
 
     #[test]

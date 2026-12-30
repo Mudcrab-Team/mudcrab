@@ -74,7 +74,7 @@ use tokio::{
 use walkdir::WalkDir;
 
 #[path = "database_cache.rs"]
-mod database_cache;
+pub(crate) mod database_cache;
 
 #[cfg(test)]
 #[path = "pipeline/rv_b_tests.rs"]
@@ -381,6 +381,22 @@ fn failure(
 
 pub struct AssetPipeline;
 
+/// Provenance and registered-pack protection for one conversion run.
+///
+/// [`ConversionProvenance::default`] is the explicit empty scope — no identity, no registry —
+/// for callers that deliberately opt out, such as hermetic tests. The ordinary entry points
+/// [`AssetPipeline::run_async`] and [`AssetPipeline::run_async_with_cancel`] resolve the
+/// shared-storage registry so registered-pack protection applies to every conversion, while
+/// the manifest identity stays empty unless the caller supplies it: the command-line front
+/// end stamps it, and library callers opt in through this struct.
+#[derive(Debug, Clone, Default)]
+pub struct ConversionProvenance {
+    /// Identity of the running converter, recorded in the published manifest.
+    pub identity: crate::cache::ConverterIdentity,
+    /// Registered-pack guard for the output directory.
+    pub registry: crate::repair::PackRegistry,
+}
+
 impl AssetPipeline {
     /// Runs a conversion, reporting on `progress_tx`.
     ///
@@ -397,10 +413,37 @@ impl AssetPipeline {
     }
 
     /// Freeze configuration inputs before staging and honor cancellation at publication.
+    ///
+    /// The registered-pack guard resolves the shared-storage registry, so every conversion
+    /// refuses a registered output unless the caller uses
+    /// [`AssetPipeline::run_async_with_cancel_and_provenance`] with an explicit scope.
+    /// The manifest identity stays empty here: stamping it is the command-line front end's
+    /// choice, so library callers keep byte-compatible manifests unless they opt in.
     pub async fn run_async_with_cancel(
+        config: PipelineConfig,
+        progress_tx: Sender<ProgressEvent>,
+        cancellation: Cancellation,
+    ) -> Result<PipelineReport, PipelineFailure> {
+        Self::run_async_with_cancel_and_provenance(
+            config,
+            progress_tx,
+            cancellation,
+            &ConversionProvenance {
+                identity: crate::cache::ConverterIdentity::default(),
+                registry: crate::repair::PackRegistry::shared_storage(None, false),
+            },
+        )
+        .await
+    }
+
+    /// Run a conversion with explicit provenance: the converter identity recorded in the
+    /// published manifest, and the registered-pack guard enforced before any lock is
+    /// taken for writing and again under the publication lock.
+    pub async fn run_async_with_cancel_and_provenance(
         mut config: PipelineConfig,
         progress_tx: Sender<ProgressEvent>,
         cancellation: Cancellation,
+        provenance: &ConversionProvenance,
     ) -> Result<PipelineReport, PipelineFailure> {
         // Saved configurations cannot make current emitted bytes reuse an older script ABI.
         config.script_abi_version = config
@@ -411,6 +454,10 @@ impl AssetPipeline {
         reject_symlink_output(&config.output_dir)?;
         config.output_dir =
             resolve_asset_path(&config.output_dir).wrap_err("failed to resolve asset output")?;
+        // Refuse a registered output before any lock or directory is created, so a refusal
+        // leaves no side effect; the publication step checks again under the lock.
+        provenance.registry.check_output(&config.output_dir)?;
+        check_work_folders(&config, &provenance.registry)?;
         fs::create_dir_all(
             config
                 .output_dir
@@ -434,12 +481,30 @@ impl AssetPipeline {
                 color_eyre::Report::from(error).wrap_err(message)
             },
         )?);
+        // A resumed staging folder is written until the run has cleaned it up. `register-pack`
+        // takes this lock, so the folder cannot be registered in the meantime.
+        let _staging_lock = match &config.resume_staging {
+            Some(staging) => {
+                if let Some(parent) = staging.parent() {
+                    fs::create_dir_all(parent).wrap_err("failed to create staging parent")?;
+                }
+                let lock = AssetLock::acquire_exclusive(staging)
+                    .wrap_err_with(|| format!("staging {} is in use", staging.display()))?;
+                provenance.registry.check_output(staging)?;
+                Some(StagingLock(lock))
+            }
+            None => None,
+        };
         // Hold the runtime lock before repair-journal recovery can write the pack,
         // and the distinct repair lock before directory recovery or publication.
         // Both guards remain alive through cache cleanup; publication reuses output_lock.
-        let ownership = Arc::new(crate::repair::OutputOwnership::acquire(&config.output_dir)?);
+        // The guard runs again under the locks, before either recovery writes the pack.
+        let ownership = Arc::new(crate::repair::OutputOwnership::acquire_guarded(
+            &config.output_dir,
+            &provenance.registry,
+        )?);
         config.output_dir = ownership.output().to_path_buf();
-        recover_interrupted_publication(&config.output_dir)?;
+        recover_interrupted_publication_guarded(&config.output_dir, &provenance.registry)?;
         let started = Instant::now();
         send(
             &progress_tx,
@@ -520,6 +585,7 @@ impl AssetPipeline {
             &progress_tx,
             &cancellation,
             lod_ownership,
+            &provenance.identity,
         )
         .await;
         let mut report = match run_result {
@@ -546,9 +612,14 @@ impl AssetPipeline {
             return Err(failure(Interrupted::new().into(), &staging, &cancellation));
         }
         let publication_started = Instant::now();
-        let published =
-            publish_runtime_pack(&staging, &config.output_dir, &mut report, &output_lock)
-                .map_err(|error| failure(error, &staging, &cancellation))?;
+        let published = publish_runtime_pack(
+            &staging,
+            &config.output_dir,
+            &mut report,
+            &output_lock,
+            &provenance.registry,
+        )
+        .map_err(|error| failure(error, &staging, &cancellation))?;
         report.publication_phase_elapsed_ms = published.elapsed_ms;
         if let Some(backup) = published.preserved_previous {
             let message = format!(
@@ -654,6 +725,7 @@ impl AssetPipeline {
         progress_tx: &Sender<ProgressEvent>,
         cancellation: &Cancellation,
         lod_ownership: Arc<LodWorkerOwnership>,
+        identity: &crate::cache::ConverterIdentity,
     ) -> Result<PipelineReport> {
         let mut report = PipelineReport::default();
         let initialization_started = Instant::now();
@@ -689,6 +761,14 @@ impl AssetPipeline {
             record_data_complete: Some(true),
             intended_omissions: Vec::new(),
             configuration_hash: expected_configuration.clone(),
+            // Reviewer provenance: recorded by the command-line front end, never part
+            // of a content or configuration hash. Library callers default to no identity.
+            converter_revision: identity.revision.clone(),
+            converter_program_sha256: identity.program_sha256.clone(),
+            // A fresh conversion derives from no source pack manifest, so there is no
+            // derived-from producer to preserve.
+            source_converter_revision: None,
+            source_converter_program_sha256: None,
             schema_addons: config.schemas()?.identities().to_vec(),
             asset_configuration_hashes: ["nif", "dds", "pex"]
                 .into_iter()
@@ -5014,6 +5094,7 @@ fn publish_runtime_pack(
     output: &Path,
     report: &mut PipelineReport,
     lock: &AssetLock,
+    registry: &crate::repair::PackRegistry,
 ) -> Result<PublishedPack> {
     let mut timings = PublicationTimings {
         enabled: true,
@@ -5079,6 +5160,7 @@ fn publish_runtime_pack(
             lock,
             &mut timings,
             &mut report.notices,
+            registry,
         )
     })();
     if published.is_err() {
@@ -6208,8 +6290,18 @@ fn publish_directory(staging: &Path, output: &Path) -> Result<()> {
     publish_directory_with_policy(staging, output, true)
 }
 
-pub(crate) fn publish_new_directory(staging: &Path, output: &Path, lock: &AssetLock) -> Result<()> {
-    publish_directory_locked(staging, output, false, lock)
+pub(crate) fn publish_new_directory(
+    staging: &Path,
+    output: &Path,
+    lock: &AssetLock,
+    registry: &crate::repair::PackRegistry,
+) -> Result<()> {
+    // A metadata rebuild publishes into a new, disjoint directory that must not exist; the
+    // caller's guard is enforced here at publication under the lock, so a rebuild refuses an
+    // output that is, lies inside, or contains a registered pack. The caller
+    // resolves and reports the guard on its own path, so the warning stays visible even
+    // though the converter CLI installs no log logger.
+    publish_directory_locked(staging, output, false, lock, registry)
 }
 
 #[cfg(test)]
@@ -6222,7 +6314,14 @@ fn publish_directory_with_policy(staging: &Path, output: &Path, replace: bool) -
             output.display()
         )
     })?;
-    publish_directory_locked(staging, &output, replace, &asset_lock)
+    // Test-only helper: an explicit empty guard keeps these publication tests hermetic.
+    publish_directory_locked(
+        staging,
+        &output,
+        replace,
+        &asset_lock,
+        &crate::repair::PackRegistry::default(),
+    )
 }
 
 fn reject_symlink_output(output: &Path) -> Result<()> {
@@ -6243,6 +6342,7 @@ fn publish_directory_locked(
     output: &Path,
     replace: bool,
     lock: &AssetLock,
+    registry: &crate::repair::PackRegistry,
 ) -> Result<()> {
     // A metadata rebuild publishes into a new directory and never replaces an output, so it has
     // no previous pack to clean up; a post-publish notice from here has no report to reach and
@@ -6254,6 +6354,7 @@ fn publish_directory_locked(
         lock,
         &mut PublicationTimings::default(),
         &mut Vec::new(),
+        registry,
     )
 }
 
@@ -6264,6 +6365,7 @@ fn publish_directory_locked_with_timings(
     lock: &AssetLock,
     timings: &mut PublicationTimings,
     notices: &mut Vec<String>,
+    registry: &crate::repair::PackRegistry,
 ) -> Result<()> {
     timings.measure("destination_lock_validation", || {
         reject_symlink_output(output)?;
@@ -6277,6 +6379,9 @@ fn publish_directory_locked_with_timings(
     // Checked again under the publication lock before the old output is moved.
     timings.measure("destination_policy_validation", || {
         crate::config::check_output_dir(output)?;
+        // The run checked the registry before taking any lock; check again here so a pack
+        // registered while the run worked is still protected.
+        registry.check_output(output)?;
         ensure!(
             replace
                 || output
@@ -6293,7 +6398,7 @@ fn publish_directory_locked_with_timings(
         });
     }
     timings.measure("ownership_recovery", || {
-        recover_interrupted_publication(output)
+        recover_interrupted_publication_guarded(output, registry)
     })?;
     let preserve_previous = unusable_publication_manifest(output)?;
     let (backup, _backup_lock, record_path) = timings.measure("backup_setup", || {
@@ -6611,7 +6716,65 @@ fn write_publication_record_with_timings(
 }
 
 /// The caller holds the destination's exclusive lock. Unowned backups are never adopted.
+/// The lock on a resumed staging folder. Its file goes with the folder.
+struct StagingLock(AssetLock);
+
+impl Drop for StagingLock {
+    fn drop(&mut self) {
+        if !self.0.asset_dir().exists() {
+            // silent-ok: a leftover lock file is harmless, and the run has already finished.
+            let _ = fs::remove_file(self.0.lock_path());
+        }
+    }
+}
+
+/// Refuse a resume-staging or cache folder that a run would write inside a registered pack.
+pub(crate) fn check_work_folders(
+    config: &PipelineConfig,
+    registry: &crate::repair::PackRegistry,
+) -> Result<()> {
+    if let Some(staging) = &config.resume_staging {
+        registry.check_output(staging)?;
+    }
+    // The folders written to, not their base: a base that only holds packs is harmless.
+    let cache = config.ingestion_cache_dir();
+    for folder in [".ingestion-cache", ".database-cache"] {
+        let folder = cache.join(folder);
+        registry.check_output(&folder)?;
+        if registry.path.is_none() || registry.allow_registered_output || !folder.is_dir() {
+            continue;
+        }
+        // Writes and pruning follow directory links below the cache folder.
+        for entry in WalkDir::new(&folder).follow_links(false) {
+            let entry = match entry {
+                // Another run can publish to or prune a shared cache during the walk.
+                Err(error)
+                    if error
+                        .io_error()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    continue;
+                }
+                entry => entry.wrap_err("failed to inspect the cache folder")?,
+            };
+            if entry.path_is_symlink() && entry.path().is_dir() {
+                registry.check_output(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn recover_interrupted_publication(output: &Path) -> Result<()> {
+    recover_interrupted_publication_guarded(output, &crate::repair::PackRegistry::default())
+}
+
+/// Recovery that never deletes or moves a backup which is itself a registered pack.
+fn recover_interrupted_publication_guarded(
+    output: &Path,
+    registry: &crate::repair::PackRegistry,
+) -> Result<()> {
     let parent = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -6628,7 +6791,7 @@ fn recover_interrupted_publication(output: &Path) -> Result<()> {
             serde_json::from_slice::<PublicationRecord>(&fs::read(&record_path)?)?
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let leftovers = retry_publication_leftovers(output, parent)?;
+            let leftovers = retry_publication_leftovers(output, parent, registry)?;
             if !output.exists() {
                 let prefix = publication_backup_prefix(output)?;
                 for entry in fs::read_dir(parent)? {
@@ -6676,7 +6839,7 @@ fn recover_interrupted_publication(output: &Path) -> Result<()> {
                     verify_publication_seal(&backup, &record)?;
                     crate::config::check_output_dir(&backup)?;
                 }
-            } else if !remove_publication_backup(&backup) {
+            } else if !remove_publication_backup(&backup, registry) {
                 // The record's job is done: the output is the new pack. The backup moves to
                 // the leftover list, which every run retries, so the next publication can
                 // write its own record.
@@ -6695,19 +6858,24 @@ fn recover_interrupted_publication(output: &Path) -> Result<()> {
         } else {
             validate_publication_package(&backup)?;
         }
+        registry.check_output(&backup)?;
         fs::rename(&backup, output).wrap_err("failed to restore owned last-good assets")?;
     }
     fs::remove_file(record_path)?;
     // A listed backup may be the record's own, so its lock is released before the retry.
     drop(backup_lock);
-    retry_publication_leftovers(output, parent)?;
+    retry_publication_leftovers(output, parent, registry)?;
     Ok(())
 }
 
 /// Deletes a backup left by an interrupted cleanup and returns whether it is gone. The output is
 /// already the sealed new pack, so nothing in the backup is worth keeping: a delete that still
 /// fails names the leftover and never fails a run that has a good pack.
-fn remove_publication_backup(backup: &Path) -> bool {
+fn remove_publication_backup(backup: &Path, registry: &crate::repair::PackRegistry) -> bool {
+    if let Err(error) = registry.check_output(backup) {
+        warn!("keeping the previous pack {}: {error:#}", backup.display());
+        return false;
+    }
     #[cfg(test)]
     let removed = if FAIL_PREVIOUS_PACK_CLEANUP.with(std::cell::Cell::get) {
         Err(std::io::Error::other(
@@ -6875,7 +7043,11 @@ fn add_publication_leftover(output: &Path, name: &str) -> Result<()> {
 
 /// Retries deleting every leftover backup and returns the ones still present. The caller holds
 /// the destination's exclusive lock.
-fn retry_publication_leftovers(output: &Path, parent: &Path) -> Result<Vec<String>> {
+fn retry_publication_leftovers(
+    output: &Path,
+    parent: &Path,
+    registry: &crate::repair::PackRegistry,
+) -> Result<Vec<String>> {
     let names = read_publication_leftovers(output)?;
     if names.is_empty() {
         return Ok(names);
@@ -6896,7 +7068,7 @@ fn retry_publication_leftovers(output: &Path, parent: &Path) -> Result<Vec<Strin
             }
             Err(error) => return Err(error.into()),
         };
-        if !remove_publication_backup(&backup) {
+        if !remove_publication_backup(&backup, registry) {
             remaining.push(name);
         }
     }
@@ -8114,6 +8286,137 @@ mod tests {
     }
 
     #[test]
+    fn a_registered_backup_is_not_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let backup = root.path().join("assets.backup-1");
+        fs::create_dir(&backup).unwrap();
+        let registry = registry_naming(&backup, root.path());
+        assert!(!remove_publication_backup(&backup, &registry));
+        assert!(backup.exists());
+        assert!(remove_publication_backup(&backup, &Default::default()));
+        assert!(!backup.exists());
+    }
+
+    #[test]
+    fn staging_and_cache_folders_inside_a_registered_pack_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        fs::create_dir(&pack).unwrap();
+        let registry = registry_naming(&pack, root.path());
+        let mut config = PipelineConfig::new(root.path().join("Data"), root.path().join("output"));
+        check_work_folders(&config, &registry).unwrap();
+        config.cache_dir = Some(pack.clone());
+        assert!(check_work_folders(&config, &registry).is_err());
+        // A cache base that only holds packs writes into none of them.
+        config.cache_dir = Some(root.path().to_path_buf());
+        check_work_folders(&config, &registry).unwrap();
+        config.resume_staging = Some(pack.join("staging"));
+        assert!(check_work_folders(&config, &registry).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_override_does_not_walk_the_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut registry = registry_naming(&root.path().join("pack"), root.path());
+        let mut config = PipelineConfig::new(root.path().join("Data"), root.path().join("output"));
+        config.cache_dir = Some(root.path().join("cache"));
+        let locked = root.path().join("cache/.database-cache/locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged user can still read the folder, so there is nothing to refuse then.
+        if fs::read_dir(&locked).is_err() {
+            assert!(check_work_folders(&config, &registry).is_err());
+        }
+        registry.allow_registered_output = true;
+        let overridden = check_work_folders(&config, &registry);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        overridden.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_link_into_a_registered_pack_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        fs::create_dir(&pack).unwrap();
+        let registry = registry_naming(&pack, root.path());
+        let mut config = PipelineConfig::new(root.path().join("Data"), root.path().join("output"));
+        config.cache_dir = Some(root.path().join("cache"));
+        let ingestion = root.path().join("cache/.ingestion-cache");
+        fs::create_dir_all(&ingestion).unwrap();
+        check_work_folders(&config, &registry).unwrap();
+        std::os::unix::fs::symlink(&pack, ingestion.join("sha256")).unwrap();
+        assert!(check_work_folders(&config, &registry).is_err());
+    }
+
+    /// A registry file naming `pack` as a registered pack, and the guard reading it.
+    fn registry_naming(pack: &Path, root: &Path) -> crate::repair::PackRegistry {
+        let registry_path = root.join("packs.json");
+        fs::write(
+            &registry_path,
+            serde_json::to_vec(&serde_json::json!({
+                "base": { "path": pack, "manifests": {} },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        crate::repair::PackRegistry {
+            path: Some(registry_path),
+            allow_registered_output: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn publication_refuses_a_registered_output_under_the_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let staging = directory.path().join("staging");
+        let output = directory.path().join("assets");
+        write_test_runtime_pack(&staging, "next");
+        write_test_runtime_pack(&output, "previous");
+        let registry = registry_naming(&output, directory.path());
+        let artifacts = || PipelineReport {
+            artifacts: vec![
+                "conversion-manifest.json".into(),
+                "scripts/papyrus_runtime.luau".into(),
+            ],
+            ..Default::default()
+        };
+        let lock = AssetLock::acquire_exclusive(&output).unwrap();
+        let error =
+            match publish_runtime_pack(&staging, &output, &mut artifacts(), &lock, &registry) {
+                Ok(_) => panic!("a registered output must be refused"),
+                Err(error) => error,
+            };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(crate::repair::ALLOW_REGISTERED_OUTPUT_FLAG),
+            "refusal must name the override: {message}"
+        );
+        assert!(message.contains("registered pack"), "{message}");
+        // The registered pack is untouched: the previous manifest is still in place.
+        let manifest = ConversionManifest::load(&output.join("conversion-manifest.json")).unwrap();
+        assert_eq!(manifest.configuration_hash, "previous");
+        // The explicit override publishes over it.
+        let override_registry = crate::repair::PackRegistry {
+            allow_registered_output: true,
+            ..registry
+        };
+        publish_runtime_pack(
+            &staging,
+            &output,
+            &mut artifacts(),
+            &lock,
+            &override_registry,
+        )
+        .unwrap();
+        let manifest = ConversionManifest::load(&output.join("conversion-manifest.json")).unwrap();
+        assert_eq!(manifest.configuration_hash, "next");
+    }
+
+    #[test]
     fn runtime_publication_generates_costs_for_only_published_assets() {
         use shared::streaming_costs::{STREAMING_COST_FILE_NAME, StreamingCostCatalog};
         let directory = tempfile::tempdir().unwrap();
@@ -8135,7 +8438,14 @@ mod tests {
             ..Default::default()
         };
         let lock = AssetLock::acquire_exclusive(&output).unwrap();
-        publish_runtime_pack(&staging, &output, &mut report, &lock).unwrap();
+        publish_runtime_pack(
+            &staging,
+            &output,
+            &mut report,
+            &lock,
+            &crate::repair::PackRegistry::default(),
+        )
+        .unwrap();
         let fingerprint = hash_file(&output.join("conversion-manifest.json")).unwrap();
         let catalog =
             StreamingCostCatalog::load(&output.join(STREAMING_COST_FILE_NAME), &fingerprint)
@@ -8171,7 +8481,16 @@ mod tests {
             ..Default::default()
         };
         let lock = AssetLock::acquire_exclusive(&output).unwrap();
-        assert!(publish_runtime_pack(&staging, &output, &mut report, &lock).is_err());
+        assert!(
+            publish_runtime_pack(
+                &staging,
+                &output,
+                &mut report,
+                &lock,
+                &crate::repair::PackRegistry::default()
+            )
+            .is_err()
+        );
         assert_eq!(published_manifest(&output).configuration_hash, "previous");
         assert_eq!(
             fs::read(output.join("scripts/papyrus_runtime.luau")).unwrap(),
@@ -8253,7 +8572,13 @@ mod tests {
         let lock = AssetLock::acquire_exclusive(&output).unwrap();
 
         FAIL_PREVIOUS_PACK_CLEANUP.with(|fail| fail.set(true));
-        let published = publish_runtime_pack(&staging, &output, &mut report, &lock);
+        let published = publish_runtime_pack(
+            &staging,
+            &output,
+            &mut report,
+            &lock,
+            &crate::repair::PackRegistry::default(),
+        );
         FAIL_PREVIOUS_PACK_CLEANUP.with(|fail| fail.set(false));
 
         published.unwrap();
@@ -8282,7 +8607,13 @@ mod tests {
         let staging = directory.path().join("staging-2");
         write_test_runtime_pack(&staging, "third");
         FAIL_PREVIOUS_PACK_CLEANUP.with(|fail| fail.set(true));
-        let republished = publish_runtime_pack(&staging, &output, &mut report, &lock);
+        let republished = publish_runtime_pack(
+            &staging,
+            &output,
+            &mut report,
+            &lock,
+            &crate::repair::PackRegistry::default(),
+        );
         FAIL_PREVIOUS_PACK_CLEANUP.with(|fail| fail.set(false));
         republished.unwrap();
         assert_eq!(published_manifest(&output).configuration_hash, "third");
@@ -9694,7 +10025,14 @@ mod tests {
         assert!(!journal.exists());
         assert!(crate::repair::OutputOwnership::acquire(&output).is_err());
         assert!(AssetLock::acquire_shared(&output).is_err());
-        publish_directory_locked(&staging, ownership.output(), true, &output_lock).unwrap();
+        publish_directory_locked(
+            &staging,
+            ownership.output(),
+            true,
+            &output_lock,
+            &crate::repair::PackRegistry::default(),
+        )
+        .unwrap();
         assert_eq!(published_manifest(&output).configuration_hash, "next");
         assert!(crate::repair::OutputOwnership::acquire(&output).is_err());
         drop(ownership);
@@ -12576,6 +12914,178 @@ mod tests {
         let report = AssetPipeline::run_async(config, tx).await.unwrap();
         drain.await.unwrap();
         report
+    }
+
+    /// The smallest conversion fixture: one script in an otherwise empty Data.
+    fn write_one_script_data(data: &Path) {
+        fs::create_dir_all(data.join("scripts")).unwrap();
+        fs::write(
+            data.join("scripts/one.pex"),
+            dummy_content::pex::minimal("One").unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn conversion_refuses_a_registered_output_before_taking_any_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("Data");
+        let output = temp.path().join("modern");
+        write_one_script_data(&data);
+        // The output already holds a pack, and the registry names it.
+        write_test_runtime_pack(&output, "previous");
+        let provenance = ConversionProvenance {
+            identity: crate::cache::ConverterIdentity::default(),
+            registry: registry_naming(&output, temp.path()),
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let failure = AssetPipeline::run_async_with_cancel_and_provenance(
+            cpu_lod_config(&data, &output),
+            tx,
+            Cancellation::new(),
+            &provenance,
+        )
+        .await
+        .unwrap_err();
+        drain.await.unwrap();
+        let message = format!("{failure}");
+        assert!(
+            message.contains(crate::repair::ALLOW_REGISTERED_OUTPUT_FLAG),
+            "refusal must name the override: {message}"
+        );
+        assert!(message.contains("registered pack"), "{message}");
+        // The refusal precedes any lock, staging or write: the pack is untouched and no
+        // sibling appeared beside Data, the pack and the registry.
+        let manifest = ConversionManifest::load(&output.join("conversion-manifest.json")).unwrap();
+        assert_eq!(manifest.configuration_hash, "previous");
+        let mut names: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Data", "modern", "packs.json"]);
+    }
+
+    #[tokio::test]
+    async fn conversion_records_the_converter_identity_only_when_given_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("Data");
+        write_one_script_data(&data);
+        // A run with an explicit identity records it in the published manifest.
+        let output = temp.path().join("modern");
+        let provenance = ConversionProvenance {
+            identity: crate::cache::ConverterIdentity {
+                revision: Some("abc123".to_owned()),
+                program_sha256: Some("deadbeef".to_owned()),
+            },
+            registry: crate::repair::PackRegistry::default(),
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        AssetPipeline::run_async_with_cancel_and_provenance(
+            cpu_lod_config(&data, &output),
+            tx,
+            Cancellation::new(),
+            &provenance,
+        )
+        .await
+        .unwrap();
+        drain.await.unwrap();
+        let manifest = ConversionManifest::load(&output.join("conversion-manifest.json")).unwrap();
+        assert_eq!(manifest.converter_revision.as_deref(), Some("abc123"));
+        assert_eq!(
+            manifest.converter_program_sha256.as_deref(),
+            Some("deadbeef")
+        );
+        // A library-default run records no identity, and the serialized manifest omits the
+        // fields entirely, so older readers see the old shape (backward compatibility).
+        let other = temp.path().join("other");
+        convert_again(cpu_lod_config(&data, &other)).await;
+        let manifest = ConversionManifest::load(&other.join("conversion-manifest.json")).unwrap();
+        assert_eq!(manifest.converter_revision, None);
+        assert_eq!(manifest.converter_program_sha256, None);
+        let document: serde_json::Value =
+            serde_json::from_slice(&fs::read(other.join("conversion-manifest.json")).unwrap())
+                .unwrap();
+        assert!(document.get("converter_revision").is_none());
+        assert!(document.get("converter_program_sha256").is_none());
+    }
+
+    #[tokio::test]
+    async fn conversion_refusal_with_missing_parents_creates_nothing_inside_the_pack() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("Data");
+        write_one_script_data(&data);
+        // The registered pack exists; the output sits two missing levels inside it, so a
+        // guard placed after any directory creation would already have written into the pack.
+        let pack = temp.path().join("pack");
+        write_test_runtime_pack(&pack, "previous");
+        let output = pack.join("a/b/out");
+        let provenance = ConversionProvenance {
+            identity: crate::cache::ConverterIdentity::default(),
+            registry: registry_naming(&pack, temp.path()),
+        };
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let failure = AssetPipeline::run_async_with_cancel_and_provenance(
+            cpu_lod_config(&data, &output),
+            tx,
+            Cancellation::new(),
+            &provenance,
+        )
+        .await
+        .unwrap_err();
+        drain.await.unwrap();
+        let message = format!("{failure}");
+        assert!(
+            message.contains(crate::repair::ALLOW_REGISTERED_OUTPUT_FLAG),
+            "refusal must name the override: {message}"
+        );
+        // The refusal precedes every creation: no directory and no lock appeared inside the
+        // pack, and nothing appeared beside it either.
+        let mut names: Vec<_> = fs::read_dir(&pack)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["conversion-manifest.json", "scripts"]);
+        let mut root_names: Vec<_> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        root_names.sort();
+        assert_eq!(root_names, ["Data", "pack", "packs.json"]);
+    }
+
+    #[test]
+    fn identity_fields_never_join_reuse_decisions() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("Data");
+        fs::create_dir(&data).unwrap();
+        let config = cpu_lod_config(&data, temp.path().join("out"));
+        let base = ConversionManifest {
+            schema_version: CONVERTER_SCHEMA_VERSION,
+            complete: true,
+            configuration_hash: configuration_hash(&config).unwrap(),
+            ..Default::default()
+        };
+        // Two manifests that differ only in the provenance identity fields: the
+        // recorded bytes differ, but every reuse decision must come out identical, so
+        // provenance can never change cache behavior.
+        let mut identified = base.clone();
+        identified.converter_revision = Some("abc123".to_owned());
+        identified.converter_program_sha256 = Some("deadbeef".to_owned());
+        assert_ne!(
+            serde_json::to_value(&identified).unwrap(),
+            serde_json::to_value(&base).unwrap(),
+            "the identity fields are recorded in the manifest"
+        );
+        let reused_identified = reusable_manifest(&config, identified).unwrap();
+        let reused_plain = reusable_manifest(&config, base).unwrap();
+        assert_eq!(reused_identified.entries, reused_plain.entries);
+        assert_eq!(reused_identified.archives, reused_plain.archives);
+        assert_eq!(reused_identified.complete, reused_plain.complete);
     }
 
     /// A new pack does not inherit another pack's capability payloads, but losing one must be
@@ -15632,6 +16142,96 @@ mod tests {
             assert!(!output.exists());
             assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
         }
+    }
+
+    /// The metadata rebuild route enforces the guard it is passed, before any lock or
+    /// staging write, and the explicit override gets past it.
+    #[tokio::test]
+    async fn metadata_rebuild_enforces_the_passed_registry_before_any_lock() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("Data");
+        let source = directory.path().join("source");
+        let output = directory.path().join("modern");
+        fs::create_dir(&data).unwrap();
+        fs::create_dir(&source).unwrap();
+        let config = PipelineConfig::new(&data, &output);
+        let registry = registry_naming(&output, directory.path());
+        let (tx, _rx) = mpsc::channel(1);
+        let error = AssetPipeline::rebuild_metadata_async_with_provenance(
+            config.clone(),
+            &source,
+            tx,
+            &registry,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(crate::repair::ALLOW_REGISTERED_OUTPUT_FLAG),
+            "refusal must name the override: {message}"
+        );
+        assert!(message.contains("registered pack"), "{message}");
+        // The refusal precedes any lock or write: only Data, the source and the registry
+        // exist, and the output was never created.
+        assert!(!output.exists());
+        let mut names: Vec<_> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Data", "packs.json", "source"]);
+        // The explicit override gets past the guard and fails on the source pack's own
+        // merits (no manifest), not on the registry.
+        let override_registry = crate::repair::PackRegistry {
+            allow_registered_output: true,
+            ..registry
+        };
+        let (tx, _rx) = mpsc::channel(1);
+        let error = AssetPipeline::rebuild_metadata_async_with_provenance(
+            config,
+            &source,
+            tx,
+            &override_registry,
+            None,
+        )
+        .await
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains(crate::repair::ALLOW_REGISTERED_OUTPUT_FLAG),
+            "the override passed the guard: {message}"
+        );
+    }
+
+    /// Publication of a new rebuild directory enforces the caller's guard under the lock,
+    /// and the explicit override publishes.
+    #[test]
+    fn new_directory_publication_enforces_the_callers_registry() {
+        let directory = tempfile::tempdir().unwrap();
+        let staging = directory.path().join("staging");
+        fs::create_dir(&staging).unwrap();
+        let output = directory.path().join("assets");
+        let registry = registry_naming(&output, directory.path());
+        let lock = AssetLock::acquire_exclusive(&output).unwrap();
+        let error = publish_new_directory(&staging, &output, &lock, &registry).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(crate::repair::ALLOW_REGISTERED_OUTPUT_FLAG),
+            "refusal must name the override: {message}"
+        );
+        assert!(message.contains("registered pack"), "{message}");
+        // Nothing was published: the output does not exist and the staging folder is whole.
+        assert!(!output.exists());
+        assert!(staging.exists());
+        // The explicit override gets past the guard and publishes the new directory.
+        let override_registry = crate::repair::PackRegistry {
+            allow_registered_output: true,
+            ..registry
+        };
+        publish_new_directory(&staging, &output, &lock, &override_registry).unwrap();
+        assert!(output.exists());
+        assert!(!staging.exists());
     }
 
     /// Explicit invalidation regenerates every mask even when previous cell keys still match.
