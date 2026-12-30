@@ -339,7 +339,8 @@ fn collect_cleared_ctda_links(
 
 /// What the in-house reader dropped or cleared in the conditions of a record that is not a
 /// `PERK`. All conditions of the record count as one section, `None`, with `top_level` set when one
-/// was dropped, or when a damaged end is too short to tell which field it was.
+/// was dropped, when another dropped field held the lists apart or told their places, or when a
+/// damaged end is too short to tell which field it was.
 pub(crate) fn inhouse_rejected_conditions(
     raw_payload: &[u8],
     canonical: &RawRecord,
@@ -367,13 +368,13 @@ pub(crate) fn inhouse_rejected_conditions(
         return sections;
     }
     let (raw, truncated_tag, _) = extract_raw_subrecords(raw_payload);
-    let has_any_condition = raw.iter().any(|(tag, _)| is_condition(tag))
-        || canonical
-            .subrecords
-            .iter()
-            .any(|(tag, _)| is_condition(tag));
+    // Only the tags of the dropped fields are known, so all fields with such a tag count.
+    let authored: Vec<Subrecord> = raw
+        .iter()
+        .map(|(tag, data)| (tag.to_vec(), data.to_vec()))
+        .collect();
     sections.top_level = has_rejected_condition
-        || (!rejected_fields.is_empty() && has_any_condition)
+        || super::condition_lists::removal_moves_lists(&authored, rejected_fields)
         || (!payload_complete
             && (raw.iter().any(|(tag, _)| tag == b"CTDA")
                 || truncated_tag.is_none_or(|tag| is_condition(&tag))));

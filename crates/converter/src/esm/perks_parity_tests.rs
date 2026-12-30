@@ -997,6 +997,37 @@ fn a_cut_payload_leaves_the_conditions_unknown_unless_another_field_was_cut() {
     assert!(!top_level(b"", true));
 }
 
+/// A dropped field that is not a condition matters only when it stood in front of a condition list.
+#[test]
+fn a_dropped_field_leaves_the_conditions_known_unless_it_was_next_to_them() {
+    let canonical = super::records::RawRecord {
+        record_type: *b"QUST",
+        flags: 0,
+        form_id: 0x800,
+        subrecords: Vec::new(),
+        cell_form_id: None,
+        worldspace_form_id: None,
+        load_order: 0,
+    };
+    let condition = sub(b"CTDA", &[1; 32]);
+    let top_level = |payload: &[Vec<u8>], rejected: &[u8; 4]| {
+        let payload = payload.concat();
+        super::perks::inhouse_rejected_conditions(&payload, &canonical, &[*rejected], true, None)
+            .top_level
+    };
+    let quest = [
+        sub(b"QSDT", &[0]),
+        condition.clone(),
+        sub(b"CNAM", b"a\0"),
+        sub(b"NAM0", &[0; 3]),
+        sub(b"QSDT", &[0]),
+        condition,
+    ];
+    assert!(!top_level(&quest, b"NAM0"));
+    assert!(top_level(&quest, b"QSDT"));
+    assert!(top_level(&quest, b"CTDA"));
+}
+
 #[test]
 fn truncated_trailing_prke_records_omission_without_surviving_effect_block() {
     let mut raw_payload = perks::prefix(5);
