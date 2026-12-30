@@ -122,7 +122,8 @@ fn read_lists(connection: &Connection, owner: u32) -> rusqlite::Result<Vec<Condi
     let mut lists = Vec::new();
     let mut statement = connection.prepare_cached(
         "SELECT owner_kind, parent_index, after_tag, after_index, complete FROM condition_lists
-         WHERE owner_id = ?1
+         -- A tag without a number is a lost field that is no condition.
+         WHERE owner_id = ?1 AND (after_tag IS NULL OR after_index IS NOT NULL)
          UNION ALL
          SELECT 'PERK', 0, NULL, NULL, conditions_complete FROM perks WHERE id = ?1
          ORDER BY 1, 2",
@@ -586,7 +587,8 @@ impl<'a> EngineFacts<'a> {
         (self.record_type(quest)? == "QUST").then_some(FormId(quest))
     }
 
-    /// How a quest starts. `None` when the record is no quest or lost condition fields in conversion.
+    /// How a quest starts. `None` when the record is no quest, or when conversion lost its conditions
+    /// or a field that its start, stages or aliases need.
     pub(crate) fn quest_start(&self, quest: u32) -> Option<Rc<QuestStart>> {
         if let Some(known) = self.cache.quest_starts.borrow().get(&quest) {
             return known.clone();
@@ -608,7 +610,7 @@ impl<'a> EngineFacts<'a> {
         start
     }
 
-    /// Whether a record lost condition fields in conversion. `None` after an error of the database.
+    /// Whether a record lost condition fields, or a quest one that others are counted from. `None` after an error of the database.
     fn lost_conditions(&self, owner: u32, owner_kind: &str) -> Option<bool> {
         let incomplete = self
             .connection
@@ -3737,6 +3739,24 @@ mod tests {
         let connection = Connection::open_in_memory().unwrap();
         let error = load_lists(&connection, QUEST).unwrap_err();
         assert!(error.contains("older converter"), "{error}");
+    }
+
+    #[test]
+    fn a_quest_that_lost_a_field_keeps_its_conditions_but_has_no_known_start() {
+        const DAMAGED: u32 = 0x180;
+        let connection = pack();
+        insert(&connection, DAMAGED, "QUST", vec![(*b"DNAM", vec![0; 12])]);
+        let start = || EngineFacts::new(&connection, None, None).quest_start(DAMAGED);
+        let add = |row: &str| {
+            let row = format!("INSERT INTO condition_lists VALUES ({DAMAGED}, 'QUST', {row})");
+            connection.execute(&row, []).unwrap();
+        };
+        add("0, NULL, NULL, 1");
+        assert!(start().is_some());
+        add("2, 'ENAM', NULL, 0");
+        assert!(start().is_none());
+        let lists = load_lists(&connection, DAMAGED).unwrap();
+        assert!(matches!(&lists[..], [ConditionList { items: Some(_), .. }]));
     }
 
     #[test]
