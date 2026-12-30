@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -444,8 +445,14 @@ with module.lease(pathlib.Path(sys.argv[2])):
             self.ws.install(git_hook=True)
         hook = self.ws.common / "hooks/post-checkout"
         self.assertIn("removed environment/python.exe", hook.read_text())
+        # The tests can run with a Python that is not on PATH, so give the hook one to find.
+        names = self.base / "names"
+        names.mkdir()
+        interpreter = shlex.quote(Path(sys.executable).as_posix())
+        (names / "python3").write_bytes(f'#!/bin/sh\nexec {interpreter} "$@"\n'.encode())
         linked = self.base / "later checkout"
-        self.git("worktree", "add", "-qb", "later", str(linked))
+        with patch.dict(os.environ, {"PATH": f"{names}{os.pathsep}{os.environ['PATH']}"}):
+            self.git("worktree", "add", "-qb", "later", str(linked))
         self.assertEqual((linked / "AGENTS.md").read_text(), "shared storage policy")
 
     def test_git_hook_install_preserves_existing_hooks_and_hook_managers(self):

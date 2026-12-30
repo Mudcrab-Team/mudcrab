@@ -75,19 +75,20 @@ fn variant(changes: Vec<String>, id: String) -> Value {
     json!({"id": id, "schema": "create_tables", "changes": changes, "result": query_result(&connection)})
 }
 
-/// The Python to run: `PYTHON`, or the first name that starts a Python 3. Windows installs `python`
-/// and `py`, its `python3` can be a placeholder that only fails, and `python` can be a Python 2.
+/// The Python to run: `PYTHON`, or the first name that starts Python 3.7 or later, which the
+/// inventory script needs. Windows installs `python` and `py`, its `python3` can be a placeholder
+/// that only fails, and `python` can be an older one.
 fn python() -> std::ffi::OsString {
     std::env::var_os("PYTHON").unwrap_or_else(|| {
         ["python3", "python", "py"]
             .into_iter()
             .find(|name| {
                 Command::new(name)
-                    .args(["-c", "import sys; sys.exit(sys.version_info[0] != 3)"])
+                    .args(["-c", "import sys; sys.exit(sys.version_info < (3, 7))"])
                     .output()
                     .is_ok_and(|output| output.status.success())
             })
-            .expect("Python 3 is not installed; set PYTHON to its path")
+            .expect("Python 3.7 or later is not installed; set PYTHON to its path")
             .into()
     })
 }
