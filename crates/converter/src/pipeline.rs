@@ -483,7 +483,11 @@ impl AssetPipeline {
         // Hold the runtime lock before repair-journal recovery can write the pack,
         // and the distinct repair lock before directory recovery or publication.
         // Both guards remain alive through cache cleanup; publication reuses output_lock.
-        let ownership = Arc::new(crate::repair::OutputOwnership::acquire(&config.output_dir)?);
+        // The guard runs again under the locks, before either recovery writes the pack (#973).
+        let ownership = Arc::new(crate::repair::OutputOwnership::acquire_guarded(
+            &config.output_dir,
+            &provenance.registry,
+        )?);
         config.output_dir = ownership.output().to_path_buf();
         recover_interrupted_publication(&config.output_dir)?;
         let started = Instant::now();

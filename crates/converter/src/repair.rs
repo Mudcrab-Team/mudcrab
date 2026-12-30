@@ -103,6 +103,17 @@ impl OutputOwnership {
         Ok(ownership)
     }
 
+    /// [`Self::acquire`] with the registered-pack guard between locking and recovery, so a
+    /// pack registered after the caller's first check is refused before recovery copies or
+    /// removes any published file (#973).
+    pub fn acquire_guarded(output: &Path, registry: &PackRegistry) -> Result<Self> {
+        let ownership = Self::acquire_locked(output)?;
+        registry.check_output(output)?;
+        registry.check_output(ownership.output())?;
+        ownership.recover()?;
+        Ok(ownership)
+    }
+
     /// Acquires exclusive ownership without recovering an interrupted publication: it
     /// creates the parent directories and the sibling lock file, takes the lock and
     /// rejects symlink outputs. Recovery is a separate step ([`Self::recover`]) so a
@@ -2200,6 +2211,40 @@ mod tests {
         ownership.recover().unwrap();
         assert_eq!(fs::read_to_string(pack.join("a")).unwrap(), "original");
         assert!(!pack.join("new").exists());
+        assert!(!journal_path.exists());
+    }
+
+    #[test]
+    fn guarded_ownership_refuses_a_registered_pack_without_recovering_it() {
+        let root = tempfile::tempdir().unwrap();
+        let pack = root.path().join("pack");
+        write_pack(&pack);
+        // An interrupted publication that recovery would roll back.
+        let backup = root.path().join("backup");
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("a"), "original").unwrap();
+        fs::write(pack.join("a"), "repaired").unwrap();
+        let journal = PublicationJournal {
+            backup,
+            paths: vec![("a".into(), true)],
+        };
+        let journal_path = sibling_path(&pack, "repair-journal.json");
+        fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+        let registry = registry_naming(&pack, root.path());
+        let error = OutputOwnership::acquire_guarded(&pack, &registry)
+            .err()
+            .expect("a registered pack is refused");
+        assert!(
+            format!("{error:#}").contains(ALLOW_REGISTERED_OUTPUT_FLAG),
+            "{error:#}"
+        );
+        assert!(journal_path.exists());
+        assert_eq!(fs::read_to_string(pack.join("a")).unwrap(), "repaired");
+
+        // Control: without a registration the same call recovers.
+        OutputOwnership::acquire_guarded(&pack, &PackRegistry::default()).unwrap();
+        assert_eq!(fs::read_to_string(pack.join("a")).unwrap(), "original");
         assert!(!journal_path.exists());
     }
 
