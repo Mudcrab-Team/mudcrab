@@ -142,6 +142,11 @@ fn uastc_single_channel_bc4_checks_16_byte_source_blocks_and_outputs_8_byte_targ
 
 /// A linear RGB8 KTX2 with one mip level, described by its data format descriptor.
 fn rgb8_ktx2(width: u32, height: u32, depth: u32, level: &[u8]) -> Vec<u8> {
+    rgb8_mip_ktx2(width, height, depth, &[level])
+}
+
+/// A linear RGB8 KTX2 with the given mip levels, largest first.
+fn rgb8_mip_ktx2(width: u32, height: u32, depth: u32, levels: &[&[u8]]) -> Vec<u8> {
     let mut dfd_words: Vec<u32> = vec![
         4 + 72,                   // dfdTotalSize
         0,                        // vendorId 0 | descriptorType 0
@@ -156,7 +161,7 @@ fn rgb8_ktx2(width: u32, height: u32, depth: u32, level: &[u8]) -> Vec<u8> {
     }
     let dfd: Vec<u8> = dfd_words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let header_len = 80usize;
-    let dfd_offset = header_len + 24;
+    let dfd_offset = header_len + 24 * levels.len();
     let data_offset = (dfd_offset + dfd.len() + 15) & !15;
     let mut out = vec![0u8; data_offset];
     out[..12].copy_from_slice(b"\xABKTX 20\xBB\r\n\x1A\n");
@@ -166,18 +171,22 @@ fn rgb8_ktx2(width: u32, height: u32, depth: u32, level: &[u8]) -> Vec<u8> {
         (24, height),
         (28, depth),
         (36, 1), // faceCount
-        (40, 1), // levelCount
+        (40, levels.len() as u32),
         (48, dfd_offset as u32),
         (52, dfd.len() as u32),
     ] {
         out[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
-    out[header_len..header_len + 8].copy_from_slice(&(data_offset as u64).to_le_bytes());
-    for offset in [header_len + 8, header_len + 16] {
-        out[offset..offset + 8].copy_from_slice(&(level.len() as u64).to_le_bytes());
-    }
     out[dfd_offset..dfd_offset + dfd.len()].copy_from_slice(&dfd);
-    out.extend_from_slice(level);
+    for (index, level) in levels.iter().enumerate() {
+        let entry = header_len + 24 * index;
+        let offset = (out.len() as u64).to_le_bytes();
+        let length = (level.len() as u64).to_le_bytes();
+        out[entry..entry + 8].copy_from_slice(&offset);
+        out[entry + 8..entry + 16].copy_from_slice(&length);
+        out[entry + 16..entry + 24].copy_from_slice(&length);
+        out.extend_from_slice(level);
+    }
     out
 }
 
@@ -217,4 +226,26 @@ fn rgb8_oversized_header_returns_error_without_allocating_for_it() {
             Err(bevy::image::TextureError::InvalidData(_))
         ));
     }
+}
+
+#[test]
+fn rgb8_volume_mips_shrink_in_every_dimension() {
+    let top: Vec<u8> = (0..24).collect();
+    let image = load_rgb8(&rgb8_mip_ktx2(2, 2, 2, &[&top, &[90, 91, 92]])).unwrap();
+    assert_eq!(image.texture_descriptor.mip_level_count, 2);
+    let expected: Vec<u8> = top
+        .chunks(3)
+        .chain([&[90u8, 91, 92][..]])
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+        .collect();
+    assert_eq!(image.data, Some(expected));
+}
+
+#[test]
+fn rgb8_short_later_mip_returns_error() {
+    let result = load_rgb8(&rgb8_mip_ktx2(2, 2, 2, &[&[0; 24], &[0; 2]]));
+    assert!(matches!(
+        result,
+        Err(bevy::image::TextureError::InvalidData(_))
+    ));
 }
