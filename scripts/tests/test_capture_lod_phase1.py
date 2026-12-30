@@ -38,6 +38,7 @@ if arg("-p") == "engine":
 """
 
 
+@unittest.skipIf(os.name == "nt", "the capture script and its fixtures need Linux")
 class Phase1CaptureTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

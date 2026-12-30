@@ -12,6 +12,13 @@ import tempfile
 import textwrap
 import unittest
 
+try:
+    from .host_support import bash, symlink
+except ImportError:
+    # Run as a file. Isolated mode leaves the folder of the file out of the path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from host_support import bash, symlink
+
 
 SPEC = importlib.util.spec_from_file_location(
     "check_retail_claims",
@@ -135,6 +142,7 @@ class ClaimTests(unittest.TestCase):
         self.repo.write("docs/specs/example.md", "# Example\n\nRetail does Y.\n")
         self.assert_unread("docs/specs/example.md")
 
+    @unittest.skipIf(os.name == "nt", "Windows allows no line break in a file name")
     def test_path_with_a_newline_is_quoted_in_the_message(self):
         self.repo.write("docs/odd\nname.md", "# Odd\n")
         self.repo.commit("odd name")
@@ -1051,7 +1059,13 @@ class StandInTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("cannot read baseline", err)
 
+    def require_shell_stubs(self):
+        if os.name == "nt":
+            # Windows would pass over the stub, start the real `gh` and ask GitHub.
+            self.skipTest("the gh stub is a shell script, which Windows cannot execute")
+
     def gh_stub(self, state, assignees=None, log=None):
+        self.require_shell_stubs()
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         script = Path(directory.name) / "gh"
@@ -1138,6 +1152,7 @@ class StandInTests(unittest.TestCase):
         self.assertNotIn("-R", calls[0])
 
     def test_check_issues_distinct_repositories_do_not_share_the_cache(self):
+        self.require_shell_stubs()
         url = "https://github.com/other/project/issues/900"
         self.repo.write(
             "crates/engine/src/a.rs",
@@ -1179,7 +1194,7 @@ class StandInTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         git = shutil.which("git")
         self.assertIsNotNone(git)
-        (Path(directory.name) / "git").symlink_to(git)
+        symlink(Path(directory.name) / "git", git)
         code, _, err = self.check(self.repo.run(
             "--check-issues", env={"PATH": directory.name}
         ))
@@ -1187,6 +1202,7 @@ class StandInTests(unittest.TestCase):
         self.assertIn("gh is not installed", err)
 
     def test_check_issues_gh_error_exits_two(self):
+        self.require_shell_stubs()
         self.repo.write("crates/engine/src/x.rs", self.MARKER + "fn main() {}\n")
         self.repo.commit("marker with a failing gh client")
         directory = tempfile.TemporaryDirectory()
@@ -1377,7 +1393,7 @@ class WorkflowTests(unittest.TestCase):
             repo = Path(directory)
             run_git(repo, "init", "-q")
             result = subprocess.run(
-                ["bash", "-c", retail_claim_step_script()],
+                [bash(), "-c", retail_claim_step_script()],
                 cwd=repo,
                 text=True,
                 capture_output=True,

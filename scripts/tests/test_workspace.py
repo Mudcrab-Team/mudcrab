@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -12,6 +13,13 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+
+try:
+    from .host_support import symlink
+except ImportError:
+    # Run as a file. Isolated mode leaves the folder of the file out of the path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from host_support import symlink
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "workspace.py"
@@ -129,6 +137,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch.object(workspace.subprocess, "run", side_effect=OSError("missing")):
             self.assertFalse(workspace.Workspace.sccache_server_uses("/fake/sccache", {}, cache))
 
+    @unittest.skipIf(os.name == "nt", "Windows has no priority tool to put before the command")
     def test_builds_and_tests_run_at_low_priority(self):
         prefix = workspace.Workspace.low_priority_prefix()
         self.assertTrue(prefix, "no priority tool found")
@@ -315,7 +324,7 @@ with module.lease(pathlib.Path(sys.argv[2])):
         original = self.base / "original"
         original.write_bytes(b"12345")
         os.link(original, self.base / "hardlink")
-        (self.base / "symlink").symlink_to(original)
+        symlink(self.base / "symlink", original)
         seen = set()
         first = workspace.inventory(original, seen)
         second = workspace.inventory(self.base / "hardlink", seen)
@@ -387,7 +396,7 @@ with module.lease(pathlib.Path(sys.argv[2])):
         build = self.managed()
         external = self.base / "retained"
         external.mkdir()
-        (build / "outside").symlink_to(external, target_is_directory=True)
+        symlink(build / "outside", external, target_is_directory=True)
         idle = subprocess.CompletedProcess([], 1, "", "")
         with patch.object(workspace.shutil, "which", return_value="lsof"), patch.object(workspace.subprocess, "run", return_value=idle):
             self.assertEqual(self.ws.prune(7, True)[0]["status"], "held: scan errors or symlinks")
@@ -440,6 +449,24 @@ with module.lease(pathlib.Path(sys.argv[2])):
         hook = self.ws.common / "hooks/post-checkout"
         self.assertTrue(os.access(hook, os.X_OK))
         self.assertIn(str(self.store), hook.read_text())
+
+    @unittest.skipUnless(os.name == "nt", "only the Windows hook looks for an interpreter")
+    def test_installed_git_hook_works_after_its_interpreter_is_removed(self):
+        (self.repo / "AGENTS.md").write_text("shared storage policy")
+        removed = str(self.base / "removed environment/python.exe")
+        with patch.object(workspace.sys, "executable", removed):
+            self.ws.install(git_hook=True)
+        hook = self.ws.common / "hooks/post-checkout"
+        self.assertIn("removed environment/python.exe", hook.read_text())
+        # The tests can run with a Python that is not on PATH, so give the hook one to find.
+        names = self.base / "names"
+        names.mkdir()
+        interpreter = shlex.quote(Path(sys.executable).as_posix())
+        (names / "python3").write_bytes(f'#!/bin/sh\nexec {interpreter} "$@"\n'.encode())
+        linked = self.base / "later checkout"
+        with patch.dict(os.environ, {"PATH": f"{names}{os.pathsep}{os.environ['PATH']}"}):
+            self.git("worktree", "add", "-qb", "later", str(linked))
+        self.assertEqual((linked / "AGENTS.md").read_text(), "shared storage policy")
 
     def test_git_hook_install_preserves_existing_hooks_and_hook_managers(self):
         hook = self.ws.common / "hooks/post-checkout"

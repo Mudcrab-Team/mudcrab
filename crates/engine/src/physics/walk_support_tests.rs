@@ -1101,7 +1101,8 @@ fn all_rapier_body_position_propagations_refresh_broad_phase() {
                             .strip_prefix(Path::new(env!("CARGO_MANIFEST_DIR")))
                             .unwrap_or(&path)
                             .display()
-                            .to_string();
+                            .to_string()
+                            .replace('\\', "/");
                         callers.push(format!("{rel}:{}", index + 1));
                     }
                 }
