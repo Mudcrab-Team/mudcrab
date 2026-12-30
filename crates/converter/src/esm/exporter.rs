@@ -1159,6 +1159,11 @@ fn export_records(
         } else if order.is_none() {
             tx.prepare_cached("DELETE FROM subset_nonplacement_deletions WHERE form_id=?1")?
                 .execute([form_id])?;
+            if (1..0x800).contains(&form_id) && !super::is_placed_record_type(&record.record_type) {
+                // The placement that this record replaces is gone, but the number is in use again.
+                tx.prepare_cached("DELETE FROM subset_placement_deletions WHERE form_id=?1")?
+                    .execute([form_id])?;
+            }
             if target_changed && !super::is_placed_record_type(&record.record_type) {
                 if link_target {
                     available_link_targets.insert(form_id);
@@ -1216,6 +1221,10 @@ fn export_records(
         if has_condition_tables && order.is_none() {
             // Also for a `PERK`, which can replace a record of another type.
             crate::esm::condition_lists::delete_record(&tx, form_id)?;
+        }
+        if has_perk_tables && order.is_none() && record.record_type != *b"PERK" {
+            // The other way round: this record can replace a `PERK`.
+            crate::esm::perks::delete_record(&tx, form_id)?;
         }
         if has_condition_tables && record.record_type != *b"PERK" {
             crate::esm::condition_lists::insert_record(
@@ -5404,6 +5413,56 @@ mod tests {
         assert_eq!(condition_links(&db)[3], None);
         export(quest_with_condition(560, [0, 0, 0, 0x702]));
         assert_eq!(condition_links(&db)[3], Some(0x702));
+    }
+
+    #[test]
+    fn a_record_with_the_low_id_of_a_deleted_placement_is_a_target_again() {
+        let db = Connection::open_in_memory().unwrap();
+        create_tables(&db).unwrap();
+        let export = |record: RawRecord| {
+            export_to_db(&db, &[(record.form_id, record)].into()).unwrap();
+        };
+        let mut placement = reference(0x700, 0x100, 0x500, [0.0; 3], [0.0; 3]);
+        export(placement.clone());
+        placement.flags = 0x20;
+        export(placement);
+        // HasKeyword.
+        let quest = || quest_with_condition(560, [0, 0x700, 0, 0]);
+        export(quest());
+        assert_eq!(condition_links(&db)[1], None);
+        export(record(0x700, b"KYWD", None, None, Vec::new()));
+        assert_eq!(condition_links(&db)[1], Some(0x700));
+        // Another export of the owner asks for the stored target.
+        export(quest());
+        assert_eq!(condition_links(&db)[1], Some(0x700));
+    }
+
+    #[test]
+    fn a_quest_that_replaces_a_perk_leaves_no_perk_rows() {
+        let db = Connection::open_in_memory().unwrap();
+        create_tables(&db).unwrap();
+        let export = |record: RawRecord| {
+            export_to_db(&db, &[(record.form_id, record)].into()).unwrap();
+        };
+        let rows = || -> (i64, i64) {
+            db.query_row(
+                "SELECT (SELECT count(*) FROM perks),
+                        (SELECT count(*) FROM record_conditions WHERE owner_kind='PERK')",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        let quest = quest_with_condition(560, [0; 4]);
+        let perk = RawRecord {
+            record_type: *b"PERK",
+            ..quest.clone()
+        };
+        export(perk);
+        assert_eq!(rows(), (1, 1));
+        export(quest);
+        assert_eq!(rows(), (0, 0));
+        assert_eq!(condition_links(&db), [None; 4]);
     }
 
     #[test]

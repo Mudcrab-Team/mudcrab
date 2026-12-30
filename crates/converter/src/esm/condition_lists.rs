@@ -369,10 +369,7 @@ fn remember_unresolved(
 
 /// Whether leaving out the subrecords that `removed` names joins what follows them to the condition
 /// list in front, so that two lists, or a list and a stray text, would look like one list.
-pub(crate) fn removal_joins_lists(
-    subrecords: &[Subrecord],
-    removed: impl Fn(usize) -> bool,
-) -> bool {
+fn removal_joins_lists(subrecords: &[Subrecord], removed: impl Fn(usize) -> bool) -> bool {
     let mut after_condition = false;
     let mut gap = false;
     for (index, (tag, _)) in subrecords.iter().enumerate() {
@@ -390,17 +387,19 @@ pub(crate) fn removal_joins_lists(
     false
 }
 
-/// Whether leaving out every subrecord with one of these tags changes where a condition list starts:
-/// it joins two lists, or takes away the subrecord that names the place of a list.
-pub(crate) fn removal_moves_lists(subrecords: &[Subrecord], removed: &[[u8; 4]]) -> bool {
-    let is_removed = |tag: &[u8]| removed.iter().any(|removed| removed == tag);
-    let loses_place = subrecords.windows(2).any(|pair| {
+/// Whether leaving out the subrecords that `removed` names changes where a condition list starts: it
+/// joins two lists, or takes away the subrecord that names the place of a list.
+pub(crate) fn removal_moves_lists(
+    subrecords: &[Subrecord],
+    removed: impl Fn(usize) -> bool,
+) -> bool {
+    let loses_place = subrecords.windows(2).enumerate().any(|(index, pair)| {
         let [(before, _), (tag, _)] = pair else {
             return false;
         };
-        tag.as_slice() == b"CTDA" && !is_condition_tag(before) && is_removed(before)
+        is_condition_tag(tag) && !is_condition_tag(before) && removed(index) && !removed(index + 1)
     });
-    loses_place || removal_joins_lists(subrecords, |index| is_removed(&subrecords[index].0))
+    loses_place || removal_joins_lists(subrecords, removed)
 }
 
 /// Remove the stored lists of a record. `PERK` rows belong to the perk writer and stay.
@@ -775,16 +774,27 @@ mod tests {
     #[test]
     fn a_removed_field_moves_only_the_lists_next_to_it() {
         let quest = two_stage_quest();
+        let moves = |subrecords: &[Subrecord], tag: &[u8]| {
+            removal_moves_lists(subrecords, |index| subrecords[index].0 == tag)
+        };
         // `QSDT` is in front of the second list. `NEXT` is alone between other fields.
-        assert!(removal_moves_lists(&quest.subrecords, &[*b"QSDT"]));
-        assert!(!removal_moves_lists(&quest.subrecords, &[*b"NEXT"]));
-        assert!(!removal_moves_lists(&quest.subrecords, &[*b"NAM0"]));
+        assert!(moves(&quest.subrecords, b"QSDT"));
+        assert!(!moves(&quest.subrecords, b"NEXT"));
+        assert!(!moves(&quest.subrecords, b"NAM0"));
         let between = [
             in_faction(FACTION),
             field(b"NEXT", &[]),
             in_faction(FACTION),
         ];
-        assert!(removal_moves_lists(&between, &[*b"NEXT"]));
+        assert!(moves(&between, b"NEXT"));
+        // Without the field in front, the list would seem to follow the one before that.
+        let unknown = [
+            field(b"DNAM", &[]),
+            field(b"ZZZZ", &[]),
+            in_faction(FACTION),
+        ];
+        assert!(moves(&unknown, b"ZZZZ"));
+        assert!(!moves(&unknown, b"DNAM"));
     }
 
     #[test]

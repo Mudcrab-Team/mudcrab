@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS info_topics (
 CREATE INDEX IF NOT EXISTS idx_info_topics_topic ON info_topics(topic_id, position);
 ";
 
+/// Stands for a previous line that is gone. No line has this ID, so its followers go to the end.
+const GONE: u32 = u32::MAX;
+
 /// The topic of each line, and the position of the line in it. The fields of the lines are in `master`:
 /// by now the decoded records have given theirs away.
 pub(crate) fn places(
@@ -55,7 +58,10 @@ pub(crate) fn places(
             .and_then(|(_, data)| data.as_slice().try_into().ok())
             .map(u32::from_le_bytes)
             // A link to a line that is gone reads as 0 too, but it does not mean the first place.
-            .filter(|previous| *previous != 0 || !names_a_line(&record.raw_payload));
+            .map(|previous| match previous {
+                0 if names_a_line(&record.raw_payload) => GONE,
+                previous => previous,
+            });
         topics
             .entry(topic)
             .or_default()
@@ -73,10 +79,10 @@ pub(crate) fn places(
     places
 }
 
-/// Whether the plugin itself stored a line in the `PNAM` of this one.
+/// Whether the plugin itself stored a line in the `PNAM` of this one. Damage after that field does not
+/// change the answer: the reader keeps the fields in front of it too.
 fn names_a_line(payload: &[u8]) -> bool {
-    // silent-ok: a payload that cannot be read tells nothing, so the decoded link counts.
-    let fields = super::extractors::extract_subrecords(payload).unwrap_or_default();
+    let (fields, ..) = super::perks::extract_raw_subrecords(payload);
     let previous = fields.iter().find(|(tag, _)| tag == b"PNAM");
     previous.is_some_and(|(_, data)| data.len() == 4 && data.iter().any(|byte| *byte != 0))
 }
@@ -256,7 +262,7 @@ pub(crate) fn refresh(tx: &Transaction<'_>, changed: &[u32]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::in_order;
+    use super::{GONE, in_order, names_a_line};
 
     #[test]
     fn lines_without_a_previous_line_keep_the_order_of_the_plugins() {
@@ -278,5 +284,17 @@ mod tests {
         let lines = vec![(1, Some(77)), (2, None), (3, Some(1))];
         assert_eq!(in_order(lines), [2, 1, 3]);
         assert_eq!(in_order(vec![(1, Some(2)), (2, Some(1))]), [1, 2]);
+        assert_eq!(in_order(vec![(1, Some(GONE)), (2, None)]), [2, 1]);
+    }
+
+    #[test]
+    fn damage_after_the_previous_line_does_not_hide_it() {
+        let mut payload = b"PNAM\x04\x00\x07\x00\x00\x00".to_vec();
+        assert!(names_a_line(&payload));
+        payload.extend(b"NAM1\xff\x00a");
+        assert!(names_a_line(&payload));
+        payload[6] = 0;
+        assert!(!names_a_line(&payload));
+        assert!(!names_a_line(b"PNAM\x04\x00\x07"));
     }
 }
