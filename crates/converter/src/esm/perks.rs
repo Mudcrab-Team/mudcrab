@@ -409,9 +409,10 @@ pub(crate) fn inhouse_rejected_conditions(
         .iter()
         .any(|(tag, data)| tag.as_slice() == b"CTDA" && has_zero_ctda_link(data));
     let has_rejected_condition = rejected_fields.iter().any(|tag| is_condition(tag));
-    // Opaque fields stay out of the runtime projection, so one between two lists would join them.
+    // Opaque fields stay out of the runtime projection, so one between two lists would join them, and
+    // one in front of a list would leave the list with another place.
     if omitted.is_some_and(|omitted| {
-        super::condition_lists::removal_joins_lists(&canonical.subrecords, |index| {
+        super::condition_lists::removal_moves_lists(&canonical.subrecords, |index| {
             omitted.contains(&index)
         })
     }) {
@@ -428,7 +429,9 @@ pub(crate) fn inhouse_rejected_conditions(
         .map(|(tag, data)| (tag.to_vec(), data.to_vec()))
         .collect();
     sections.top_level = has_rejected_condition
-        || super::condition_lists::removal_moves_lists(&authored, rejected_fields)
+        || super::condition_lists::removal_moves_lists(&authored, |index| {
+            rejected_fields.iter().any(|tag| *tag == *authored[index].0)
+        })
         || (!payload_complete
             && (raw.iter().any(|(tag, _)| tag == b"CTDA")
                 || truncated_tag.is_none_or(|tag| is_condition(&tag))));
@@ -709,6 +712,27 @@ fn first_block_subrecord<'a>(block: &'a [Subrecord], tag: &[u8; 4]) -> Option<&'
         .map(|(_, payload)| payload.as_slice())
 }
 
+/// Remove the rows of a record that is no longer a `PERK`.
+pub(crate) fn delete_record(tx: &Transaction<'_>, perk_id: u32) -> Result<()> {
+    delete_parts(tx, perk_id)?;
+    tx.prepare_cached("DELETE FROM perks WHERE id=?1")?
+        .execute([perk_id])?;
+    Ok(())
+}
+
+/// Remove the effects and conditions of a perk.
+fn delete_parts(tx: &Transaction<'_>, perk_id: u32) -> Result<()> {
+    tx.prepare_cached("DELETE FROM perk_effects WHERE perk_id=?1")?
+        .execute([perk_id])?;
+    tx.prepare_cached("DELETE FROM perk_entry_points WHERE perk_id=?1")?
+        .execute([perk_id])?;
+    tx.prepare_cached(
+        "DELETE FROM record_conditions WHERE owner_id=?1 AND owner_kind IN ('PERK', 'PERK_EFFECT')",
+    )?
+    .execute([perk_id])?;
+    Ok(())
+}
+
 /// Writes the `perks`, `perk_effects`, `perk_entry_points`, and `record_conditions` rows for
 /// one winning `PERK` record (projected with unresolved localized text cleared, alongside its
 /// `canonical` winning record), recording undecodable effects in `omissions`.
@@ -722,18 +746,9 @@ pub(crate) fn insert_record(
     omissions: &mut ProjectionOmissions,
 ) -> Result<()> {
     let perk_id = record.form_id;
-    tx.prepare_cached("DELETE FROM perk_effects WHERE perk_id=?1")?
-        .execute([perk_id])?;
-    tx.prepare_cached("DELETE FROM perk_entry_points WHERE perk_id=?1")?
-        .execute([perk_id])?;
-    tx.prepare_cached(
-        "DELETE FROM record_conditions WHERE owner_id=?1 AND owner_kind IN ('PERK', 'PERK_EFFECT')",
-    )?
-    .execute([perk_id])?;
+    delete_parts(tx, perk_id)?;
     if record.is_deleted() {
-        tx.prepare_cached("DELETE FROM perks WHERE id=?1")?
-            .execute([perk_id])?;
-        return Ok(());
+        return delete_record(tx, perk_id);
     }
 
     let (top_subs, effect_blocks) = split_perk_sections(&record.subrecords);
