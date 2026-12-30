@@ -1011,10 +1011,9 @@ impl<'a> EngineFacts<'a> {
         let (one, two) = (actor(reference)?, actor(other)?);
         let mut known = self.cache.relationships.borrow_mut();
         let known = known.get_or_insert_with(|| self.read_relationships());
-        if known.incomplete {
-            return None;
-        }
-        Some(known.pairs.get(&(one.min(two), one.max(two))).copied())
+        let pair = known.pairs.get(&(one.min(two), one.max(two))).copied();
+        // A pair that was read counts. A missing one can be in a record that was not.
+        (pair.is_some() || !known.incomplete).then_some(pair)
     }
 
     fn matches_association(
@@ -5218,6 +5217,35 @@ mod tests {
         assert_eq!(facts.parent_role(FormId(OUTSIDE), FormId(INSIDE)), None);
         assert_eq!(facts.lowest_relationship_rank(FormId(OUTSIDE)), None);
         assert!(!facts.take_faults().is_empty());
+    }
+
+    #[test]
+    fn a_broken_relationship_leaves_the_others_known() {
+        let connection = pack();
+        let relationship = [link(WOMAN), link(COPY), vec![1, 0, 0, 0], link(0)].concat();
+        insert(&connection, 0x195, "RELA", vec![(*b"DATA", relationship)]);
+        insert(&connection, 0x196, "RELA", vec![(*b"DATA", vec![1])]);
+        insert(&connection, 0x197, "NPC_", vec![(*b"ACBS", acbs(false, 0))]);
+        connection
+            .execute_batch(
+                "INSERT INTO \"references\" (id, cell_id, base_form_id) VALUES (768, 40, 407);",
+            )
+            .unwrap();
+        for (reference, base) in [(INSIDE, WOMAN), (OUTSIDE, COPY)] {
+            connection
+                .execute(
+                    "UPDATE \"references\" SET base_form_id = ?1 WHERE id = ?2",
+                    [base, reference],
+                )
+                .unwrap();
+        }
+        let facts = EngineFacts::new(&connection, None, None);
+        let [woman, copy, stranger] = [INSIDE, OUTSIDE, 768].map(FormId);
+        assert_eq!(facts.relationship_rank(woman, copy), Some(3));
+        assert_eq!(facts.has_association(woman, copy, None), Some(false));
+        // Their record can be the broken one.
+        assert_eq!(facts.relationship_rank(woman, stranger), None);
+        assert_eq!(facts.has_association(woman, stranger, None), None);
     }
 
     #[test]
