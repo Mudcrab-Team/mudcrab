@@ -1913,12 +1913,15 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             }
             ConditionFunction::Activity(activity) => {
                 // A question about something in particular needs to name it.
-                let about = match activity {
-                    Activity::Killer | Activity::FurnitureReference => Some(reference(game, call)?),
-                    Activity::FurnitureObject | Activity::CombatTargetKeyword => {
-                        Some(record(call, 0)?)
-                    }
-                    _ => None,
+                let about = if matches!(activity, Activity::Killer | Activity::FurnitureReference) {
+                    Some(reference(game, call)?)
+                } else if matches!(
+                    activity,
+                    Activity::FurnitureObject | Activity::CombatTargetKeyword
+                ) {
+                    Some(record(call, 0)?)
+                } else {
+                    None
                 };
                 if let Some(about) = about {
                     return fact(
