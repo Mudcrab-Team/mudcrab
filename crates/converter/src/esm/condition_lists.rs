@@ -367,8 +367,8 @@ fn remember_unresolved(
     Ok(())
 }
 
-/// Whether leaving out the subrecords that `removed` names puts two condition lists next to each
-/// other, so that they would look like one.
+/// Whether leaving out the subrecords that `removed` names joins what follows them to the condition
+/// list in front, so that two lists, or a list and a stray text, would look like one list.
 pub(crate) fn removal_joins_lists(
     subrecords: &[Subrecord],
     removed: impl Fn(usize) -> bool,
@@ -380,13 +380,27 @@ pub(crate) fn removal_joins_lists(
             gap |= !is_condition_tag(tag);
             continue;
         }
-        if gap && after_condition && tag.as_slice() == b"CTDA" {
+        let condition = is_condition_tag(tag);
+        if gap && after_condition && condition {
             return true;
         }
-        after_condition = is_condition_tag(tag);
+        after_condition = condition;
         gap = false;
     }
     false
+}
+
+/// Whether leaving out every subrecord with one of these tags changes where a condition list starts:
+/// it joins two lists, or takes away the subrecord that names the place of a list.
+pub(crate) fn removal_moves_lists(subrecords: &[Subrecord], removed: &[[u8; 4]]) -> bool {
+    let is_removed = |tag: &[u8]| removed.iter().any(|removed| removed == tag);
+    let loses_place = subrecords.windows(2).any(|pair| {
+        let [(before, _), (tag, _)] = pair else {
+            return false;
+        };
+        tag.as_slice() == b"CTDA" && !is_condition_tag(before) && is_removed(before)
+    });
+    loses_place || removal_joins_lists(subrecords, |index| is_removed(&subrecords[index].0))
 }
 
 /// Remove the stored lists of a record. `PERK` rows belong to the perk writer and stay.
@@ -428,9 +442,10 @@ pub(crate) fn insert_record(
             owner_id,
             format!("{owner_kind} {owner_id:08X}: the reader dropped a condition field"),
         );
-        if runs.is_empty() {
-            return insert_list(tx, owner_id, &owner_kind, 0, None, false);
-        }
+        // A lost list left no place behind. Without this row, what it belonged to would look as if
+        // it never had conditions.
+        let place = sql_index(runs.len())?;
+        insert_list(tx, owner_id, &owner_kind, place, None, false)?;
     }
     for (index, run) in runs.iter().enumerate() {
         let parent_index = sql_index(index)?;
@@ -635,9 +650,14 @@ mod tests {
             ..PerkRejectedSections::default()
         };
         let (lists, conditions, _) = export(&two_stage_quest(), Some(&rejected));
+        // The last one stands for a list that was lost with its place.
         assert_eq!(
-            lists.iter().map(|list| list.3).collect::<Vec<_>>(),
-            [false, false]
+            lists,
+            [
+                (0, Some("DNAM".to_owned()), Some(0), false),
+                (1, Some("QSDT".to_owned()), Some(1), false),
+                (2, None, None, false),
+            ]
         );
         assert!(conditions.is_empty());
         // No condition is left, but the record had one.
@@ -686,12 +706,43 @@ mod tests {
                 1,
                 false,
             ),
+            // A text between the removed field and the next condition does not keep them apart.
+            (
+                vec![condition(), gap(), field(b"CIS1", b"a\0"), condition()],
+                1,
+                true,
+            ),
+            (
+                vec![condition(), gap(), field(b"CIS2", b"a\0"), condition()],
+                1,
+                true,
+            ),
+            (
+                vec![condition(), gap(), field(b"DNAM", &[0]), condition()],
+                1,
+                false,
+            ),
         ] {
             assert_eq!(
                 removal_joins_lists(&subrecords, |index| index == removed),
                 joined
             );
         }
+    }
+
+    #[test]
+    fn a_removed_field_moves_only_the_lists_next_to_it() {
+        let quest = two_stage_quest();
+        // `QSDT` is in front of the second list. `NEXT` is alone between other fields.
+        assert!(removal_moves_lists(&quest.subrecords, &[*b"QSDT"]));
+        assert!(!removal_moves_lists(&quest.subrecords, &[*b"NEXT"]));
+        assert!(!removal_moves_lists(&quest.subrecords, &[*b"NAM0"]));
+        let between = [
+            in_faction(FACTION),
+            field(b"NEXT", &[]),
+            in_faction(FACTION),
+        ];
+        assert!(removal_moves_lists(&between, &[*b"NEXT"]));
     }
 
     #[test]

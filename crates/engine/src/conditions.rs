@@ -1100,7 +1100,8 @@ impl<'a> EngineFacts<'a> {
             if !seen.insert(record) {
                 continue;
             }
-            if self.record_type(record).as_deref() != Some("LVLI") {
+            // Without its record nobody knows whether the entry is a list.
+            if self.record_type(record)? != "LVLI" {
                 items.insert(record);
                 continue;
             }
@@ -1305,16 +1306,25 @@ impl<'a> EngineFacts<'a> {
         Some(effects.into_iter().filter_map(named).collect())
     }
 
-    /// Whether an ability with an effect of this kind works on an actor. `None` when a quest or a
-    /// leveled list may have given it one, and when only an effect with conditions matches.
-    fn has_effect(&self, reference: FormId, wanted: impl Fn(u32) -> Option<bool>) -> Option<bool> {
+    /// Whether an ability with an effect of this kind is on an actor. `None` when a quest or a
+    /// leveled list may have given it one. An effect with conditions is there also while they fail,
+    /// so `conditional` tells what a match with one means: `None` when the question is whether it
+    /// works.
+    fn has_effect(
+        &self,
+        reference: FormId,
+        conditional: Option<bool>,
+        wanted: impl Fn(u32) -> Option<bool>,
+    ) -> Option<bool> {
         let mut known = self.known_spells(reference)?;
         known.extend(self.perk_abilities(reference)?);
         let gives = |spell: u32| {
             let mut open = false;
-            for (effect, conditional) in self.ability_effects(spell)? {
+            for (effect, has_conditions) in self.ability_effects(spell)? {
                 match wanted(effect) {
-                    Some(true) if !conditional => return Some(true),
+                    Some(true) if !has_conditions || conditional == Some(true) => {
+                        return Some(true);
+                    }
                     Some(false) => {}
                     Some(true) | None => open = true,
                 }
@@ -2010,7 +2020,8 @@ impl GameState for EngineFacts<'_> {
         if !self.is_actor(reference)? {
             return None;
         }
-        self.has_effect(reference, |effect| {
+        // Creation Kit wiki, HasMagicEffectKeyword: an effect counts also while its conditions fail.
+        self.has_effect(reference, Some(true), |effect| {
             let keywords = self.fields(effect, "MGEF")?.links(b"KWDA");
             Some(keywords.contains(&keyword.0))
         })
@@ -2343,7 +2354,8 @@ impl GameState for EngineFacts<'_> {
     // Nobody wears or drinks anything.
     fn actor_value(&self, reference: FormId, value: i32) -> Option<f32> {
         let base = self.base_actor_value(reference, value)?;
-        let changed = self.has_effect(reference, |effect| self.changes_value(effect, value))?;
+        let changed =
+            self.has_effect(reference, None, |effect| self.changes_value(effect, value))?;
         let added = self
             .scripts
             .map_or(0.0, |scripts| scripts.actor_modifier(reference.0, value));
@@ -2375,7 +2387,7 @@ impl GameState for EngineFacts<'_> {
         if !self.is_actor(reference)? {
             return None;
         }
-        self.has_effect(reference, |other| Some(other == effect.0))
+        self.has_effect(reference, None, |other| Some(other == effect.0))
     }
 
     // The engine runs no packages yet.
@@ -3670,6 +3682,38 @@ mod tests {
                 answer,
                 "{reference:X} {effect:X}"
             );
+        }
+        // The keyword of an effect counts also while the conditions of the effect fail.
+        insert(&connection, ALWAYS, "MGEF", vec![(*b"KWDA", link(VOICE))]);
+        insert(&connection, SOMETIMES, "MGEF", vec![(*b"KWDA", link(NORD))]);
+        let facts = EngineFacts::new(&connection, None, None);
+        for (reference, keyword, answer) in [
+            (INSIDE, NORD, Some(true)),
+            (INSIDE, WOMAN, Some(false)),
+            (OUTSIDE, VOICE, Some(true)),
+            (OUTSIDE, NORD, Some(false)),
+        ] {
+            assert_eq!(
+                facts.has_magic_effect_keyword(FormId(reference), FormId(keyword)),
+                answer,
+                "{reference:X} {keyword:X}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_inventory_with_an_entry_without_a_record_stays_unknown() {
+        let connection = pack_with_items();
+        let entry = |id: u32| [link(id), link(1)].concat();
+        let chest = vec![(*b"CNTO", entry(KEY)), (*b"CNTO", entry(0x7777))];
+        connection
+            .execute("DELETE FROM records WHERE form_id = ?1", [CHEST])
+            .unwrap();
+        insert(&connection, CHEST, "CONT", chest);
+        let facts = EngineFacts::new(&connection, None, None);
+        // The missing record can be a list that holds any of them.
+        for item in [KEY, GEM] {
+            assert_eq!(facts.start_items(FormId(IN_CHEST), FormId(item)), None);
         }
     }
 
