@@ -2044,7 +2044,7 @@ fn remap_record_form_ids(
         sections.cleared_condition_links = cleared_condition_links;
         (!sections.is_empty()).then_some(sections)
     } else if record_type != *b"PERK"
-        && condition_lists::removal_joins_lists(&record.subrecords, |index| {
+        && condition_lists::removal_moves_lists(&record.subrecords, |index| {
             malformed_subrecords.binary_search(&index).is_ok()
         })
     {
