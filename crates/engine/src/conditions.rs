@@ -2812,6 +2812,12 @@ impl GameState for EngineFacts<'_> {
         known.then_some(0.0)
     }
 
+    // The engine reads no killer, no furniture in use and no keyword of a target. What it knows is
+    // that none of them can be there, and that is the same answer for each of them.
+    fn activity_with(&self, reference: FormId, activity: Activity, _: FormId) -> Option<f32> {
+        self.activity(reference, activity)
+    }
+
     fn sitting(&self, reference: FormId) -> Option<u8> {
         self.is_actor(reference)?.then_some(0)
     }

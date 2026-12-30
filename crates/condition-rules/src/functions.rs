@@ -883,6 +883,17 @@ pub trait GameState {
         None
     }
 
+    /// The same for a question about one other reference or record: the victim, the furniture or
+    /// the keyword of the target.
+    fn activity_with(
+        &self,
+        _reference: FormId,
+        _activity: Activity,
+        _about: FormId,
+    ) -> Option<f32> {
+        None
+    }
+
     /// The current weather. During a change it is the new one.
     fn weather(&self) -> Option<FormId> {
         None
@@ -1902,14 +1913,18 @@ impl<G: GameState + ?Sized> Facts for Functions<'_, G> {
             }
             ConditionFunction::Activity(activity) => {
                 // A question about something in particular needs to name it.
-                if matches!(activity, Activity::Killer | Activity::FurnitureReference) {
-                    reference(game, call)?;
-                }
-                if matches!(
-                    activity,
-                    Activity::FurnitureObject | Activity::CombatTargetKeyword
-                ) {
-                    record(call, 0)?;
+                let about = match activity {
+                    Activity::Killer | Activity::FurnitureReference => Some(reference(game, call)?),
+                    Activity::FurnitureObject | Activity::CombatTargetKeyword => {
+                        Some(record(call, 0)?)
+                    }
+                    _ => None,
+                };
+                if let Some(about) = about {
+                    return fact(
+                        game.activity_with(subject(call)?, activity, about),
+                        "what the subject is doing with it",
+                    );
                 }
                 // Not 0: a fight that the actor ignores does not count.
                 let not_ignored = activity == Activity::InCombat && number(call, 0)? != 0;

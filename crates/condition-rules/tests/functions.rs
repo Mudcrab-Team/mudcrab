@@ -1460,6 +1460,9 @@ impl GameState for Fight {
             _ => 0.0,
         })
     }
+    fn activity_with(&self, reference: FormId, _: Activity, about: FormId) -> Option<f32> {
+        (reference == ACTOR).then_some(f32::from(u8::from(about == RECORD)))
+    }
     fn weather(&self) -> Option<FormId> {
         Some(RECORD)
     }
@@ -1524,6 +1527,7 @@ fn functions_about_the_moment() {
     // These ask about one reference or record, which has to be there.
     for function in [162, 163, 408, 707] {
         assert_eq!(ask(function, form(OTHER)), Ok(0.0), "{function}");
+        assert_eq!(ask(function, form(RECORD)), Ok(1.0), "{function}");
         assert_eq!(
             ask(function, none()),
             Err(UnknownReason::ParameterMissing(0)),
