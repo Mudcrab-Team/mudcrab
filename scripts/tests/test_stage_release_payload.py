@@ -9,6 +9,7 @@ game data.
 import os
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -17,6 +18,8 @@ from pathlib import Path
 try:
     from .host_support import bash
 except ImportError:
+    # Run as a file. Isolated mode leaves the folder of the file out of the path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     from host_support import bash
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

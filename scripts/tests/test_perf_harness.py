@@ -20,6 +20,8 @@ from unittest import mock
 try:
     from .host_support import symlink
 except ImportError:
+    # Run as a file. Isolated mode leaves the folder of the file out of the path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     from host_support import symlink
 
 REPO = Path(__file__).resolve().parents[2]

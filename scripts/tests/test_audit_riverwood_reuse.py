@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,8 @@ from pathlib import Path
 try:
     from .host_support import symlink
 except ImportError:
+    # Run as a file. Isolated mode leaves the folder of the file out of the path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
     from host_support import symlink
 
 
