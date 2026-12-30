@@ -108,6 +108,9 @@ type PerkSections<'a> = (&'a [Subrecord], Vec<&'a [Subrecord]>);
 pub(crate) struct PerkRejectedSections {
     /// True if top-level condition fields before the first `PRKE` were rejected.
     pub(crate) top_level: bool,
+    /// Tags of lost `QUST` fields that say how the quest starts, or which stage, objective or alias
+    /// a field belongs to. Empty text stands for a payload that was cut inside a tag.
+    pub(crate) quest_fields: BTreeSet<String>,
     /// Source `effect_index` values whose effect subrecords had a reader-level rejection.
     pub(crate) effect_indices: BTreeSet<usize>,
     /// Source `effect_index` for each surviving canonical `PRKE` block when an earlier invalid
@@ -125,6 +128,7 @@ pub(crate) struct PerkRejectedSections {
 impl PerkRejectedSections {
     pub(crate) fn is_empty(&self) -> bool {
         !self.top_level
+            && self.quest_fields.is_empty()
             && self.effect_indices.is_empty()
             && self.canonical_effect_indices.is_empty()
             && !self.cleared_next_perk
@@ -337,6 +341,45 @@ fn collect_cleared_ctda_links(
     }
 }
 
+/// The `QUST` fields that say how a quest starts, or that later fields are counted from. Without one
+/// of them the rest of the record tells something that the author did not write.
+const QUEST_FIELDS: [&[u8; 4]; 28] = [
+    b"DNAM", b"ENAM", b"INDX", b"QSDT", b"QOBJ", b"ALST", b"ALLS", b"ALED", b"FNAM", b"ALFI",
+    b"ALFL", b"ALFR", b"ALUA", b"ALFA", b"KNAM", b"ALRT", b"ALEQ", b"ALEA", b"ALCO", b"ALCA",
+    b"ALNA", b"ALNT", b"ALFE", b"ALFD", b"ALSP", b"ALFC", b"KWDA", b"CNTO",
+];
+
+/// The tags of the [`QUEST_FIELDS`] that a quest lost. A cut payload can have lost any field after
+/// the cut, so its last tag always counts.
+fn lost_quest_fields(
+    raw_payload: &[u8],
+    canonical: &RawRecord,
+    rejected_fields: &[[u8; 4]],
+    payload_complete: bool,
+    omitted: Option<&BTreeSet<usize>>,
+) -> BTreeSet<String> {
+    let opaque = omitted
+        .into_iter()
+        .flatten()
+        .filter_map(|&index| canonical.subrecords.get(index))
+        .map(|(tag, _)| tag.as_slice());
+    let mut lost: BTreeSet<String> = rejected_fields
+        .iter()
+        .map(<[u8; 4]>::as_slice)
+        .chain(opaque)
+        .filter(|tag| QUEST_FIELDS.iter().any(|field| field.as_slice() == *tag))
+        .map(|tag| String::from_utf8_lossy(tag).into_owned())
+        .collect();
+    if !payload_complete {
+        let (_, truncated_tag, _) = extract_raw_subrecords(raw_payload);
+        lost.insert(match truncated_tag {
+            Some(tag) => String::from_utf8_lossy(&tag).into_owned(),
+            None => String::new(),
+        });
+    }
+    lost
+}
+
 /// What the in-house reader dropped or cleared in the conditions of a record that is not a
 /// `PERK`. All conditions of the record count as one section, `None`, with `top_level` set when one
 /// was dropped, when another dropped field held the lists apart or told their places, or when a
@@ -350,6 +393,15 @@ pub(crate) fn inhouse_rejected_conditions(
 ) -> PerkRejectedSections {
     let is_condition = |tag: &[u8]| matches!(tag, b"CTDA" | b"CIS1" | b"CIS2");
     let mut sections = PerkRejectedSections::default();
+    if canonical.record_type == *b"QUST" {
+        sections.quest_fields = lost_quest_fields(
+            raw_payload,
+            canonical,
+            rejected_fields,
+            payload_complete,
+            omitted,
+        );
+    }
     let has_zero_link = canonical
         .subrecords
         .iter()
