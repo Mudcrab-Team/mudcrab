@@ -58,9 +58,12 @@ pub(crate) fn places(
             .and_then(|(_, data)| data.as_slice().try_into().ok())
             .map(u32::from_le_bytes)
             // A link to a line that is gone reads as 0 too, but it does not mean the first place.
-            .map(|previous| match previous {
-                0 if names_a_line(&record.raw_payload) => GONE,
-                previous => previous,
+            .map(|previous| {
+                if previous == 0 && names_a_line(&record.raw_payload) {
+                    GONE
+                } else {
+                    previous
+                }
             });
         topics
             .entry(topic)
