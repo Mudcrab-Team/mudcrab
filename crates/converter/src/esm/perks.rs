@@ -185,7 +185,9 @@ type RawSubrecord<'a> = ([u8; 4], &'a [u8]);
 
 /// Frame uncompressed `raw_payload` subrecord `(tag, bytes)` slices (`XXXX`-aware) plus any
 /// truncated trailing tag whose declared payload ran past `payload.len()`.
-fn extract_raw_subrecords(payload: &[u8]) -> (Vec<RawSubrecord<'_>>, Option<[u8; 4]>, bool) {
+pub(crate) fn extract_raw_subrecords(
+    payload: &[u8],
+) -> (Vec<RawSubrecord<'_>>, Option<[u8; 4]>, bool) {
     let mut pos = 0;
     let mut subrecords = Vec::new();
     let mut extended: Option<usize> = None;
