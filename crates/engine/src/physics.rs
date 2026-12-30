@@ -3581,9 +3581,10 @@ type WalkBodyQuery<'w, 's> = Query<
 fn neutralize_blocked_walk_input(
     console: Option<Res<ConsoleState>>,
     menu: Option<Res<crate::settings_ui::SettingsMenuState>>,
+    conversation: Option<Res<crate::conversation::Conversation>>,
     mut reset: MotionReset,
 ) {
-    if !console_closed(console, menu) {
+    if !console_closed(console, menu, conversation) {
         reset.clear_input();
     }
 }
@@ -4440,6 +4441,31 @@ impl MotionReset<'_, '_> {
         for mut controller in &mut self.controllers {
             controller.translation = None;
         }
+    }
+}
+
+/// The input of the player, for a part of the game that takes it for a while.
+#[derive(SystemParam)]
+pub struct PlayerInput<'w, 's> {
+    capture: ResMut<'w, CursorCapture>,
+    motion: MotionReset<'w, 's>,
+}
+
+impl PlayerInput<'_, '_> {
+    /// Whether the keys and the mouse move the player.
+    pub fn moves_player(&self) -> bool {
+        *self.capture == CursorCapture::Captured
+    }
+
+    /// Show the cursor, and drop what was pressed so far.
+    pub fn take(&mut self) {
+        *self.capture = CursorCapture::Released;
+        self.motion.clear_input();
+    }
+
+    /// Let the player move again.
+    pub fn give_back(&mut self) {
+        *self.capture = CursorCapture::Captured;
     }
 }
 
@@ -6484,16 +6510,19 @@ fn cursor_lifecycle_system(
     mut motion: MotionReset,
     console: Option<Res<ConsoleState>>,
     menu: Option<Res<crate::settings_ui::SettingsMenuState>>,
+    conversation: Option<Res<crate::conversation::Conversation>>,
 ) {
-    // Focus loss or F3 releases; click recaptures (V6). The console and settings menu own capture
-    // while open and on their closing frame; the cursor options below still follow that state.
+    // Focus loss or F3 releases; click recaptures (V6). The console, settings menu and conversation
+    // own capture while open and on their closing frame; the cursor options below still follow that
+    // state.
     let focused = windows.single().map_or(true, |window| window.focused);
     let reporting_capture = console
         .as_ref()
         .is_some_and(|console| console.capture_suppressed);
     let console_owns_capture = console
         .is_some_and(|console| console.open || console.closing || console.capture_suppressed)
-        || menu.is_some_and(|menu| menu.blocks_gameplay());
+        || menu.is_some_and(|menu| menu.blocks_gameplay())
+        || conversation.is_some_and(|conversation| conversation.blocks_gameplay());
     if reporting_capture || !focused {
         *capture = CursorCapture::Released;
         motion.clear_input();

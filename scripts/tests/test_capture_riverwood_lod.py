@@ -151,6 +151,7 @@ def make_postflight_fixture(root):
         )
 
 
+@unittest.skipIf(os.name == "nt", "the capture script and its fixtures need Linux")
 class CaptureRiverwoodGateTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()

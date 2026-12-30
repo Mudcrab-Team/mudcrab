@@ -84,6 +84,11 @@ impl ActorDrive {
         Self { speed }
     }
 
+    /// The speed input for the animation graph, in creation units per second.
+    pub fn animation_speed(&self) -> Option<f32> {
+        (self.speed.is_finite() && self.speed >= 0.0).then_some(self.speed)
+    }
+
     /// Drives the actor at its own record walk speed.
     pub fn walking(speeds: &ActorMovementSpeeds) -> Self {
         Self::new(speeds.walk)

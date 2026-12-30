@@ -6,12 +6,18 @@ script against a throwaway repository tree: no Cargo build, no network and no
 game data.
 """
 
+import os
 import shutil
 import subprocess
 import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+
+try:
+    from .host_support import bash
+except ImportError:
+    from host_support import bash
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "stage-release.sh"
@@ -42,7 +48,7 @@ class PayloadFixture:
 
     def stage(self) -> subprocess.CompletedProcess:
         return subprocess.run(
-            ["bash", str(SCRIPT), "--target", self.target, "--dest", str(self.dest)],
+            [bash(), str(SCRIPT), "--target", self.target, "--dest", str(self.dest)],
             cwd=self.root,
             capture_output=True,
             text=True,
@@ -66,7 +72,8 @@ class StageReleasePayloadTest(unittest.TestCase):
         for name in BINARIES:
             binary = fixture.dest / name
             self.assertTrue(binary.is_file(), f"{name} is missing from the payload")
-            self.assertTrue(binary.stat().st_mode & 0o111, f"{name} is not executable")
+            if os.name != "nt":  # Windows files have no executable bit.
+                self.assertTrue(binary.stat().st_mode & 0o111, f"{name} is not executable")
         for notice in NOTICES:
             self.assertTrue(
                 (fixture.dest / notice).is_file(),

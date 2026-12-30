@@ -107,7 +107,8 @@ impl Plugin for SettingsPlugin {
                 menu_keyboard
                     .after(InputSystems)
                     .before(InputFocusSystems::Dispatch)
-                    .before(ConsoleInputSet),
+                    .before(ConsoleInputSet)
+                    .after(crate::conversation::ConversationInputSet),
             )
             .add_systems(
                 Update,
@@ -262,12 +263,16 @@ fn menu_keyboard(
     focus_pause: Option<Res<crate::focus_pause::FocusPause>>,
     mut options: Query<&mut CursorOptions, With<PrimaryWindow>>,
     mut focus: ResMut<InputFocus>,
+    conversation: Option<Res<crate::conversation::Conversation>>,
 ) {
     if menu.closing {
         menu.closing = false;
         *capture = menu.previous_capture;
     }
-    if console.is_some_and(|console| console.open || console.closing) {
+    // Escape leaves a conversation first, but the settings can be open in front of one.
+    if console.is_some_and(|console| console.open || console.closing)
+        || !menu.open && conversation.is_some_and(|conversation| conversation.blocks_gameplay())
+    {
         return;
     }
     if keys.just_pressed(KeyCode::Escape) {

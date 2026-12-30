@@ -1,0 +1,7 @@
+{
+  "classification": "provenance",
+  "format_version": 1,
+  "owner": "Mudcrab maintainers (#580)",
+  "reason": "Authored condition targets that a subset export could not resolve or had to clear. record_conditions holds NULL then, and a later subset export restores the target from here. Only a subset export creates the table.",
+  "table": "condition_subset_links"
+}

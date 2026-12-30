@@ -2501,6 +2501,7 @@ mod tests {
             .insert_resource(SceneVisualPreset::Vivid)
             .insert_resource(crate::sun::GameClock {
                 hour: 12.0,
+                days: 0.0,
                 timescale: 0.0,
             })
             .init_resource::<SkyPalette>()
@@ -2560,6 +2561,7 @@ mod tests {
         app.insert_resource(lit_test_source(profile))
             .insert_resource(crate::sun::GameClock {
                 hour,
+                days: 0.0,
                 timescale: 0.0,
             })
             .insert_resource(GlobalAmbientLight {
