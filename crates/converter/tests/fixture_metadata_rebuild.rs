@@ -3580,7 +3580,7 @@ async fn metadata_rebuild_populates_perk_tables_while_reusing_assets() {
     fs::write(&skyrim_path, skyrim).unwrap();
 
     convert(&data, &source).await;
-    // Drop the optional #599 tables from `source` to simulate a pre-#599 pack so only a fresh
+    // Drop the optional #599 and #580 tables from `source` to simulate a pre-#599 pack so only a fresh
     // rebuild projection can populate them in `output/skyrim_world.db`.
     let source_db = Connection::open(source.join("skyrim_world.db")).unwrap();
     source_db
@@ -3588,7 +3588,9 @@ async fn metadata_rebuild_populates_perk_tables_while_reusing_assets() {
             "DROP TABLE perks;
              DROP TABLE perk_effects;
              DROP TABLE perk_entry_points;
-             DROP TABLE record_conditions;",
+             DROP TABLE record_conditions;
+             DROP TABLE condition_lists;
+             DROP TABLE info_topics;",
         )
         .unwrap();
     let dropped_tables: i64 = source_db

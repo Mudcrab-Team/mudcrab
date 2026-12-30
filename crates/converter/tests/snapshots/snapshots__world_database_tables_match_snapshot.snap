@@ -39,6 +39,7 @@ cells|id=16|worldspace_id=1|grid_x=0|grid_y=0|interior_name="GeneratedCell"|flag
 cells|id=65536|worldspace_id=NULL|grid_x=NULL|grid_y=NULL|interior_name="GeneratedInterior"|flags=0|data=blob:ab9a392086ec71fe:84|full_name="Generated Interior"
 ## climate_weathers (0 rows)
 ## climates (0 rows)
+## condition_lists (0 rows)
 ## conversion_cache (0 rows)
 ## default_objects (2 rows)
 default_objects|key="DMRN"|form_id=219149
@@ -70,6 +71,7 @@ formid_map|form_id=65537|plugin_name="skyrim.esm"|internal_id=65537|record_type=
 formid_map|form_id=219149|plugin_name="skyrim.esm"|internal_id=219149|record_type="MOVT"
 ## grass_types (0 rows)
 ## image_spaces (0 rows)
+## info_topics (0 rows)
 ## inhouse_localized_fields (0 rows)
 ## inhouse_plugin_masters (0 rows)
 ## inhouse_schema_addons (0 rows)

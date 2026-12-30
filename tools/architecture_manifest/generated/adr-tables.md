@@ -22,7 +22,7 @@ State: **proposed**. Nothing here is implemented. *p* marks an entry that no app
 | `grass-rules` | L0 | yes | extract | Pure grass placement rules. |
 | `script-api` | L0 | yes | new | Value-only, WIT-shaped script host ports, tickets, event envelopes and their saved record types. |
 | `scripting` | L0 | yes | new | Pure-Rust Papyrus VM, its scheduler and its saved record types. |
-| `condition-rules` | L0 | yes | new | Pure condition evaluation over a fact port. |
+| `condition-rules` | L0 | yes | existing | Pure condition evaluation over a fact port. |
 | `save-format` | L0 | yes | new | Save container, plugin table, on-disk form key encoding, system ids, hashing. |
 | `save-importer` | L0 | yes | new | Imports retail saves one way, into L0 record types only. |
 | `forms-rules` | L0 | yes | new | Saved record types of `forms`: created ids and directory, 32-bit view bindings, base-form overlays. |

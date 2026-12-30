@@ -12,6 +12,11 @@ import time
 import unittest
 from unittest.mock import patch
 
+try:
+    from .host_support import symlink
+except ImportError:
+    from host_support import symlink
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "workspace.py"
 SPEC = importlib.util.spec_from_file_location("workspace", SCRIPT)
@@ -239,7 +244,7 @@ class RetireGuards(CleanupCase):
         external = self.base / "precious"
         external.mkdir()
         (external / "data").write_text("keep")
-        (build / "link").symlink_to(external, target_is_directory=True)
+        symlink(build / "link", external, target_is_directory=True)
         self.assertEqual(self.retire(build)["status"], "held: scan errors or symlinks")
         self.assertTrue(build.exists())
         self.assertEqual((external / "data").read_text(), "keep")
@@ -250,7 +255,7 @@ class RetireGuards(CleanupCase):
         (external / "data").write_text("keep")
         (external / "build.json").write_text("{}")
         link = self.builds / f"isolated-{self.ws.owner}-review-aaaaaaaaaaaa"
-        link.symlink_to(external, target_is_directory=True)
+        symlink(link, external, target_is_directory=True)
         self.assertEqual(self.retire(link)["status"], "held: symlink")
         self.assertEqual((external / "data").read_text(), "keep")
 
@@ -283,7 +288,7 @@ class RetireGuards(CleanupCase):
         marker_link = self.builds / f"isolated-{self.ws.owner}-linked-aaaaaaaaaaaa"
         marker_link.mkdir()
         (self.base / "marker.json").write_text(json.dumps({"version": 1, "owner": self.ws.owner, "last_used": 0}))
-        (marker_link / "build.json").symlink_to(self.base / "marker.json")
+        symlink(marker_link / "build.json", self.base / "marker.json")
         for path in (no_marker, wrong_version, bad_name, slot_like, corrupt, marker_link):
             with self.subTest(path=path.name):
                 self.assertTrue(self.retire(path)["status"].startswith("held:"))
@@ -370,7 +375,7 @@ class MoreGuards(CleanupCase):
         pin.write_text("{broken")
         self.assertEqual(self.retire(build)["status"], "held: pin check failed")
         pin.unlink()
-        pin.symlink_to(self.base / "elsewhere.json")
+        symlink(pin, self.base / "elsewhere.json")
         self.assertEqual(self.retire(build)["status"], "held: pin check failed")
         pin.unlink()
         workspace.write_json(pin, {"reason": "no expiry"})
@@ -430,10 +435,10 @@ class CrashDuringDelete(CleanupCase):
         external = self.base / "precious"
         external.mkdir()
         linked = self.builds / f".retiring-isolated-{self.ws.owner}-c-aaaaaaaaaaaa-3"
-        linked.symlink_to(external, target_is_directory=True)
+        symlink(linked, external, target_is_directory=True)
         nested = self.builds / f".retiring-isolated-{self.ws.owner}-d-aaaaaaaaaaaa-4"
         nested.mkdir()
-        (nested / "link").symlink_to(external, target_is_directory=True)
+        symlink(nested / "link", external, target_is_directory=True)
         for proven in (held, opened, nested):
             workspace.write_json(proven / "build.json", {"version": 1})
         with workspace.lease(self.store / "locks" / f"{held.name}.lock"):
@@ -496,7 +501,7 @@ class CrashDuringDelete(CleanupCase):
             for contents in ('{"inventory": {}}', 'invalid JSON', None):
                 with self.subTest(contents=contents):
                     if contents is None:
-                        receipt.symlink_to(external)
+                        symlink(receipt, external)
                     else:
                         receipt.write_text(contents)
                     self.assertTrue(self.ws.recover_interrupted()[0]["status"].startswith("held:"))
@@ -594,12 +599,12 @@ class SlotIncrementalTrim(CleanupCase):
         (external / "data").write_text("keep")
         target.mkdir()
         (target / "debug").mkdir()
-        (target / "debug" / "incremental").symlink_to(external, target_is_directory=True)
-        (target / "linked-profile").symlink_to(external, target_is_directory=True)
+        symlink(target / "debug" / "incremental", external, target_is_directory=True)
+        symlink(target / "linked-profile", external, target_is_directory=True)
         nested = target / "release" / "incremental"
         nested.mkdir(parents=True)
         (nested / "big").write_bytes(b"x" * 65536)
-        (nested / "link").symlink_to(external, target_is_directory=True)
+        symlink(nested / "link", external, target_is_directory=True)
         with patch.dict(os.environ, {"MUDCRAB_SLOT_INCREMENTAL_GIB": "0.00001"}):
             row = self.trim(slot)
         self.assertTrue(row["status"].startswith("held:"), row)
@@ -889,7 +894,7 @@ class KeepFile(CleanupCase):
         (self.store / "keep-labels").write_bytes(b"\xff\xfe not utf-8")
         self.assertEqual(self.retire(other)["status"], "held: keep list check failed")
         (self.store / "keep-labels").unlink()
-        (self.store / "keep-labels").symlink_to(self.base / "elsewhere")
+        symlink(self.store / "keep-labels", self.base / "elsewhere")
         self.assertEqual(self.retire(other)["status"], "held: keep list check failed")
         (self.store / "keep-labels").unlink()
         self.assertEqual(self.retire(build)["status"], "removed")
@@ -1026,7 +1031,7 @@ class OwnershipIsCheckedAgainAfterTheLock(CleanupCase):
         (external / "build.json").write_text("{}")
         def swap():
             shutil.rmtree(build)
-            build.symlink_to(external, target_is_directory=True)
+            symlink(build, external, target_is_directory=True)
         with self.swap_after_lock(swap):
             self.assertEqual(self.retire(build)["status"], "held: symlink")
         self.assertTrue((external / "build.json").exists())
@@ -1037,7 +1042,7 @@ class RecoveryAndTrimSymlinkGuards(CleanupCase):
         external = self.base / "precious"
         external.mkdir()
         link = self.builds / f".retiring-isolated-{self.ws.owner}-c-aaaaaaaaaaaa-3"
-        link.symlink_to(external, target_is_directory=True)
+        symlink(link, external, target_is_directory=True)
         plain = self.builds / f".retiring-isolated-{self.ws.owner}-d-aaaaaaaaaaaa-4"
         plain.write_text("not a directory")
         with patch.object(workspace.shutil, "which", return_value="lsof"), \
@@ -1052,7 +1057,7 @@ class RecoveryAndTrimSymlinkGuards(CleanupCase):
         external.mkdir()
         (external / "data").write_text("keep")
         (slot / "target" / "debug").mkdir(parents=True)
-        (slot / "target" / "debug" / "incremental").symlink_to(external, target_is_directory=True)
+        symlink(slot / "target" / "debug" / "incremental", external, target_is_directory=True)
         with patch.dict(os.environ, {"MUDCRAB_SLOT_INCREMENTAL_GIB": "0.00001"}), \
                 patch.object(workspace.shutil, "which", return_value="lsof"), \
                 patch.object(workspace.subprocess, "run", return_value=IDLE):
@@ -1097,7 +1102,7 @@ class ReviewMinorFindings(CleanupCase):
         def layout(target):
             (target / "debug" / "incremental").mkdir(parents=True)
             (target / "debug" / "incremental" / "big").write_bytes(b"x" * 65536)
-            (target / "debug" / "incremental" / "link").symlink_to(self.base)
+            symlink(target / "debug" / "incremental" / "link", self.base)
         with patch.dict(os.environ, {"MUDCRAB_SLOT_INCREMENTAL_GIB": "0.00001"}):
             self.run_cargo(("test",), None, writer=layout)
         self.assertIn("trim held", self.stderr)

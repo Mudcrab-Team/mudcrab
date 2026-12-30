@@ -303,6 +303,10 @@ fn publish_new(
     path: &Path,
     write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
 ) -> Result<()> {
+    #[cfg_attr(
+        not(unix),
+        allow(unused_mut, reason = "only Unix sets the file mode below")
+    )]
     let mut builder = tempfile::Builder::new();
     // The default mode of a temporary file is 0600; the sidecar is an ordinary file.
     #[cfg(unix)]

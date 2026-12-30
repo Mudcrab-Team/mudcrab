@@ -81,6 +81,12 @@ pub enum OmissionCategory {
     /// An authored non-zero FormID link in a `PERK` (`NNAM`, quest/ability `DATA`, or `CTDA`)
     /// cleared to `NULL` because its target was absent, deleted, or had the wrong record type.
     PerkClearedLink,
+    /// An authored non-zero FormID link in a condition of any other record, cleared to `NULL` for
+    /// the same reasons. The condition stays in its list and reads as unknown.
+    ConditionClearedLink,
+    /// A condition list of a record other than `PERK` with a condition that could not be decoded.
+    /// The list is marked incomplete and none of its conditions are published.
+    ConditionListUndecoded,
 }
 
 impl OmissionCategory {
@@ -113,6 +119,8 @@ impl OmissionCategory {
             Self::PerkUnusableData => "perk_unusable_data",
             Self::PerkEffectUndecoded => "perk_effect_undecoded",
             Self::PerkClearedLink => "perk_cleared_link",
+            Self::ConditionClearedLink => "condition_cleared_link",
+            Self::ConditionListUndecoded => "condition_list_undecoded",
         }
     }
 
@@ -145,7 +153,9 @@ impl OmissionCategory {
             | Self::RaceUnreadableAuthoring
             | Self::PerkUnusableData
             | Self::PerkEffectUndecoded
-            | Self::PerkClearedLink => Severity::DataLoss,
+            | Self::PerkClearedLink
+            | Self::ConditionClearedLink
+            | Self::ConditionListUndecoded => Severity::DataLoss,
             Self::EmittanceTargetAbsent
             | Self::EmittanceLightUnusableData
             | Self::EmittanceRegionNoWeather

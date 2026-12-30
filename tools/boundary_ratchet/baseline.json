@@ -483,7 +483,6 @@
     "metrics_profiling|world|non_pub_reach|world::database::EXTERIOR_CELL_ID_SQL": 1,
     "papyrus|config|foreign_field_reach|EngineConfig.assets_dir": 2,
     "papyrus|config|foreign_field_reach|EngineConfig.papyrus_scripts": 1,
-    "papyrus|doors|non_pub_reach|door_crossing::ray_hits_door": 1,
     "papyrus|world|non_pub_reach|world::enable_state::INITIALLY_DISABLED": 1,
     "physics|config|foreign_field_reach|EngineConfig.assets_dir": 1,
     "physics|config|foreign_field_reach|EngineConfig.walk_camera_trace": 1,
@@ -965,5 +964,5 @@
     "world|streaming|non_pub_reach|creation_to_bevy": 2,
     "world|streaming|non_pub_reach|streaming::lod::verify_payload_hash": 2
   },
-  "revision": 9
+  "revision": 10
 }
