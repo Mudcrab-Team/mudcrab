@@ -2538,8 +2538,10 @@ interpret that part. `condition_tab` is `NULL` in these lists.
 When a condition of a list cannot be decoded, the list has `complete = 0` and no rows in
 `record_conditions`: a shortened list would answer something else than the authored one. When the
 reader dropped a condition field and its position is unknown, this applies to every list of the
-record. A link without a live target of an allowed type is `NULL`, as for perks, and counts under
-`condition_cleared_link`; its list stays complete, and only that condition cannot be answered.
+record. One more row then follows the lists, with `complete = 0` and no `after_tag`: a list can have
+been lost as a whole, so a part of the record without a list may have had conditions. A link without
+a live target of an allowed type is `NULL`, as for perks, and counts under `condition_cleared_link`;
+its list stays complete, and only that condition cannot be answered.
 
 `info_topics` names the topic of each dialogue line. The plugin stores this only as the group that
 the `INFO` record is in, so `records` cannot tell it. The topic names its quest in `DIAL/QNAM`. A
