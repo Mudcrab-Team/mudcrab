@@ -240,6 +240,11 @@ pub struct Conversation {
 }
 
 impl Conversation {
+    /// The reference of the actor that speaks with the player.
+    pub fn speaker(&self) -> Option<u32> {
+        self.talk.as_ref().map(|talk| talk.speaker)
+    }
+
     /// Whether the conversation takes the input of the player.
     pub fn blocks_gameplay(&self) -> bool {
         self.talk.is_some() || self.closing
@@ -375,6 +380,7 @@ impl Plugin for ConversationPlugin {
         app.init_resource::<Conversation>()
             .init_resource::<Worker>()
             .init_resource::<DialogueMemory>()
+            .add_message::<CursorMoved>()
             .add_message::<LineSaid>()
             .add_systems(Startup, spawn_panel)
             .add_systems(
@@ -745,26 +751,31 @@ fn draw_panel(
     }
 }
 
-/// The mouse marks a topic, and a click chooses it.
+/// The mouse marks a topic, and a click chooses it. A mouse that rests over the list leaves the mark
+/// to the keys, although the list is new after each change.
 fn click_choices(
     mut conversation: ResMut<Conversation>,
     console: Option<Res<ConsoleState>>,
     menu: Option<Res<SettingsMenuState>>,
-    buttons: Query<(&Interaction, &ChoiceButton), Changed<Interaction>>,
+    mut moves: MessageReader<CursorMoved>,
+    buttons: Query<(Ref<Interaction>, &ChoiceButton)>,
 ) {
+    let moved = moves.read().count() > 0;
     if others_have_input(console.as_deref(), menu.as_deref()) {
         return;
     }
     for (interaction, ChoiceButton(at)) in &buttons {
+        let clicks = *interaction == Interaction::Pressed && interaction.is_changed();
+        let hovers = *interaction == Interaction::Hovered && moved;
         // A change draws the list again, so only a real one may count as a change.
         let marked = conversation.talk.as_ref().map(|talk| talk.marked);
-        if *interaction != Interaction::None
+        if (hovers || clicks)
             && marked != Some(*at)
             && let Some(talk) = &mut conversation.talk
         {
             talk.marked = *at;
         }
-        if *interaction == Interaction::Pressed {
+        if clicks {
             conversation.choose();
         }
     }
@@ -1155,6 +1166,36 @@ mod tests {
             });
             assert!(talked(&game));
         }
+    }
+
+    #[test]
+    fn a_resting_mouse_leaves_the_mark_to_the_keys() {
+        let mut game = Game::new(3);
+        game.person(100.0);
+        game.press(KeyCode::KeyE);
+        game.choices();
+        let hover = |game: &mut Game, place: usize| {
+            let world = game.app.world_mut();
+            let mut buttons = world.query::<(&mut Interaction, &ChoiceButton)>();
+            for (mut interaction, ChoiceButton(at)) in buttons.iter_mut(world) {
+                if *at == place {
+                    *interaction = Interaction::Hovered;
+                }
+            }
+        };
+        let marked = |game: &Game| game.conversation().talk.as_ref().unwrap().marked;
+        game.press(KeyCode::ArrowDown);
+        // The new button under the mouse gets its state.
+        hover(&mut game, 0);
+        game.app.update();
+        assert_eq!(marked(&game), 1);
+        game.app.world_mut().write_message(CursorMoved {
+            window: Entity::PLACEHOLDER,
+            position: Vec2::ZERO,
+            delta: None,
+        });
+        game.app.update();
+        assert_eq!(marked(&game), 0);
     }
 
     #[test]

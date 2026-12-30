@@ -79,7 +79,8 @@ impl<'a> Links<'a> {
 
     fn target_state(&self, id: u32) -> TargetState {
         if let Some(record) = self.master.get(&id) {
-            return if record.is_deleted() {
+            // A placement without a usable place gets no row, so a later export finds none either.
+            return if record.is_deleted() || !super::exporter::is_available(record) {
                 TargetState::Deleted
             } else {
                 TargetState::Live(record.record_type)
