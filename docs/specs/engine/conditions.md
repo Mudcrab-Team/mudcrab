@@ -1,0 +1,161 @@
+# Conditions
+
+Issues: Mudcrab-Team/mudcrab#580 and Mudcrab-Team/mudcrab#648.
+
+`crates/condition-rules` evaluates a condition list and holds the rules of the condition functions.
+`crates/engine/src/conditions.rs` reads the lists from the pack
+([database schema, section 22](../converters/db-schema.md)) and answers the functions from what the
+engine knows. [Dialogue](dialogue.md) uses the answers, but nothing in the game shows them yet. Quests
+and packages will use the same port.
+
+A list is true, false or unknown. A condition without an answer is never taken as 0. None of the
+rules has been compared with the running game.
+
+## What the engine can answer
+
+| Question | Source |
+| --- | --- |
+| Base record, race, sex, voice type, keywords | Record of the actor, through its templates; for a keyword also its race |
+| Cell, worldspace, location and its keywords | The place where the reference was authored |
+| Place of the player | The active space and the body of the player. The camera that flies has no player |
+| Global, form list | Their records; `GameHour` and `GameDaysPassed` follow the game clock |
+| `GameDay`, `GameMonth`, `GameYear` | Their records, until the first midnight |
+| Regions of the cell of the player, height data of a worldspace | The cell (`cell_regions`) and the worldspace (`MHDT`) |
+| Unique, may fly | The record of the actor and the flags of its race. A race that can fly has no answer |
+| Locked, open, map marker | Script state, then the placed reference. Nothing in the engine opens a door |
+| Worn items with a keyword | "None" for an actor that cannot have such armor: inventory, outfit, skin, scripts and aliases |
+| Damage of an object | None, because the engine damages nothing yet |
+| Loading screen between two places | "No", because no condition is asked there (IsPlayerMovingIntoNewSpace, 12504) |
+| Number, or yes or no, in package data | The input of the package, then the one of its template (GetNumericPackageData, 24711) |
+| Reference in package data | The same input: a named reference, a linked one, a quest alias or the actor itself |
+| Hour | Game clock |
+| Disabled | Script state, then the authored flag or the enable parent |
+| Faction rank | Script state, then the record of the actor, through its templates |
+| Item count | The inventory of the actor or container, plus what scripts added |
+| Perk, spell | Record of the actor, through its templates; for a spell also its race |
+| Level, child, essential, ghost | Records of the actor and its race, through its templates |
+| Number of dead actors of a record | 0, as long as nothing in the engine kills |
+| Relationship and association | `RELA` record of the two actors. Without one the rank is 0 |
+| Linked reference, location reference type | The placed reference (`XLKR`, `XLRT`) |
+| Number stored for a keyword of a location | 0, as long as no script can store one |
+| Sneaking, combat, sleeping, sitting, riding, flying, casting, talking and similar | "No" for every actor, because nothing in the engine makes one act yet. Only a [conversation](dialogue.md) with the player counts |
+| Scene, crime gold | "No" and 0, because the engine plays no scenes and has no crimes yet |
+| Distance and height | The authored places, within one interior cell or one worldspace |
+| Weather | The weather that the engine draws, without transitions |
+| Aggression, confidence, energy, morality, mood, assistance | `AIDT` of the actor, unless one of its abilities changes the value |
+| Skills of the player | The record of the player, for a character at level 1 |
+| `Variable01` to `Variable10`, `WaitingForPlayer` | 0, because no script can set one yet. That they start at 0 is unverified |
+| Part of the health, magicka or stamina that is left | All of it, as long as nothing damages a living actor |
+| Undead | The keyword `ActorTypeUndead`. The player never is |
+| Magic effect, its keyword, spell that works on an actor | The abilities of the actor, of its race and of its perks, because no spell is cast yet |
+| Current package, and what it allows or offers | None, because the engine runs no packages yet |
+| Guard | The class of the actor (`CNAM`) through its templates: bit 0 of the last byte of `CLAS/DATA` |
+| Item in a hand, equipped spell or shout | None, because the engine puts nothing into a hand yet |
+| Equipped item | "No", also for clothes that the actor does not have |
+| Kind of the used furniture | "No" for an actor that does not sit |
+| Tempering an enchanted item | "No", because the engine has no tempering yet (EPTemperingItemIsEnchanted, 23512) |
+| Reference types of a location, and how many of them live | `LCSR` and `ACSR` of the location, and the placed references |
+| Random number | A generator with a seed from the caller |
+| Dead | The flag "starts dead" of the placed actor. The player is alive |
+| Quest stage, quest running, quest completed, quest alias | Script state, then the start of a new game ([quests](quests.md)) |
+| Not in an alias (GetIsAliasRef) | Also the authored fill: an alias for one actor or reference never holds another, whether the quest runs or not. Nobody is in an alias that the quest does not have, because the function is 1 only for the reference that is assigned to the alias (GetIsAliasRef, 10888). In a quest that starts with the game and that no script changed, an alias with only match conditions does not hold a reference that fails them in a new game |
+| Script variable of a quest or a reference | The property in the record, then the value in the converted script, while no scripts are attached to the owner. A reference comes before its base record |
+
+These cases have no answer:
+
+- An actor that a leveled list picks, because the engine does not record the choice.
+- The place where the player was put at first, and the date after the first midnight.
+- A reference whose enable parent was enabled or disabled by a script.
+- The number of living references of a type when one of them is disabled.
+- A quest that starts with the game, when it is not certain that all its aliases can be filled.
+- An alias with a fill that the engine does not follow, such as match conditions or a story event.
+- An item that a leveled list, the outfit or, for a dead actor, the death item can add.
+- An item that an actor carries and could wear or hold. It is open whether worn items count.
+- A faction, a keyword or an item that an alias of a running quest can give, unless the record of the
+  actor has the faction or the keyword already ([quests](quests.md)).
+- The level of an actor that follows the level of the player. It is open how the game rounds it.
+- The number of dead actors when a corpse of the record is placed. It is open whether it counts.
+- Whether the player walks or sprints.
+- The skills of every actor but the player, and the other actor values, unless a script set the base.
+- An actor value that an ability changes.
+- Clothes that an actor has. It is open which of them the actor wears.
+- The data of story events, and package data that asks for any object of a kind.
+- A script variable of a quest or a reference (or its base record) that already has attached scripts.
+
+The answers "nothing goes on" describe this engine and not the original game, where some actors are
+busy from the first moment. A system that makes actors act has to give its state to `EngineFacts`.
+
+The keywords of a race count for its actors. The pages of the wiki do not say so for `HasKeyword`, but
+the page of the race (24677) calls them the keywords of all its actors, and the page of
+`GetIsCreature` (23364) uses `HasKeyword` for a keyword of this kind. The records agree: conditions ask
+actors for keywords that only races have.
+
+The meaning of the bit for guards comes from the records. Four classes have it, and those are the ones
+whose editor id starts with `Guard`. Two other classes say in their name that they are no guards, and
+they do not have it.
+
+`GameDaysPassed` starts at the whole number in its record. The fraction is the time of the day, as the
+wiki says for the same number in scripts (GetCurrentGameTime - Utility, 25107).
+
+The inputs of a package follow after `PKCU`: every input with its kind (`ANAM`) and its value, and then
+the number of each one (`UNAM`). `XNAM` ends them. All 7,633 packages of the measured pack agree with
+that. A condition names an input by its number, and only the conditions of the package itself can ask.
+The numbers for the kinds of a target are the ones of xEdit.
+
+The persistent cell of a worldspace claims the place 0, 0 as well as the cell that is really there. A
+reference that stands there is in the other one.
+
+Two actors without a relationship record are acquaintances, rank 0. The page of the function does not
+say so, but [the page about disposition](https://en.uesp.net/wiki/Skyrim:Disposition) names it as the
+default.
+
+A parameter for a reference that is empty stands for the target of the condition. The wiki says so for
+`GetRelativeAngle` (11445); that it holds for the other functions is unverified.
+
+The flags for aliases and package data say how to read a parameter that names a reference. They have
+nothing to change for a function without a parameter, or for a parameter that is the number of an alias
+anyway. For `GetWithinDistance` with package data the second parameter is an input as well: all 26
+uses in the measured pack hold a small whole number there, which would make no sense as a distance.
+
+An empty alias is not the location of a reference that has one, and not the subject itself. It is
+open how the game compares it with a reference that has no location either.
+
+The answers about quests describe the start of a new game, until a script changes the quest. The
+engine does not run quest scripts by itself. The place of a reference is the authored one, also after
+something moved it.
+
+Conditions that ask about an alias or a script variable of "the" quest need to know which quest that
+is. The lists do not name it. It is found from the record that holds the list:
+
+| Record | Quest |
+| --- | --- |
+| `QUST` | The record itself |
+| `INFO` | `DIAL/QNAM` of its topic. The topic comes from the table `info_topics` |
+| `PACK` | `QNAM` in front of `PKCU`. Later ones are inputs of the package template |
+| `SCEN` | The last `PNAM`. Earlier ones are packages of its actions |
+
+Other records have no quest. A pack from an older converter has no `info_topics`, and one from the
+legacy reader has it empty: the quest of a dialogue line is unknown then.
+
+## Console commands
+
+`ConditionCoverage` counts the conditions of the pack whose function the evaluator has, and names
+the most frequent other functions.
+
+`EvaluateConditions <record id> [subject id] [target id] [quest id]` answers every list of a record
+and names each condition without an answer. The ids are hexadecimal, and `-` means none. Without a
+subject the player is asked. The quest defaults to the one that the record belongs to. The
+conditions of perk effects are not included, because they need the actors of their entry point.
+
+## Measuring a pack
+
+```text
+MUDCRAB_CONDITION_PACK=<path of skyrim_world.db> MUDCRAB_CONDITION_SUBJECT=<reference id> \
+  cargo test -p engine --lib measure_a_real_pack -- --ignored --nocapture
+```
+
+The measurement asks in the first morning, in clear weather, with the player at the default start of the
+engine.
+
+`MUDCRAB_CONDITION_SCRIPTS=<folder of converted scripts>` adds the values that scripts give their
+variables.

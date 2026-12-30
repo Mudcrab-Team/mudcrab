@@ -5,12 +5,14 @@ Runtime.__index = Runtime
 --   loader(lowercase_name) -> class table or nil   loads a converted script on demand
 --   logger(level, message)                          receives every runtime log line
 --   reset_budget()                                  called before each script thread resumes
+--   attach_scripts(runtime, form_id)                attaches the scripts of a quest on first use
 function Runtime.new()
     local self = setmetatable({
         classes = {},
         natives = {},
         missing = {},
         objects = {},
+        attach_asked = {},
         proxies = {},
         statics = {},
         messages = {},
@@ -197,16 +199,63 @@ function Runtime:find_method(class, state, name)
     return nil
 end
 
+-- All scripts of the form that a value stands for. A quest gets its scripts when another
+-- script first needs one of them.
+function Runtime:scripts_of(value)
+    local form_id = type(value) == "table" and rawget(value, "__form_id") or nil
+    if form_id == nil or rawget(value, "__alias_id") ~= nil then return {} end
+    if self.attach_scripts ~= nil and not self.attach_asked[form_id]
+        and self:inherits(value.__name, "Quest") then
+        self.attach_asked[form_id] = true
+        if self.attach_scripts(self, form_id) == false then self.attach_asked[form_id] = nil end
+    end
+    return self.objects[form_id] or {}
+end
+
+-- The one other script of the form that has a method. Two of them are a fault, because the
+-- type that the calling script means is not known here. The second result tells of that.
+function Runtime:sibling_with(target, name)
+    local found = nil
+    for _, script in ipairs(self:scripts_of(target)) do
+        local state = script.__state or script.__autoState or ""
+        if not rawequal(script, target) and self:find_method(script, state, name) ~= nil then
+            if found ~= nil then
+                self:fault("two scripts of one form have " .. name .. ": "
+                    .. tostring(found.__name) .. " and " .. tostring(script.__name))
+                return nil, true
+            end
+            found = script
+        end
+    end
+    return found
+end
+
+-- The object that has the state of a value. A quest itself has none, so its one script answers.
+-- With several scripts, the calling script must say which one it means.
+function Runtime:state_holder(target)
+    local form_id = rawget(target, "__form_id")
+    if form_id == nil or not rawequal(self.proxies[form_id], target)
+        or not self:inherits(target.__name, "Quest") then
+        return target
+    end
+    local scripts = self:scripts_of(target)
+    if #scripts > 1 then
+        return self:fault("a quest with several scripts has no state of its own: name the script whose state is meant")
+    end
+    return scripts[1] or target
+end
+
 function Runtime:call_method(target, name, args)
     if target == nil then
         return self:fault("call to " .. tostring(name) .. " on None")
     end
     local normalized = string.lower(name)
-    if normalized == "gotostate" then
-        self:goto_state(target, args[1] or "")
+    if normalized == "gotostate" or normalized == "getstate" then
+        local holder = self:state_holder(target)
+        if holder == nil then return nil end
+        if normalized == "getstate" then return holder.__state or holder.__autoState or "" end
+        self:goto_state(holder, args[1] or "")
         return nil
-    elseif normalized == "getstate" then
-        return target.__state or target.__autoState or ""
     end
     local state = target.__state or target.__autoState or ""
     local callback = self:find_method(target, state, name)
@@ -214,6 +263,8 @@ function Runtime:call_method(target, name, args)
         return target:dispatch(name, table.unpack(args))
     end
     if type(callback) ~= "function" then
+        local sibling = self:sibling_with(target, name)
+        if sibling ~= nil then return self:call_method(sibling, name, args) end
         return self:fault("unknown Papyrus method: " .. tostring(target.__name) .. "::" .. name)
     end
     return callback(target, table.unpack(args))
@@ -258,7 +309,12 @@ function Runtime:get_property(target, name)
     if type(getter) == "function" then
         return getter(target)
     end
-    return self:get_field(target, name)
+    local value = self:get_field(target, name)
+    if value == nil then
+        local sibling = self:sibling_with(target, "get_" .. name)
+        if sibling ~= nil then return self:get_property(sibling, name) end
+    end
+    return value
 end
 
 function Runtime:set_property(target, name, value)
@@ -269,7 +325,10 @@ function Runtime:set_property(target, name, value)
     if type(setter) == "function" then
         setter(target, value)
     else
-        self:set_field(target, name, value)
+        local sibling, ambiguous = self:sibling_with(target, "set_" .. name)
+        if sibling ~= nil then return self:set_property(sibling, name, value) end
+        -- A field here would hide that neither property changed.
+        if not ambiguous then self:set_field(target, name, value) end
     end
 end
 
@@ -289,6 +348,13 @@ function Runtime:cast(value, type_name)
         return not not value
     elseif normalized == "string" then
         return value == nil and "" or tostring(value)
+    end
+    -- A form can have several scripts. The cast gives the one of the wanted type. Without one
+    -- the value stays as it is; Papyrus would give None.
+    if type(value) == "table" and not self:inherits(value.__name, normalized) then
+        for _, script in ipairs(self:scripts_of(value)) do
+            if self:inherits(script.__name, normalized) then return script end
+        end
     end
     return value
 end
@@ -373,6 +439,18 @@ end
 
 -- Script objects ---------------------------------------------------------------------
 
+-- A form can have several scripts and a proxy. For Papyrus they are all the same form.
+local function same_form(one, other)
+    local form_id = rawget(one, "__form_id")
+    return form_id ~= nil and form_id == rawget(other, "__form_id")
+        and rawget(one, "__alias_id") == rawget(other, "__alias_id")
+end
+
+local function compare_by_form(object)
+    local meta = getmetatable(object)
+    if type(meta) == "table" and not table.isfrozen(meta) then rawset(meta, "__eq", same_form) end
+end
+
 -- Create one script object for a form. The object keeps its form id in `__form_id`,
 -- which natives read to find the form in the host's world.
 function Runtime:instantiate(class_name, form_id)
@@ -387,6 +465,7 @@ function Runtime:instantiate(class_name, form_id)
         object = setmetatable({ __runtime = self }, { __index = class })
     end
     rawset(object, "__form_id", form_id)
+    compare_by_form(object)
     local list = self.objects[form_id]
     if list == nil then
         list = {}
@@ -411,13 +490,29 @@ function Runtime:inherits(class_name, ancestor)
 end
 
 -- The object other scripts see for a form: its first attached script object, or a plain
--- typed proxy. Natives such as GetLinkedRef return these.
+-- typed proxy. Natives such as GetLinkedRef return these. A quest is always the proxy: it can
+-- have several scripts, and the call or the cast decides which one is meant.
 function Runtime:proxy(form_id, class_name)
     if form_id == nil or form_id == 0 then return nil end
     local list = self.objects[form_id]
-    if list ~= nil and list[1] ~= nil then return list[1] end
+    if class_name ~= "Quest" and list ~= nil and list[1] ~= nil then return list[1] end
     local proxy = self.proxies[form_id]
-    if proxy ~= nil then return proxy end
+    if proxy ~= nil then
+        -- Who asked first can have known less about the form, such as that an actor is an object.
+        local held = proxy.__name
+        if type(held) == "string" and string.lower(held) ~= string.lower(class_name)
+            and not table.isfrozen(proxy) and self:inherits(class_name, held) then
+            local class = self:class_named(class_name)
+            local fresh = type(class.new) == "function" and class.new(self)
+                or setmetatable({}, { __index = class })
+            for key, value in pairs(fresh) do
+                if rawget(proxy, key) == nil then rawset(proxy, key, value) end
+            end
+            setmetatable(proxy, getmetatable(fresh))
+            compare_by_form(proxy)
+        end
+        return proxy
+    end
     local class = self:class_named(class_name) or self:class_named("Form")
     if class == nil then
         return self:fault("cannot make a proxy for form " .. tostring(form_id) .. ": class " .. tostring(class_name) .. " not found")
@@ -428,6 +523,7 @@ function Runtime:proxy(form_id, class_name)
         proxy = setmetatable({ __runtime = self }, { __index = class })
     end
     rawset(proxy, "__form_id", form_id)
+    compare_by_form(proxy)
     self.proxies[form_id] = proxy
     return proxy
 end
@@ -569,6 +665,14 @@ function Runtime:register_builtin_natives()
     self:register_native("Debug", "Trace", function(_, text, severity)
         runtime:log(level_for(severity or 0), "Papyrus trace: " .. tostring(text))
         return nil
+    end)
+    -- A user log has no file of its own. Its lines go to the log of the engine.
+    self:register_native("Debug", "OpenUserLog", function() return true end)
+    self:register_native("Debug", "CloseUserLog", function() return nil end)
+    self:register_native("Debug", "TraceUser", function(_, name, text, severity)
+        local line = "Papyrus trace (" .. tostring(name) .. "): " .. tostring(text)
+        runtime:log(level_for(severity or 0), line)
+        return true
     end)
     self:register_native("Debug", "Notification", function(_, text)
         runtime:log("info", "Papyrus notification: " .. tostring(text))

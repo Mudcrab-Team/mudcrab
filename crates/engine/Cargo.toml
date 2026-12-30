@@ -12,6 +12,7 @@ tracy = ["bevy/trace_tracy", "dep:tracy-client"]
 [dependencies]
 shared = { path = "../shared" }
 retail-rules = { path = "../retail-rules" }
+condition-rules = { path = "../condition-rules" }
 bevy = { workspace = true, features = ["mesh_picking"] }
 gltf = { version = "1.4", default-features = false, features = ["KHR_materials_emissive_strength"] }
 wgpu = { version = "=29.0.4", default-features = false }

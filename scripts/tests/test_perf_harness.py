@@ -17,6 +17,11 @@ import zlib
 from pathlib import Path
 from unittest import mock
 
+try:
+    from .host_support import symlink
+except ImportError:
+    from host_support import symlink
+
 REPO = Path(__file__).resolve().parents[2]
 PERF_PATH = REPO / "scripts" / "perf" / "perf.py"
 spec = importlib.util.spec_from_file_location("perf_harness", PERF_PATH)
@@ -1222,7 +1227,7 @@ class OutputDirTest(unittest.TestCase):
         out.mkdir()
         elsewhere = self.root / "elsewhere"
         elsewhere.write_text("x")
-        (out / perf.OUTPUT_MARKER).symlink_to(elsewhere)
+        symlink(out / perf.OUTPUT_MARKER, elsewhere)
         with self.assertRaises(perf.HarnessError) as caught:
             self.prepare(out)
         self.assertEqual(caught.exception.name, "output_not_owned")
@@ -1232,7 +1237,7 @@ class OutputDirTest(unittest.TestCase):
         target.mkdir()
         (target / "keep").write_text("x")
         link = self.root / "link"
-        link.symlink_to(target)
+        symlink(link, target)
         with self.assertRaises(perf.HarnessError) as caught:
             self.prepare(link)
         self.assertEqual(caught.exception.name, "unsafe_output_dir")
@@ -1622,7 +1627,7 @@ class ProfilerTest(unittest.TestCase):
 
         def send_signal(pid, sig):
             events.append((pid, sig))
-            if pid == 101 and (sig == perf.signal.SIGKILL or not alive_after_term):
+            if pid == 101 and (sig == perf.KILL_SIGNAL or not alive_after_term):
                 alive[101] = False
                 state["exited"] = True
             if pid == 100 and sig == perf.signal.SIGINT:
@@ -1639,11 +1644,12 @@ class ProfilerTest(unittest.TestCase):
         self.assertTrue(result)
         self.assertEqual(events, [(101, perf.signal.SIGTERM)])
 
+    @unittest.skipUnless(hasattr(perf.signal, "SIGKILL"), "Windows has no stronger signal than SIGTERM")
     def test_a_stuck_engine_gets_sigkill_and_still_not_samply(self):
         table = [(100, 1, "/opt/samply record -- /bin/engine"), (101, 100, "/bin/engine --a")]
         result, events = self._terminate(table, alive_after_term=True)
         self.assertTrue(result)
-        self.assertEqual(events, [(101, perf.signal.SIGTERM), (101, perf.signal.SIGKILL)])
+        self.assertEqual(events, [(101, perf.signal.SIGTERM), (101, perf.KILL_SIGNAL)])
 
     def test_without_an_engine_samply_is_interrupted_so_it_saves(self):
         result, events = self._terminate([(100, 1, "/opt/samply record -- /bin/engine")])

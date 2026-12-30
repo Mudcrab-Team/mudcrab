@@ -899,6 +899,9 @@ fn run_inner(mut config: EngineConfig) -> std::result::Result<CompletedRun, Earl
             // `coc`/`coe` move the player, so they come with it, as `tcl` does: a run without a
             // player (a benchmark, `--shots`, headless) lists neither in Help.
             crate::cell_commands::register_cell_commands(&mut app);
+            crate::conditions::register_condition_commands(&mut app);
+            crate::dialogue::register_dialogue_commands(&mut app);
+            app.add_plugins(crate::conversation::ConversationPlugin);
         }
         if app.world().resource::<EngineConfig>().streaming_fixture {
             app.init_resource::<StreamingFixtureState>()
@@ -6350,6 +6353,9 @@ mod tests {
             serial.grade_source.unwrap().record
         );
         assert!(parallel.database.is_ok() && serial.database.is_ok());
+
+        // Windows refuses to overwrite a file that is still mapped, so close the caches first.
+        drop((serial_cells, parallel_cells, serial_grass, parallel_grass));
 
         // Corrupt cell_cache.rkyv is still rejected with the exact same error message.
         std::fs::write(&cell_cache_path, [0_u8; 7]).unwrap();

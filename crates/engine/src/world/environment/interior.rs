@@ -2304,6 +2304,7 @@ mod tests {
             .insert_resource(VisualProfile::Skyrim)
             .insert_resource(crate::sun::GameClock {
                 hour: 12.0,
+                days: 0.0,
                 timescale: 0.0,
             })
             .add_systems(
