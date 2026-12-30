@@ -817,12 +817,10 @@ pub(crate) fn shared_storage_root(start: &Path) -> Option<PathBuf> {
     }
     let gitdir = match std::env::var_os("GIT_DIR") {
         Some(value) if !value.is_empty() => {
-            let path = PathBuf::from(value);
-            if path.is_absolute() {
-                path
-            } else {
-                start.join(path)
-            }
+            // `join` keeps an absolute value as it is. A `.git` file or link resolves as it
+            // does when found in the checkout; a plain git directory stays as named.
+            let path = start.join(value);
+            git_dir_of(&path).unwrap_or(path)
         }
         _ => {
             let dotgit = start

@@ -6741,12 +6741,22 @@ pub(crate) fn check_work_folders(
     for folder in [".ingestion-cache", ".database-cache"] {
         let folder = cache.join(folder);
         registry.check_output(&folder)?;
-        if registry.path.is_none() || !folder.is_dir() {
+        if registry.path.is_none() || registry.allow_registered_output || !folder.is_dir() {
             continue;
         }
         // Writes and pruning follow directory links below the cache folder.
         for entry in WalkDir::new(&folder).follow_links(false) {
-            let entry = entry.wrap_err("failed to inspect the cache folder")?;
+            let entry = match entry {
+                // Another run can publish to or prune a shared cache during the walk.
+                Err(error)
+                    if error
+                        .io_error()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    continue;
+                }
+                entry => entry.wrap_err("failed to inspect the cache folder")?,
+            };
             if entry.path_is_symlink() && entry.path().is_dir() {
                 registry.check_output(entry.path())?;
             }
@@ -8302,6 +8312,27 @@ mod tests {
         check_work_folders(&config, &registry).unwrap();
         config.resume_staging = Some(pack.join("staging"));
         assert!(check_work_folders(&config, &registry).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_override_does_not_walk_the_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut registry = registry_naming(&root.path().join("pack"), root.path());
+        let mut config = PipelineConfig::new(root.path().join("Data"), root.path().join("output"));
+        config.cache_dir = Some(root.path().join("cache"));
+        let locked = root.path().join("cache/.database-cache/locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged user can still read the folder, so there is nothing to refuse then.
+        if fs::read_dir(&locked).is_err() {
+            assert!(check_work_folders(&config, &registry).is_err());
+        }
+        registry.allow_registered_output = true;
+        let overridden = check_work_folders(&config, &registry);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        overridden.unwrap();
     }
 
     #[cfg(unix)]
