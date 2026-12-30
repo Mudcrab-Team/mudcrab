@@ -6,12 +6,16 @@ import io
 import json
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
 
 import publish_skyrim_evidence as publication
+
+sys.path.append(str(Path(__file__).resolve().parent / 'tests'))
+from host_support import symlink
 
 
 def zipped(members):
@@ -140,7 +144,7 @@ class PublicationTests(unittest.TestCase):
             external.parent.mkdir(parents=True)
             external.write_bytes(b'public data')
             link = manifest.parent / 'capture.log'
-            link.symlink_to(external)
+            symlink(link, external)
             argv = ['audit', '--root', str(root)]
             with patch('sys.argv', argv), self.assertRaisesRegex(SystemExit, 'link target: operator home path'):
                 publication.main()
@@ -195,7 +199,7 @@ class PublicationTests(unittest.TestCase):
             external = Path(directory) / 'original.log'
             external.write_bytes(b'/home/operator/data')
             published = manifest.parent / 'capture.log'
-            published.symlink_to(external)
+            symlink(published, external)
             with patch('sys.argv', ['audit', '--root', str(root), '--sanitize']):
                 publication.main()
             self.assertFalse(published.is_symlink())
@@ -257,7 +261,7 @@ class PublicationTests(unittest.TestCase):
             archive = manifest.parent / 'capture.zip'
             external = Path(directory) / 'outside.zip'
             external.write_bytes(zipped({'log': b'public'}))
-            archive.symlink_to(external)
+            symlink(archive, external)
             name = archive.relative_to(root).as_posix()
             changes = {name: dict(original_sha256='a' * 64, published_sha256=publication.sha(external.read_bytes()))}
             manifest.write_text(json.dumps(dict(changes=changes)))

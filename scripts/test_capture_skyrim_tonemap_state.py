@@ -6,6 +6,7 @@ from pathlib import Path
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -13,6 +14,9 @@ from unittest.mock import patch
 import zlib
 
 import capture_skyrim_tonemap_state as collector
+
+sys.path.append(str(Path(__file__).resolve().parent / 'tests'))
+from host_support import symlink
 
 
 def chunk(kind, payload=b''):
@@ -162,7 +166,7 @@ class ConsoleEvidenceTests(unittest.TestCase):
             game.mkdir()
             external = root / 'external.exe'
             external.write_bytes(b'executable')
-            (game / 'SkyrimSE.exe').symlink_to(external)
+            symlink(game / 'SkyrimSE.exe', external)
             with patch.object(collector, 'ROOT', root):
                 with self.assertRaisesRegex(RuntimeError, 'escapes isolated directory'):
                     collector.verify_isolated_files()
@@ -177,7 +181,7 @@ class ConsoleEvidenceTests(unittest.TestCase):
             executable.write_bytes(b'executable')
             documents = root / 'compatdata/pfx/drive_c/users/steamuser/Documents'
             documents.parent.mkdir(parents=True)
-            documents.symlink_to(normal)
+            symlink(documents, normal)
             with patch.object(collector, 'ROOT', root), \
                     patch.object(collector, 'EXPECTED_EXE_SHA256', collector.sha256(b'executable')):
                 with self.assertRaisesRegex(RuntimeError, 'Documents escapes'):

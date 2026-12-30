@@ -1127,6 +1127,8 @@ fn archive_only_preserves_complete_facts_and_caches_while_explicit_views_defer()
             "perk_effects",
             "perk_entry_points",
             "record_conditions",
+            "condition_lists",
+            "info_topics",
         ];
         for (name, rows) in &full_tables {
             if deferred.contains(&name.as_str()) {
