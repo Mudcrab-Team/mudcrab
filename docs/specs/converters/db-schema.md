@@ -2337,7 +2337,7 @@ CREATE TABLE IF NOT EXISTS projection_omission_samples ( -- the lowest FormIDs, 
 | `perk_effect_undecoded` | `PERK` top-level `CTDA` or `PRKE`..`PRKF` effect with unreadable/missing required fields: section omitted (`perks.conditions_complete = 0` for top-level conditions) | data loss |
 | `perk_cleared_link` | Authored non-zero FormID link in `PERK` (`NNAM`, quest/ability `DATA`, or `CTDA` comparison global/`param1`/`param2`/reference) cleared to `NULL` because target is absent, deleted, or wrong type | data loss |
 | `condition_cleared_link` | Authored non-zero FormID link in a condition of a record other than `PERK` cleared to `NULL` because target is absent, deleted, or wrong type | data loss |
-| `condition_list_undecoded` | Condition list of a record other than `PERK` with an unreadable condition: `condition_lists.complete = 0`, no conditions published | data loss |
+| `condition_list_undecoded` | Condition list of a record other than `PERK` with an unreadable condition: `condition_lists.complete = 0`, no conditions published. Also a quest that lost a field its start, stages, objectives or aliases need | data loss |
 | `emittance_target_absent` | `XEMI` target not in the load order, or deleted: no `emittance` row | fallback |
 | `emittance_light_unusable_data` | `XEMI` target `LIGH` without a usable `DATA`: no `emittance` row | fallback |
 | `emittance_region_no_weather` | `XEMI` target `REGN` whose `RDWT` names no weather: no `emittance` row | fallback |
@@ -2539,9 +2539,12 @@ When a condition of a list cannot be decoded, the list has `complete = 0` and no
 `record_conditions`: a shortened list would answer something else than the authored one. When the
 reader dropped a condition field and its position is unknown, this applies to every list of the
 record. One more row then follows the lists, with `complete = 0` and no `after_tag`: a list can have
-been lost as a whole, so a part of the record without a list may have had conditions. A link without
-a live target of an allowed type is `NULL`, as for perks, and counts under `condition_cleared_link`;
-its list stays complete, and only that condition cannot be answered.
+been lost as a whole, so a part of the record without a list may have had conditions. A quest can
+also lose a field that says how it starts, or that its stages, objectives or aliases are counted
+from. Each such field adds a row with `complete = 0`, its tag in `after_tag` and no `after_index`;
+the tag is empty when the record was cut inside it. This row says nothing about the conditions. A
+link without a live target of an allowed type is `NULL`, as for perks, and counts under
+`condition_cleared_link`; its list stays complete, and only that condition cannot be answered.
 
 `info_topics` names the topic of each dialogue line. The plugin stores this only as the group that
 the `INFO` record is in, so `records` cannot tell it. The topic names its quest in `DIAL/QNAM`. A

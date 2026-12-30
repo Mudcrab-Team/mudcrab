@@ -1017,6 +1017,9 @@ fn export_records(
     let mut unavailable_link_targets = Vec::new();
     let mut available_link_targets = HashSet::new();
     let mut edited_references = HashSet::new();
+    // One for all records, because it remembers which placements it has read.
+    let links =
+        crate::esm::gameplay_common::Links::with_stored(master, order.is_none().then_some(&tx));
     for (&form_id, record) in ordered {
         let type_str = from_utf8(&record.record_type).unwrap_or("UNKN");
         let subset_placement = order.is_none() && super::is_placed_record_type(&record.record_type);
@@ -1213,10 +1216,7 @@ fn export_records(
         if has_condition_tables && record.record_type != *b"PERK" {
             crate::esm::condition_lists::insert_record(
                 &tx,
-                &crate::esm::gameplay_common::Links::with_stored(
-                    master,
-                    order.is_none().then_some(&tx),
-                ),
+                &links,
                 record,
                 perk_rejections.and_then(|map| map.get(&form_id)),
                 &mut omissions,
@@ -1233,10 +1233,7 @@ fn export_records(
             "PERK" if has_perk_tables => {
                 crate::esm::perks::insert_record(
                     &tx,
-                    &crate::esm::gameplay_common::Links::with_stored(
-                        master,
-                        order.is_none().then_some(&tx),
-                    ),
+                    &links,
                     record,
                     canonical_record,
                     perk_rejections.and_then(|map| map.get(&form_id)),
@@ -1587,7 +1584,7 @@ fn export_records(
         if runtime_views && has_condition_tables {
             crate::esm::condition_lists::refresh_incoming(
                 &tx,
-                &crate::esm::gameplay_common::Links::with_stored(master, Some(&tx)),
+                &links,
                 &changed_targets,
                 &mut omissions,
             )?;

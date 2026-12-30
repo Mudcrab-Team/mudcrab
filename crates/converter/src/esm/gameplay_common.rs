@@ -9,7 +9,7 @@ use super::{
 };
 use crate::records::deciders::conditions::parameter_kinds;
 use rusqlite::{Result, Transaction, params};
-use std::collections::HashMap;
+use std::{cell::RefCell, collections::HashMap};
 
 /// Record types a `RunOn::Reference` (`run_on == 2`) condition reference may name.
 pub(crate) const CONDITION_REFERENCE_TARGETS: &[&[u8; 4]] = &[
@@ -53,6 +53,9 @@ pub(crate) struct Links<'a> {
     /// Database transaction for subset exports (`order.is_none()`), where unchanged targets
     /// live in the `records` table instead of `master`.
     pub(crate) stored: Option<&'a Transaction<'a>>,
+    /// Whether a placement in `master` has a usable place. Reading that scans the whole record, and
+    /// many conditions can name the same placement.
+    available: RefCell<HashMap<u32, bool>>,
 }
 
 enum TargetState {
@@ -67,6 +70,7 @@ impl<'a> Links<'a> {
         Self {
             master,
             stored: None,
+            available: RefCell::default(),
         }
     }
 
@@ -74,13 +78,25 @@ impl<'a> Links<'a> {
         master: &'a HashMap<u32, RawRecord>,
         stored: Option<&'a Transaction<'a>>,
     ) -> Self {
-        Self { master, stored }
+        Self {
+            master,
+            stored,
+            available: RefCell::default(),
+        }
+    }
+
+    fn is_available(&self, id: u32, record: &RawRecord) -> bool {
+        *self
+            .available
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| super::exporter::is_available(record))
     }
 
     fn target_state(&self, id: u32) -> TargetState {
         if let Some(record) = self.master.get(&id) {
             // A placement without a usable place gets no row, so a later export finds none either.
-            return if record.is_deleted() || !super::exporter::is_available(record) {
+            return if record.is_deleted() || !self.is_available(id, record) {
                 TargetState::Deleted
             } else {
                 TargetState::Live(record.record_type)

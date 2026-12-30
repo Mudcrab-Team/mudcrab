@@ -447,6 +447,18 @@ pub(crate) fn insert_record(
         let place = sql_index(runs.len())?;
         insert_list(tx, owner_id, &owner_kind, place, None, false)?;
     }
+    let quest_fields = rejected.map(|sections| &sections.quest_fields);
+    if let Some(fields) = quest_fields.filter(|fields| !reader_dropped && !fields.is_empty()) {
+        omissions.record(
+            OmissionCategory::ConditionListUndecoded,
+            owner_id,
+            format!("{owner_kind} {owner_id:08X}: the reader dropped the quest fields {fields:?}"),
+        );
+    }
+    for (index, tag) in quest_fields.into_iter().flatten().enumerate() {
+        let place = sql_index(runs.len() + 1 + index)?;
+        insert_lost_field(tx, owner_id, &owner_kind, place, tag)?;
+    }
     for (index, run) in runs.iter().enumerate() {
         let parent_index = sql_index(index)?;
         let after = run.after.as_ref();
@@ -488,6 +500,23 @@ pub(crate) fn insert_record(
         }
         insert_list(tx, owner_id, &owner_kind, parent_index, after, true)?;
     }
+    Ok(())
+}
+
+/// A row for a lost field that the rest of the record depends on: its tag without a number.
+fn insert_lost_field(
+    tx: &Transaction<'_>,
+    owner_id: u32,
+    owner_kind: &str,
+    parent_index: i64,
+    tag: &str,
+) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO condition_lists(
+            owner_id, owner_kind, parent_index, after_tag, after_index, complete
+        ) VALUES (?1, ?2, ?3, ?4, NULL, 0)",
+    )?
+    .execute(params![owner_id, owner_kind, parent_index, tag])?;
     Ok(())
 }
 
@@ -664,6 +693,19 @@ mod tests {
         let empty = record(QUEST, *b"QUST", Vec::new());
         let (lists, _, _) = export(&empty, Some(&rejected));
         assert_eq!(lists, [(0, None, None, false)]);
+        // A lost field that the stages are counted from gives its tag, without a number. The
+        // conditions themselves stay known.
+        let rejected = PerkRejectedSections {
+            quest_fields: ["INDX".to_owned()].into(),
+            ..PerkRejectedSections::default()
+        };
+        let (lists, conditions, _) = export(&two_stage_quest(), Some(&rejected));
+        assert_eq!(
+            lists.iter().map(|list| list.3).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        assert_eq!(lists[2], (3, Some("INDX".to_owned()), None, false));
+        assert!(!conditions.is_empty());
     }
 
     #[test]
