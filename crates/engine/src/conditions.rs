@@ -2838,7 +2838,7 @@ impl Moment {
         let clock = world.get_resource::<GameClock>().copied();
         let weather = world
             .get_resource::<SceneGradeSource>()
-            .and_then(weather_now);
+            .and_then(SceneGradeSource::weather_form);
         let since_start = std::time::UNIX_EPOCH.elapsed();
         Self {
             player: player_place(world),
@@ -2975,11 +2975,6 @@ pub fn player_place(world: &mut World) -> Option<PlayerPlace> {
         worldspace: space.exterior_worldspace(configured),
         position: runtime_to_creation_vector(absolute.to_array()),
     })
-}
-
-/// The weather that the scene shows.
-pub fn weather_now(source: &SceneGradeSource) -> Option<u32> {
-    source.weather.as_ref().map(|weather| weather.form_id)
 }
 
 fn open_database(pack: &Path) -> Result<Connection, String> {

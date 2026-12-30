@@ -18,7 +18,6 @@
 use crate::sun::GameClock;
 use crate::{
     color_pipeline::SceneGradeSource,
-    conditions::weather_now,
     conversation::{Conversation, ConversationReplySet, ConversationStartSet},
     dialogue_memory::DialogueMemory,
     door_crossing::{
@@ -153,7 +152,7 @@ fn begin_script_frame(
     host.0.begin_frame();
     {
         let live = &mut host.0.world().live;
-        live.weather = scene.as_deref().and_then(weather_now);
+        live.weather = scene.and_then(|scene| scene.weather_form());
         live.speaker = conversation.and_then(|conversation| conversation.speaker());
         if let Some(memory) = memory.filter(|memory| memory.is_changed()) {
             live.memory = Arc::new(memory.clone());
