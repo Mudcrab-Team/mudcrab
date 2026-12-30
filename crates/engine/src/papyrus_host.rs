@@ -2974,7 +2974,12 @@ impl FormSource for SqliteForms {
             else {
                 return Some(Ok(Vec::new()));
             };
-            let start = facts.quest_stages(quest)?;
+            let Some(start) = facts.quest_stages(quest) else {
+                self.faults.borrow_mut().push(format!(
+                    "the stages of quest {quest:08X} are not known; no function of stage {stage} runs"
+                ));
+                return Some(Ok(Vec::new()));
+            };
             let entries = start.entries(stage)?;
             let functions = stage_functions(quest, &data).and_then(|mut functions| {
                 functions.retain(|function| function.stage == stage);
@@ -6032,6 +6037,31 @@ return Script
         let functions: Vec<_> = functions.map(|function| function.function).collect();
         assert_eq!(functions, ["Plain"]);
         assert!(forms.quest_start(QUEST).is_none() && forms.quest_stages(QUEST).is_some());
+        // A lost alias field says nothing about the stages. Without a stage field the entries are
+        // counted wrong, so none of their functions runs.
+        for (index, tag, count) in [(7, "ALFR", 1), (8, "QSDT", 0)] {
+            let lost = format!(
+                "INSERT INTO condition_lists VALUES ({QUEST}, 'QUST', {index}, '{tag}', NULL, 0)"
+            );
+            assert_eq!(database.execute(&lost, []), Ok(1));
+            let forms = SqliteForms::open(&dir.path().join("skyrim_world.db")).unwrap();
+            assert_eq!(forms.quest_stages(QUEST).is_some(), count == 1);
+            assert_eq!(forms.stage_functions(&world, QUEST, 10).len(), count);
+            assert_eq!(
+                forms
+                    .take_faults()
+                    .iter()
+                    .any(|fault| fault.contains("not known")),
+                count == 0
+            );
+        }
+        assert_eq!(
+            database.execute(
+                "DELETE FROM condition_lists WHERE after_index IS NULL AND after_tag IS NOT NULL",
+                []
+            ),
+            Ok(2)
+        );
         // A list that was lost with its place can belong to every entry without a list.
         let lost =
             format!("INSERT INTO condition_lists VALUES ({QUEST}, 'QUST', 9, NULL, NULL, 0)");

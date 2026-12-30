@@ -785,9 +785,13 @@ impl<'a> EngineFacts<'a> {
     }
 
     /// The stages of a quest and how it handles them. The conditions that a quest lost in conversion
-    /// say nothing about these, but the aliases in the answer can be wrong then.
+    /// say nothing about these, but the aliases in the answer can be wrong then. `None` when it lost
+    /// a field that the stages, log entries or objectives are counted from.
     pub(crate) fn quest_stages(&self, quest: u32) -> Option<Rc<QuestStart>> {
         self.quest_start(quest).or_else(|| {
+            if self.lost_fields(quest, "QUST", true)? {
+                return None;
+            }
             let fields = self.fields(quest, "QUST")?;
             QuestStart::read(&fields.0, |_, _| None).map(Rc::new)
         })
@@ -817,16 +821,26 @@ impl<'a> EngineFacts<'a> {
 
     /// Whether a record lost condition fields in conversion. `None` after an error of the database.
     fn lost_conditions(&self, owner: u32, owner_kind: &str) -> Option<bool> {
+        self.lost_fields(owner, owner_kind, false)
+    }
+
+    /// The same, or with `only_places` whether a quest lost a field that its stages, log entries or
+    /// objectives are counted from.
+    fn lost_fields(&self, owner: u32, owner_kind: &str, only_places: bool) -> Option<bool> {
         let incomplete = self
             .connection
             .prepare_cached(
                 "SELECT EXISTS(
                     SELECT 1 FROM condition_lists
                     WHERE owner_id = ?1 AND owner_kind = ?2 AND complete = 0
+                      AND (NOT ?3 OR after_index IS NULL
+                          AND after_tag IN ('', 'DNAM', 'INDX', 'QSDT', 'QOBJ'))
                 )",
             )
             .and_then(|mut statement| {
-                statement.query_row(params![owner, owner_kind], |row| row.get::<_, bool>(0))
+                statement.query_row(params![owner, owner_kind, only_places], |row| {
+                    row.get::<_, bool>(0)
+                })
             });
         match incomplete {
             Ok(lost) => Some(lost),
