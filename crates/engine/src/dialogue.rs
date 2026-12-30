@@ -112,6 +112,8 @@ pub struct Step {
     pub walk_away: Option<u32>,
     /// The conversation is over.
     pub ends: bool,
+    /// Whether the actor used a line. One without words counts as said too.
+    pub used_line: bool,
     /// What is missing to be certain, and why nothing was said.
     pub notes: Vec<String>,
 }
@@ -299,11 +301,8 @@ impl<'a> Dialogue<'a> {
         let menu = self.menu()?;
         let mut step = self.tell_answer(self.greeting(&menu)?)?;
         if !step.ends && step.choices.is_empty() {
-            let menu = if step.said.is_empty() {
-                menu
-            } else {
-                self.menu()?
-            };
+            // A line can change what comes next.
+            let menu = if step.used_line { self.menu()? } else { menu };
             self.offer(&menu, &mut step);
         }
         Ok(self.finished(step))
@@ -415,7 +414,10 @@ impl<'a> Dialogue<'a> {
     /// Say one of these lines and those that follow without a choice.
     fn tell(&self, lines: &[u32]) -> Result<Step, String> {
         let pick = |lines: &[u32]| self.facts.pick(lines).ok_or("no line can be picked");
-        let mut step = Step::default();
+        let mut step = Step {
+            used_line: true,
+            ..Step::default()
+        };
         let mut told = HashSet::new();
         let mut next = pick(lines)?;
         while told.insert(next) {
@@ -1242,6 +1244,18 @@ mod tests {
         let mut start = || outcome(&at(&pack, &mut memory, None, |talk| talk.start()));
         assert_eq!(start(), ("312".into(), vec![0x301], false));
         assert_eq!(start(), (String::new(), vec![0x301], false));
+    }
+
+    #[test]
+    fn a_blocking_line_without_words_gives_way_as_well() {
+        let pack = Pack::new();
+        pack.branch(0x300, TOP_LEVEL, RUNNING, 50.0);
+        pack.line(0x302, 0x301, 0, vec![]);
+        pack.branch(0x310, BLOCKING, RUNNING, 50.0);
+        pack.line(0x312, 0x311, 0, flags(SAY_ONCE));
+        let mut memory = DialogueMemory::default();
+        let step = at(&pack, &mut memory, None, |talk| talk.start());
+        assert_eq!(outcome(&step), (String::new(), vec![0x301], false));
     }
 
     #[test]

@@ -172,12 +172,35 @@ struct Talk {
     first: usize,
 }
 
+/// What an actor says after the player left. The player already has the control back.
+#[derive(Debug)]
+struct Farewell {
+    speaker: u32,
+    /// `None` while the answer is worked out.
+    ask: Option<Ask>,
+    /// The number of the question.
+    number: u64,
+}
+
 /// The last words of an actor, after the player has the control back.
 #[derive(Debug)]
 struct LastWords {
     name: Option<String>,
     said: Vec<String>,
     seconds: f32,
+}
+
+impl LastWords {
+    fn new(name: Option<String>, said: Vec<String>) -> Option<Self> {
+        let letters = said.iter().flat_map(|text| text.chars()).count();
+        // silent-ok: more letters than that would only stay for long.
+        let letters = u16::try_from(letters).unwrap_or(u16::MAX);
+        (letters > 0).then(|| Self {
+            name,
+            said,
+            seconds: LAST_WORDS_SECONDS + SECONDS_PER_LETTER * f32::from(letters),
+        })
+    }
 }
 
 /// The conversation of the player.
@@ -188,6 +211,8 @@ pub struct Conversation {
     closing: bool,
     /// The next question, until the thread gets it.
     question: Option<(u32, Ask)>,
+    /// What it changes counts for the next question, so that one waits for it.
+    farewell: Option<Farewell>,
     /// The number of the last question. Replies to others are too late.
     asked: u64,
     last_words: Option<LastWords>,
@@ -238,13 +263,36 @@ impl Conversation {
     }
 
     fn leave(&mut self) {
-        if let Some(talk) = self.talk.take() {
-            // Who leaves before the first words gets no farewell.
-            self.question = talk
-                .spoke
-                .then_some((talk.speaker, Ask::Leave(talk.walk_away)));
-            self.asked += 1;
-            self.closing = true;
+        // Who leaves before the first words gets no farewell.
+        if let Some(talk) = self.close().filter(|talk| talk.spoke) {
+            self.farewell = Some(Farewell {
+                speaker: talk.speaker,
+                ask: Some(Ask::Leave(talk.walk_away)),
+                number: 0,
+            });
+        }
+    }
+
+    /// Give the control back without a farewell.
+    fn close(&mut self) -> Option<Talk> {
+        let talk = self.talk.take()?;
+        self.question = None;
+        self.asked += 1;
+        self.closing = true;
+        Some(talk)
+    }
+
+    /// Whether the thread has a farewell with this number to answer.
+    fn awaits_farewell(&self, number: u64) -> bool {
+        let farewell = self.farewell.as_ref();
+        farewell.is_some_and(|farewell| farewell.ask.is_none() && farewell.number == number)
+    }
+
+    fn receive_farewell(&mut self, name: Option<String>, step: Step) {
+        self.farewell = None;
+        // The words of the next conversation come first on the screen.
+        if self.talk.is_none() {
+            self.last_words = LastWords::new(name, step.said);
         }
     }
 
@@ -253,14 +301,7 @@ impl Conversation {
             if self.talk.take().is_some() {
                 self.closing = true;
             }
-            let letters = step.said.iter().flat_map(|text| text.chars()).count();
-            // silent-ok: more letters than that would only stay for long.
-            let letters = u16::try_from(letters).unwrap_or(u16::MAX);
-            self.last_words = (letters > 0).then(|| LastWords {
-                name,
-                said: step.said,
-                seconds: LAST_WORDS_SECONDS + SECONDS_PER_LETTER * f32::from(letters),
-            });
+            self.last_words = LastWords::new(name, step.said);
         } else if let Some(talk) = &mut self.talk {
             talk.name = name;
             talk.said = step.said;
@@ -288,6 +329,7 @@ impl Plugin for ConversationPlugin {
         app.init_resource::<Conversation>()
             .init_resource::<Worker>()
             .init_resource::<DialogueMemory>()
+            .add_message::<CursorMoved>()
             .add_systems(Startup, spawn_panel)
             .add_systems(
                 PreUpdate,
@@ -311,6 +353,12 @@ impl Plugin for ConversationPlugin {
     }
 }
 
+/// Whether the console or the settings have the keys and the mouse.
+fn others_have_input(console: Option<&ConsoleState>, menu: Option<&SettingsMenuState>) -> bool {
+    console.is_some_and(ConsoleState::has_keys)
+        || menu.is_some_and(SettingsMenuState::blocks_gameplay)
+}
+
 fn conversation_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut conversation: ResMut<Conversation>,
@@ -319,9 +367,7 @@ fn conversation_keys(
     menu: Option<Res<SettingsMenuState>>,
 ) {
     // An open console keeps the cursor and the keys until it closes.
-    if console.is_some_and(|console| console.has_keys())
-        || menu.is_some_and(|menu| menu.blocks_gameplay())
-    {
+    if others_have_input(console.as_deref(), menu.as_deref()) {
         return;
     }
     if conversation.closing {
@@ -403,24 +449,42 @@ fn start_conversation(
 }
 
 /// The cell of the speaker can go away, for example by a console command.
-fn end_without_speaker(mut conversation: ResMut<Conversation>, actors: Query<(), With<Actor>>) {
+fn end_without_speaker(
+    mut conversation: ResMut<Conversation>,
+    mut memory: ResMut<DialogueMemory>,
+    actors: Query<(), With<Actor>>,
+) {
     let speaker = conversation.talk.as_ref().map(|talk| talk.entity);
-    if speaker.is_some_and(|speaker| !actors.contains(speaker)) {
-        conversation.leave();
-        conversation.question = None;
+    if speaker.is_some_and(|speaker| !actors.contains(speaker))
+        && let Some(talk) = conversation.close().filter(|talk| talk.spoke)
+    {
+        memory.end_conversation(talk.speaker);
     }
 }
 
 /// Hand the question to the thread, with the state of the game as it is now.
 fn send_question(world: &mut World) {
-    let question = world.resource::<Conversation>().question;
+    let conversation = world.resource::<Conversation>();
+    let waits = match &conversation.farewell {
+        Some(farewell) => farewell.ask.is_some(),
+        None => conversation.question.is_some(),
+    };
+    if !waits {
+        return;
+    }
+    let mut conversation = world.resource_mut::<Conversation>();
+    conversation.asked += 1;
+    let number = conversation.asked;
+    let question = match &mut conversation.farewell {
+        Some(farewell) => {
+            farewell.number = number;
+            farewell.ask.take().map(|ask| (farewell.speaker, ask))
+        }
+        None => conversation.question.take(),
+    };
     let Some((speaker, ask)) = question else {
         return;
     };
-    let mut conversation = world.resource_mut::<Conversation>();
-    conversation.question = None;
-    conversation.asked += 1;
-    let number = conversation.asked;
     let sent = pack_directory(world).and_then(|pack| {
         let question = Question {
             number,
@@ -432,13 +496,24 @@ fn send_question(world: &mut World) {
         world.resource_mut::<Worker>().ask(question)
     });
     if let Err(error) = sent {
-        fail(&mut world.resource_mut::<Conversation>(), &error);
+        world.resource_scope(|world, mut memory: Mut<DialogueMemory>| {
+            let mut conversation = world.resource_mut::<Conversation>();
+            fail(&mut conversation, &mut memory, &error);
+        });
     }
 }
 
-/// Without an answer the conversation is over.
-fn fail(conversation: &mut Conversation, error: &str) {
+/// Without an answer the farewell or the conversation is over. What the actor said before counts.
+fn fail(conversation: &mut Conversation, memory: &mut DialogueMemory, error: &str) {
+    if let Some(farewell) = conversation.farewell.take() {
+        warn!(target: "dialogue", "no farewell: {error}");
+        memory.end_conversation(farewell.speaker);
+        return;
+    }
     warn!(target: "dialogue", "no conversation: {error}");
+    if let Some(talk) = conversation.talk.as_ref().filter(|talk| talk.spoke) {
+        memory.end_conversation(talk.speaker);
+    }
     let ends = Step {
         ends: true,
         ..Step::default()
@@ -452,8 +527,10 @@ fn receive_replies(
     mut memory: ResMut<DialogueMemory>,
 ) {
     while let Some(reply) = worker.reply() {
+        let number = reply.as_ref().map_or(0, |reply| reply.number);
+        let is_farewell = conversation.awaits_farewell(number);
         match reply {
-            Ok(reply) if reply.number != conversation.asked => {}
+            Ok(reply) if !is_farewell && reply.number != conversation.asked => {}
             Ok(Reply {
                 answer: Ok(told), ..
             }) => {
@@ -461,12 +538,16 @@ fn receive_replies(
                     info!(target: "dialogue", "not certain: {note}");
                 }
                 *memory = told.memory;
-                conversation.receive(told.name, told.step);
+                if is_farewell {
+                    conversation.receive_farewell(told.name, told.step);
+                } else {
+                    conversation.receive(told.name, told.step);
+                }
             }
             Ok(Reply {
                 answer: Err(error), ..
             })
-            | Err(error) => fail(&mut conversation, &error),
+            | Err(error) => fail(&mut conversation, &mut memory, &error),
         }
     }
 }
@@ -609,21 +690,31 @@ fn draw_panel(
     }
 }
 
-/// The mouse marks a topic, and a click chooses it.
+/// The mouse marks a topic, and a click chooses it. A mouse that rests over the list leaves the mark
+/// to the keys, although the list is new after each change.
 fn click_choices(
     mut conversation: ResMut<Conversation>,
-    buttons: Query<(&Interaction, &ChoiceButton), Changed<Interaction>>,
+    console: Option<Res<ConsoleState>>,
+    menu: Option<Res<SettingsMenuState>>,
+    mut moves: MessageReader<CursorMoved>,
+    buttons: Query<(Ref<Interaction>, &ChoiceButton)>,
 ) {
+    let moved = moves.read().count() > 0;
+    if others_have_input(console.as_deref(), menu.as_deref()) {
+        return;
+    }
     for (interaction, ChoiceButton(at)) in &buttons {
+        let clicks = *interaction == Interaction::Pressed && interaction.is_changed();
+        let hovers = *interaction == Interaction::Hovered && moved;
         // A change draws the list again, so only a real one may count as a change.
         let marked = conversation.talk.as_ref().map(|talk| talk.marked);
-        if *interaction != Interaction::None
+        if (hovers || clicks)
             && marked != Some(*at)
             && let Some(talk) = &mut conversation.talk
         {
             talk.marked = *at;
         }
-        if *interaction == Interaction::Pressed {
+        if clicks {
             conversation.choose();
         }
     }
@@ -869,6 +960,94 @@ mod tests {
         });
         game.press(KeyCode::Escape);
         assert!(game.conversation().talk.is_some());
+        // The list stays visible above the console, but a click there is not for it.
+        let click = |game: &mut Game| {
+            let world = game.app.world_mut();
+            let mut buttons = world.query::<(&mut Interaction, &ChoiceButton)>();
+            for (mut interaction, ChoiceButton(at)) in buttons.iter_mut(world) {
+                if *at == 1 {
+                    *interaction = Interaction::Pressed;
+                }
+            }
+            game.app.update();
+            let talk = game.conversation().talk.as_ref().unwrap();
+            (talk.marked, talk.choices.is_some())
+        };
+        assert_eq!(click(&mut game), (0, true));
+        game.app.insert_resource(ConsoleState::default());
+        assert_eq!(click(&mut game), (1, false));
+    }
+
+    #[test]
+    fn a_conversation_with_words_counts_however_it_ends() {
+        let talked = |game: &Game| {
+            let memory = game.app.world().resource::<DialogueMemory>();
+            memory.has_talked(ACTOR)
+        };
+        let start = || {
+            let mut game = Game::new(2);
+            let person = game.person(100.0);
+            game.press(KeyCode::KeyE);
+            game.choices();
+            game.press(KeyCode::KeyE);
+            game.choices();
+            assert!(!talked(&game));
+            (game, person)
+        };
+        // The next conversation starts before the answer to the farewell is there.
+        let (mut game, _) = start();
+        game.press(KeyCode::Tab);
+        game.press(KeyCode::KeyE);
+        assert!(game.conversation().talk.is_some());
+        assert_eq!(game.choices(), ["Topic 0", "Topic 1"]);
+        assert!(talked(&game));
+        assert!(game.conversation().farewell.is_none());
+        // The actor goes away.
+        let (mut game, person) = start();
+        game.app.world_mut().despawn(person);
+        game.app.update();
+        assert!(talked(&game));
+        // The farewell or the next answer fails.
+        for key in [KeyCode::Tab, KeyCode::KeyE] {
+            let (mut game, _) = start();
+            let mut config = game.app.world_mut().resource_mut::<EngineConfig>();
+            config.assets_dir = "no such folder".into();
+            game.press(key);
+            game.wait(|conversation| {
+                conversation.talk.is_none() && conversation.farewell.is_none()
+            });
+            assert!(talked(&game));
+        }
+    }
+
+    #[test]
+    fn a_resting_mouse_leaves_the_mark_to_the_keys() {
+        let mut game = Game::new(3);
+        game.person(100.0);
+        game.press(KeyCode::KeyE);
+        game.choices();
+        let hover = |game: &mut Game, place: usize| {
+            let world = game.app.world_mut();
+            let mut buttons = world.query::<(&mut Interaction, &ChoiceButton)>();
+            for (mut interaction, ChoiceButton(at)) in buttons.iter_mut(world) {
+                if *at == place {
+                    *interaction = Interaction::Hovered;
+                }
+            }
+        };
+        let marked = |game: &Game| game.conversation().talk.as_ref().unwrap().marked;
+        game.press(KeyCode::ArrowDown);
+        // The new button under the mouse gets its state.
+        hover(&mut game, 0);
+        game.app.update();
+        assert_eq!(marked(&game), 1);
+        game.app.world_mut().write_message(CursorMoved {
+            window: Entity::PLACEHOLDER,
+            position: Vec2::ZERO,
+            delta: None,
+        });
+        game.app.update();
+        assert_eq!(marked(&game), 0);
     }
 
     #[test]
