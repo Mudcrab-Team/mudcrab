@@ -364,7 +364,8 @@ struct Details {
 #[derive(Default)]
 struct Relationships {
     pairs: HashMap<(u32, u32), Relationship>,
-    /// Pairs with several records. Which one of them counts is not known.
+    /// Pairs with several records, or with one that names them and cannot be used. Which record
+    /// counts is not known.
     repeated: HashSet<(u32, u32)>,
     /// A record could not be read, so a pair that is absent here can still have one.
     incomplete: bool,
@@ -1149,6 +1150,11 @@ impl<'a> EngineFacts<'a> {
             let data = fields.find(b"DATA").and_then(|data| data.as_array::<16>());
             let Some([a, b, c, d, e, f, g, h, rank, 0, _, _, association @ ..]) = data else {
                 relationships.incomplete = true;
+                if let Some([a, b, c, d, e, f, g, h, ..]) = fields.find(b"DATA") {
+                    let one = u32::from_le_bytes([*a, *b, *c, *d]);
+                    let two = u32::from_le_bytes([*e, *f, *g, *h]);
+                    relationships.repeated.insert((one.min(two), one.max(two)));
+                }
                 let fault = format!("RELA {record:08X} has no usable data");
                 self.faults.borrow_mut().push(fault);
                 continue;
@@ -5453,6 +5459,13 @@ mod tests {
         // Their record can be the broken one.
         assert_eq!(facts.relationship_rank(woman, stranger), None);
         assert_eq!(facts.has_association(woman, stranger, None), None);
+
+        // This one names the pair, so either of the two can count.
+        let unusable = [link(COPY), link(WOMAN), vec![1, 1, 0, 0], link(0)].concat();
+        insert(&connection, 0x198, "RELA", vec![(*b"DATA", unusable)]);
+        let facts = EngineFacts::new(&connection, None, None);
+        assert_eq!(facts.relationship_rank(woman, copy), None);
+        assert_eq!(facts.has_association(woman, copy, None), None);
     }
 
     #[test]
