@@ -207,7 +207,7 @@ function Runtime:scripts_of(value)
     if self.attach_scripts ~= nil and not self.attach_asked[form_id]
         and self:inherits(value.__name, "Quest") then
         self.attach_asked[form_id] = true
-        self.attach_scripts(self, form_id)
+        if self.attach_scripts(self, form_id) == false then self.attach_asked[form_id] = nil end
     end
     return self.objects[form_id] or {}
 end
@@ -230,16 +230,32 @@ function Runtime:sibling_with(target, name)
     return found
 end
 
+-- The object that has the state of a value. A quest itself has none, so its one script answers.
+-- With several scripts, the calling script must say which one it means.
+function Runtime:state_holder(target)
+    local form_id = rawget(target, "__form_id")
+    if form_id == nil or not rawequal(self.proxies[form_id], target)
+        or not self:inherits(target.__name, "Quest") then
+        return target
+    end
+    local scripts = self:scripts_of(target)
+    if #scripts > 1 then
+        return self:fault("a quest with several scripts has no state of its own: name the script whose state is meant")
+    end
+    return scripts[1] or target
+end
+
 function Runtime:call_method(target, name, args)
     if target == nil then
         return self:fault("call to " .. tostring(name) .. " on None")
     end
     local normalized = string.lower(name)
-    if normalized == "gotostate" then
-        self:goto_state(target, args[1] or "")
+    if normalized == "gotostate" or normalized == "getstate" then
+        local holder = self:state_holder(target)
+        if holder == nil then return nil end
+        if normalized == "getstate" then return holder.__state or holder.__autoState or "" end
+        self:goto_state(holder, args[1] or "")
         return nil
-    elseif normalized == "getstate" then
-        return target.__state or target.__autoState or ""
     end
     local state = target.__state or target.__autoState or ""
     local callback = self:find_method(target, state, name)

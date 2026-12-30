@@ -13,8 +13,8 @@
 //! - Every entry into script code gets a fresh instruction budget.
 
 use crate::conditions::{
-    ConditionList, EngineFacts, GAME_DAYS_PASSED, RecordCache, actor_value_number, is_clock,
-    load_lists,
+    ConditionList, EngineFacts, GAME_DAYS_PASSED, LiveFacts, RecordCache, actor_value_number,
+    is_clock, load_lists,
 };
 use crate::line_scripts::{LineScript, StageFunction, stage_functions};
 use crate::papyrus_runtime::{
@@ -143,6 +143,8 @@ pub struct WorldState {
     pub objectives: BTreeMap<(u32, i64), Objective>,
     /// The time of the game: days since the start and hour of the day.
     clock: Option<(f64, f64)>,
+    /// What the conditions of scripts can ask about the running game.
+    pub live: LiveFacts,
     pub effects: Vec<Effect>,
 }
 
@@ -552,8 +554,7 @@ impl PapyrusHost {
         };
         let hook = parts.clone();
         let attach = lua.create_function(move |lua, (runtime, quest): (Table, u32)| {
-            hook.host(lua, runtime).attach_wanted_quest(quest);
-            Ok(())
+            Ok(hook.host(lua, runtime).attach_wanted_quest(quest))
         })?;
         runtime_table.set("attach_scripts", attach)?;
         bind_natives(&lua, &runtime_table, &parts)?;
@@ -635,10 +636,10 @@ impl PapyrusHost {
     }
 
     /// Attach the scripts of a quest because another script needs them. The list of allowed scripts
-    /// is only about what the engine attaches by itself.
-    fn attach_wanted_quest(&self, quest: u32) {
+    /// is only about what the engine attaches by itself. `false` when it must be tried again later.
+    fn attach_wanted_quest(&self, quest: u32) -> bool {
         if self.is_attached(quest) || self.forms.record_type(quest).as_deref() != Some("QUST") {
-            return;
+            return true;
         }
         if self.depth.get() >= MAX_STAGE_DEPTH {
             self.note_once(
@@ -647,7 +648,7 @@ impl PapyrusHost {
                     "quest {quest:08X} attaches inside {MAX_STAGE_DEPTH} nested calls; its scripts are left out"
                 ),
             );
-            return;
+            return false;
         }
         let depth = self.depth.get();
         self.depth.set(depth + 1);
@@ -659,6 +660,7 @@ impl PapyrusHost {
                 format!("script {script} of quest {quest:08X} is missing: {reason}"),
             );
         }
+        true
     }
 
     /// Copy the numbers in the variables of all attached scripts, for conditions that ask for them.
@@ -765,7 +767,8 @@ impl PapyrusHost {
             );
             return;
         }
-        // The conditions can ask for a variable of the quest.
+        // The conditions can ask for a variable of the quest, and its `OnInit` can set that.
+        self.attach_wanted_quest(quest);
         self.note_variables();
         let functions = self.forms.stage_functions(&self.world(), quest, stage);
         for fault in self.forms.take_faults() {
@@ -774,7 +777,6 @@ impl PapyrusHost {
         if functions.is_empty() {
             return;
         }
-        self.attach_wanted_quest(quest);
         self.depth.set(self.depth.get() + 1);
         for StageFunction {
             script, function, ..
@@ -923,12 +925,15 @@ impl PapyrusHost {
         let object = self.new_object(id, name, &props, "TopicInfo");
         let object = object.map_err(|error| format!("script {name} of line {id:08X}: {error}"))?;
         let args = self.event_args(&line.functions.join(", "), &[EventArg::Reference(speaker)]);
+        // The last line of a conversation still belongs to it.
+        let before = self.world().live.speaker.replace(speaker);
         let ran = args.map(|args| {
             let functions = line.functions.iter();
             functions
                 .filter(|function| self.send_to_object(id, &object, function, &args))
                 .count()
         });
+        self.world().live.speaker = before;
         self.detach(id, &object);
         // Each line has a script of its own, so keeping them would fill the memory of the VM.
         if let Ok(classes) = self.runtime.get::<Table>("classes") {
@@ -2744,6 +2749,9 @@ impl SqliteForms {
                 self.faults.borrow_mut().push(fault);
             }
         }
+        if let Some(scripts) = scripts {
+            facts = facts.with_live(&scripts.live);
+        }
         if let Some(defaults) = &self.script_defaults {
             facts = facts.with_script_defaults(defaults);
         }
@@ -2975,6 +2983,9 @@ impl FormSource for SqliteForms {
                     true => Vec::new(),
                     false => load_lists(facts.connection(), quest)?,
                 };
+                if !lists.is_empty() {
+                    *facts.memory().borrow_mut() = (*world.live.memory).clone();
+                }
                 let has_unanchored_loss = lists
                     .iter()
                     .any(|list| list.items.is_none() && list.after.is_none());
@@ -5737,6 +5748,15 @@ return Script
             quest.as_table().unwrap().raw_get::<Value>("Pair").unwrap(),
             Value::Nil
         );
+        // Which state is meant is not known either.
+        let args = || host.lua().create_table().unwrap();
+        let state = (host.runtime().clone(), quest.clone(), "GetState", args());
+        assert_eq!(method.call::<Value>(state).unwrap(), Value::Nil);
+        assert!(
+            errors(&host)
+                .iter()
+                .any(|error| error.contains("name the script whose state"))
+        );
         let again = proxy(host.lua(), host.runtime(), CONTROL_QUEST, "Quest").unwrap();
         assert_eq!(again, quest, "a quest stays the same object");
         // A script compares its quest with itself.
@@ -5752,6 +5772,48 @@ return Script
             assert!(same.call::<bool>((script.clone(), quest.clone())).unwrap());
             assert!(!same.call::<bool>((script, other.clone())).unwrap());
         }
+    }
+
+    #[test]
+    fn a_quest_with_one_script_has_the_state_of_the_script() {
+        let dir = fixture_dir();
+        let body = "Script[\"Ready\"] = function(self) return 1 end\n";
+        let text = class("Alone", "Quest", "Busy", body);
+        std::fs::write(dir.path().join("alone.luau"), text).unwrap();
+        let mut forms = base_forms();
+        forms.records.insert(CONTROL_QUEST, "QUST".into());
+        attach(&mut forms, CONTROL_QUEST, "Alone", vec![]);
+        let host = host_with(dir.path(), forms, true);
+        let quest = proxy(host.lua(), host.runtime(), CONTROL_QUEST, "Quest").unwrap();
+        let method: Function = host.runtime().get("call_method").unwrap();
+        let ask = |target: &Value, name: &str, args: &[&str]| -> Option<String> {
+            let args = host.lua().create_sequence_from(args.to_vec()).unwrap();
+            let ask = (host.runtime().clone(), target.clone(), name, args);
+            method.call(ask).unwrap()
+        };
+        assert_eq!(ask(&quest, "GetState", &[]).as_deref(), Some("Busy"));
+        ask(&quest, "GoToState", &["Idle"]);
+        let script = Value::Table(host.object(CONTROL_QUEST).unwrap());
+        for target in [&quest, &script] {
+            assert_eq!(ask(target, "GetState", &[]).as_deref(), Some("Idle"));
+        }
+        assert_eq!(errors(&host), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_quest_that_could_not_attach_is_tried_again() {
+        let dir = fixture_dir();
+        let host = host_with(dir.path(), staged_quest(dir.path(), &[], ""), true);
+        let quest = proxy(host.lua(), host.runtime(), CONTROL_QUEST, "Quest").unwrap();
+        let scripts: Function = host.runtime().get("scripts_of").unwrap();
+        let count = || -> usize {
+            let ask = (host.runtime().clone(), quest.clone());
+            scripts.call::<Table>(ask).unwrap().raw_len()
+        };
+        host.depth.set(MAX_STAGE_DEPTH);
+        assert_eq!(count(), 0);
+        host.depth.set(0);
+        assert_eq!(count(), 2);
     }
 
     #[test]
@@ -5925,7 +5987,30 @@ return Script
         let faults = forms.take_faults();
         assert_eq!(faults.len(), 1, "{faults:?}");
         assert!(faults[0].contains("Never does not run"));
+        // The running game answers as well: the weather, and who talked with the player.
+        let database = rusqlite::Connection::open(dir.path().join("skyrim_world.db")).unwrap();
+        let ask = |function: u16, more: &str| {
+            let sql = format!(
+                "UPDATE record_conditions SET function_index = {function}, {more} WHERE parent_index = 4"
+            );
+            assert_eq!(database.execute(&sql, []), Ok(1));
+        };
+        ask(149, "param1_raw = 119, param1_form_id = 119");
+        let all = ["Plain", "Done", "Never"];
+        assert_eq!(names(&world, 10), all[..2]);
+        world.live.weather = Some(119);
+        assert_eq!(names(&world, 10), all);
+        ask(50, "run_on = 2, reference_id = 1280");
+        assert_eq!(names(&world, 10), all[..2]);
+        let mut memory = crate::dialogue_memory::DialogueMemory::default();
+        memory.remember(1280, 0x302, None);
+        memory.end_conversation(1280);
+        world.live.memory = std::sync::Arc::new(memory);
+        assert_eq!(names(&world, 10), all);
+        forms.take_faults();
         world.quests.insert(QUEST, running(5));
+        assert_eq!(names(&world, 10), ["Plain", "Never"]);
+        world.live = LiveFacts::default();
         assert_eq!(names(&world, 10), ["Plain"]);
         assert_eq!(names(&world, 5), ["Early"]);
         // The stage is there, but not the log entry.
@@ -5947,6 +6032,20 @@ return Script
         let functions: Vec<_> = functions.map(|function| function.function).collect();
         assert_eq!(functions, ["Plain"]);
         assert!(forms.quest_start(QUEST).is_none() && forms.quest_stages(QUEST).is_some());
+        // A list that was lost with its place can belong to every entry without a list.
+        let lost =
+            format!("INSERT INTO condition_lists VALUES ({QUEST}, 'QUST', 9, NULL, NULL, 0)");
+        assert_eq!(database.execute(&lost, []), Ok(1));
+        let forms = SqliteForms::open(&dir.path().join("skyrim_world.db")).unwrap();
+        for stage in [5, 10] {
+            assert_eq!(forms.stage_functions(&world, QUEST, stage).len(), 0);
+        }
+        let faults = forms.take_faults();
+        assert!(
+            faults
+                .iter()
+                .any(|fault| fault.contains("lost condition fields; stage 5"))
+        );
     }
 
     #[test]

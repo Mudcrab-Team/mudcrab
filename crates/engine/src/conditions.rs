@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use bevy::prelude::*;
 use condition_rules::{
@@ -23,6 +24,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use shared::coordinates::runtime_to_creation_vector;
 use shared::initial_enable::{EnableDecisionInput, EnableStateResolver, InitialEnableInputs};
 
+use crate::color_pipeline::SceneGradeSource;
 use crate::config::EngineConfig;
 use crate::console::{AppConsoleExt, ConsoleCommand};
 use crate::dialogue_memory::DialogueMemory;
@@ -390,6 +392,16 @@ pub struct PlayerPlace {
     pub position: [f32; 3],
 }
 
+/// What the running game knows apart from the scripts, for the conditions that a script asks about.
+#[derive(Clone, Debug, Default)]
+pub struct LiveFacts {
+    pub player: Option<PlayerPlace>,
+    pub weather: Option<u32>,
+    /// The actor in a conversation with the player.
+    pub speaker: Option<u32>,
+    pub memory: Arc<DialogueMemory>,
+}
+
 /// An input of a package.
 struct PackageInput {
     /// `Bool`, `Int`, `Float`, `SingleRef` and others.
@@ -498,6 +510,13 @@ impl<'a> EngineFacts<'a> {
     pub fn with_weather(mut self, weather: Option<u32>) -> Self {
         self.weather = weather;
         self
+    }
+
+    /// Answer questions about what scripts do not change themselves. What the actors said is left to
+    /// the caller, because it can be long.
+    pub fn with_live(mut self, live: &LiveFacts) -> Self {
+        self.speaker = live.speaker.map(FormId);
+        self.with_player(live.player).with_weather(live.weather)
     }
 
     /// Answer questions for a random number. The same seed gives the same numbers.
@@ -1470,8 +1489,12 @@ impl<'a> EngineFacts<'a> {
 
     /// Whether a form has a keyword. A placed reference also has the ones of its base record.
     pub fn form_has_keyword(&self, form: u32, keyword: u32) -> Option<bool> {
+        // The pack has no record of the player's reference.
+        if form == PLAYER_REFERENCE {
+            return self.has_keyword(FormId(form), FormId(keyword));
+        }
         let kind = self.record_type(form)?;
-        if kind == "ACHR" || kind == "REFR" || form == PLAYER_REFERENCE {
+        if kind == "ACHR" || kind == "REFR" {
             return self.has_keyword(FormId(form), FormId(keyword));
         }
         Some(self.fields(form, &kind)?.links(b"KWDA").contains(&keyword))
@@ -2802,9 +2825,8 @@ impl Moment {
     pub fn now(world: &mut World) -> Self {
         let clock = world.get_resource::<GameClock>().copied();
         let weather = world
-            .get_resource::<crate::color_pipeline::SceneGradeSource>()
-            .and_then(|source| source.weather.as_ref())
-            .map(|weather| weather.form_id);
+            .get_resource::<SceneGradeSource>()
+            .and_then(weather_now);
         let since_start = std::time::UNIX_EPOCH.elapsed();
         Self {
             player: player_place(world),
@@ -2920,7 +2942,7 @@ fn describe(
 }
 
 /// Where the player stands. `None` while the camera flies, because the player is nowhere then.
-fn player_place(world: &mut World) -> Option<PlayerPlace> {
+pub fn player_place(world: &mut World) -> Option<PlayerPlace> {
     if *world.get_resource::<MoveMode>()? != MoveMode::Walk {
         return None;
     }
@@ -2941,6 +2963,11 @@ fn player_place(world: &mut World) -> Option<PlayerPlace> {
         worldspace: space.exterior_worldspace(configured),
         position: runtime_to_creation_vector(absolute.to_array()),
     })
+}
+
+/// The weather that the scene shows.
+pub fn weather_now(source: &SceneGradeSource) -> Option<u32> {
+    source.weather.as_ref().map(|weather| weather.form_id)
 }
 
 fn open_database(pack: &Path) -> Result<Connection, String> {
@@ -4265,6 +4292,13 @@ mod tests {
         );
         assert_eq!(
             facts.has_keyword(FormId(INSIDE), FormId(RACE_KEYWORD)),
+            Some(true)
+        );
+        // The player has no record of a reference.
+        let fields = vec![(*b"ACBS", acbs(false, 0)), (*b"KWDA", link(KEYWORD))];
+        insert(&connection, PLAYER_BASE, "NPC_", fields);
+        assert_eq!(
+            facts.form_has_keyword(PLAYER_REFERENCE, KEYWORD),
             Some(true)
         );
         assert_eq!(facts.take_faults(), Vec::<String>::new());
