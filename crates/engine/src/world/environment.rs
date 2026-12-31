@@ -201,7 +201,8 @@ impl Weather {
 
     /// The `NAM1` bit mask: bit n set disables cloud layer n. A weather without it disables none.
     pub fn disabled_cloud_mask(&self) -> u32 {
-        self.disabled_cloud_layers.unwrap_or(0)
+        // null-ok: a weather without NAM1 disables no cloud layer
+        self.disabled_cloud_layers.unwrap_or(0) // retail-default: SPEC-4 section 3, starts at 0
     }
 }
 
