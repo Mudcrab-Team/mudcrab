@@ -49,10 +49,12 @@ const CLOUD_MODEL: &str = "meshes/sky/clouds.glb";
 const MAX_LAYERS: u8 = 32;
 
 /// `fWeatherCloudSpeedMax` (SPEC-4 section 3): the speed of byte 254, and minus that of byte 0.
+/// This is the built-in value. A mod can change it with a `GMST` record, which we don't read yet.
 const SPEED_MAX: f32 = 0.1;
 
 /// Texture units a layer moves per second at speed 1 (SPEC-4 section 8.2). Nobody has traced what
-/// unit retail's time is in, but seconds match the offsets in our clear-noon capture.
+/// unit retail's time is in (O18 there), so seconds are an assumption. Our clear-noon capture only
+/// backs up the direction and the ratio between layers, not this rate.
 const SCROLL_RATE: f32 = 0.1;
 
 /// The speed byte of both axes when the weather's layer count is zero or less.
@@ -826,7 +828,8 @@ mod tests {
     }
 
     /// Two layers of the clear-noon capture: the offsets of layer 0 (bytes 168, 114) and layer 3
-    /// (172, 127) come from one elapsed time.
+    /// (172, 127) come from one elapsed time. That time is worked out from layer 0, so this checks
+    /// the directions and ratios, but not [`SCROLL_RATE`] or that retail counts in seconds.
     #[test]
     fn scroll_offsets_match_the_retail_capture() {
         assert_eq!(speed(127), 0.0);

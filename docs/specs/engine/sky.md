@@ -62,8 +62,20 @@ comparison; the output correction does not validate those assumptions.
   time-of-day weights as the sky colours, and the alpha is not limited to 1. The formulas are
   [SPEC-4](https://github.com/Mudcrab-Team/skyrim_decomp/blob/main/findings/spec-sky-weather-retail-facts.md)
   sections 6.3, 8.2 and 9.1. Captures and benchmarks keep the clouds still. The default `cool-gray`
-  preset of the `mudcrab` profile replaces the weather's sky colours with a fixed grey, so the
-  clouds are hard to see there; `--visual-preset vivid` keeps the weather's sky.
+  preset of the `mudcrab` profile replaces the weather's sky colours with a fixed grey that the
+  default grade turns white, but the clouds keep the weather's colours. They're hard to see there at
+  noon, orange at sunset and dark grey at night. `--visual-preset vivid` keeps the weather's sky.
+- **Known cloud differences.**
+  - Clouds are on their own render layer, which the water reflection camera doesn't draw. Their mesh
+    is only about 500 units across from the middle and follows the player's camera, so the mirrored
+    camera would see them too high.
+  - An alpha above 1 over a bright sky can take a pixel below zero, and the next layer then blends
+    over that. The original's `R11G11B10_FLOAT` scene target (SPEC-4 section 10) can't hold a
+    negative value, but our `Rgba16Float` one can. `SkyrimClear` never goes above 1.
+  - The scroll rate assumes the original counts time in seconds. SPEC-4 leaves the unit open (O18),
+    and our capture only backs up the directions and the ratios between layers.
+  - `fWeatherCloudSpeedMax` is fixed at its built-in 0.1. The vanilla game data doesn't change it, but
+    a mod can, and that isn't read yet.
 - **Geometry and depth.** A procedural hemisphere follows the camera's position (never its
   rotation). Its vertex shader writes clip depth 0, the far plane of Bevy's infinite reverse-Z
   projection, so the dome is behind every other surface. The material is alpha-blended, unlit,
