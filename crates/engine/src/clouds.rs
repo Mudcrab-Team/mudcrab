@@ -1052,6 +1052,119 @@ mod tests {
         assert!(layer_tag(Some("not json")).is_err());
     }
 
+    /// A model whose root is moved and doubled in size, with one child per entry of `shapes`: its
+    /// extras and whether its mesh has vertex colours.
+    fn read_shapes(shapes: &[(Option<&str>, bool)]) -> Result<Vec<LayerShape>, String> {
+        use bevy::{
+            asset::RenderAssetUsages,
+            gltf::{GltfExtras, GltfPrimitive},
+            mesh::PrimitiveTopology,
+        };
+        let mut nodes = Assets::<GltfNode>::default();
+        let mut gltf_meshes = Assets::<GltfMesh>::default();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut children = Vec::new();
+        for (index, &(extras, coloured)) in shapes.iter().enumerate() {
+            let mut mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::default(),
+            )
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0; 3]; 3])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0; 2]; 3]);
+            if coloured {
+                mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0; 4]; 3]);
+            }
+            let mesh = gltf_meshes.add(GltfMesh {
+                index,
+                name: format!("shape {index}"),
+                primitives: vec![GltfPrimitive {
+                    index: 0,
+                    parent_mesh_index: index,
+                    name: String::new(),
+                    mesh: meshes.add(mesh),
+                    material: None,
+                    extras: extras.map(|value| GltfExtras {
+                        value: value.to_owned(),
+                    }),
+                    material_extras: None,
+                }],
+                extras: None,
+            });
+            children.push(nodes.add(node(
+                index,
+                Vec::new(),
+                Some(mesh),
+                Transform::from_xyz(1.0, 0.0, 0.0),
+            )));
+        }
+        let root = Transform::from_xyz(0.0, 5.0, 0.0).with_scale(Vec3::splat(2.0));
+        let root = nodes.add(node(shapes.len(), children.clone(), None, root));
+        // The root goes last, so its transform only counts if parents really are read first.
+        children.push(root);
+        let gltf = Gltf {
+            scenes: Vec::new(),
+            named_scenes: Default::default(),
+            meshes: Vec::new(),
+            named_meshes: Default::default(),
+            materials: Vec::new(),
+            named_materials: Default::default(),
+            nodes: children,
+            named_nodes: Default::default(),
+            skins: Vec::new(),
+            named_skins: Default::default(),
+            default_scene: None,
+            animations: Vec::new(),
+            named_animations: Default::default(),
+            source: None,
+        };
+        layer_shapes(&gltf, &nodes, &gltf_meshes, &meshes)
+    }
+
+    fn node(
+        index: usize,
+        children: Vec<Handle<GltfNode>>,
+        mesh: Option<Handle<GltfMesh>>,
+        transform: Transform,
+    ) -> GltfNode {
+        GltfNode {
+            index,
+            name: format!("node {index}"),
+            children,
+            mesh,
+            skin: None,
+            transform,
+            is_animation_root: false,
+            extras: None,
+        }
+    }
+
+    #[test]
+    fn the_model_gives_its_numbered_shapes_in_layer_order() {
+        let shapes = read_shapes(&[
+            (Some(r#"{"openSkyrim":{"skyChildIndex":7}}"#), true),
+            (Some(r#"{"openSkyrim":{"skyChildIndex":2}}"#), true),
+            (None, true),
+            (Some(r#"{"openSkyrim":{"skyChildIndex":32}}"#), true),
+            (Some(r#"{"openSkyrim":{"skyChildIndex":"3"}}"#), true),
+            (Some(r#"{"openSkyrim":{"skyChildIndex":4}}"#), false),
+        ])
+        .unwrap();
+        let layers: Vec<_> = shapes.iter().map(|shape| shape.layer).collect();
+        assert_eq!(layers, [2, 7], "every other shape is skipped by itself");
+        for shape in &shapes {
+            assert_eq!(shape.transform.translation, Vec3::new(2.0, 5.0, 0.0));
+            assert_eq!(shape.transform.scale, Vec3::splat(2.0));
+        }
+        assert_ne!(shapes[0].mesh, shapes[1].mesh);
+    }
+
+    /// That's what a pack from before the layer numbers looks like.
+    #[test]
+    fn a_model_without_layer_numbers_is_an_error() {
+        let error = read_shapes(&[(None, true), (Some("{}"), true)]).unwrap_err();
+        assert!(error.contains("convert the game data again"), "{error}");
+    }
+
     #[test]
     fn a_node_order_puts_parents_first_and_refuses_what_it_cannot_reach() {
         // Node 2 is the root of 0 and 1; node 3 is a root of its own.
