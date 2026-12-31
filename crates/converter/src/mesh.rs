@@ -1227,7 +1227,9 @@ fn embed_scene_metadata(
     rebuild_glb_with_document(&glb, &document)
 }
 
-fn is_declared_geometry_block(block_type: &str) -> bool {
+/// Whether a header type name is geometry, including types we can't convert yet. This is the only
+/// list, so add new types here.
+pub fn is_declared_geometry_block(block_type: &str) -> bool {
     matches!(
         block_type,
         "BSTriShape"
@@ -1235,6 +1237,7 @@ fn is_declared_geometry_block(block_type: &str) -> bool {
             | "BSSubIndexTriShape"
             | "BSMeshLODTriShape"
             | "BSLODTriShape"
+            | "BSSegmentedTriShape"
             | "NiTriShape"
             | "NiTriStrips"
     )
@@ -4597,6 +4600,22 @@ mod tests {
         bytes
     }
 
+    /// We can't convert this type, so say so instead of publishing an empty model.
+    #[test]
+    fn a_nif_with_only_a_segmented_shape_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("segmented.nif");
+        let output = dir.path().join("segmented.glb");
+        let bytes = single_block_nif("BSSegmentedTriShape", &[0; 4], &[]);
+        fs::write(&input, bytes).unwrap();
+        let error = MeshConverter::convert_nif_to_glb(&input, &output).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no supported geometry was converted"),
+            "{error:#}"
+        );
+        assert!(!output.exists());
+    }
+
     #[test]
     fn nif_audit_accounts_for_known_block_tails_and_file_trailers() {
         let dir = tempfile::tempdir().unwrap();
@@ -5737,14 +5756,32 @@ mod tests {
     }
 
     #[test]
-    fn an_unparsed_mesh_lod_shape_still_counts_as_a_layer() {
+    fn an_unparsed_shape_of_a_rarer_type_still_counts_as_a_layer() {
+        for kind in ["BSMeshLODTriShape", "BSSegmentedTriShape"] {
+            let directory = tempfile::tempdir().unwrap();
+            let (nif, layers, input) =
+                sky_nif(directory.path(), &[(kind, false), ("BSTriShape", true)]);
+            let contract = build_nif_material_contract(&nif, &input).unwrap();
+            assert_eq!(sky_index(&contract, layers[1]), Some(1), "{kind}");
+        }
+    }
+
+    /// Being listed twice and not being listed at all get different warnings.
+    #[test]
+    fn a_cloud_shape_the_root_lists_twice_gets_no_layer() {
+        use crate::material::{RootPlace, root_geometry_index};
         let directory = tempfile::tempdir().unwrap();
-        let (nif, layers, input) = sky_nif(
-            directory.path(),
-            &[("BSMeshLODTriShape", false), ("BSTriShape", true)],
-        );
+        let (mut nif, layers, input) = sky_nif(directory.path(), &[("BSTriShape", true); 3]);
+        let (NifBlock::NiNode(root) | NifBlock::BSFadeNode(root)) = &mut nif.blocks[0] else {
+            unreachable!()
+        };
+        root.children = vec![layers[0], layers[1], layers[1]];
+        assert_eq!(root_geometry_index(&nif, layers[0]), RootPlace::Index(0));
+        assert_eq!(root_geometry_index(&nif, layers[1]), RootPlace::Repeated);
+        assert_eq!(root_geometry_index(&nif, layers[2]), RootPlace::NotAChild);
         let contract = build_nif_material_contract(&nif, &input).unwrap();
-        assert_eq!(sky_index(&contract, layers[1]), Some(1));
+        assert_eq!(sky_index(&contract, layers[0]), Some(0));
+        assert_eq!(sky_index(&contract, layers[1]), None);
     }
 
     /// Mods can hide a layer with the `Hidden` flag instead of scaling it to zero.
