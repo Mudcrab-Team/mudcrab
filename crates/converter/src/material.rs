@@ -277,6 +277,7 @@ fn is_geometry_type(kind: &str) -> bool {
         "BSTriShape"
             | "BSDynamicTriShape"
             | "BSSubIndexTriShape"
+            | "BSMeshLODTriShape"
             | "BSLODTriShape"
             | "BSSegmentedTriShape"
             | "NiTriShape"

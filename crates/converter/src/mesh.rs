@@ -5736,6 +5736,17 @@ mod tests {
         assert_eq!([index(0), index(1)], [Some(0), Some(2)]);
     }
 
+    #[test]
+    fn an_unparsed_mesh_lod_shape_still_counts_as_a_layer() {
+        let directory = tempfile::tempdir().unwrap();
+        let (nif, layers, input) = sky_nif(
+            directory.path(),
+            &[("BSMeshLODTriShape", false), ("BSTriShape", true)],
+        );
+        let contract = build_nif_material_contract(&nif, &input).unwrap();
+        assert_eq!(sky_index(&contract, layers[1]), Some(1));
+    }
+
     /// Mods can hide a layer with the `Hidden` flag instead of scaling it to zero.
     #[test]
     fn a_hidden_cloud_shape_gets_no_layer_but_still_counts() {
