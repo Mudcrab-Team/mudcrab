@@ -159,9 +159,38 @@ fn weather(id: u32, editor_id: &str, image_space: u32) -> Vec<u8> {
             (0..4u8).flat_map(move |time| [colour * 10 + time, 100 + time, 200 - colour, 0])
         })
         .collect();
+    let mut cloud_colours: Vec<u8> = (0..32u8)
+        .flat_map(|layer| (0..4u8).flat_map(move |time| [layer, 50 + time, 90 + layer, 0]))
+        .collect();
+    if id == MOD_WEATHER_AUTHORED {
+        cloud_colours.truncate(508); // ends inside the last entry
+    }
     let mut payload = [
         sub(b"EDID", format!("{editor_id}\0").as_bytes()),
+        // The in-house reader needs the subrecords in schema order.
+        sub(b"00TX", b"Sky\\CloudsLow.dds\0"),
+        sub(b"L0TX", b"Sky\\FogBand.dds\0"),
+        sub(b"LNAM", &29i32.to_le_bytes()),
         sub(b"MNAM", &le(PRECIPITATION)),
+        sub(
+            b"RNAM",
+            &(0..32u8).map(|layer| 100 + layer).collect::<Vec<_>>(),
+        ),
+        sub(
+            b"QNAM",
+            &(0..32u8).map(|layer| 140 + layer).collect::<Vec<_>>(),
+        ),
+        sub(b"PNAM", &cloud_colours),
+        sub(
+            b"JNAM",
+            &floats(
+                &(0..32u8)
+                    .flat_map(|layer| {
+                        (0..4u8).map(move |time| f32::from(layer) + f32::from(time) / 4.0)
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        ),
         sub(b"NAM0", &nam0),
         sub(
             b"FNAM",
@@ -403,6 +432,7 @@ fn rows(conn: &Connection) -> Rows {
         ("weathers", "id"),
         ("weather_colors", "weather_id, color_type, time_of_day"),
         ("weather_directional_ambient", "weather_id, time_of_day"),
+        ("weather_cloud_layers", "weather_id, layer"),
         ("climates", "id"),
         ("climate_weathers", "climate_id, position"),
         ("region_weathers", "region_id, position"),
@@ -551,6 +581,7 @@ fn both_record_readers_publish_the_same_environment() {
     assert_eq!(weather(WEATHER, "classification_flags"), Some(2.0));
     assert_eq!(weather(WEATHER, "lightning_b"), Some(220.0));
     assert_eq!(weather(WEATHER, "disabled_cloud_layers"), Some(5.0));
+    assert_eq!(weather(WEATHER, "cloud_layer_count"), Some(29.0));
     assert_eq!(
         weather(WEATHER, "precipitation_id"),
         Some(PRECIPITATION.into())
@@ -592,6 +623,68 @@ fn both_record_readers_publish_the_same_environment() {
         ),
     );
     assert_eq!(night_scale, Some(131.0), "the fourth DALC is night");
+
+    type CloudRow = (Option<String>, i64, i64, (i64, i64, i64), f64);
+    let clouds: Vec<CloudRow> = conn
+        .prepare(&format!(
+            "SELECT texture, speed_x, speed_y, sunset_r, sunset_g, sunset_b, sunset_alpha \
+             FROM weather_cloud_layers WHERE weather_id={WEATHER} ORDER BY layer"
+        ))
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                (row.get(3)?, row.get(4)?, row.get(5)?),
+                row.get(6)?,
+            ))
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        clouds.len(),
+        32,
+        "a disabled or untextured layer keeps its row"
+    );
+    assert_eq!(
+        clouds[0],
+        (
+            Some("Sky\\CloudsLow.dds".into()),
+            140,
+            100,
+            (0, 52, 90),
+            0.5
+        )
+    );
+    assert_eq!(clouds[1], (None, 141, 101, (1, 52, 91), 1.5));
+    assert_eq!(
+        clouds[28],
+        (
+            Some("Sky\\FogBand.dds".into()),
+            168,
+            128,
+            (28, 52, 118),
+            28.5
+        ),
+        "L0TX is layer 28"
+    );
+    let cut: (i64, i64, i64) = conn
+        .query_row(
+            &format!(
+                "SELECT count(*), count(day_r), count(day_alpha) FROM weather_cloud_layers \
+                 WHERE weather_id={MOD_WEATHER}"
+            ),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        cut,
+        (32, 0, 32),
+        "a PNAM cut inside an entry gives no colours"
+    );
 
     let climate: Vec<(Option<i64>, i64, Option<i64>)> = conn
         .prepare(&format!(

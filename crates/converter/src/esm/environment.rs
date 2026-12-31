@@ -13,7 +13,7 @@ use rusqlite::{Result, Transaction, types::Value};
 use std::collections::HashMap;
 
 /// Tables this module owns. A complete export drops and recreates them.
-pub(crate) const ENVIRONMENT_TABLES: [&str; 12] = [
+pub(crate) const ENVIRONMENT_TABLES: [&str; 13] = [
     "cell_environment",
     "cell_regions",
     "cell_lighting",
@@ -22,6 +22,7 @@ pub(crate) const ENVIRONMENT_TABLES: [&str; 12] = [
     "weathers",
     "weather_colors",
     "weather_directional_ambient",
+    "weather_cloud_layers",
     "climates",
     "climate_weathers",
     "region_weathers",
@@ -77,6 +78,13 @@ const WEATHER_COLOUR_TYPES: [&str; 17] = [
     "sun_glare",
     "moon_glare",
 ];
+
+/// Cloud layers a `WTHR` holds: `NAM1` has one disable bit for each, and the per-layer arrays
+/// (`RNAM`, `QNAM`, `PNAM`, `JNAM`) have one entry for each.
+const CLOUD_LAYERS: u8 = 32;
+
+/// Layers that can name a texture: the tags run from `00TX` (layer 0) to `L0TX` (layer 28).
+const CLOUD_TEXTURE_LAYERS: u8 = 29;
 
 const TIMES_OF_DAY: [&str; 4] = ["sunrise", "day", "sunset", "night"];
 
@@ -250,6 +258,7 @@ pub(crate) fn tables_sql() -> String {
     weathers.extend(named(
         &[
             "disabled_cloud_layers",
+            "cloud_layer_count",
             "precipitation_id",
             "visual_effect_id",
             "sky_static_id",
@@ -272,6 +281,18 @@ pub(crate) fn tables_sql() -> String {
         "weather_id INTEGER NOT NULL, time_of_day TEXT NOT NULL",
         &dalc_columns(""),
         ", PRIMARY KEY (weather_id, time_of_day)",
+    );
+    let mut clouds = named(&["texture"], "TEXT");
+    clouds.extend(named(&["speed_x", "speed_y"], "INTEGER"));
+    for time in TIMES_OF_DAY {
+        clouds.extend(rgb_columns(time));
+        clouds.push((format!("{time}_alpha"), "REAL"));
+    }
+    sql += &table_sql(
+        "weather_cloud_layers",
+        "weather_id INTEGER NOT NULL, layer INTEGER NOT NULL",
+        &clouds,
+        ", PRIMARY KEY (weather_id, layer)",
     );
     sql += &table_sql(
         "climates",
@@ -741,6 +762,7 @@ fn insert_weather(
         "disabled_cloud_layers",
         u32_at(sized(view, b"NAM1", &[4]), 0),
     )
+    .put("cloud_layer_count", i32_at(sized(view, b"LNAM", &[4]), 0))
     .put("precipitation_id", links.get(view, b"MNAM", &[b"SPGD"]))
     .put("visual_effect_id", links.get(view, b"NNAM", &[b"RFCT"]))
     .put("sky_static_id", links.get(view, b"TNAM", &[b"STAT"]))
@@ -784,6 +806,53 @@ fn insert_weather(
             .put("time_of_day", (*time).to_owned())
             .dalc("", dalc)
             .insert(tx, "weather_directional_ambient")?;
+    }
+    insert_cloud_layers(tx, id, view)
+}
+
+/// Writes one row for each cloud layer the weather gives any data for. Speeds stay the authored
+/// bytes, and a layer `NAM1` disables keeps its row: `weathers.disabled_cloud_layers` says so.
+fn insert_cloud_layers(tx: &Transaction<'_>, id: u32, view: &SubrecordView<'_>) -> Result<()> {
+    // The in-house reader drops an array that ends inside an entry; the legacy reader keeps it.
+    let array = |tag: &[u8; 4], stride: usize| {
+        view.find(tag)
+            .filter(|bytes| bytes.len().is_multiple_of(stride))
+            // silent-ok: an array the weather lacks publishes NULL columns
+            .unwrap_or_default()
+    };
+    let speed_x = array(b"QNAM", 1);
+    let speed_y = array(b"RNAM", 1);
+    let colours = array(b"PNAM", 16);
+    let alphas = array(b"JNAM", 16);
+
+    tx.prepare_cached("DELETE FROM weather_cloud_layers WHERE weather_id=?1")?
+        .execute([id])?;
+    for layer in 0..CLOUD_LAYERS {
+        let index = usize::from(layer);
+        let texture = (layer < CLOUD_TEXTURE_LAYERS)
+            .then(|| view.get_string(&[b'0' + layer, b'0', b'T', b'X']))
+            .flatten()
+            .filter(|path| !path.is_empty());
+        if texture.is_none()
+            && index >= speed_x.len()
+            && index >= speed_y.len()
+            && index * 16 >= colours.len()
+            && index * 16 >= alphas.len()
+        {
+            continue;
+        }
+        let mut row = Row::default();
+        row.put("weather_id", id)
+            .put("layer", layer)
+            .put("texture", texture)
+            .put("speed_x", speed_x.get(index).copied())
+            .put("speed_y", speed_y.get(index).copied());
+        for (slot, time) in TIMES_OF_DAY.iter().enumerate() {
+            let offset = index * 16 + slot * 4;
+            row.rgb(time, colours, offset)
+                .real(format!("{time}_alpha"), f32_at(alphas, offset));
+        }
+        row.insert(tx, "weather_cloud_layers")?;
     }
     Ok(())
 }

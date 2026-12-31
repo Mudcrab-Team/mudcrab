@@ -4,7 +4,7 @@ use color_eyre::{
 };
 use converter::{
     cache::hash_file,
-    mesh::{MeshConverter, NifUnparsedRegion},
+    mesh::{MeshConverter, NifUnparsedRegion, is_declared_geometry_block},
 };
 use serde::Serialize;
 use std::{
@@ -180,7 +180,7 @@ fn audit(root: PathBuf, convert_output: Option<PathBuf>) -> Result<AuditReport> 
                 let declared_geometry_count = diagnostics
                     .block_types
                     .iter()
-                    .filter(|(block_type, _)| is_geometry_block_type(block_type))
+                    .filter(|(block_type, _)| is_declared_geometry_block(block_type))
                     .map(|(_, count)| *count)
                     .sum::<usize>();
                 let classification = if !diagnostics.conversion_refusals.is_empty() {
@@ -294,19 +294,6 @@ fn audit(root: PathBuf, convert_output: Option<PathBuf>) -> Result<AuditReport> 
         summary,
         files,
     })
-}
-
-fn is_geometry_block_type(block_type: &str) -> bool {
-    matches!(
-        block_type,
-        "BSTriShape"
-            | "BSDynamicTriShape"
-            | "BSSubIndexTriShape"
-            | "BSMeshLODTriShape"
-            | "BSLODTriShape"
-            | "NiTriShape"
-            | "NiTriStrips"
-    )
 }
 
 fn merge_counts(target: &mut BTreeMap<String, usize>, source: &BTreeMap<String, usize>) {

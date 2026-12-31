@@ -312,6 +312,7 @@ fn extract_capture_frames(
         Option<Res<crate::sun::GameClock>>,
         Query<&Transform, With<crate::sun::SunLight>>,
         Option<Res<crate::streaming::lod_trees::LodTrees>>,
+        Option<Res<crate::clouds::CloudReadiness>>,
     )>,
 ) {
     let (
@@ -342,6 +343,7 @@ fn extract_capture_frames(
         clock,
         sun,
         tree_lod,
+        clouds,
     ) = &*scene_inputs;
     extracted.render_frame += 1;
     extracted.captures.clear();
@@ -375,7 +377,8 @@ fn extract_capture_frames(
         .with_tree_lod(
             tree_lod.as_deref(),
             config.as_ref().is_some_and(|config| config.no_tree_lod),
-        );
+        )
+        .with_clouds(clouds.as_deref());
         work.read_grass(
             config.as_ref().is_some_and(|config| config.grass),
             grass.as_deref(),

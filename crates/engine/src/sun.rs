@@ -199,14 +199,19 @@ pub struct GameClock {
     pub timescale: f64,
 }
 
+/// An automated capture or benchmark: nothing that animates may move while it settles.
+pub(crate) fn is_frozen_run(config: &EngineConfig) -> bool {
+    config.shots.is_some()
+        || config.acceptance_screenshot.is_some()
+        || config.is_benchmark_run()
+        || config.benchmark_only
+        || config.matched_route.is_some()
+}
+
 impl GameClock {
     /// Start at the requested hour; automated captures must not drift while streaming settles.
     pub fn from_config(config: &EngineConfig) -> Self {
-        let frozen = config.shots.is_some()
-            || config.acceptance_screenshot.is_some()
-            || config.is_benchmark_run()
-            || config.benchmark_only
-            || config.matched_route.is_some();
+        let frozen = is_frozen_run(config);
         Self {
             hour: config.game_hour,
             timescale: if frozen { 0.0 } else { config.timescale },

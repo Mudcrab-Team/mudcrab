@@ -1,4 +1,5 @@
 use crate::asset_path::{AssetKind, canonical_asset_path};
+use crate::mesh::is_declared_geometry_block;
 use color_eyre::{Result, eyre::ensure};
 use project_wormhole_nif::{
     bs::prelude::{BSShaderTextureSet, BSTriShape},
@@ -184,11 +185,18 @@ pub struct NifShapeMaterial {
     pub shape_name: Option<String>,
     pub shader_property_block: Option<u32>,
     pub alpha_property_block: Option<u32>,
+    /// A sky shape's position among the root's geometry children, which identifies its cloud layer.
+    /// A shape a mod scales to zero does not parse and is not exported, so the position among the
+    /// exported meshes is not the layer. `None` for hidden sky shapes and every other shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky_child_index: Option<u32>,
     pub disposition: NifMaterialDisposition,
 }
 
 pub fn build_nif_material_contract(nif: &NifFile, source: &Path) -> Result<Vec<NifShapeMaterial>> {
     let mut contract = Vec::new();
+    let mut nested_sky_shapes = 0usize;
+    let mut repeated_sky_shapes = 0usize;
     let hidden = hidden_blocks(&nif.blocks);
     for (index, block) in nif.blocks.iter().enumerate() {
         let shape = modern_shape(block);
@@ -230,15 +238,93 @@ pub fn build_nif_material_contract(nif: &NifFile, source: &Path) -> Result<Vec<N
                 alpha_property,
             )?
         };
+        // The engine draws any shape with a layer number, so a hidden one mustn't get one. It
+        // still counts towards the layers after it.
+        let is_sky = is_sky_shader(nif, shader_property) && !hidden.contains(&index);
+        let sky_child_index = if is_sky {
+            match root_geometry_index(nif, shape_block) {
+                RootPlace::Index(index) => Some(index),
+                RootPlace::NotAChild => {
+                    nested_sky_shapes += 1;
+                    None
+                }
+                RootPlace::Repeated => {
+                    repeated_sky_shapes += 1;
+                    None
+                }
+            }
+        } else {
+            None
+        };
         contract.push(NifShapeMaterial {
             shape_block,
             shape_name,
             shader_property_block: (shader_property != NULL_BLOCK).then_some(shader_property),
             alpha_property_block: (alpha_property != NULL_BLOCK).then_some(alpha_property),
+            sky_child_index,
             disposition,
         });
     }
+    if nested_sky_shapes > 0 {
+        eprintln!(
+            "warning: NIF {}: {nested_sky_shapes} sky shapes are not direct children of the root, so they carry no cloud layer number",
+            source.display()
+        );
+    }
+    if repeated_sky_shapes > 0 {
+        eprintln!(
+            "warning: NIF {}: the root lists {repeated_sky_shapes} sky shapes more than once, so they carry no cloud layer number",
+            source.display()
+        );
+    }
     Ok(contract)
+}
+
+fn is_sky_shader(nif: &NifFile, shader_property: u32) -> bool {
+    shader_property != NULL_BLOCK
+        && nif
+            .header
+            .get_block_type(shader_property as usize)
+            .is_ok_and(|kind| kind == "BSSkyShaderProperty")
+}
+
+/// Where a shape sits among the root's geometry children.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootPlace {
+    Index(u32),
+    NotAChild,
+    /// The root lists it more than once.
+    Repeated,
+}
+
+/// The cloud layer a sky shape stands for: its position among the geometry children of the root
+/// (skyrim_decomp SPEC-4 section 8.2). How the original game numbers a shape that sits deeper, or
+/// that the root lists twice, is unverified, and guessing could hand out a number that's already
+/// taken. We count by header type rather than parsed block, because a shape the parser rejects
+/// (scaled to zero, say) still takes up a place.
+pub(crate) fn root_geometry_index(nif: &NifFile, block: u32) -> RootPlace {
+    let root = match nif.blocks.first().map(NifBlock::as_node) {
+        Some(Ok(root)) => root,
+        // silent-ok: the caller warns about every sky shape that gets no number
+        Some(Err(_)) | None => return RootPlace::NotAChild,
+    };
+    let mut index = 0;
+    let mut found = RootPlace::NotAChild;
+    for &child in &root.children {
+        let is_geometry = child != NULL_BLOCK
+            && nif
+                .header
+                .get_block_type(child as usize)
+                .is_ok_and(is_declared_geometry_block);
+        if child == block {
+            if found != RootPlace::NotAChild {
+                return RootPlace::Repeated;
+            }
+            found = RootPlace::Index(index);
+        }
+        index += u32::from(is_geometry);
+    }
+    found
 }
 
 /// Blocks Skyrim does not draw: every `NiAVObject` whose `Hidden` flag (bit 0) is set, and
@@ -384,6 +470,9 @@ pub fn publish_gltf_materials(
                     "materialExclusion": reason
                 }
             });
+            if let Some(index) = shape.sky_child_index {
+                primitive["extras"]["openSkyrim"]["skyChildIndex"] = serde_json::json!(index);
+            }
         }
     }
 
@@ -1529,6 +1618,7 @@ mod tests {
             shape_name: Some(format!("shape-{block}")),
             shader_property_block: Some(material.shader_block),
             alpha_property_block: material.alpha_property_block,
+            sky_child_index: None,
             disposition: NifMaterialDisposition::Validated { material },
         }
     }
@@ -2568,6 +2658,7 @@ mod tests {
             shape_name: Some("collision-only".to_owned()),
             shader_property_block: None,
             alpha_property_block: None,
+            sky_child_index: None,
             disposition: NifMaterialDisposition::Excluded {
                 reason: "shape has no shader property".to_owned(),
             },

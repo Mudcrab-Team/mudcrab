@@ -549,6 +549,7 @@ pub(crate) const MESH_OUTPUT_CONTRACTS: &[&str] = &[
     "verified-static-drawable-spheres",
     "collision-body-node-rebind",
     "nif-alpha-property-v1",
+    "sky-child-index-v1",
 ];
 
 /// Whether `schema`'s mesh settings proof carries [`MESH_OUTPUT_CONTRACTS`]. Historical

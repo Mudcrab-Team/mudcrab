@@ -123,6 +123,7 @@ fn fixtures(output: &std::path::Path, legacy: bool) -> PathBuf {
                 shader_property_block: Some(index as u32),
                 alpha_property_block: None,
                 disposition: NifMaterialDisposition::Validated { material },
+                sky_child_index: None,
             }
         })
         .collect();

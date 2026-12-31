@@ -48,7 +48,7 @@ const DOME_RINGS: u32 = 24;
 /// Sort offset that places the dome behind every other transparent draw. The dome is centred on
 /// the camera, so without it the dome would sort as the nearest transparent object and be drawn
 /// over blended geometry that has only sky behind it.
-const DOME_SORT_BIAS: f32 = -1.0e9;
+pub(crate) const DOME_SORT_BIAS: f32 = -1.0e9;
 
 /// One ring of the vanilla sky dome: the elevation seen from the dome centre and the weights of
 /// the weather's Horizon, Sky-Lower and Sky-Upper colours there, plus the dome's opacity.
@@ -747,7 +747,7 @@ fn follow_sky_cameras(
 }
 
 /// The palette with the player's sky-brightness multiplier applied.
-fn scaled_palette(
+pub(crate) fn scaled_palette(
     palette: &SkyPalette,
     settings: Option<&crate::settings::RenderingSettings>,
 ) -> SkyPalette {
@@ -827,20 +827,20 @@ fn apply_sky(
 /// What the `skyrim` profile adds to the sky: the profile, the image space's `SkyScale` and the
 /// interior fog whose far colour an interior frame clears to.
 #[derive(bevy::ecs::system::SystemParam)]
-struct RetailSkyInputs<'w> {
+pub(crate) struct RetailSkyInputs<'w> {
     profile: Option<Res<'w, crate::visual_profile::VisualProfile>>,
     image_space: Option<Res<'w, crate::retail_hdr::RetailImageSpace>>,
     interior_fog: Option<Res<'w, crate::world::environment::interior::InteriorRetailFog>>,
 }
 
 impl RetailSkyInputs<'_> {
-    fn look(&self) -> FogLook {
+    pub(crate) fn look(&self) -> FogLook {
         self.profile
             .as_deref()
             .map_or(FogLook::Mudcrab, |profile| FogLook::of(*profile))
     }
 
-    fn sky_scale(&self) -> f32 {
+    pub(crate) fn sky_scale(&self) -> f32 {
         crate::retail_hdr::scene_block(self.image_space.as_deref()).sky_scale
     }
 
@@ -1011,6 +1011,10 @@ pub(crate) fn drive_exterior_lighting(
     }
 }
 
+/// The dome holds this frame's sky brightness. A system that must match the dome runs after it.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SkyApplied;
+
 /// The sky systems that read the frame's underwater state, in order: sky, then the water's copy
 /// of the sky, then fog. `apply_fog` reads `InteriorFog`, which `EnvironmentSet` writes in the
 /// same schedule, so it runs after that set: a door or room crossing changes the fog in the same
@@ -1020,7 +1024,9 @@ fn sky_systems() -> ScheduleConfigs<ScheduleSystem> {
         drive_sky_palette,
         // After the interior system: an interior frame clears to its fog colour, and the dome
         // reads the scene's image space.
-        apply_sky.after(crate::world::environment::interior::EnvironmentSet),
+        apply_sky
+            .after(crate::world::environment::interior::EnvironmentSet)
+            .in_set(SkyApplied),
         sync_water_sky,
         apply_fog.after(crate::world::environment::interior::EnvironmentSet),
         // After the interior system: it owns the sun and ambient while the player is indoors.

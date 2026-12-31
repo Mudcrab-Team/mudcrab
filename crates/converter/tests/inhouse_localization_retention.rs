@@ -1111,6 +1111,7 @@ fn archive_only_preserves_complete_facts_and_caches_while_explicit_views_defer()
             "weathers",
             "weather_colors",
             "weather_directional_ambient",
+            "weather_cloud_layers",
             "climates",
             "climate_weathers",
             "region_weathers",

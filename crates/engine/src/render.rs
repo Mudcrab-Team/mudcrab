@@ -380,9 +380,13 @@ fn default_water_body() -> Vec4 {
 pub const WORLD_LAYER: Layer = 0;
 pub const WATER_LAYER: Layer = 1;
 pub const PLACED_OBJECT_LAYER: Layer = 2;
+/// The weather's clouds. Their mesh is only about 500 units across from the middle and sits on the
+/// player's camera, so the reflection camera far below it would draw them too high in the water.
+pub const CLOUD_LAYER: Layer = 3;
 
-/// Everything the player's own cameras draw: terrain, water and the placed objects.
-pub const MAIN_VIEW_LAYERS: &[Layer] = &[WORLD_LAYER, WATER_LAYER, PLACED_OBJECT_LAYER];
+/// Everything the player's own cameras draw: terrain, water, the placed objects and the clouds.
+pub const MAIN_VIEW_LAYERS: &[Layer] =
+    &[WORLD_LAYER, WATER_LAYER, PLACED_OBJECT_LAYER, CLOUD_LAYER];
 
 /// What the water reflection camera draws.
 ///
@@ -2844,6 +2848,7 @@ mod tests {
         assert!(layers.intersects(&RenderLayers::layer(WORLD_LAYER)));
         assert!(!layers.intersects(&RenderLayers::layer(WATER_LAYER)));
         assert!(!layers.intersects(&PLACED_OBJECT_RENDER_LAYERS));
+        assert!(!layers.intersects(&RenderLayers::layer(CLOUD_LAYER)));
     }
 
     /// The other half of the contract: the main camera is what still draws the placed objects and
@@ -2855,6 +2860,7 @@ mod tests {
         assert!(main_view.intersects(&RenderLayers::layer(WORLD_LAYER)));
         assert!(main_view.intersects(&RenderLayers::layer(WATER_LAYER)));
         assert!(main_view.intersects(&PLACED_OBJECT_RENDER_LAYERS));
+        assert!(main_view.intersects(&RenderLayers::layer(CLOUD_LAYER)));
         assert!(
             !RenderLayers::from_layers(REFLECTION_VIEW_LAYERS)
                 .intersects(&PLACED_OBJECT_RENDER_LAYERS),

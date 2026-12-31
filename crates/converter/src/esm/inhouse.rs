@@ -136,6 +136,7 @@ const DEFERRED_RUNTIME_TABLES: &[&str] = &[
     "weathers",
     "weather_colors",
     "weather_directional_ambient",
+    "weather_cloud_layers",
     "climates",
     "climate_weathers",
     "region_weathers",

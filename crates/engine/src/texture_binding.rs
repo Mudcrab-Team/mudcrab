@@ -12,6 +12,7 @@
 //! class.
 
 use crate::{
+    clouds::CloudMaterial,
     nif_depth::NifDepthMaterial,
     nif_material::{EffectPaletteDepthMaterial, EffectPaletteMaterial},
     render::{TerrainMaterial, WaterMaterial},
@@ -679,6 +680,22 @@ pub(crate) fn sanitize_object_lod_material(
     cleared
 }
 
+fn sanitize_cloud_material(
+    material: &mut CloudMaterial,
+    images: &Assets<Image>,
+    model: &str,
+) -> usize {
+    material.sanitize_texture(|texture| {
+        check_optional_slot(
+            texture,
+            images,
+            model,
+            "clouds.layer",
+            TextureSlotExpectation::FLAT_2D_LINEAR,
+        )
+    })
+}
+
 /// Helper used by material extensions that keep their texture fields private.
 pub(crate) fn sanitize_slot(
     slot_handle: &mut Option<Handle<Image>>,
@@ -789,6 +806,12 @@ impl Plugin for TextureBindingPlugin {
                     ),
                 crate::grass_render::sanitize_grass_primitives
                     .run_if(resource_exists::<Assets<Image>>),
+            ),
+        )
+        .add_systems(
+            Last,
+            sanitize_store::<CloudMaterial, _>("CloudMaterial", sanitize_cloud_material).run_if(
+                resource_exists::<Assets<Image>>.and_then(resource_exists::<Assets<CloudMaterial>>),
             ),
         );
     }

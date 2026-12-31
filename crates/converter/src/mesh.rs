@@ -1227,7 +1227,9 @@ fn embed_scene_metadata(
     rebuild_glb_with_document(&glb, &document)
 }
 
-fn is_declared_geometry_block(block_type: &str) -> bool {
+/// Whether a header type name is geometry, including types we can't convert yet. This is the only
+/// list, so add new types here.
+pub fn is_declared_geometry_block(block_type: &str) -> bool {
     matches!(
         block_type,
         "BSTriShape"
@@ -1235,6 +1237,7 @@ fn is_declared_geometry_block(block_type: &str) -> bool {
             | "BSSubIndexTriShape"
             | "BSMeshLODTriShape"
             | "BSLODTriShape"
+            | "BSSegmentedTriShape"
             | "NiTriShape"
             | "NiTriStrips"
     )
@@ -4597,6 +4600,22 @@ mod tests {
         bytes
     }
 
+    /// We can't convert this type, so say so instead of publishing an empty model.
+    #[test]
+    fn a_nif_with_only_a_segmented_shape_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("segmented.nif");
+        let output = dir.path().join("segmented.glb");
+        let bytes = single_block_nif("BSSegmentedTriShape", &[0; 4], &[]);
+        fs::write(&input, bytes).unwrap();
+        let error = MeshConverter::convert_nif_to_glb(&input, &output).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("no supported geometry was converted"),
+            "{error:#}"
+        );
+        assert!(!output.exists());
+    }
+
     #[test]
     fn nif_audit_accounts_for_known_block_tails_and_file_trailers() {
         let dir = tempfile::tempdir().unwrap();
@@ -4805,6 +4824,7 @@ mod tests {
             shape_name: Some("excluded".to_owned()),
             shader_property_block: None,
             alpha_property_block: None,
+            sky_child_index: None,
             disposition: NifMaterialDisposition::Excluded {
                 reason: "fixture".to_owned(),
             },
@@ -5409,6 +5429,7 @@ mod tests {
                 shape_name: None,
                 shader_property_block: None,
                 alpha_property_block: None,
+                sky_child_index: None,
                 disposition: NifMaterialDisposition::Validated {
                     material: ValidatedNifMaterial {
                         uv_offset: [0.0; 2],
@@ -5641,6 +5662,187 @@ mod tests {
                 NifMaterialDisposition::Validated { .. } => assert!(!hidden, "legacy={legacy}"),
             }
         }
+    }
+
+    /// A cloud mesh with the root children `kinds`, as block type names. Every parsed shape is the
+    /// fixture quad with a sky shader; `parsed` false stands for a shape the parser refused.
+    fn sky_nif(directory: &Path, kinds: &[(&str, bool)]) -> (NifFile, Vec<u32>, PathBuf) {
+        let input = directory.join("clouds.nif");
+        let lighting = [&24u32.to_le_bytes()[..], b"BSLightingShaderProperty"].concat();
+        let sky = [&19u32.to_le_bytes()[..], b"BSSkyShaderProperty"].concat();
+        let source = static_nif();
+        let at = source
+            .windows(lighting.len())
+            .position(|window| window == lighting)
+            .unwrap();
+        fs::write(
+            &input,
+            [&source[..at], &sky, &source[at + lighting.len()..]].concat(),
+        )
+        .unwrap();
+        let (mut nif, _, _) = open_nif_resilient(&input).unwrap();
+        let mut children = Vec::new();
+        for &(kind, parsed) in kinds {
+            let (mut other, _, _) = open_nif_resilient(&input).unwrap();
+            let block = match (kind, parsed) {
+                ("NiNode", _) => {
+                    let mut node = other.blocks[0].as_node().unwrap().clone();
+                    node.children.clear();
+                    NifBlock::NiNode(node)
+                }
+                (_, true) => other.blocks.remove(1),
+                (_, false) => NifBlock::Unhandled,
+            };
+            children.push(u32::try_from(nif.blocks.len()).unwrap());
+            nif.blocks.push(block);
+            let types = &mut nif.header.block_types;
+            let kind_index = types
+                .iter()
+                .position(|name| name.0 == kind)
+                .unwrap_or_else(|| {
+                    let mut name = types[0].clone();
+                    name.0 = kind.to_owned();
+                    types.push(name);
+                    types.len() - 1
+                });
+            nif.header
+                .block_type_index
+                .push(u16::try_from(kind_index).unwrap());
+        }
+        let (NifBlock::NiNode(root) | NifBlock::BSFadeNode(root)) = &mut nif.blocks[0] else {
+            unreachable!()
+        };
+        root.children = children.clone();
+        (nif, children, input)
+    }
+
+    fn sky_index(contract: &[NifShapeMaterial], block: u32) -> Option<u32> {
+        contract
+            .iter()
+            .find(|shape| shape.shape_block == block)
+            .unwrap()
+            .sky_child_index
+    }
+
+    /// A sky mod can hide a cloud layer by scaling its shape to zero. The NIF parser refuses that
+    /// transform, so the shape is an unhandled block and is not exported. The layers after it must
+    /// keep their own index.
+    #[test]
+    fn a_sky_shape_keeps_its_layer_when_an_earlier_shape_is_dropped() {
+        let directory = tempfile::tempdir().unwrap();
+        let (nif, layers, input) = sky_nif(
+            directory.path(),
+            &[
+                ("BSTriShape", true),
+                ("BSTriShape", false),
+                ("BSTriShape", true),
+            ],
+        );
+        let contract = build_nif_material_contract(&nif, &input).unwrap();
+        let exported = [layers[0], layers[2]];
+        let kept: Vec<_> = contract
+            .into_iter()
+            .filter(|shape| exported.contains(&shape.shape_block))
+            .collect();
+        let mut document = serde_json::json!({"asset": {"version": "2.0"}, "meshes": [
+            {"primitives": [{}]}, {"primitives": [{}]}
+        ]});
+        publish_gltf_materials(&mut document, &kept, &exported, Path::new("clouds.glb")).unwrap();
+        let index = |mesh: usize| {
+            document["meshes"][mesh]["primitives"][0]["extras"]["openSkyrim"]["skyChildIndex"]
+                .as_u64()
+        };
+        assert_eq!([index(0), index(1)], [Some(0), Some(2)]);
+    }
+
+    #[test]
+    fn an_unparsed_shape_of_a_rarer_type_still_counts_as_a_layer() {
+        for kind in ["BSMeshLODTriShape", "BSSegmentedTriShape"] {
+            let directory = tempfile::tempdir().unwrap();
+            let (nif, layers, input) =
+                sky_nif(directory.path(), &[(kind, false), ("BSTriShape", true)]);
+            let contract = build_nif_material_contract(&nif, &input).unwrap();
+            assert_eq!(sky_index(&contract, layers[1]), Some(1), "{kind}");
+        }
+    }
+
+    /// Being listed twice and not being listed at all get different warnings.
+    #[test]
+    fn a_cloud_shape_the_root_lists_twice_gets_no_layer() {
+        use crate::material::{RootPlace, root_geometry_index};
+        let directory = tempfile::tempdir().unwrap();
+        let (mut nif, layers, input) = sky_nif(directory.path(), &[("BSTriShape", true); 3]);
+        let (NifBlock::NiNode(root) | NifBlock::BSFadeNode(root)) = &mut nif.blocks[0] else {
+            unreachable!()
+        };
+        root.children = vec![layers[0], layers[1], layers[1]];
+        assert_eq!(root_geometry_index(&nif, layers[0]), RootPlace::Index(0));
+        assert_eq!(root_geometry_index(&nif, layers[1]), RootPlace::Repeated);
+        assert_eq!(root_geometry_index(&nif, layers[2]), RootPlace::NotAChild);
+        let contract = build_nif_material_contract(&nif, &input).unwrap();
+        assert_eq!(sky_index(&contract, layers[0]), Some(0));
+        assert_eq!(sky_index(&contract, layers[1]), None);
+    }
+
+    /// Mods can hide a layer with the `Hidden` flag instead of scaling it to zero.
+    #[test]
+    fn a_hidden_cloud_shape_gets_no_layer_but_still_counts() {
+        use nom_derive::Parse;
+        use project_wormhole_nif::nif_block::NiAVObjectFlags;
+        let directory = tempfile::tempdir().unwrap();
+        let (mut nif, layers, input) = sky_nif(directory.path(), &[("BSTriShape", true); 3]);
+        let NifBlock::BSTriShape(shape) = &mut nif.blocks[layers[1] as usize] else {
+            unreachable!()
+        };
+        shape.av.flags = NiAVObjectFlags::parse(&0x0008_000F_u32.to_le_bytes())
+            .unwrap()
+            .1;
+        let contract = build_nif_material_contract(&nif, &input).unwrap();
+        let index = |layer: usize| sky_index(&contract, layers[layer]);
+        assert_eq!([index(0), index(1), index(2)], [Some(0), None, Some(2)]);
+    }
+
+    #[test]
+    fn a_node_beside_the_cloud_shapes_is_not_a_layer() {
+        let directory = tempfile::tempdir().unwrap();
+        let (nif, layers, input) = sky_nif(
+            directory.path(),
+            &[("NiNode", true), ("BSTriShape", true), ("BSTriShape", true)],
+        );
+        let contract = build_nif_material_contract(&nif, &input).unwrap();
+        assert_eq!(sky_index(&contract, layers[1]), Some(0));
+        assert_eq!(sky_index(&contract, layers[2]), Some(1));
+    }
+
+    /// Counted under its own parent, a grouped shape would repeat the number of a root shape.
+    #[test]
+    fn a_grouped_cloud_shape_gets_no_layer() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut nif, layers, input) = sky_nif(
+            directory.path(),
+            &[("BSTriShape", true), ("NiNode", true), ("BSTriShape", true)],
+        );
+        let (NifBlock::NiNode(root) | NifBlock::BSFadeNode(root)) = &mut nif.blocks[0] else {
+            unreachable!()
+        };
+        root.children = vec![layers[0], layers[1]];
+        let NifBlock::NiNode(group) = &mut nif.blocks[layers[1] as usize] else {
+            unreachable!()
+        };
+        group.children = vec![layers[2]];
+        let contract = build_nif_material_contract(&nif, &input).unwrap();
+        assert_eq!(sky_index(&contract, layers[0]), Some(0));
+        assert_eq!(sky_index(&contract, layers[2]), None);
+    }
+
+    #[test]
+    fn only_a_sky_shape_carries_a_child_index() {
+        let directory = tempfile::tempdir().unwrap();
+        let input = directory.path().join("static.nif");
+        fs::write(&input, static_nif()).unwrap();
+        let (nif, _, contract) = open_nif_resilient(&input).unwrap();
+        assert_eq!(nif.blocks[0].as_node().unwrap().children, [1]);
+        assert_eq!(contract[0].sky_child_index, None);
     }
 
     #[test]

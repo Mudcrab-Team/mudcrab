@@ -128,6 +128,7 @@ const MAIN_CORE_TABLES: &[&str] = &[
     "subset_placement_deletions",
     "texture_sets",
     "waters",
+    "weather_cloud_layers",
     "weather_colors",
     "weather_directional_ambient",
     "weathers",

@@ -521,7 +521,7 @@ Rules:
   The movement-annotation subset export leaves them alone, and diagnostic archives leave them
   empty (they are deferred runtime views, like the room tables).
 
-#### Weather, Climate, Image Space and Lighting Templates (`weathers`, `weather_colors`, `weather_directional_ambient`, `climates`, `climate_weathers`, `region_weathers`, `image_spaces`, `lighting_templates`)
+#### Weather, Climate, Image Space and Lighting Templates (`weathers`, `weather_colors`, `weather_directional_ambient`, `weather_cloud_layers`, `climates`, `climate_weathers`, `region_weathers`, `image_spaces`, `lighting_templates`)
 
 The records Skyrim's sky and interior lighting come from (#269 gap 2). Together with the tables
 above, this is the data the engine needs to replace its hard-coded `SkyrimClear` day (#264).
@@ -539,6 +539,7 @@ CREATE TABLE IF NOT EXISTS weathers (          -- one row per WTHR
     visual_effect_begin INTEGER, visual_effect_end INTEGER,
     wind_direction INTEGER, wind_direction_range INTEGER,
     disabled_cloud_layers INTEGER,             -- NAM1 bits
+    cloud_layer_count INTEGER,                 -- LNAM, signed; a layer at or past it uses layer 0's values
     precipitation_id INTEGER,                  -- MNAM -> SPGD
     visual_effect_id INTEGER,                  -- NNAM -> RFCT
     sky_static_id INTEGER,                     -- TNAM -> STAT
@@ -564,6 +565,14 @@ CREATE TABLE IF NOT EXISTS weather_directional_ambient ( -- the four DALC subrec
     specular_r INTEGER, specular_g INTEGER, specular_b INTEGER, -- z_neg, then specular and scale
     scale REAL,
     PRIMARY KEY (weather_id, time_of_day)
+);
+CREATE TABLE IF NOT EXISTS weather_cloud_layers ( -- one row per cloud layer the WTHR has data for
+    weather_id INTEGER NOT NULL, layer INTEGER NOT NULL,     -- layer 0..31
+    texture TEXT,                              -- 00TX (layer 0) .. L0TX (layer 28), as authored
+    speed_x INTEGER, speed_y INTEGER,          -- QNAM, RNAM: raw u8 values
+    sunrise_r INTEGER, sunrise_g INTEGER, sunrise_b INTEGER, sunrise_alpha REAL, -- PNAM, JNAM
+    day_r INTEGER, ...,                        -- then day, sunset and night
+    PRIMARY KEY (weather_id, layer)
 );
 CREATE TABLE IF NOT EXISTS climates (          -- one row per CLMT
     id INTEGER PRIMARY KEY, editor_id TEXT, sun_texture TEXT, sun_glare_texture TEXT, -- FNAM, GNAM
@@ -609,6 +618,8 @@ Rules beyond the ones above:
   day, sunset, night; each RGB and an unused byte). A `NAM0` of another length gives no rows.
 - A `DALC` is 24, 28 or 32 bytes (the specular colour and the scale are optional); missing fields
   are NULL.
+- `weather_cloud_layers` keeps a disabled layer's row; `weathers.disabled_cloud_layers` has the
+  bits. A `PNAM` or `JNAM` that ends inside a 16-byte entry gives NULL colours or alphas.
 - Links follow the same existence and type check as above. `CLMT` `WLST` and `WTHR` `IMSP`, `HNAM`,
   `MNAM`, `NNAM`, `TNAM`, `GNAM` and `SNAM` are now remapped by the legacy reader too, as the
   in-house schema already did (see the remapped-field table).

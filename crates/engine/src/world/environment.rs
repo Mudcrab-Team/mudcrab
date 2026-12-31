@@ -164,11 +164,45 @@ pub struct Weather {
     pub volumetric_lighting: [Option<u32>; 4],
     /// The published `disabled_cloud_layers` bit mask (bit n set: cloud layer n is disabled).
     pub disabled_cloud_layers: Option<u32>,
+    /// `LNAM`: a layer at or past this count uses layer 0's colour, alpha and speed.
+    pub cloud_layer_count: Option<i32>,
+    /// The published cloud layers in layer order, disabled ones included.
+    pub clouds: Vec<CloudLayer>,
+}
+
+/// One cloud layer of a weather, as the record gives it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CloudLayer {
+    pub layer: u8,
+    /// The authored texture path (`00TX` to `L0TX`).
+    pub texture: Option<String>,
+    /// The raw horizontal and vertical speed bytes (`QNAM`, `RNAM`).
+    pub speed: [Option<u8>; 2],
+    /// `PNAM`, indexed like [`TimeOfDay::ALL`].
+    pub colors: [Option<[u8; 3]>; 4],
+    /// `JNAM`, indexed like [`TimeOfDay::ALL`]. Not limited to 1.
+    pub alphas: [Option<f32>; 4],
 }
 
 impl Weather {
     pub fn color(&self, color_type: &str, time: TimeOfDay) -> Option<[u8; 3]> {
         self.colors.get(&(color_type.to_owned(), time)).copied()
+    }
+
+    /// The published cloud layers in layer order, disabled ones included.
+    pub fn cloud_layers(&self) -> &[CloudLayer] {
+        &self.clouds
+    }
+
+    /// `LNAM`: a layer at or past this count uses layer 0's colour, alpha and speed.
+    pub fn authored_cloud_layer_count(&self) -> Option<i32> {
+        self.cloud_layer_count
+    }
+
+    /// The `NAM1` bit mask: bit n set disables cloud layer n. A weather without it disables none.
+    pub fn disabled_cloud_mask(&self) -> u32 {
+        // null-ok: a weather without NAM1 disables no cloud layer
+        self.disabled_cloud_layers.unwrap_or(0) // retail-default: SPEC-4 section 3, starts at 0
     }
 }
 
@@ -926,7 +960,7 @@ const WEATHER_LINK_COLUMNS: [&str; 8] = [
 ];
 
 /// Other published `weathers` columns, read after the links.
-const WEATHER_EXTRA_COLUMNS: [&str; 1] = ["disabled_cloud_layers"];
+const WEATHER_EXTRA_COLUMNS: [&str; 2] = ["disabled_cloud_layers", "cloud_layer_count"];
 
 fn image_space_from_row(row: &Row<'_>, with_dof: bool) -> rusqlite::Result<(u32, ImageSpace)> {
     let tint = match (row.get(14)?, row.get(15)?, row.get(16)?) {
@@ -1003,8 +1037,9 @@ fn read_weathers(connection: &Connection) -> HashMap<u32, Weather> {
         ),
         "weathers",
         |row| {
+            let id: u32 = row.get(0)?;
             Ok((
-                row.get(0)?,
+                id,
                 Weather {
                     editor_id: row.get(1)?,
                     fog: WeatherFog {
@@ -1041,6 +1076,14 @@ fn read_weathers(connection: &Connection) -> HashMap<u32, Weather> {
                     sun_glare_lens: row.get(34)?,
                     volumetric_lighting: [row.get(35)?, row.get(36)?, row.get(37)?, row.get(38)?],
                     disabled_cloud_layers: row.get(39)?,
+                    // Don't use `?` here. One bad count would take out every weather, along with
+                    // its fog and lighting.
+                    cloud_layer_count: row.get(40).unwrap_or_else(|error| {
+                        eprintln!(
+                            "warning: weather {id:08X}: unreadable cloud_layer_count ({error}); the default stands in"
+                        );
+                        None
+                    }),
                     ..Default::default()
                 },
             ))
@@ -1084,7 +1127,69 @@ fn read_weathers(connection: &Connection) -> HashMap<u32, Weather> {
             entry.directional_ambient.insert(time, block);
         }
     }
+    for (weather, layer) in read_cloud_layers(connection) {
+        if let Some(entry) = weathers.get_mut(&weather) {
+            entry.clouds.push(layer);
+        }
+    }
     weathers
+}
+
+/// Cloud rows named in a warning before the rest are only counted.
+const MAX_REPORTED_CLOUD_ROWS: usize = 8;
+
+/// Reads what it can from `weather_cloud_layers`. A bad row gets skipped with a warning, so it only
+/// costs one layer rather than every weather's clouds.
+fn read_cloud_layers(connection: &Connection) -> Vec<(u32, CloudLayer)> {
+    let rows = read_rows(
+        connection,
+        "SELECT weather_id, layer, texture, speed_x, speed_y, \
+         sunrise_r, sunrise_g, sunrise_b, sunrise_alpha, day_r, day_g, day_b, day_alpha, \
+         sunset_r, sunset_g, sunset_b, sunset_alpha, night_r, night_g, night_b, night_alpha \
+         FROM weather_cloud_layers ORDER BY weather_id, layer",
+        "weather_cloud_layers",
+        |row| Ok(cloud_layer(row).map_err(|error| (row_label(row), error))),
+    );
+    let mut layers = Vec::with_capacity(rows.len());
+    let mut refused = 0usize;
+    for row in rows {
+        match row {
+            Ok(layer) => layers.push(layer),
+            Err((label, error)) => {
+                refused += 1;
+                if refused <= MAX_REPORTED_CLOUD_ROWS {
+                    // Logging isn't set up yet when the catalogue opens, so use stderr.
+                    eprintln!("warning: weather_cloud_layers {label}: {error}; layer left out");
+                }
+            }
+        }
+    }
+    if refused > MAX_REPORTED_CLOUD_ROWS {
+        eprintln!("warning: weather_cloud_layers: {refused} unreadable layers left out in all");
+    }
+    layers
+}
+
+fn cloud_layer(row: &Row<'_>) -> rusqlite::Result<(u32, CloudLayer)> {
+    Ok((
+        row.get(0)?,
+        CloudLayer {
+            layer: row.get(1)?,
+            texture: row.get(2)?,
+            speed: [row.get(3)?, row.get(4)?],
+            colors: [rgb(row, 5)?, rgb(row, 9)?, rgb(row, 13)?, rgb(row, 17)?],
+            alphas: [row.get(8)?, row.get(12)?, row.get(16)?, row.get(20)?],
+        },
+    ))
+}
+
+/// The key of a cloud row for a warning, whatever its columns hold.
+fn row_label(row: &Row<'_>) -> String {
+    let value = |column: usize| {
+        row.get::<_, rusqlite::types::Value>(column)
+            .map_or_else(|error| error.to_string(), |value| format!("{value:?}"))
+    };
+    format!("weather {} layer {}", value(0), value(1))
 }
 
 fn read<T>(
@@ -1123,6 +1228,56 @@ fn try_read_rows<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unreadable_layer_count_costs_only_itself() {
+        let connection = Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&connection).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO weathers(id, fog_day_far, cloud_layer_count) \
+                 VALUES (1, 100, 2147483648), (2, 200, 4), (3, 300, -1), (4, 400, 'many');",
+            )
+            .unwrap();
+        let weathers = read_weathers(&connection);
+        let read = |id: u32| (weathers[&id].fog.day_far, weathers[&id].cloud_layer_count);
+        assert_eq!(read(1), (Some(100.0), None));
+        assert_eq!(read(2), (Some(200.0), Some(4)));
+        assert_eq!(read(3), (Some(300.0), Some(-1)));
+        assert_eq!(read(4), (Some(400.0), None));
+    }
+
+    #[test]
+    fn one_unreadable_cloud_row_costs_one_layer() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE weather_cloud_layers (weather_id INTEGER, layer INTEGER, texture TEXT, \
+                 speed_x INTEGER, speed_y INTEGER, \
+                 sunrise_r INTEGER, sunrise_g INTEGER, sunrise_b INTEGER, sunrise_alpha REAL, \
+                 day_r INTEGER, day_g INTEGER, day_b INTEGER, day_alpha REAL, \
+                 sunset_r INTEGER, sunset_g INTEGER, sunset_b INTEGER, sunset_alpha REAL, \
+                 night_r INTEGER, night_g INTEGER, night_b INTEGER, night_alpha REAL); \
+                 INSERT INTO weather_cloud_layers(weather_id, layer, texture, speed_x, sunset_alpha) \
+                 VALUES (1, 0, 'a.dds', 168, 1.4), (1, 1, 'b.dds', 300, 1.0), \
+                 (1, 2, 'c.dds', 'fast', 1.0), (1, 400, 'd.dds', 1, 1.0), (2, 0, 'e.dds', 127, 1.0);",
+            )
+            .unwrap();
+        let layers = read_cloud_layers(&connection);
+        let keys: Vec<_> = layers
+            .iter()
+            .map(|(weather, cloud)| (*weather, cloud.layer))
+            .collect();
+        assert_eq!(keys, [(1, 0), (2, 0)]);
+        assert_eq!(layers[0].1.speed, [Some(168), None]);
+        assert_eq!(layers[0].1.alphas[2], Some(1.4));
+    }
+
+    #[test]
+    fn a_pack_without_the_cloud_table_has_no_layers() {
+        let connection = Connection::open_in_memory().unwrap();
+        assert!(read_cloud_layers(&connection).is_empty());
+    }
 
     /// An older pack's `cell_lighting` has fewer columns, or no table exists: the catalog reports
     /// the table as unavailable, which is not the same as a table without a row for a cell.
