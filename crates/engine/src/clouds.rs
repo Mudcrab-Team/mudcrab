@@ -23,7 +23,7 @@ use crate::{
 };
 use bevy::{
     asset::{LoadState, RecursiveDependencyLoadState, embedded_asset},
-    camera::visibility::NoFrustumCulling,
+    camera::visibility::{NoFrustumCulling, RenderLayers},
     gltf::{Gltf, GltfMesh, GltfNode},
     image::{
         ImageAddressMode, ImageFilterMode, ImageLoaderSettings, ImageSampler,
@@ -228,7 +228,7 @@ impl Material for CloudMaterial {
             Mesh::ATTRIBUTE_UV_0.at_shader_location(1),
             Mesh::ATTRIBUTE_COLOR.at_shader_location(2),
         ])?];
-        // We're inside the dome, and mirrored reflection cameras can see either side.
+        // The camera sits inside the mesh, so don't rely on which way a shape faces.
         descriptor.primitive.cull_mode = None;
         Ok(())
     }
@@ -585,6 +585,7 @@ fn build_cloud_layers(
                     shape.transform,
                     NotShadowCaster,
                     NoFrustumCulling,
+                    RenderLayers::layer(crate::render::CLOUD_LAYER),
                 ));
             }
             if !drawn {
@@ -1157,6 +1158,23 @@ mod tests {
             .map(|shape| shape.0.texture.clone())
             .collect();
         assert!(textures.contains(&"textures/changed.ktx2".to_owned()));
+    }
+
+    /// The reflection camera would draw them in the wrong place.
+    #[test]
+    fn the_player_sees_the_clouds_and_the_water_reflection_does_not() {
+        use crate::render::{MAIN_VIEW_LAYERS, REFLECTION_VIEW_LAYERS};
+        let mut app = cloud_app(vec![shape(0)], vec![layer(0, Some("a.dds"))]);
+        let camera = app.world_mut().spawn_empty().id();
+        app.world_mut().spawn(SkyDome { camera });
+        app.update();
+        let layers = app
+            .world_mut()
+            .query_filtered::<&RenderLayers, With<CloudShape>>()
+            .single(app.world())
+            .unwrap();
+        assert!(layers.intersects(&RenderLayers::from_layers(MAIN_VIEW_LAYERS)));
+        assert!(!layers.intersects(&RenderLayers::from_layers(REFLECTION_VIEW_LAYERS)));
     }
 
     #[test]

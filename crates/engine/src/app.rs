@@ -5272,6 +5272,7 @@ mod tests {
             crate::render::WORLD_LAYER,
             WATER_LAYER,
             crate::render::PLACED_OBJECT_LAYER,
+            crate::render::CLOUD_LAYER,
         ] {
             assert!(
                 layers.intersects(&RenderLayers::layer(layer)),
