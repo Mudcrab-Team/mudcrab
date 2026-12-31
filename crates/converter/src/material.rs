@@ -1,4 +1,5 @@
 use crate::asset_path::{AssetKind, canonical_asset_path};
+use crate::mesh::is_declared_geometry_block;
 use color_eyre::{Result, eyre::ensure};
 use project_wormhole_nif::{
     bs::prelude::{BSShaderTextureSet, BSTriShape},
@@ -269,26 +270,11 @@ fn is_sky_shader(nif: &NifFile, shader_property: u32) -> bool {
             .is_ok_and(|kind| kind == "BSSkyShaderProperty")
 }
 
-/// Whether a header type name is geometry. We go by name rather than the parsed block, because a
-/// shape the parser rejects (scaled to zero, say) still takes up a place in the count.
-fn is_geometry_type(kind: &str) -> bool {
-    matches!(
-        kind,
-        "BSTriShape"
-            | "BSDynamicTriShape"
-            | "BSSubIndexTriShape"
-            | "BSMeshLODTriShape"
-            | "BSLODTriShape"
-            | "BSSegmentedTriShape"
-            | "NiTriShape"
-            | "NiTriStrips"
-    )
-}
-
 /// The cloud layer a sky shape stands for: its position among the geometry children of the root
 /// (skyrim_decomp SPEC-4 section 8.2). `None` for a shape that is not a direct child of the root or
 /// that the root names twice. How the original game numbers those is unverified, and guessing could
-/// hand out a number that's already taken.
+/// hand out a number that's already taken. We count by header type rather than parsed block, because
+/// a shape the parser rejects (scaled to zero, say) still takes up a place.
 fn root_geometry_index(nif: &NifFile, block: u32) -> Option<u32> {
     let root = match nif.blocks.first()?.as_node() {
         Ok(root) => root,
@@ -302,7 +288,7 @@ fn root_geometry_index(nif: &NifFile, block: u32) -> Option<u32> {
             && nif
                 .header
                 .get_block_type(child as usize)
-                .is_ok_and(is_geometry_type);
+                .is_ok_and(is_declared_geometry_block);
         if child == block {
             if found.is_some() {
                 return None;
