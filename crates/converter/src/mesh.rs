@@ -5766,6 +5766,24 @@ mod tests {
         }
     }
 
+    /// Being listed twice and not being listed at all get different warnings.
+    #[test]
+    fn a_cloud_shape_the_root_lists_twice_gets_no_layer() {
+        use crate::material::{RootPlace, root_geometry_index};
+        let directory = tempfile::tempdir().unwrap();
+        let (mut nif, layers, input) = sky_nif(directory.path(), &[("BSTriShape", true); 3]);
+        let (NifBlock::NiNode(root) | NifBlock::BSFadeNode(root)) = &mut nif.blocks[0] else {
+            unreachable!()
+        };
+        root.children = vec![layers[0], layers[1], layers[1]];
+        assert_eq!(root_geometry_index(&nif, layers[0]), RootPlace::Index(0));
+        assert_eq!(root_geometry_index(&nif, layers[1]), RootPlace::Repeated);
+        assert_eq!(root_geometry_index(&nif, layers[2]), RootPlace::NotAChild);
+        let contract = build_nif_material_contract(&nif, &input).unwrap();
+        assert_eq!(sky_index(&contract, layers[0]), Some(0));
+        assert_eq!(sky_index(&contract, layers[1]), None);
+    }
+
     /// Mods can hide a layer with the `Hidden` flag instead of scaling it to zero.
     #[test]
     fn a_hidden_cloud_shape_gets_no_layer_but_still_counts() {
