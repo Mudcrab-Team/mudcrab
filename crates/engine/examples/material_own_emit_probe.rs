@@ -89,6 +89,7 @@ fn fixture(output: &Path) {
             shader_property_block: Some(0),
             alpha_property_block: None,
             disposition: NifMaterialDisposition::Validated { material },
+            sky_child_index: None,
         }],
         &[0],
         Path::new("surface.glb"),

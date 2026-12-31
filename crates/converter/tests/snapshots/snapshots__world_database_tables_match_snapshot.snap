@@ -220,6 +220,7 @@ statics|id=6|editor_id="GeneratedDoor01"|model_path="meshes/generated.nif"|flags
 ## texture_sets (1 rows)
 texture_sets|id=2|editor_id="GeneratedTextures"|diffuse_path="textures/generated_color.dds"|normal_path="textures/generated_normal.dds"|glow_path=NULL|height_path=NULL|environment_path=NULL|mask_path=NULL|specular_path=NULL|detail_path=NULL
 ## waters (0 rows)
+## weather_cloud_layers (0 rows)
 ## weather_colors (0 rows)
 ## weather_directional_ambient (0 rows)
 ## weathers (0 rows)
