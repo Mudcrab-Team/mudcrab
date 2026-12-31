@@ -240,37 +240,73 @@ impl Material for CloudMaterial {
 /// carry on from where they are when their speed changes instead of jumping ([SPEC-4] section 8.2).
 ///
 /// [SPEC-4]: https://github.com/Mudcrab-Team/skyrim_decomp/blob/main/findings/spec-sky-weather-retail-facts.md
+///
+/// The shader does the moving, from the clock it already has. Writing a new offset every frame made
+/// Bevy prepare all the cloud materials again, which cost about 0.3 ms a frame.
 #[derive(Resource, Debug, Default)]
 pub struct CloudScroll {
-    offsets: [DVec2; MAX_LAYERS as usize],
+    layers: [LayerScroll; MAX_LAYERS as usize],
+    /// The shader clock of the last frame, in seconds.
+    clock: f64,
     /// Set for automated captures, otherwise two shots of the same view would never match.
     frozen: bool,
+}
+
+/// The texture is at `start + velocity * clock`. `start` only changes when the speed does, or when
+/// the clock wraps.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct LayerScroll {
+    start: DVec2,
+    velocity: Vec2,
+}
+
+impl LayerScroll {
+    fn offset(&self, clock: f64) -> DVec2 {
+        self.start + self.velocity.as_dvec2() * clock
+    }
 }
 
 impl CloudScroll {
     pub fn from_config(config: &crate::config::EngineConfig) -> Self {
         Self {
-            offsets: Default::default(),
             frozen: crate::sun::is_frozen_run(config),
+            ..default()
         }
     }
 
-    fn advance(&mut self, looks: &[CloudLook], seconds: f64) {
+    /// Moves on to `clock`, the shader clock of this frame, which goes back to zero every `wrap`
+    /// seconds. A layer that isn't shown stays where it is.
+    fn advance(&mut self, looks: &[CloudLook], clock: f64, wrap: f64) {
         if self.frozen {
             return;
         }
-        for look in looks {
-            if let Some(offset) = self.offsets.get_mut(usize::from(look.layer)) {
+        let wrapped = clock < self.clock;
+        self.clock = clock;
+        for (index, layer) in self.layers.iter_mut().enumerate() {
+            if wrapped {
+                layer.start = layer.offset(wrap).fract();
+            }
+            let velocity = looks
+                .iter()
+                .find(|look| usize::from(look.layer) == index)
+                .map_or(Vec2::ZERO, |look| look.velocity);
+            if velocity != layer.velocity {
+                let start = layer.offset(clock) - velocity.as_dvec2() * clock;
                 // The textures repeat, so only the fraction matters.
-                *offset = (*offset + look.velocity.as_dvec2() * seconds).fract();
+                *layer = LayerScroll {
+                    start: start.fract(),
+                    velocity,
+                };
             }
         }
     }
 
-    fn offset(&self, layer: u8) -> Vec2 {
-        self.offsets
+    fn layer(&self, layer: u8) -> LayerScroll {
+        self.layers
             .get(usize::from(layer))
-            .map_or(Vec2::ZERO, |offset| offset.as_vec2())
+            .copied()
+            // silent-ok: `cloud_looks` never gives a layer past the end
+            .unwrap_or_default()
     }
 }
 
@@ -606,7 +642,9 @@ fn advance_clouds(
     mut scroll: ResMut<CloudScroll>,
 ) {
     if let Some(weather) = source.as_ref().and_then(|source| source.weather.as_ref()) {
-        scroll.advance(&weather.clouds, time.delta_secs_f64());
+        // Has to be the value Bevy uploads as `globals.time`.
+        let clock = f64::from(time.elapsed_secs_wrapped());
+        scroll.advance(&weather.clouds, clock, time.wrap_period().as_secs_f64());
     }
 }
 
@@ -661,11 +699,11 @@ fn read_cloud_readiness(
     readiness.set_if_neq(CloudReadiness { pending });
 }
 
-/// The uniform of one layer at `weights`, with its texture moved by `offset`.
+/// The uniform of one layer at `weights`, with its texture moving as `scroll` says.
 fn cloud_uniform(
     look: &CloudLook,
     weights: SlotWeights,
-    offset: Vec2,
+    scroll: LayerScroll,
     brightness: f32,
     retail_sky_scale: Option<f32>,
 ) -> CloudUniform {
@@ -678,8 +716,8 @@ fn cloud_uniform(
     };
     CloudUniform {
         colour: look.colour_at(weights),
-        params: Vec4::new(offset.x, offset.y, scale, added_light),
-        retail: Vec4::new(retail, 0.0, 0.0, 0.0),
+        params: scroll.start.as_vec2().extend(scale).extend(added_light),
+        retail: Vec4::new(retail, scroll.velocity.x, scroll.velocity.y, 0.0),
     }
 }
 
@@ -729,8 +767,8 @@ fn drive_clouds(
             false
         };
 
-        let offset = scroll.offset(shape.0.layer);
-        let mut cloud = cloud_uniform(&shape.0, weights, offset, brightness, sky_scale);
+        let layer = scroll.layer(shape.0.layer);
+        let mut cloud = cloud_uniform(&shape.0, weights, layer, brightness, sky_scale);
 
         if current.texture.is_none() || failed {
             cloud.colour.w = 0.0;
@@ -841,7 +879,13 @@ mod tests {
     #[test]
     fn the_retail_uniform_is_the_captured_noon_pixel() {
         let (looks, _) = cloud_looks(&weather(Some(29), 0, vec![layer(0, Some("a.dds"))]));
-        let uniform = cloud_uniform(&looks[0], [0.0, 1.0, 0.0, 0.0], Vec2::ZERO, 1.0, Some(0.05));
+        let uniform = cloud_uniform(
+            &looks[0],
+            [0.0, 1.0, 0.0, 0.0],
+            LayerScroll::default(),
+            1.0,
+            Some(0.05),
+        );
         // Retail binds k = 0.83333 and k x SkyScale = 0.04167 for `SkyrimClear` at noon.
         assert!((uniform.params.z - 0.833_33).abs() < 1.0e-5);
         assert!((uniform.params.w - 0.041_67).abs() < 1.0e-5);
@@ -856,7 +900,7 @@ mod tests {
             let uniform = cloud_uniform(
                 &looks[0],
                 [0.0, 1.0, 0.0, 0.0],
-                Vec2::ZERO,
+                LayerScroll::default(),
                 brightness,
                 Some(0.05),
             );
@@ -1194,17 +1238,55 @@ mod tests {
             cloud.speed = [Some(x), Some(127)];
             cloud_looks(&weather(Some(29), 0, vec![cloud])).0
         };
+        // Clouds repeat, so 0.99 and -0.01 are the same place.
+        let at = |scroll: &CloudScroll, clock: f64, x: f64| {
+            let gap = scroll.layer(0).offset(clock).x - x;
+            assert!((gap - gap.round()).abs() < 1.0e-6, "{gap} at {clock}");
+        };
         let mut scroll = CloudScroll::default();
-        scroll.advance(&look(254), 10.0);
-        assert!((scroll.offset(0).x - 0.1).abs() < 1.0e-6);
-        scroll.advance(&look(0), 4.0);
-        assert!((scroll.offset(0).x - 0.06).abs() < 1.0e-6);
-        scroll.frozen = true;
-        scroll.advance(&look(254), 10.0);
-        assert!(
-            (scroll.offset(0).x - 0.06).abs() < 1.0e-6,
-            "a capture stays still"
-        );
+        scroll.advance(&look(254), 100.0, 1000.0);
+        at(&scroll, 100.0, 0.0);
+        at(&scroll, 110.0, 0.1);
+        scroll.advance(&look(0), 110.0, 1000.0);
+        at(&scroll, 110.0, 0.1);
+        at(&scroll, 114.0, 0.06);
+        scroll.advance(&[], 114.0, 1000.0);
+        at(&scroll, 200.0, 0.06);
+    }
+
+    #[test]
+    fn the_clouds_do_not_jump_when_the_shader_clock_wraps() {
+        let looks = cloud_looks(&weather(Some(29), 0, vec![layer(0, Some("a.dds"))])).0;
+        let mut scroll = CloudScroll::default();
+        scroll.advance(&looks, 0.0, 1000.0);
+        scroll.advance(&looks, 999.0, 1000.0);
+        let before = scroll.layer(0).offset(1003.0);
+        scroll.advance(&looks, 3.0, 1000.0);
+        let gap = scroll.layer(0).offset(3.0) - before;
+        assert!((gap - gap.round()).abs().max_element() < 1.0e-6, "{gap}");
+    }
+
+    /// The point of scrolling in the shader: nothing for Bevy to prepare again.
+    #[test]
+    fn a_scrolling_layer_keeps_the_same_uniform() {
+        let looks = cloud_looks(&weather(Some(29), 0, vec![layer(0, Some("a.dds"))])).0;
+        let mut scroll = CloudScroll::default();
+        scroll.advance(&looks, 5.0, 1000.0);
+        let first = scroll.layer(0);
+        assert_ne!(first.velocity, Vec2::ZERO);
+        scroll.advance(&looks, 5.1, 1000.0);
+        assert_eq!(scroll.layer(0), first);
+    }
+
+    #[test]
+    fn a_capture_keeps_the_clouds_still() {
+        let looks = cloud_looks(&weather(Some(29), 0, vec![layer(0, Some("a.dds"))])).0;
+        let mut scroll = CloudScroll {
+            frozen: true,
+            ..default()
+        };
+        scroll.advance(&looks, 5.0, 1000.0);
+        assert_eq!(scroll.layer(0), LayerScroll::default());
     }
 
     fn cloud_app(shapes: Vec<LayerShape>, clouds: Vec<CloudLayer>) -> App {

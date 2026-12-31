@@ -7,17 +7,18 @@
 
 #import bevy_pbr::{
     mesh_functions::{get_world_from_local, mesh_position_local_to_world},
+    mesh_view_bindings::globals,
     view_transformations::position_world_to_clip,
 }
 
 struct CloudUniform {
     // The layer colour as record bytes / 255, and the layer alpha.
     colour: vec4<f32>,
-    // xy: texture offset. z: `k` under `skyrim`, the linear brightness scale otherwise.
+    // xy: texture offset at shader clock zero. z: `k` under `skyrim`, the linear brightness scale otherwise.
     // w: the light added to every sky pixel, `k x SkyScale`. The player's brightness does not
     // scale it, as on the dome.
     params: vec4<f32>,
-    // x: 1 for the `skyrim` pixel on raw record bytes.
+    // x: 1 for the `skyrim` pixel on raw record bytes. yz: scroll speed, texture units per second.
     retail: vec4<f32>,
 }
 
@@ -47,7 +48,8 @@ fn vertex(vertex: Vertex) -> CloudVertexOutput {
     var out: CloudVertexOutput;
     // On the far plane, like the dome (sky.wgsl).
     out.clip_position = vec4<f32>(clip.xy, 0.0, clip.w);
-    out.uv = vertex.uv + cloud.params.xy;
+    // Only the fraction matters, and a small number keeps the UV precise after hours of play.
+    out.uv = vertex.uv + fract(cloud.params.xy + cloud.retail.yz * globals.time);
     out.weights = vec2<f32>(vertex.colour.r, vertex.colour.a);
     return out;
 }
