@@ -592,6 +592,19 @@ fn run_inner(mut config: EngineConfig) -> std::result::Result<CompletedRun, Earl
                             weather.fog_omissions.join(", ")
                         );
                     }
+                    if weather.clouds.is_empty() {
+                        eprintln!(
+                            "warning: weather {}: no cloud layers in the pack; either the weather has none, or the pack predates them and needs converting again",
+                            weather.label()
+                        );
+                    }
+                    if !weather.refused_clouds.is_empty() {
+                        eprintln!(
+                            "warning: weather {}: cloud layers {:?} name an unsafe texture path and are not drawn",
+                            weather.label(),
+                            weather.refused_clouds
+                        );
+                    }
                     let skyrim =
                         config.visual_profile == crate::visual_profile::VisualProfile::Skyrim;
                     let lighting = if skyrim && weather.lighting_omissions.is_empty() {
@@ -786,7 +799,7 @@ fn run_inner(mut config: EngineConfig) -> std::result::Result<CompletedRun, Earl
             crate::terrain_upload::TerrainUploadPlugin,
             crate::mesh_preparation_retry::MeshPreparationRetryPlugin,
             crate::mesh_residency_audit::MeshResidencyAuditPlugin,
-            SkyPlugin,
+            (SkyPlugin, crate::clouds::CloudsPlugin),
             SkyrimCinematicPostPlugin,
             ConsolePlugin,
             crate::console_selection::ConsoleSelectionPlugin,

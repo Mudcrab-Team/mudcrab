@@ -14,6 +14,7 @@ mod bevy_source;
 pub mod bug_report;
 mod capture_frame;
 pub mod cell_commands;
+pub mod clouds;
 pub mod color_pipeline;
 pub mod config;
 pub mod console;

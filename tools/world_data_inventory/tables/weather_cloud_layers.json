@@ -2,6 +2,6 @@
   "classification": "deferred",
   "format_version": 1,
   "owner": "Mudcrab maintainers (#903)",
-  "reason": "Published for the cloud renderer (#903). Field-level inventory tracing remains deferred.",
+  "reason": "Read by read_cloud_layers for the cloud renderer (#903). Field-level inventory tracing remains deferred.",
   "table": "weather_cloud_layers"
 }

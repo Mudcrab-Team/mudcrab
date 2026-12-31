@@ -1,8 +1,9 @@
 # Sky
 
 The engine draws Skyrim's daytime sky as a gradient dome around the world camera and fogs the
-world to meet it (`crates/engine/src/sky.rs`, `crates/engine/src/shaders/sky.wgsl`). This is one
-weather at one time of day: no clouds, sun, moons or stars yet.
+world to meet it (`crates/engine/src/sky.rs`, `crates/engine/src/shaders/sky.wgsl`). The
+weather's cloud layers are drawn over the dome (`crates/engine/src/clouds.rs`). There are no sun,
+moons or stars yet, and the weather does not change.
 
 ## What vanilla does
 
@@ -55,6 +56,14 @@ comparison; the output correction does not validate those assumptions.
 - **Gradient.** The CPU mixes each table row into a colour (in sRGB, as vanilla mixes the 8-bit
   values) and uploads the 16 rows. The fragment shader takes the elevation of the view ray,
   interpolates between rows, converts to linear and scales by the brightness.
+- **Clouds.** Each layer that `weather_cloud_layers` gives a texture, and that the weather does not
+  disable, is one alpha-blended draw of its `clouds.glb` shape, in ascending layer order right after
+  the dome. The shape's `skyChildIndex` names its layer. Colour and alpha mix by the same
+  time-of-day weights as the sky colours, and the alpha is not limited to 1. The formulas are
+  [SPEC-4](https://github.com/Mudcrab-Team/skyrim_decomp/blob/main/findings/spec-sky-weather-retail-facts.md)
+  sections 6.3, 8.2 and 9.1. Captures and benchmarks keep the clouds still. The default `cool-gray`
+  preset of the `mudcrab` profile replaces the weather's sky colours with a fixed grey, so the
+  clouds are hard to see there; `--visual-preset vivid` keeps the weather's sky.
 - **Geometry and depth.** A procedural hemisphere follows the camera's position (never its
   rotation). Its vertex shader writes clip depth 0, the far plane of Bevy's infinite reverse-Z
   projection, so the dome is behind every other surface. The material is alpha-blended, unlit,
@@ -141,7 +150,7 @@ that finding: verified, inferred or unverified.
   transition factor is always 1. The sun and ambient light colours, the image space and the water
   multiplier do not follow the weather's time-of-day slots yet. External emittance (#242) already stores
   its sources' colours at sunrise, day, sunset and night, and the engine applies the day colour.
-- The cloud layers (including layer 28, the fog band that straddles the horizon), stars, sun and
-  glare, moons and aurora.
+- Stars, sun and glare, moons and aurora. For the clouds: the blend between two weathers, the
+  lightning flash and their reflection in water.
 - A calibrated sky brightness against lit surfaces; the scale is 1.0 until it is measured on
   reference screenshots.

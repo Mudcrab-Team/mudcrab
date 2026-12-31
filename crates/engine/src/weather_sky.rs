@@ -278,6 +278,10 @@ pub struct WeatherSky {
     /// (sunrise, day, sunset, night). `None` where the record names none. `retail_hdr.rs` mixes
     /// these by [`slot_weights`].
     image_spaces: [Option<u32>; 4],
+    /// The cloud layers the weather shows. Empty for a pack without `weather_cloud_layers`.
+    pub clouds: Vec<crate::clouds::CloudLook>,
+    /// Shown layers whose texture path is unsafe, so they are not drawn.
+    pub refused_clouds: Vec<u8>,
 }
 
 impl WeatherSky {
@@ -347,6 +351,7 @@ impl WeatherSky {
             Ok(slots) => (Some(slots), Vec::new()),
             Err(gaps) => (None, gaps.into_iter().map(gap_label).collect()),
         };
+        let (clouds, refused_clouds) = crate::clouds::cloud_looks(weather);
         Ok(Self {
             form_id,
             editor_id: weather.editor_id.clone(),
@@ -357,7 +362,34 @@ impl WeatherSky {
             lighting,
             lighting_omissions,
             image_spaces: weather.image_spaces,
+            clouds,
+            refused_clouds,
         })
+    }
+
+    /// A weather that shows `clouds` and has no other values.
+    #[cfg(test)]
+    pub(crate) fn for_cloud_tests(clouds: Vec<crate::clouds::CloudLook>) -> Self {
+        let slot = SlotColours {
+            upper: [0; 3],
+            lower: [0; 3],
+            horizon: [0; 3],
+            fog_near: [0; 3],
+            fog_far: [0; 3],
+        };
+        Self {
+            form_id: 0,
+            editor_id: None,
+            slots: [slot; 4],
+            fog: None,
+            timing: SunTiming([33, 60, 96, 123]),
+            fog_omissions: Vec::new(),
+            lighting: None,
+            lighting_omissions: Vec::new(),
+            image_spaces: [None; 4],
+            clouds,
+            refused_clouds: Vec::new(),
+        }
     }
 
     /// The day-part weights at a game hour, as the sky and lighting mixers use them.
