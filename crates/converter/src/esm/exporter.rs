@@ -333,6 +333,7 @@ pub fn create_tables(conn: &Connection) -> Result<()> {
 
     // Optional environment, weather and image-space tables (db-schema.md, #269 gaps 1 and 2).
     conn.execute_batch(&crate::esm::environment::tables_sql())?;
+    add_missing_columns(conn, "weathers", &[("cloud_layer_count", "INTEGER")])?;
 
     // Optional reference link and detail tables (db-schema.md, #269 gap 3).
     conn.execute_batch(crate::esm::reference_links::REFERENCE_LINK_TABLES_SQL)?;
@@ -2438,6 +2439,29 @@ pub fn validate_database(conn: &Connection) -> Result<()> {
 mod tests {
     use super::*;
     use rusqlite::OptionalExtension;
+
+    /// A pack from before the clouds has no layer count column, and a subset export keeps its table.
+    #[test]
+    fn a_weather_exports_into_a_database_without_the_cloud_layer_count() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_tables(&conn).unwrap();
+        conn.execute_batch("ALTER TABLE weathers DROP COLUMN cloud_layer_count;")
+            .unwrap();
+        create_tables(&conn).unwrap();
+        let mut stormy = weather(0x900, [[0; 3]; 4]);
+        stormy
+            .subrecords
+            .push((b"LNAM".to_vec(), 4i32.to_le_bytes().to_vec()));
+        export_to_db(&conn, &HashMap::from([(stormy.form_id, stormy)])).unwrap();
+        let count: Option<i32> = conn
+            .query_row(
+                "SELECT cloud_layer_count FROM weathers WHERE id=?1",
+                [0x900],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, Some(4));
+    }
 
     #[test]
     fn combined_optional_schema_upgrade_preserves_rows_and_is_idempotent() {
