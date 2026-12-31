@@ -186,7 +186,7 @@ pub struct NifShapeMaterial {
     pub alpha_property_block: Option<u32>,
     /// A sky shape's position among the root's geometry children, which identifies its cloud layer.
     /// A shape a mod scales to zero does not parse and is not exported, so the position among the
-    /// exported meshes is not the layer. `None` for every other shape.
+    /// exported meshes is not the layer. `None` for hidden sky shapes and every other shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sky_child_index: Option<u32>,
     pub disposition: NifMaterialDisposition,
@@ -236,7 +236,9 @@ pub fn build_nif_material_contract(nif: &NifFile, source: &Path) -> Result<Vec<N
                 alpha_property,
             )?
         };
-        let is_sky = is_sky_shader(nif, shader_property);
+        // The engine draws any shape with a layer number, so a hidden one mustn't get one. It
+        // still counts towards the layers after it.
+        let is_sky = is_sky_shader(nif, shader_property) && !hidden.contains(&index);
         let sky_child_index = is_sky
             .then(|| root_geometry_index(nif, shape_block))
             .flatten();

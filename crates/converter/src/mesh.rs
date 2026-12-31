@@ -5736,6 +5736,24 @@ mod tests {
         assert_eq!([index(0), index(1)], [Some(0), Some(2)]);
     }
 
+    /// Mods can hide a layer with the `Hidden` flag instead of scaling it to zero.
+    #[test]
+    fn a_hidden_cloud_shape_gets_no_layer_but_still_counts() {
+        use nom_derive::Parse;
+        use project_wormhole_nif::nif_block::NiAVObjectFlags;
+        let directory = tempfile::tempdir().unwrap();
+        let (mut nif, layers, input) = sky_nif(directory.path(), &[("BSTriShape", true); 3]);
+        let NifBlock::BSTriShape(shape) = &mut nif.blocks[layers[1] as usize] else {
+            unreachable!()
+        };
+        shape.av.flags = NiAVObjectFlags::parse(&0x0008_000F_u32.to_le_bytes())
+            .unwrap()
+            .1;
+        let contract = build_nif_material_contract(&nif, &input).unwrap();
+        let index = |layer: usize| sky_index(&contract, layers[layer]);
+        assert_eq!([index(0), index(1), index(2)], [Some(0), None, Some(2)]);
+    }
+
     #[test]
     fn a_node_beside_the_cloud_shapes_is_not_a_layer() {
         let directory = tempfile::tempdir().unwrap();
