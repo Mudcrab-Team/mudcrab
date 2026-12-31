@@ -58,6 +58,23 @@ source sphere when it is finite and encloses every position of the corresponding
 The engine transforms this bound for authored portal culling and uses the mesh box when the
 extra is absent. The model-level `mudcrabRoomSphere` separately determines room ownership.
 
+**Cloud layer number.** Each shape of `meshes/sky/clouds.nif` is one cloud layer, and its place
+among the root's geometry children is the layer number (skyrim_decomp SPEC-4 section 8.2). The
+converter writes that number, counted from 0, to
+`meshes[i].primitives[0].extras.openSkyrim.skyChildIndex` on every shape with a
+`BSSkyShaderProperty`, in any NIF. The engine can't count the converted meshes instead, because some
+shapes never reach the GLB:
+
+- Children are counted by their header type, so a shape the parser rejects still takes up a number.
+  `mesh::is_declared_geometry_block` is the list of geometry types. Nodes don't count.
+- A hidden shape gets no number, because the engine draws every shape that has one. It still counts
+  towards the shapes after it.
+- A shape that isn't a direct child of the root, or that the root lists more than once, gets no
+  number and a warning that says which. How Skyrim numbers those is unverified.
+
+The number isn't capped here. SPEC-4 gives the original 32 layers at most, and the engine skips
+anything past that.
+
 **Root transform.** A placed reference replaces its model root's local transform with its own, so
 the root block's authored translation, rotation and scale never apply in game. The static scene
 writes the root node (block 0) with an identity transform, and collision shapes start from an
